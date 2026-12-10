@@ -4,7 +4,7 @@
 
 `AgentOS` moves the agent harness into the kernel. Instead of running AI agents as heavy user-space processes inside static sandboxes, `AgentOS` centers the OS on three native abstractions: **Agents & Activities**, **Live Program Streams**, and **On-Demand Environments**.
 
-> **Note:** The source code is currently being organized and will be released soon.
+> **Note:** This repository contains a source snapshot. The build and deployment commands below require the full development checkout.
 
 ---
 
@@ -64,7 +64,7 @@ When AI agents, rather than static human-written programs, become the primary wo
 | `runtime/` | Agent runtime, kernel system API, and harness host. |
 | `agents/` | Built-in system agents (scheduler, semantic matcher, context organizer, web gateway agents). |
 | `kernel/` | Bare-metal x86-64 kernel entry point and module wiring. |
-| `tools/` | UEFI image builder (`build-uefi-image.py`) and component installer generator. |
+| `tools/` | Host tools for model forwarding and guest networking. |
 
 ---
 

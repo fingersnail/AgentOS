@@ -1,0 +1,23 @@
+.entry convert
+.exit done
+convert:
+    mov r8, [input+0]
+    mov r9, 100
+    mov r10, r8
+    div r10, r9
+    mov r11, r10
+    imul r11, r9
+    sub r8, r11
+    mov r9, 10
+    mov r11, r8
+    div r11, r9
+    imul r9, r11
+    sub r8, r9
+    mov r9, 48
+    add r10, r9
+    add r11, r9
+    add r8, r9
+    movb [out+0], r10
+    movb [out+1], r11
+    movb [out+2], r8
+    exit done

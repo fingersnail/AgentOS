@@ -1,0 +1,22 @@
+.entry sum
+sum:
+    mov r8,0
+    mov r9,0
+loop:
+    mov r11,[size+0]
+    cmp r8,r11
+    jae done
+    movb r10,[input+r8]
+    mov r11,10
+    cmp r10,r11
+    je next
+    mov r11,48
+    sub r10,r11
+    add r9,r10
+next:
+    mov r11,1
+    add r8,r11
+    jmp loop
+done:
+    mov [out+0],r9
+    ret

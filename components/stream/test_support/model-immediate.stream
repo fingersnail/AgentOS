@@ -1,0 +1,32 @@
+.entry main
+.exit done
+main:
+    mov r8, 0
+    mov r9, 0
+    mov r10, 0
+loop:
+    mov r11, [size+0]
+    cmp r8, r11
+    jae finish
+    movb r11, [input+r8]
+    sub r11, 10
+    je newline
+    sub r11, 38
+    mov [out+0], r11
+    mov r11, 10
+    imul r10, r11
+    mov r11, [out+0]
+    add r10, r11
+    mov r11, 1
+    add r8, r11
+    jmp loop
+newline:
+    add r9, r10
+    mov r10, 0
+    mov r11, 1
+    add r8, r11
+    jmp loop
+finish:
+    add r9, r10
+    mov [out+0], r9
+    exit done

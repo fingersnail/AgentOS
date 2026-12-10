@@ -1,0 +1,20 @@
+:root { color-scheme: light; font: 16px/1.55 "Inter", "Noto Sans CJK SC", system-ui, sans-serif; color: #20362d; background: #f4f5f0; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 54rem; margin: auto; padding: clamp(1.3rem, 6vw, 5rem); }
+h1 { font: 550 clamp(1.8rem, 5vw, 3.8rem)/1.18 "Crimson Text", "Noto Serif CJK SC", serif; letter-spacing: -.04em; margin: 0 0 1.2rem; }
+blockquote { border-left: 3px solid #87ae98; margin: 0 0 2rem; padding-left: 1rem; color: #52665a; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 7rem; overflow-y: auto; }
+#bars { border-top: 1px solid #cbd6cb; border-bottom: 1px solid #cbd6cb; padding: .55rem 0; }
+.bar { width: 100%; display: grid; align-items: center; gap: 1rem; grid-template-columns: 3rem minmax(0, 1fr) 3.2rem; padding: .8rem .25rem; border: 0; color: inherit; font: inherit; background: transparent; text-align: left; cursor: pointer; }
+.bar:hover, .bar:focus-visible { background: #e7eee6; }
+.bar:focus-visible { outline: 2px solid #327759; }
+.track { display: block; height: 1.35rem; background: #e4eae0; border-radius: .2rem; overflow: hidden; }
+.fill { display: block; height: 100%; background: #2a7053; }
+.bar:nth-child(2) .fill { background: #ab7148; }
+.bar:nth-child(3) .fill { background: #6b807e; }
+.count { text-align: right; font-variant-numeric: tabular-nums; }
+#feedback { font-size: .83rem; color: #4f6257; }
+@media (prefers-reduced-motion: no-preference) {
+  .fill { transform-origin: left; animation: grow .32s ease-out; }
+  @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+}

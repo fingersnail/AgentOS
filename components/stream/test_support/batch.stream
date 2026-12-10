@@ -1,0 +1,35 @@
+.entry left
+left:
+    mov r8,0
+    mov r10,[sizes+0]
+left_loop:
+    cmp r8,r10
+    jae right
+    movb r9,[left+r8]
+    mov r11,58
+    cmp r9,r11
+    jne left_write
+    mov r9,44
+left_write:
+    movb [left_out+r8],r9
+    mov r11,1
+    add r8,r11
+    jmp left_loop
+right:
+    mov r8,0
+    mov r10,[sizes+8]
+right_loop:
+    cmp r8,r10
+    jae done
+    movb r9,[right+r8]
+    mov r11,58
+    cmp r9,r11
+    jne right_write
+    mov r9,44
+right_write:
+    movb [right_out+r8],r9
+    mov r11,1
+    add r8,r11
+    jmp right_loop
+done:
+    ret

@@ -1,0 +1,40 @@
+.entry start
+start:
+    mov r8,-16
+    mov r9,65
+    sar r8,r9
+    shl r8,2
+    shr r8,60
+    lea r10,[r8+r9*4-7]
+    mov r11,0
+    cmpxchg [data],r11,r10
+    mov r11,7
+    mov r9,99
+    cmpxchg [data],r11,r9
+    test r11,4
+    je failed
+    cmp r11,268
+    jne failed
+    mov r8,r11
+    sub r8,12
+    imul r8,3
+    div r8,4
+    and r8,255
+    or r8,0x8000000000000000
+    xor r8,0x8000000000000000
+    add r8,-1
+    test r8,r8
+    jne finish
+failed:
+    mov r8,-1
+finish:
+    mov [data+8],r8
+    mov r12,1
+    lea r13,[r12+r12*4+7]
+    mov r14,r13
+    mov r15,2
+    shl r14,r15
+    movdqu xmm7,[data]
+    movdqu xmm4,xmm7
+    paddq xmm4,xmm7
+    ret

@@ -1,0 +1,21 @@
+.entry digits
+digits:
+    mov r8,[input+0]
+    mov r9,r8
+    mov r10,100
+    div r9,r10
+    imul r10,r9
+    sub r8,r10
+    mov r11,48
+    add r9,r11
+    movb [out+0],r9
+    mov r9,r8
+    mov r10,10
+    div r9,r10
+    imul r10,r9
+    sub r8,r10
+    add r9,r11
+    add r8,r11
+    movb [out+1],r9
+    movb [out+2],r8
+    ret

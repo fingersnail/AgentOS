@@ -1,0 +1,10 @@
+.entry minimum
+minimum:
+    mov r8,[input+0]
+    mov r9,[input+8]
+    cmp r8,r9
+    jl store
+    mov r8,r9
+store:
+    mov [out+0],r8
+    ret

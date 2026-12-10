@@ -1,0 +1,480 @@
+//! Logical file sizes and live quota reservations for one environment.
+use super::{BindingChange, BindingTable, Entry};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicU64, Ordering};
+use iface_environment::{
+    EnvironmentError, FilePathError as Error, LocalFileId, LocalFileLinks, LocalFileUpdate, OpenLocalFile, Region,
+    Slot, Target,
+};
+use iface_object::ObjectId;
+
+pub(super) type Window = (ObjectId, u64, u64);
+
+pub(super) fn key(region: &Region) -> Window {
+    (region.object.clone(), region.offset, region.length)
+}
+
+fn exhausted() -> Error {
+    Error::Environment(EnvironmentError::Exhausted)
+}
+
+struct OpenFile {
+    region: Region,
+    slot: Slot,
+    eof: u64,
+    references: usize,
+    quota: Option<u64>,
+    reservation: Option<(ObjectId, u64)>,
+}
+
+impl OpenFile {
+    fn reserved(&self) -> u64 {
+        self.reservation
+            .as_ref()
+            .map_or(0, |(_, eof)| eof.saturating_sub(self.eof))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LocalFiles {
+    shared: BTreeMap<Window, Arc<AtomicU64>>,
+    // Sparse entries keep ordinary program regions and full-length files free
+    // of per-slot EOF metadata. The on-disk representation uses slot numbers.
+    eofs: BTreeMap<Window, u64>,
+    pub(super) times: BTreeMap<Window, super::file_times::Stamp>,
+    inodes: BTreeMap<Window, Slot>,
+    next: u64,
+    handles: BTreeMap<LocalFileId, OpenFile>,
+    open_windows: BTreeMap<Window, LocalFileId>,
+    pub(super) charged: Option<u64>,
+    reserved: u64,
+}
+
+impl LocalFiles {
+    pub(super) fn restore(
+        entries: &[Entry],
+        eofs: &BTreeMap<Slot, u64>,
+        times: &BTreeMap<Slot, iface_environment::FileTimes>,
+    ) -> Self {
+        let mut files = Self::default();
+        for (&slot, &times) in times {
+            if let Target::Region(r) = &entries[slot as usize].binding.target {
+                files
+                    .times
+                    .insert(key(r), super::file_times::Stamp::restored(times));
+            }
+        }
+        for (&slot, &eof) in eofs {
+            if let Target::Region(region) = &entries[slot as usize].binding.target {
+                files.set_eof(region, eof);
+            }
+        }
+        files
+    }
+
+    pub(super) fn remember_shared(&mut self, region: &Region) {
+        self.shared.entry(key(region)).or_default();
+    }
+
+    fn touch_shared(&mut self, window: Window) {
+        self.shared.entry(window).or_default().fetch_add(1, Ordering::Release);
+    }
+
+    fn move_shared(&mut self, old: Window, new: Window) {
+        if let Some(generation) = self.shared.remove(&old) {
+            generation.fetch_add(1, Ordering::Release);
+            if let Some(displaced) = self.shared.insert(new, generation) {
+                displaced.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    pub(super) fn set_eof(&mut self, region: &Region, eof: u64) {
+        if eof == region.length {
+            self.eofs.remove(&key(region));
+        } else {
+            self.eofs.insert(key(region), eof);
+        }
+        self.charged = None;
+    }
+
+    fn reap(&mut self, id: LocalFileId) -> Option<Region> {
+        if self
+            .handles
+            .get(&id)
+            .is_some_and(|f| f.references == 0 && f.reservation.is_none())
+        {
+            let file = self.handles.remove(&id).unwrap();
+            self.open_windows.remove(&key(&file.region));
+            self.charged = None;
+            return Some(file.region);
+        }
+        None
+    }
+}
+
+impl BindingTable {
+    /// A reader keeps this counter alive even if the last link disappears.
+    /// A first open, publication, or removal invalidates the recorded value.
+    pub(crate) fn observe_shared(&mut self, region: &Region) -> (Arc<AtomicU64>, u64) {
+        let counter = self.files.shared.entry(key(region)).or_default();
+        (counter.clone(), counter.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn open_file_identity(&self, region: &Region) -> Option<LocalFileId> {
+        self.files.open_windows.get(&key(region)).copied()
+    }
+    pub(crate) fn open_local_with_sharing(
+        &mut self,
+        slot: Slot,
+        expected: &Region,
+    ) -> Result<Option<(OpenLocalFile, bool)>, Error> {
+        let Some(file) = self.open_local(slot, expected)? else {
+            return Ok(None);
+        };
+        let window = key(expected);
+        let shared = self.files.shared.contains_key(&window) || self.resolve(slot).ok()
+            .and_then(|b| b.path.as_ref()).is_some_and(|p| p.starts_with("/dev/shm/"));
+        if shared && (self.files.handles[&file.id].references == 1 || !self.files.shared.contains_key(&window)) {
+            self.files.touch_shared(window);
+        }
+        Ok(Some((file, shared)))
+    }
+
+    /// Match a capture to the still-open identity even if a concurrent grow
+    /// moved its backing. Exact windows distinguish slices of one object.
+    pub(crate) fn shared_groups(
+        &self,
+        active: &[iface_environment::SharedFileSnapshot],
+    ) -> Vec<(Region, Vec<Slot>, Option<usize>)> {
+        let shm = || self.paths_with_prefix("/dev/shm/").next().is_some();
+        if active.is_empty() && self.files.shared.is_empty() && (self.local_dirs.is_empty() || !shm()) {
+            return Vec::new();
+        }
+        let mut groups: BTreeMap<_, (Option<usize>, Vec<Slot>)> = self.files.shared.keys()
+            .cloned().map(|window| (window, (None, Vec::new()))).collect();
+        for (i, file) in active.iter().enumerate() {
+            let window = self.open_window(file.file).unwrap_or_else(|_| key(&file.backing));
+            groups.entry(window).or_default().0 = Some(i);
+        }
+        for (path, slot) in self.paths_with_prefix("/dev/shm/")
+        {
+            if let Ok(binding) = self.resolve(*slot)
+                && let Target::Region(r) = &binding.target
+                && self.local_policy(path).is_some()
+            {
+                groups.entry(key(r)).or_default();
+            }
+        }
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        for b in self.file_view() {
+            if let (Some(path), Target::Region(r)) = (&b.path, &b.target)
+                && let Some((_, slots)) = groups.get_mut(&key(r))
+                && self.local_policy(path).is_some()
+            {
+                slots.push(b.slot);
+            }
+        }
+        groups.into_iter().filter_map(|((object, offset, length), (active, slots))| {
+            (!slots.is_empty()).then_some((Region { object, offset, length }, slots, active))
+        }).collect()
+    }
+
+    pub(super) fn open_window(&self, id: LocalFileId) -> Result<Window, Error> {
+        self.files
+            .handles
+            .get(&id)
+            .map(|f| key(&f.region))
+            .ok_or(Error::Missing)
+    }
+
+    pub(super) fn remember_inode(&mut self, region: &Region, slot: Slot) {
+        self.files.inodes.entry(key(region)).or_insert(slot);
+    }
+
+    pub(crate) fn local_links(&mut self, id: LocalFileId) -> Option<LocalFileLinks> {
+        let open = self.files.handles.get(&id)?;
+        let mut first = open.slot;
+        let mut count = 0;
+        for binding in self.file_view() {
+            if matches!(&binding.target, Target::Region(r) if r == &open.region) {
+                first = first.min(binding.slot);
+                count += 1;
+            }
+        }
+        let inode = self.files.inodes.entry(key(&open.region)).or_insert(first);
+        Some(LocalFileLinks { inode: u64::from(*inode) + 3, count })
+    }
+
+    pub(super) fn forget_unlinked_eof(&mut self, region: &Region) {
+        let k = key(region);
+        if (self.files.eofs.contains_key(&k) || self.files.inodes.contains_key(&k) || self.files.times.contains_key(&k) || self.files.shared.contains_key(&k))
+            && !self.files.open_windows.contains_key(&k)
+            && !self
+                .file_view()
+                .any(|b| matches!(&b.target, Target::Region(r) if r == region))
+        {
+            self.files.eofs.remove(&k);
+            self.files.times.remove(&k);
+            self.files.inodes.remove(&k);
+            if let Some(generation) = self.files.shared.remove(&k) {
+                generation.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn reap_file(&mut self, id: LocalFileId) {
+        if let Some(region) = self.files.reap(id) {
+            self.forget_unlinked_eof(&region);
+        }
+    }
+
+    pub(super) fn saved_eofs(&self) -> BTreeMap<Slot, u64> {
+        if self.files.eofs.is_empty() {
+            return BTreeMap::new();
+        }
+        self.file_view()
+            .filter_map(|binding| {
+                let Target::Region(region) = &binding.target else {
+                    return None;
+                };
+                Some((binding.slot, *self.files.eofs.get(&key(region))?))
+            })
+            .collect()
+    }
+
+    fn charged_file_bytes(&mut self) -> Result<u64, Error> {
+        if let Some(used) = self.files.charged {
+            return Ok(used);
+        }
+        // Open, unlinked files and named aliases share this union. A cached
+        // total avoids scanning the namespace on every write in one lease.
+        let mut files = BTreeMap::new();
+        for binding in self.file_view() {
+            if let Target::Region(r) = &binding.target
+                && self
+                    .local_policy(binding.path.as_deref().unwrap())
+                    .is_some()
+            {
+                let k = key(r);
+                let len = self.files.eofs.get(&k).copied().unwrap_or(r.length);
+                files.insert(k, len);
+            }
+        }
+        for opened in self.files.handles.values() {
+            files.insert(key(&opened.region), opened.eof);
+        }
+        let used = files
+            .values()
+            .try_fold(0u64, |n, len| n.checked_add(*len))
+            .ok_or_else(exhausted)?;
+        self.files.charged = Some(used);
+        Ok(used)
+    }
+
+    pub(crate) fn open_local(
+        &mut self,
+        slot: Slot,
+        expected: &Region,
+    ) -> Result<Option<OpenLocalFile>, Error> {
+        let b = self.resolve(slot).map_err(Error::Environment)?;
+        if b.target != Target::Region(expected.clone()) {
+            return Err(Error::Busy);
+        }
+        let Some(policy) = b.path.as_deref().and_then(|p| self.local_policy(p)) else {
+            return Ok(None);
+        };
+        let k = key(expected);
+        let id = if let Some(&id) = self.files.open_windows.get(&k) {
+            let f = self.files.handles.get_mut(&id).unwrap();
+            f.references = f.references.checked_add(1).ok_or_else(exhausted)?;
+            id
+        } else {
+            self.files.next = self.files.next.checked_add(1).ok_or_else(exhausted)?;
+            let id = LocalFileId(self.files.next);
+            let eof = self.files.eofs.get(&k).copied().unwrap_or(expected.length);
+            self.files.open_windows.insert(k, id);
+            self.files.handles.insert(
+                id,
+                OpenFile {
+                    region: expected.clone(),
+                    slot,
+                    eof,
+                    references: 1,
+                    quota: policy.quota_bytes,
+                    reservation: None,
+                },
+            );
+            id
+        };
+        Ok(Some(OpenLocalFile {
+            id,
+            backing: expected.clone(),
+            eof: self.files.handles[&id].eof,
+        }))
+    }
+
+    pub(crate) fn mark_local_shared(&mut self, id: LocalFileId) -> Result<(), Error> {
+        let open = self.files.handles.get(&id).ok_or(Error::Missing)?;
+        self.files.touch_shared(key(&open.region));
+        Ok(())
+    }
+
+    pub(crate) fn close_local(&mut self, id: LocalFileId) {
+        if let Some(file) = self.files.handles.get_mut(&id) {
+            file.references = file.references.saturating_sub(1);
+        }
+        self.reap_file(id);
+    }
+
+    pub(crate) fn reserve_eof(
+        &mut self,
+        id: LocalFileId,
+        writer: &ObjectId,
+        eof: u64,
+    ) -> Result<(), Error> {
+        let file = self.files.handles.get(&id).ok_or(Error::Missing)?;
+        if file.reservation.as_ref().is_some_and(|(w, _)| w != writer) {
+            return Err(Error::Busy);
+        }
+        let needed = eof.saturating_sub(file.eof);
+        let reserved = (self.files.reserved - file.reserved())
+            .checked_add(needed)
+            .ok_or_else(exhausted)?;
+        if needed > file.reserved()
+            && let Some(limit) = file.quota
+            && self
+                .charged_file_bytes()?
+                .checked_add(reserved)
+                .is_none_or(|bytes| bytes > limit)
+        {
+            return Err(exhausted());
+        }
+        self.files.reserved = reserved;
+        self.files.handles.get_mut(&id).unwrap().reservation = Some((writer.clone(), eof));
+        Ok(())
+    }
+
+    pub(crate) fn cancel_eof(&mut self, id: LocalFileId, writer: &ObjectId) {
+        if let Some(file) = self.files.handles.get_mut(&id)
+            && file.reservation.as_ref().is_some_and(|(w, _)| w == writer)
+        {
+            self.files.reserved -= file.reserved();
+            file.reservation = None;
+            self.reap_file(id);
+        }
+    }
+
+    pub(crate) fn publish_eofs(
+        &mut self,
+        writer: &ObjectId,
+        updates: &[LocalFileUpdate],
+        modified: &[Option<iface_environment::FileTime>],
+    ) -> Result<Vec<BindingChange>, Error> {
+        if (!modified.is_empty() && updates.len() != modified.len())
+            || modified.iter().flatten().any(|t| !t.is_valid())
+        {
+            return Err(Error::InvalidPath);
+        }
+        let mut by_window = BTreeMap::new();
+        let mut destinations = BTreeSet::new();
+        for u in updates {
+            let file = self.files.handles.get(&u.file).ok_or(Error::Missing)?;
+            if file.region != u.expected
+                || !file
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|(w, eof)| w == writer && *eof == u.eof)
+            {
+                return Err(Error::Busy);
+            }
+            if u.eof > u.backing.length
+                || (u.backing != u.expected
+                    && (u.backing.offset != 0
+                        || u.backing.length < u.expected.length
+                        || (u.backing.object == u.expected.object && u.expected.offset != 0)))
+            {
+                return Err(Error::InvalidPath);
+            }
+            let dest = key(&u.backing);
+            if !destinations.insert(dest.clone())
+                || self
+                    .files
+                    .open_windows
+                    .get(&dest)
+                    .is_some_and(|id| *id != u.file)
+                || by_window.insert(key(&u.expected), u).is_some()
+            {
+                return Err(Error::Busy);
+            }
+            if self
+                .trial_copies
+                .as_ref()
+                .and_then(|m| m.get(&u.backing.object))
+                .is_some_and(|id| id != &u.backing.object)
+            {
+                return Err(Error::Busy);
+            }
+        }
+        let mut changes = Vec::new();
+        // Select every still-linked alias of the expected backing before editing any slot.
+        if updates.iter().any(|u| u.expected != u.backing) {
+            let aliases: Vec<_> = self
+                .file_view()
+                .filter_map(|b| {
+                    let Target::Region(r) = &b.target else {
+                        return None;
+                    };
+                    let update = *by_window.get(&key(r))?;
+                    (update.backing != *r
+                        && self.local_policy(b.path.as_deref()?).is_some())
+                    .then_some((b.slot, update))
+                })
+                .collect();
+            for (slot, u) in aliases {
+                if let Some(change) =
+                    self.publish_local_backing(slot, &u.expected, u.backing.clone())?
+                {
+                    changes.push(change);
+                }
+            }
+        }
+        for (index, u) in updates.iter().enumerate() {
+            let file = self.files.handles.get_mut(&u.file).unwrap();
+            self.files.reserved -= file.reserved();
+            file.reservation = None;
+            file.region = u.backing.clone();
+            file.eof = u.eof;
+            self.files.move_shared(key(&u.expected), key(&u.backing));
+            if u.backing != u.expected {
+                if let Some(inode) = self.files.inodes.get(&key(&u.expected)).copied() {
+                    self.files.inodes.insert(key(&u.backing), inode);
+                }
+                if let Some(stamp) = self.files.times.get(&key(&u.expected)).copied() {
+                    self.files.times.insert(key(&u.backing), stamp);
+                }
+                self.files.open_windows.remove(&key(&u.expected));
+                self.files.open_windows.insert(key(&u.backing), u.file);
+            }
+            if let Some(at) = modified.get(index).copied().flatten() {
+                self.files
+                    .times
+                    .entry(key(&u.backing))
+                    .or_default()
+                    .write(at);
+            }
+            self.files.set_eof(&u.backing, u.eof);
+            self.reap_file(u.file);
+            if u.backing != u.expected {
+                self.forget_unlinked_eof(&u.expected);
+            }
+        }
+        Ok(changes)
+    }
+}

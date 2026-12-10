@@ -1,0 +1,7 @@
+.entry scale
+scale:
+    mov r9,3
+    imul r8,r9
+    mov r9,1
+    add r8,r9
+    ret
