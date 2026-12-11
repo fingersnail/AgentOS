@@ -101,7 +101,8 @@ def stats(values):
 def measurement_gap(points, repeats):
     if not points:
         return "no benchmark points"
-    for point in points:
+    # A paired control can have no usable timings while its peer has a real failure.
+    for point in sorted(points, key=lambda p: p.get("status") not in ("FAIL", "INVALID", "TIMEOUT")):
         name = point.get("experiment", "unknown point")
         if point.get("status") != "PASS":
             return f"{name}: {point.get('status')} {point.get('reason', '')}".rstrip()

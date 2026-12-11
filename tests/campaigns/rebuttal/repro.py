@@ -22,25 +22,36 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def arm_load_windows(folder, experiment, command):
+    if experiment == "E3":
+        path = folder / "load.json"
+    elif "baselines.e5" in command:
+        path = folder / "data/load.json"
+    elif experiment == "E5" and "--require-complete" in command:
+        reports = list((folder / "data").glob("*/run.json"))
+        points = read(reports[0]).get("points", []) if len(reports) == 1 else []
+        return [t.get("quality", {}).get("d71", {}) for point in points for t in point.get("trials", [])]
+    else:
+        return None
+    return [read(path)] if path.is_file() else []
+
+
 def timing_issues(group, experiment, arms, cpus):
-    """Check the registered trace arms and native Linux probes against their own observation windows."""
+    """Check traced VMs, native probes, and the retained microbenchmark trials against their timed CPUs."""
     issues = {}
     for side, command in arms:
-        if experiment == "E3":
-            path = group / side / "load.json"
-        elif "baselines.e5" in command:
-            path = group / side / "data/load.json"
-        else:
+        windows = arm_load_windows(group / side, experiment, command)
+        if windows is None:
             continue
-        load = read(path) if path.is_file() else {}
-        fraction = load.get("external_busy_fraction")
-        causes = load.get("causes")
-        if (load.get("timing_cpus") != list(cpus) or not isinstance(fraction, (int, float))
-                or not 0 <= fraction <= 1 or not isinstance(causes, list)):
+        if not windows or any(load.get("timing_cpus") != list(cpus)
+                or not isinstance(load.get("external_busy_fraction"), (int, float))
+                or not 0 <= load["external_busy_fraction"] <= 1
+                or not isinstance(load.get("causes"), list) for load in windows):
             issues[side] = "D71 timing window unavailable for the registered CPUs"
-        elif causes:
-            criteria = sorted({cause["criterion"] for cause in causes})
-            issues[side] = "D71 disturbance " + ",".join(criteria)
+            continue
+        criteria = {cause["criterion"] for load in windows for cause in load["causes"]}
+        if criteria:
+            issues[side] = "D71 disturbance " + ",".join(sorted(criteria))
     return issues
 
 

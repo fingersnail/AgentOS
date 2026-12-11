@@ -194,8 +194,10 @@ def run_series(entries, args, unavailable, *, labels=None, observe=observe_trial
                     point["retries"].append(trial)
                 else:
                     point["warmups" if ordinal < 0 else "trials"].append(trial)
-                    if trial["status"] != "PASS" and point["status"] == "PASS":
-                        point.update(status=trial["status"], reason=trial["reason"], invalid_trial=trial)
+                # A disturbed first attempt gets a replacement. Its replacement
+                # can still reveal a functional failure even when timing is excluded.
+                if (not disturbed or attempt == 1) and trial["status"] != "PASS" and point["status"] == "PASS":
+                    point.update(status=trial["status"], reason=trial["reason"], invalid_trial=trial)
             if not disturbed:
                 break
     for point in points:
