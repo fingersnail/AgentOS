@@ -276,6 +276,8 @@ pub trait ModelControl: Send + Sync {
         false
     }
     fn poll(&self) -> Result<bool, ModelError>;
+    /// Cumulative provider-reported tokens for this driver's live Agent.
+    /// Deleting the Agent releases its totals. An unknown Agent reads as zero.
     fn usage(&self, agent: &ObjectId) -> Usage;
 }
 

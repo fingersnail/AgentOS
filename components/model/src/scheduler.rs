@@ -1,10 +1,14 @@
 //! One FIFO and a bounded set of nonblocking streams per provider.
 //! Queue and accounting locks are released before calling services.
-use crate::prompt;
+use crate::{
+    prompt,
+    usage::{Accounts, UsageOwners},
+};
 mod observation;
 mod readiness;
 use agent_base::sha256::{Digest, Sha256};
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     format,
@@ -168,7 +172,6 @@ pub struct State {
     flushing: bool,
     known: BTreeSet<ObjectId>,
     cancelled: BTreeSet<ObjectId>,
-    usage: BTreeMap<ObjectId, Usage>,
     results: BTreeMap<ObjectId, (CallContext, Outcome)>,
     next_start: u64,
     next_sequence: u64,
@@ -225,6 +228,7 @@ pub struct Scheduler<L> {
     services: Services,
     policy: Policy,
     state: L,
+    usage: Arc<Accounts>,
     polling: AtomicBool,
     work_width: AtomicUsize,
     next_timer: AtomicU64,
@@ -330,6 +334,7 @@ impl<L> Scheduler<L> {
             services,
             policy,
             state,
+            usage: Arc::default(),
             polling: AtomicBool::new(false),
             work_width: AtomicUsize::new(0),
             next_timer: u64::MAX.into(),
@@ -358,6 +363,12 @@ impl<L> Scheduler<L> {
             publication: None,
             early_result: None,
         }
+    }
+    pub(crate) fn with_usage_owners(mut self, owners: Option<&UsageOwners>) -> Self {
+        if let Some(owners) = owners {
+            self.usage = owners.accounts();
+        }
+        self
     }
     /// Attach transport timestamps to request IDs without changing their shared connection pool.
     pub fn profile_calls(mut self, enabled: bool) -> Self {
@@ -399,13 +410,6 @@ fn attr(name: &str, value: u64) -> Attribute {
         name: name.into(),
         value: Value::U64(value),
     }
-}
-fn account(total: &mut Usage, u: Usage) {
-    total.input_tokens = total.input_tokens.saturating_add(u.input_tokens);
-    total.cached_input_tokens = total
-        .cached_input_tokens
-        .saturating_add(u.cached_input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(u.output_tokens);
 }
 const MINUTE_NS: u64 = 60_000_000_000;
 fn rate_interval(units: u64, per_minute: u64) -> u64 {
@@ -705,19 +709,12 @@ impl<L: Locked<State>> Scheduler<L> {
         }
         result
     }
-    fn append(&self, job: &mut Job, part: Part, content: Value) -> Result<(), ModelError> {
-        let context = &job.request.context.context;
-        self.storage(&job.id, || {
-            self.services.contexts.append_output(context, &job.id, part)
-        })?;
-        self.progress(job, content)
-    }
     fn count_unobserved(&self, job: &mut Job, count: usize) -> Result<bool, ModelError> {
         let end = job
             .appended
             .checked_add(count as u64)
             .ok_or(ModelError::Context)?;
-        // All text in this group became visible at the same context append.
+        // All chunks in this group became visible at the same context append.
         // The event index linearizes the whole count against new subscribers.
         let Some(counter) = &job.progress_counter else {
             return Ok(false);
@@ -738,10 +735,15 @@ impl<L: Locked<State>> Scheduler<L> {
         Ok(true)
     }
 
-    fn progress(&self, job: &mut Job, content: Value) -> Result<(), ModelError> {
+    fn progress(
+        &self,
+        job: &mut Job,
+        content: impl FnOnce() -> Result<Value, ModelError>,
+    ) -> Result<(), ModelError> {
         if self.count_unobserved(job, 1)? {
             return Ok(());
         }
+        let content = content()?;
         job.appended = job.appended.checked_add(1).ok_or(ModelError::Context)?;
         self.counters
             .timing("model.appended", job.id.random as u64, job.appended);
@@ -901,23 +903,38 @@ impl<L: Locked<State>> Scheduler<L> {
                 } else {
                     for part in parts {
                         job.chunks.push(Chunk::Text(part.clone()));
-                        self.progress(job, Value::Text(part))?;
+                        self.progress(job, || Ok(Value::Text(part)))?;
                     }
                 }
                 Ok((true, None))
             }
             Some(chunk @ (Chunk::Tool { .. } | Chunk::InvalidTool { .. })) => {
-                let bytes = match &chunk {
-                    Chunk::Tool { id, call } => prompt::tool_part(id, call, &job.request.tools)?,
+                let (id, name, arguments) = match &chunk {
+                    Chunk::Tool { id, call } => (
+                        id,
+                        &call.name,
+                        Cow::Owned(prompt::tool_arguments(call, &job.request.tools)?),
+                    ),
                     Chunk::InvalidTool {
                         id,
                         name,
                         arguments,
-                    } => prompt::raw_call(id, name, arguments.clone())?,
+                    } => (id, name, Cow::Borrowed(arguments.as_str())),
                     _ => unreachable!(),
                 };
+                let encode = || prompt::encode_tool_call(id, name, &arguments);
+                let bytes = encode()?;
+                self.storage(&job.id, || {
+                    self.services.contexts.append_output(
+                        &job.request.context.context,
+                        &job.id,
+                        Part::Bytes(bytes),
+                    )
+                })?;
+                // A subscription can arrive during append. Only encode its event
+                // after the publication count has been checked against the index.
+                self.progress(job, || encode().map(Value::Bytes))?;
                 job.chunks.push(chunk);
-                self.append(job, Part::Bytes(bytes.clone()), Value::Bytes(bytes))?;
                 Ok((true, None))
             }
             Some(Chunk::Finished(u)) => {
@@ -932,6 +949,9 @@ impl<L: Locked<State>> Scheduler<L> {
     fn finish_result(&self, job: &mut Job, error: Option<ModelError>, usage: Option<Usage>) {
         let chunks = core::mem::take(&mut job.chunks);
         let outcome = error.map_or(Ok(chunks), Err);
+        if let Some(u) = usage {
+            self.usage.record(&job.request.caller.agent, u);
+        }
         let tpm = self.policy.tokens_per_minute;
         let now = if tpm != 0 {
             self.services.clock.now_ns()
@@ -943,21 +963,15 @@ impl<L: Locked<State>> Scheduler<L> {
             s.cancelled.remove(&job.id);
             s.known.remove(&job.id);
             s.results.insert(job.id.clone(), (job.request.caller.clone(), outcome));
-            if let Some(u) = usage {
-                if tpm != 0 {
-                    let tokens = u.input_tokens.saturating_add(u.output_tokens);
-                    if tokens != 0 {
-                        s.token_window.push_back((now, tokens));
-                        s.window_tokens += u128::from(tokens);
-                        s.next_start = s
-                            .next_start
-                            .max(now.saturating_add(rate_interval(tokens, tpm)));
-                    }
+            if let Some(u) = usage && tpm != 0 {
+                let tokens = u.input_tokens.saturating_add(u.output_tokens);
+                if tokens != 0 {
+                    s.token_window.push_back((now, tokens));
+                    s.window_tokens += u128::from(tokens);
+                    s.next_start = s
+                        .next_start
+                        .max(now.saturating_add(rate_interval(tokens, tpm)));
                 }
-                account(
-                    s.usage.entry(job.request.caller.agent.clone()).or_default(),
-                    u,
-                );
             }
         });
         self.counters.timing("model.result_ready", job.id.random as u64, 0);
@@ -1388,7 +1402,6 @@ impl<L: Locked<State> + Send + Sync> ModelControl for Scheduler<L> {
         self.tick()
     }
     fn usage(&self, agent: &ObjectId) -> Usage {
-        self.state
-            .with(|s| s.usage.get(agent).copied().unwrap_or_default())
+        self.usage.get(agent)
     }
 }

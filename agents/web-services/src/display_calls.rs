@@ -10,8 +10,8 @@ use alloc::{
     vec::Vec,
 };
 use iface_activity::{
-    Activities, Activity, EndState, EntryExecutor, ExecutorCategory, ExecutorClass, ResumeState,
-    Start, WaitCondition,
+    Activities, Activity, EndState, EntryExecutor, ExecutorCategory, ExecutorClass, ReleaseWhen,
+    ResumeState, Start, WaitCondition,
 };
 use iface_display::DisplayVersions;
 use iface_display::gateway::{BrowserReply, CommandResult, PendingReply, ReplyCompletion};
@@ -118,9 +118,9 @@ impl Calls {
             .env
             .find(&display.environment, &call.name)
             .map_err(err)?;
-        let id = self
+        let reservation = self
             .activities
-            .create(Start {
+            .reserve_creation(Start {
                 agent: display.owner,
                 environment: display.environment,
                 program: self.program.clone(),
@@ -140,7 +140,13 @@ impl Calls {
             values: ThreadLock::new(Vec::new()),
             reply: pending_reply(),
         });
+        // A cancellation can reach the terminal callback as soon as the root is visible.
+        let id = reservation.id().clone();
         self.queued.with(|q| q.insert(id.clone(), cmd.clone()));
+        if let Err(error) = self.activities.publish_reserved(reservation, Vec::new(), None) {
+            self.queued.with(|q| q.remove(&id));
+            return Err(err(error));
+        }
         self.activities.delegate_to_executor(&id);
         Ok(BrowserReply::Pending(cmd.reply.clone()))
     }
@@ -220,16 +226,15 @@ impl EntryExecutor for Executor {
             .execute(activity)
     }
     fn terminated(&self, activity: &Activity, end: &EndState) {
-        if let Some(cmd) = self
-            .0
-            .upgrade()
-            .and_then(|calls| calls.queued.with(|q| q.remove(&activity.id)))
+        if let Some(calls) = self.0.upgrade()
+            && let Some(cmd) = calls.queued.with(|q| q.remove(&activity.id))
         {
             cmd.reply.complete(match end {
                 EndState::Completed(_) => Ok(cmd.values.with(core::mem::take)),
                 EndState::Failed(reason) => Err(reason.clone()),
                 EndState::Cancelled => Err("display call cancelled".into()),
             });
+            let _ = calls.activities.release(&activity.id, ReleaseWhen::Now);
         }
     }
 }

@@ -113,18 +113,19 @@ pub(crate) fn invocation(
     }
 }
 
-pub(crate) fn raw_call(id: &str, name: &str, arguments: String) -> Result<Vec<u8>, ModelError> {
+/// Wire bytes shared by the model segment format and progress event format.
+pub(crate) fn encode_tool_call(
+    id: &str,
+    name: &str,
+    arguments: &str,
+) -> Result<Vec<u8>, ModelError> {
     serde_json::to_vec(&ToolCall {
-        id: id.into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments,
-        },
+        id,
+        function: FunctionCall { name, arguments },
     })
     .map_err(|_| ModelError::InvalidResponse)
 }
-/// The open model segment stores complete tool calls with their protocol ID.
-pub(crate) fn tool_part(id: &str, call: &Call, tools: &[Tool]) -> Result<Vec<u8>, ModelError> {
+pub(crate) fn tool_arguments(call: &Call, tools: &[Tool]) -> Result<String, ModelError> {
     let tool = tools
         .iter()
         .find(|t| t.name == call.name)
@@ -139,7 +140,7 @@ pub(crate) fn tool_part(id: &str, call: &Call, tools: &[Tool]) -> Result<Vec<u8>
         .zip(&call.arguments)
         .map(|(p, v)| (p.name.clone(), value_json(v)))
         .collect();
-    raw_call(id, &call.name, Json::Object(args).to_string())
+    Ok(Json::Object(args).to_string())
 }
 use alloc::string::ToString;
 fn message(s: &OpenSegment, portable: bool) -> Result<Option<Message>, ModelError> {
@@ -567,7 +568,8 @@ mod tests {
             panic!("expected a bound kernel tool");
         };
         assert_eq!(call.name, "clock.now");
-        let part = tool_part(&id, &call, offered).unwrap();
+        let args = tool_arguments(&call, offered).unwrap();
+        let part = encode_tool_call(&id, &call.name, &args).unwrap();
         let segment = OpenSegment {
             kind: SegmentKind::Model,
             parts: vec![Part::Bytes(part)],

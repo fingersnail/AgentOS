@@ -11,6 +11,9 @@ use iface_event::{Cause, PeriodicEvents, TIMER_EXPIRED};
 use iface_platform::{BootConfig, BootFiles, Carriers, CpuId, PlatformError};
 use iface_serial::SerialError;
 
+#[path = "service_lifecycle_tests.rs"]
+mod service_lifecycle_tests;
+
 #[derive(Default)]
 struct Platform(AtomicU64);
 impl Clock for Platform {
@@ -83,6 +86,12 @@ impl Fixture {
         Self::with_config(Platform::default())
     }
     fn with_config(config: impl BootConfig + 'static) -> Self {
+        Self::with_registry(config, None).0
+    }
+    fn with_registry(
+        config: impl BootConfig + 'static,
+        http: Option<Arc<dyn iface_http::HttpClient>>,
+    ) -> (Self, Registry) {
         let mut r = Registry::default();
         let platform = Arc::new(Platform::default());
         r.provide::<Arc<dyn Clock>>(platform.clone());
@@ -91,7 +100,7 @@ impl Fixture {
         r.provide::<Arc<dyn BootConfig>>(Arc::new(config));
         r.provide::<Arc<dyn Carriers>>(platform.clone());
         r.provide::<Arc<dyn SerialDevice>>(platform.clone());
-        r.provide::<Arc<dyn iface_http::HttpClient>>(platform);
+        r.provide::<Arc<dyn iface_http::HttpClient>>(http.unwrap_or(platform));
         r.provide((|| 0) as fn() -> u32);
         r.provide(agent_assembly::RunUntilIdle(|| {}));
         agent_services::install(&mut r);
@@ -106,11 +115,7 @@ impl Fixture {
         let runtime = Arc::clone(r.require());
         let desk = super::super::mount_desk(&r, timer.as_ref()).unwrap();
         desk.activities.set_manual_claims(true);
-        Self {
-            desk,
-            runtime,
-            timer,
-        }
+        (Self { desk, runtime, timer }, r)
     }
     fn advance(&self, activity: &ObjectId) -> State {
         let active = self.desk.activities.next_shared(0).unwrap();

@@ -16,6 +16,7 @@ mod prompt;
 pub mod provider;
 pub mod scheduler;
 pub mod sse;
+mod usage;
 
 #[cfg(test)]
 mod tests;

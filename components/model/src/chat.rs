@@ -32,15 +32,15 @@ pub enum Message {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "function")]
-pub struct ToolCall {
-    pub id: String,
-    pub function: FunctionCall,
+pub struct ToolCall<S = String> {
+    pub id: S,
+    pub function: FunctionCall<S>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FunctionCall {
-    pub name: String,
-    pub arguments: String,
+pub struct FunctionCall<S = String> {
+    pub name: S,
+    pub arguments: S,
 }
 
 /// Copy cached JSON fragments verbatim. The caller only supplies validated raw

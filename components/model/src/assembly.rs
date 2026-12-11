@@ -3,6 +3,7 @@ use crate::{
     config::Endpoint,
     provider::OpenAiProvider,
     scheduler::{Policy, Scheduler, Services, State},
+    usage::UsageOwners,
 };
 use agent_assembly::Registry;
 use agent_base::sync::ThreadLock;
@@ -46,6 +47,11 @@ pub fn install(r: &mut Registry, options: ModelOptions) -> ConfiguredModel {
         headers: endpoint.headers(),
     });
     r.provide(policy);
+    if r.get::<UsageOwners>().is_none()
+        && let Some(owners) = r.get::<Arc<dyn iface_object::AgentResourceOwners>>().cloned()
+    {
+        r.provide(UsageOwners::new(owners));
+    }
     let scheduler = Scheduler::observed(
         services(
             r,
@@ -57,6 +63,7 @@ pub fn install(r: &mut Registry, options: ModelOptions) -> ConfiguredModel {
         ThreadLock::new(State::default()),
         Some(options.timing.unwrap_or(agent_base::timing::mark)),
     )
+    .with_usage_owners(r.get())
     .profile_calls(options.profile_calls);
     let host = r.require::<Arc<dyn iface_harness::HarnessHost>>().clone();
     let scheduler = scheduler.on_early_result(Arc::new(move |owner, request| {
@@ -129,6 +136,7 @@ pub fn manual_driver<L: Locked<State> + Send + Sync + 'static>(
         lock(State::default()),
         Some(timing),
     )
+    .with_usage_owners(r.get())
     .profile_calls(profile_calls)
 }
 
