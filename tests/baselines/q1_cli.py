@@ -71,13 +71,16 @@ def final_text(cli, out):
     return answer
 
 
-def namespace(work, sockets, directory, mounts):
+def namespace(work, sockets, directory, mounts, *, trace_lanes=False):
     here = Path(__file__).resolve().parent
     home = str(Path.home())
+    lane_env = []
+    if trace_lanes and "Q1_LANE_NOFILE" in os.environ:
+        lane_env = ["--setenv", "Q1_LANE_NOFILE", os.environ["Q1_LANE_NOFILE"]]
     return ["bwrap", "--die-with-parent", "--unshare-all", "--new-session", "--clearenv",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--dir", home, "--setenv", "HOME", home, "--setenv", "PATH", "/cli:/usr/bin:/bin",
+            "--dir", home, "--setenv", "HOME", home, "--setenv", "PATH", "/cli:/usr/bin:/bin", *lane_env,
             "--setenv", "LANG", "C.UTF-8", "--bind", str(work), "/work", "--chdir", "/work",
             "--ro-bind", str(sockets), "/relay", "--bind", str(directory.resolve()), "/measure",
             "--ro-bind", str(here/"q1_relay.py"), "/driver/relay.py",

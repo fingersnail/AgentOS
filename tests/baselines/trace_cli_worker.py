@@ -126,8 +126,9 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["entry"]:
         lane_limit = os.environ.pop("Q1_LANE_NOFILE", None)
         if lane_limit is not None:
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (int(lane_limit), hard))
+            soft, _, hard = lane_limit.partition(":")
+            hard_limit = int(hard) if hard else resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+            resource.setrlimit(resource.RLIMIT_NOFILE, (int(soft), hard_limit))
         print(time.monotonic_ns(), flush=True)
         os.execvp(sys.argv[2], sys.argv[2:])
     folder = Path("/measure")

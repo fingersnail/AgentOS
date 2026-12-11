@@ -46,7 +46,7 @@ def run(plan, directory, timeout):
         write(base/"plan.json", config(plan, model))
         # Match the Q1 recorder backlog at both hops of the 128-connection pool.
         backlog = 256
-        args = namespace(work, sockets, directory, [])
+        args = namespace(work, sockets, directory, [], trace_lanes=True)
         args.extend(["--ro-bind", str(base/"plan.json"), "/driver/plan.json",
                      "--ro-bind", str(here/"worker.py"), "/driver/worker.py",
                      "--ro-bind", str(here.parents[1]/"baselines/trace_cli_effect.py"), "/opt/q1/q1_effect.py",

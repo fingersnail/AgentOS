@@ -163,7 +163,7 @@ class LinuxCollectorTest(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_trace_dispatcher_keeps_the_original_limit_for_each_leaf(self):
-        from baselines import q1_relay, trace_cli_effect, trace_cli_worker
+        from baselines import q1_cli, q1_relay, trace_cli_effect, trace_cli_worker
         from campaigns.t0382.worker import sandbox_args
 
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -185,23 +185,32 @@ class LinuxCollectorTest(unittest.TestCase):
                 if exited.code != 0:
                     raise
             """) + probe
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".q1-ticket.json").write_text(json.dumps(
-                dict(turn=["group", "turn"], effects=[[]], boundaries=[None])))
-            with patch.dict(os.environ, {"Q1_LANE_NOFILE": "64"}):
-                sandbox = sandbox_args(Path(tmp))
-            setting = sandbox.index("Q1_LANE_NOFILE")
-            self.assertEqual(sandbox[setting - 1:setting + 2], ["--setenv", "Q1_LANE_NOFILE", "64"])
-            try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
-                for entry in ([trace_cli_worker.__file__, "entry", sys.executable, "-c", probe],
-                              ["-c", effect_probe, trace_cli_effect.__file__]):
-                    output = subprocess.check_output([
-                        sys.executable, "-B", q1_relay.__file__, "--trace-lanes", "0",
-                        sys.executable, "-c", dispatcher, sys.executable, "-B", *entry], cwd=tmp, text=True)
-                    self.assertEqual(json.loads(output.splitlines()[-1]), [64, hard, None])
-            finally:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+            for setting, expected in ((None, [64, hard]), ("32:64", [32, 64])):
+                with self.subTest(setting=setting), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / ".q1-ticket.json").write_text(json.dumps(
+                        dict(turn=["group", "turn"], effects=[[]], boundaries=[None])))
+                    env = os.environ.copy()
+                    env.pop("Q1_LANE_NOFILE", None)
+                    if setting is not None:
+                        env["Q1_LANE_NOFILE"] = setting
+                        with patch.dict(os.environ, env):
+                            outer = q1_cli.namespace(root, root, root, [], trace_lanes=True)
+                            nested = sandbox_args(root)
+                        for argv in (outer, nested):
+                            at = argv.index("Q1_LANE_NOFILE")
+                            self.assertEqual(argv[at-1:at+2], ["--setenv", "Q1_LANE_NOFILE", setting])
+                    for entry in ([trace_cli_worker.__file__, "entry", sys.executable, "-c", probe],
+                                  ["-c", effect_probe, trace_cli_effect.__file__]):
+                        output = subprocess.check_output([
+                            sys.executable, "-B", q1_relay.__file__, "--trace-lanes", "0",
+                            sys.executable, "-c", dispatcher, sys.executable, "-B", *entry],
+                            cwd=root, env=env, text=True)
+                        self.assertEqual(json.loads(output.splitlines()[-1]), [*expected, None])
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_recovery_runs_the_recovery_driver(self):
         with tempfile.TemporaryDirectory() as tmp, patch("linux_guest.subprocess.call", return_value=7) as child:

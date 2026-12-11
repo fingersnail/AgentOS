@@ -86,7 +86,7 @@ if __name__ == "__main__":
     parser.add_argument("--backlog", type=int)
     limits = parser.add_mutually_exclusive_group()
     limits.add_argument("--nofile", type=int, help="soft file descriptor limit for the isolated lane")
-    limits.add_argument("--trace-lanes", action="store_true", help="multiplex trace lanes with their original soft limit")
+    limits.add_argument("--trace-lanes", action="store_true", help="multiplex trace lanes with their original file limits")
     parser.add_argument("ports")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -97,7 +97,8 @@ if __name__ == "__main__":
         env = None
         if args.trace_lanes:
             lane_limit = stack.enter_context(collector_file_limits())
-            env = dict(os.environ, Q1_LANE_NOFILE=str(lane_limit))
+            env = os.environ.copy()
+            env.setdefault("Q1_LANE_NOFILE", str(lane_limit))
         for port in map(int, args.ports.split(",")):
             stack.enter_context(relay(("127.0.0.1", port), f"/relay/{port}", backlog=args.backlog))
         sys.exit(subprocess.call(args.command, env=env))

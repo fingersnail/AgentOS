@@ -101,7 +101,7 @@ def run(cli, plan, directory, timeout):
             boundaries.append([p.get("at_ms") for p in slots[1:]] + [None])
         write(config, dict(cli=cli, argv=argv, arrivals=arrivals, boundaries=boundaries,
                            effects=[model.effects[key] for key in keys]))
-        args = namespace(work, sockets, directory, mounts)
+        args = namespace(work, sockets, directory, mounts, trace_lanes=True)
         args.extend(["--ro-bind", str(config), "/driver/plan.json",
                      "--ro-bind", str(here/"trace_cli_worker.py"), "/driver/trace.py",
                      "--ro-bind", str(here/"trace_cli_effect.py"), "/opt/q1/q1_effect.py"])

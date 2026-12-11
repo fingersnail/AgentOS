@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
 import shutil
 import sys
@@ -70,8 +71,19 @@ def supervise():
     inner.mkdir()
     os.chown(inner, 1000, 1000)
     os.chown(inner / "cgroup.procs", 1000, 1000)
+    lane_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
+    collector_nofile = None
+    if "plan_sha256" in spec:
+        # One trace dispatcher owns the descriptors for many independent lanes.
+        # Preserve both inherited lane limits before the job drops privileges.
+        ceiling = int(Path("/proc/sys/fs/nr_open").read_text())
+        hard = lane_nofile[1]
+        collector_nofile = hard if hard == resource.RLIM_INFINITY else max(ceiling, hard)
+
     def join():
         (inner / "cgroup.procs").write_text(str(os.getpid()))
+        if collector_nofile is not None:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (collector_nofile, collector_nofile))
         os.setgroups([])
         os.setgid(1000)
         os.setuid(1000)
@@ -82,6 +94,8 @@ def supervise():
     with ExitStack() as stack:
         fds = ()
         env = os.environ.copy()
+        if collector_nofile is not None:
+            env["Q1_LANE_NOFILE"] = f"{lane_nofile[0]}:{lane_nofile[1]}"
         if record_rounds:
             stream = stack.enter_context(Path("/out/waiting-rounds.jsonl").open("xb"))
             fds = (stream.fileno(),)
@@ -104,6 +118,8 @@ def supervise():
                    exit_code=proc.returncode, memory_samples=samples, peak_tree_rss_bytes=peak_rss,
                    peak_tree_pss_bytes=peak_pss, cpu_stat=counters, tree_cpu_ns=counters["usage_usec"]*1000,
                    populated_after_exit=populated, pids_after_exit=remaining, **spec)
+    if collector_nofile is not None:
+        receipt.update(collector_nofile=[collector_nofile, collector_nofile], lane_nofile=lane_nofile)
     shutil.copytree(data, "/out/data")
     Path("/out/guest-tree.json").write_text(json.dumps(receipt))
     return proc.returncode or int(populated or peak_pss is None)
