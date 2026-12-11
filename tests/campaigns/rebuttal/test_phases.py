@@ -19,6 +19,38 @@ from campaigns.rebuttal import phases, slots
 from export import export
 
 
+def write_checker_bundle(directory, source, *, outputs=(), reference=None):
+    from q1.file_plan import canonical, digest
+    from q1.recorded_plan import round_identity, script_digest
+    from q1.terminalbench import COMMIT
+
+    blobs = directory / "blobs"
+    blobs.mkdir(parents=True)
+    def store(data):
+        checksum = digest(data)
+        (blobs / checksum).write_bytes(data)
+        return checksum
+
+    rounds = []
+    if outputs:
+        ops = [dict(tool="declare_delivery", outputs=list(outputs))]
+        rounds.append(dict(ordinal=0, status="complete", http_status=200,
+                           operations=ops, **round_identity(canonical(ops))))
+    rounds.append(dict(ordinal=len(rounds), status="complete", http_status=200,
+                       operations=[dict(tool="complete")], **round_identity(b"complete")))
+    script = dict(task="sum", commit=COMMIT, rounds=rounds, script_sha256=script_digest(rounds))
+    pack = dict(task="sum", commit=COMMIT, schema=1, initial={}, oracle={},
+                layout=dict(directories={}, files={}), provider_source=source,
+                instruction=store(b"Add 1 and 2."), tool_volume_sha256=None)
+    if reference is not None:
+        pack["reference_argv0_sha256"] = script["source_sha256"] = store(reference)
+    pack["script"] = store(canonical(script))
+    pack["blobs"] = sorted(p.name for p in blobs.iterdir())
+    raw = canonical(pack)
+    (directory / "bundle.json").write_bytes(raw)
+    return digest(raw)
+
+
 class PhaseTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -379,23 +411,32 @@ class PhaseTests(unittest.TestCase):
 
     def test_checker_launch_inherits_only_grade_lease_and_original_exit(self):
         from checker_vm import run
+        from q1 import reference_plan
         from textwrap import dedent
         adapter = self.tmp / "src"
         source = adapter / "tests/campaigns/rebuttal/checker_vm.py"
         source.parent.mkdir(parents=True)
         source.write_text("# frozen guest checker")
+        (adapter / "tests/q1").mkdir()
+        (adapter / "tests/q1/bundle_task.py").touch()
+        index = self.tmp / "private" / "fixtures/terminal-bench-solutions.json"
+        save_json(index, dict(deliveries={"sum": ["/app/answer"], "other": ["/app/other"]},
+                              solutions={"other": ["private-path", "private-blob"]}))
+        tracked = adapter / "tests/fixtures" / index.name
+        save_json(tracked, read_json(index))
         subprocess.run(["git", "init", "-q", str(adapter)], check=True)
         subprocess.run(["git", "add", "tests"], cwd=adapter, check=True)
         image = self.tmp / "image"
         (image / "grade-job").mkdir(parents=True)
         for name in ("check.sh", "system.tar"):
             (image / "grade-job" / name).write_bytes(b"original")
-        (self.tmp / "bundle").mkdir()
+        bundle = self.tmp / "bundle"
+        bundle_sha = write_checker_bundle(bundle, "recorded")
         (self.tmp / "cache/verifier").mkdir(parents=True)
         exe = self.tmp / "vm/bin/qemu-system-x86_64"
         exe.parent.mkdir()
         exe.write_text("#!/usr/bin/env python3\n" + dedent("""
-            import os, sys
+            import json, os, sys, tarfile
             from pathlib import Path
             assert "AGENT_OS_VM_RESERVED" not in os.environ
             assert sorted(os.sched_getaffinity(0)) == list(map(int, os.environ["EXPECTED_GRADE_CPUS"].split(",")))
@@ -403,19 +444,50 @@ class PhaseTests(unittest.TestCase):
             held = [p.name for p in Path("/proc/self/fdinfo").iterdir()
                     if p.exists() and "FLOCK" in p.read_text()]
             assert held == [fd]
+            job = next(arg for arg in sys.argv if "mount_tag=job," in arg)
+            with tarfile.open(Path(job.split("path=")[1].split(",")[0])/"adapter.tar") as archive:
+                name = "src/tests/fixtures/terminal-bench-solutions.json"
+                assert archive.getnames().count(name) == 1
+                entry = json.load(archive.extractfile(name))
+                assert entry["deliveries"] == {"sum": ["/app/answer"]} and entry["solutions"] == {}
             output = next(arg for arg in sys.argv if "mount_tag=results," in arg)
             arm = Path(output.split("path=")[1].split(",")[0])
             (arm / "guest-exit").write_text("7")
         """))
         exe.chmod(0o755)
         args = SimpleNamespace(arm=self.work, image=image, cache=self.tmp / "cache",
-                               bundle=self.tmp / "bundle", volume=None, kernel_sha="k",
-                               bundle_sha="b", width=1, timeout=5)
-        with patch.dict(os.environ, TMPDIR=str(self.tmp), EXPECTED_GRADE_CPUS=",".join(map(str, self.grade_group))), patch("checker_vm.__file__", str(source)):
+                               bundle=bundle, volume=None, kernel_sha="k",
+                               bundle_sha=bundle_sha, width=1, timeout=5)
+        with (patch.dict(os.environ, TMPDIR=str(self.tmp), EXPECTED_GRADE_CPUS=",".join(map(str, self.grade_group))),
+              patch("checker_vm.__file__", str(source)), patch.object(reference_plan, "INDEX", index)):
             self.assertEqual(run(args), 7)
         evidence = read_json(self.work / "grading-resource.json")
         self.assertEqual(evidence["qemu_cpus"], self.grade_group)
         self.assertLessEqual(evidence["qemu_started_ns"], evidence["qemu_ended_ns"])
+
+    def test_checker_index_uses_explicit_paths_and_validates_reference_identity(self):
+        from hashlib import sha1
+        from checker_vm import checker_index
+        from q1 import reference_plan, replay_bundle
+        index = self.tmp / "external" / "fixtures/terminal-bench-solutions.json"
+        bundle = self.tmp / "recorded"
+        sha = write_checker_bundle(bundle, "recorded", outputs=["/app/report"])
+        with patch.object(reference_plan, "INDEX", index):
+            self.assertEqual(checker_index(bundle, sha)["deliveries"], {"sum": ["/app/report"]})
+            with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
+                checker_index(bundle, "0" * 64)
+        bundle = self.tmp / "reference"
+        source = b"echo 3 > /app/report\n"
+        sha = write_checker_bundle(bundle, "reference_solution", outputs=["/app/report"], reference=source)
+        upstream = ["sum/solution.sh", sha1(f"blob {len(source)}\0".encode() + source).hexdigest()]
+        save_json(index, dict(solutions={"sum": upstream, "other": ["other/solution.sh", "unused"]}))
+        with patch.object(reference_plan, "INDEX", index), patch.object(replay_bundle, "INDEX", index):
+            metadata = checker_index(bundle, sha)
+            self.assertEqual(metadata["solutions"], {"sum": upstream})
+            self.assertEqual(metadata["deliveries"], {})
+            save_json(index, dict(solutions={"sum": ["sum/solution.sh", "0" * 40]}))
+            with self.assertRaisesRegex(ValueError, "upstream script"):
+                checker_index(bundle, sha)
 
     def test_topology_must_isolate_siblings(self):
         for cpu in range(18):

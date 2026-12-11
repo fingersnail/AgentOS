@@ -73,6 +73,24 @@ def run(a, *, quality=None):
             save_json(path, info)
 
 
+def checker_index(bundle, bundle_sha):
+    """Resolve the registered inputs needed to reopen this bundle in the offline guest."""
+    from q1.bundle_task import delivery_paths
+    from q1.reference_plan import INDEX
+    from q1.replay_bundle import validate
+
+    pack = validate(bundle, bundle_sha)
+    task = pack["task"]
+    index = dict(commit=pack["commit"], deliveries={}, solutions={})
+    if pack["provider_source"] == "recorded":
+        script = json.loads((bundle / "blobs" / pack["script"]).read_bytes())
+        index["deliveries"][task] = delivery_paths(pack, script)
+    if pack.get("reference_argv0_sha256"):
+        # validate() also checks the upstream Git blob when reopening this kind of bundle.
+        index["solutions"][task] = json.loads(INDEX.read_bytes())["solutions"][task]
+    return index
+
+
 def run_reserved(a, quality, vm, lease, info):
     root = Path(__file__).resolve().parents[3]
     # The native checker and its workload libraries can be installed with the developer suite.
@@ -96,11 +114,15 @@ def run_reserved(a, quality, vm, lease, info):
         if quality is not None:
             spec.update(quality)
         (job / "input.json").write_text(json.dumps(spec))
+        index = job / "terminal-bench-solutions.json"
+        index.write_text(json.dumps(checker_index(job / "bundle", a.bundle_sha)))
+        index_name = "tests/fixtures/" + index.name
         with tarfile.open(job / "adapter.tar", "w") as archive:
             paths = subprocess.check_output(["git", "ls-files", "-z", "--", "tests", "components", "tools"], cwd=root)
             for name in os.fsdecode(paths).split("\0"):
-                if name:
+                if name and name != index_name:
                     archive.add(root / name, "src/" + name, recursive=False)
+            archive.add(index, "src/" + index_name)
             archive.add(a.cache / "verifier", "cache/verifier")
         cmd = [str(vm / "bin/qemu-system-x86_64"), "-L", str(vm / "firmware"),
                "-add-fd", f"fd={lease.fileno()},set=1,opaque=grading-lease",
