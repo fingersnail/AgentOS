@@ -1024,6 +1024,9 @@ fn an_in_flight_deadline_reports_the_bytes_tcp_accepted_before_the_deadline() {
         assert_eq!(text_field(terminal, "failure_reason"), Some("deadline"));
         assert_eq!(text_field(terminal, "phase"), Some("in_flight"));
         assert_eq!(field(terminal, "request_bytes_written"), expected_bytes);
+        assert!(terminal.attributes.iter().any(|a|
+            a.name == "request_sent" && a.value == Value::Bool(false)
+        ));
     }
 }
 
@@ -1054,6 +1057,9 @@ fn exhausted_disconnect_reports_the_last_transport_observation() {
         Some("closed" | "reset")
     ));
     assert!(field(terminal, "request_bytes_written") > 0);
+    assert!(retry.attributes.iter().any(|a|
+        a.name == "request_sent" && a.value == Value::Bool(true)
+    ));
     assert_eq!(
         field(terminal, "request_bytes_written"),
         field(retry, "request_bytes_written")

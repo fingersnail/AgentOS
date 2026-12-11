@@ -9,6 +9,7 @@ pub(super) struct RequestObserver {
     stage_id: Option<u64>,
     shared: Arc<Counters>,
     interval: Option<Arc<iface_model::RequestInterval>>,
+    sent: AtomicBool,
     received: AtomicBool,
     transfer: ThreadLock<(Option<u64>, Option<TransferFailure>)>,
 }
@@ -23,6 +24,7 @@ impl RequestObserver {
             stage_id,
             interval,
             shared,
+            sent: AtomicBool::new(false),
             received: AtomicBool::new(false),
             transfer: ThreadLock::new((None, None)),
         }
@@ -76,6 +78,12 @@ impl super::Job {
         if let Some(n) = written {
             fields.push(attr("request_bytes_written", n));
         }
+        if let Some(observer) = &self.observation {
+            fields.push(Attribute {
+                name: "request_sent".into(),
+                value: Value::Bool(observer.sent.load(Ordering::Acquire)),
+            });
+        }
         fields
     }
 }
@@ -103,6 +111,7 @@ impl ExchangeObserver for RequestObserver {
         self.shared.tls_established();
     }
     fn request_sent(&self, first: bool) {
+        self.sent.store(true, Ordering::Release);
         if let Some(interval) = &self.interval {
             interval.sent(self.shared.now_ns());
         }

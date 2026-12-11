@@ -157,6 +157,9 @@ def guest_model_score(expected, calls, summary, planned_turns):
                     attempt=event))
                 if event and event["outcome"]=="model.failed":
                     wrong += 1
+                if event and event.get("request_sent") is False:
+                    wrong += 1
+                    errors.append(dict(ordinal=ordinal, reason="provider observed a request marked unsent"))
                 continue
             tokens = call.get("input_tokens"),call.get("output_tokens")
             if call.get("status")!="complete" or call.get("segment_id")!=key[2] or not usage_matches(call,expected[key]):
@@ -170,7 +173,12 @@ def guest_model_score(expected, calls, summary, planned_turns):
                                  wire_segment=call.get("segment_id")))
     events = summary.get("exceptional_attempts",[])
     accounted_attempts = len(calls) + len(unobserved)
-    for field,observed in (("model_attempts",accounted_attempts),("wire_model_requests",accounted_attempts),
+    # TCP can accept a prefix and then time out. Only the transport's completed
+    # write notification increments the guest wire counter. Historical receipts
+    # without that notification keep their original full-send requirement.
+    incomplete_writes = sum(e.get("request_sent") is False for e in unobserved)
+    wire_requests = accounted_attempts - incomplete_writes
+    for field,observed in (("model_attempts",accounted_attempts),("wire_model_requests",wire_requests),
                            ("retries",sum(bool(e["retry"]) for e in events))):
         if summary.get(field)!=observed:
             wrong += 1
@@ -178,6 +186,7 @@ def guest_model_score(expected, calls, summary, planned_turns):
     return dict(expected=len(expected), planned_turns=planned_turns, missing=missing, duplicate=duplicates, wrong=wrong,
                 **token_totals(expected,verified),
                 wire_calls=len(calls), guest_attempts=summary.get("model_attempts"),
+                accounted_wire_requests=wire_requests, unobserved_incomplete_writes=incomplete_writes,
                 retries=summary.get("retries"), unobserved_retries=len(unobserved),
                 unobserved_retry_attempts=unobserved, exceptional_attempts=events,
                 excluded=excluded, unassigned_attempts=unmatched, differences=errors)

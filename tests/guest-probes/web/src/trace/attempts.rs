@@ -28,6 +28,7 @@ struct Publication {
     failure_reason: Option<alloc::string::String>,
     phase: Option<alloc::string::String>,
     request_bytes_written: Option<u64>,
+    request_sent: Option<bool>,
 }
 
 // Other carriers can publish a whole burst between replay polls. Keep exactly
@@ -76,6 +77,10 @@ impl ModelPublications {
             failure_reason: text("failure_reason"),
             phase: text("phase"),
             request_bytes_written: number("request_bytes_written"),
+            request_sent: event.attributes.iter().find_map(|a| match a.value {
+                Value::Bool(sent) if a.name == "request_sent" => Some(sent),
+                _ => None,
+            }),
         };
         self.0.with(|pending| pending.push(record));
     }
@@ -207,6 +212,9 @@ impl Attempts {
         if let Some(bytes) = e.request_bytes_written {
             record["request_bytes_written"] = bytes.into();
         }
+        if let Some(sent) = e.request_sent {
+            record["request_sent"] = sent.into();
+        }
         if new_attempt {
             self.exceptions.push(record.clone());
         }
@@ -240,6 +248,7 @@ mod tests {
             failure_reason: (kind == MODEL_FAILED).then(|| reason.into()),
             phase: Some(phase.into()),
             request_bytes_written: written,
+            request_sent: written.map(|_| false),
         };
         for e in [
             outcome(1, MODEL_FAILED, 0, "queued", "deadline", None),
@@ -270,6 +279,7 @@ mod tests {
             assert_eq!(e["phase"], phase);
             assert_eq!(e["failure_reason"], "deadline");
             assert!(e.get("request_bytes_written").is_none());
+            assert!(e.get("request_sent").is_none());
         }
         let closed = &attempts.failed_requests[2];
         assert_eq!(closed["failure_reason"], "closed");
