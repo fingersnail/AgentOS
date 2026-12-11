@@ -5,6 +5,7 @@ from pathlib import Path
 import resource
 import subprocess
 import sys
+import tarfile
 import tempfile
 from textwrap import dedent
 import unittest
@@ -15,6 +16,29 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_linux_runtime_keeps_base_libraries_and_adds_missing_dependencies_once(self):
+        from benchmarks.artifacts import digest_file
+        from linux_vm import add_runtime_libraries
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime, base, dependency = (root / name for name in ("runtime.tar", "base", "new"))
+            base.write_bytes(b"pinned base")
+            dependency.write_bytes(b"client dependency")
+            with tarfile.open(runtime, "w") as image:
+                image.add(base, arcname="./lib/base.so")
+            base_digest = digest_file(runtime)
+            paths = [("lib/base.so", dependency), ("lib/extra.so", dependency)]
+            with patch("linux_vm.library_paths", return_value=paths):
+                self.assertEqual(add_runtime_libraries(runtime, ["client"]), {"lib/extra.so": digest_file(dependency)})
+                derived_digest = digest_file(runtime)
+                self.assertNotEqual(base_digest, derived_digest)
+                self.assertEqual(add_runtime_libraries(runtime, ["client"]), {})
+                self.assertEqual(digest_file(runtime), derived_digest)
+            with tarfile.open(runtime) as image:
+                self.assertEqual(image.extractfile("./lib/base.so").read(), b"pinned base")
+                self.assertEqual(image.extractfile("lib/extra.so").read(), b"client dependency")
+
     def test_guest_checks_descendants_after_the_direct_peer_exits(self):
         with tempfile.TemporaryDirectory() as tmp:
             group = Path(tmp)

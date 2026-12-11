@@ -34,11 +34,19 @@ def copy_file(source, target):
     return str(target)
 
 
-def libraries(path, usr):
+def library_paths(path):
     info = subprocess.run(["ldd", path], text=True, capture_output=True)
+    missing = re.findall(r"^\s*(\S+) => not found$", info.stdout, re.MULTILINE)
+    if missing:
+        raise RuntimeError(f"{path}: missing shared libraries {', '.join(missing)}")
     for raw in re.findall(r"(?:=> |\s)(/[^ ()\n]+)", info.stdout):
         relative = raw.removeprefix("/usr/") if raw.startswith("/usr/") else raw.lstrip("/")
-        copy_file(raw, usr / relative)
+        yield relative, Path(raw)
+
+
+def libraries(path, usr):
+    for relative, source in library_paths(path):
+        copy_file(source, usr / relative)
 
 
 def system_runtime(usr, timed=False, clients=("claude", "codex")):
