@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Use the ordinary launcher with this QEMU's private SLIRP endpoints."""
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import time
+
+
+def gateway(path, cpu_threads=False, stack=None):
+    with socket.socket(socket.AF_UNIX) as sock:
+        deadline = time.monotonic()+5 if cpu_threads else None
+        if cpu_threads:
+            sock.settimeout(5)
+        while True:
+            try:
+                sock.connect(path)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("QEMU monitor did not appear")
+                time.sleep(0.01)
+        with sock.makefile("rwb") as stream:
+            assert "QMP" in json.loads(stream.readline())
+            def command(name, **args):
+                stream.write(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
+                stream.flush()
+                for line in stream:
+                    reply = json.loads(line)
+                    if "error" in reply:
+                        raise RuntimeError(reply["error"])
+                    if "return" in reply:
+                        return reply["return"]
+                raise RuntimeError("QMP closed before reporting the gateway")
+            command("qmp_capabilities")
+            if stack:
+                top, size = stack
+                # Inspect the last usable byte, the first usable byte, and the adjacent guard.
+                rows = []
+                for addr in [top - 1, top - size, top - size - 1]:
+                    reply = command("human-monitor-command", **{"command-line": f"gva2gpa {addr:#x}", "cpu-index": 0})
+                    if "unmapped" in reply.lower():
+                        rows.append(False)
+                    elif re.fullmatch(r"(?:gpa:\s*)?0x[0-9a-f]+", reply.strip(), re.I):
+                        rows.append(True)
+                    else:
+                        raise ValueError(f"unexpected QEMU address-translation reply {reply!r}")
+                print(json.dumps(rows))
+                return
+            if cpu_threads:
+                rows = sorted(command("query-cpus-fast"), key=lambda r:r["cpu-index"])
+                print(json.dumps([r["thread-id"] for r in rows]))
+                return
+            table = command("human-monitor-command", **{"command-line": "info usernet"})
+            port, = re.findall(r"TCP\[HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(\d+)\s+10\.0\.2\.15\s+8080\b", table)
+            print(int(port))
+
+
+def launch(args):
+    net = args.index("-netdev") + 1
+    opts = args[net].split(",")
+    if opts[0] != "user":
+        raise ValueError("private scenario forwarding needs the QEMU user network")
+    if path := os.getenv("SCENARIO_GATEWAY_QMP"):
+        index, = (i for i, option in enumerate(opts) if option.startswith("hostfwd=tcp:127.0.0.1:"))
+        opts[index] = "hostfwd=tcp:127.0.0.1:0-:8080"
+        args.extend(["-qmp", f"unix:{path.replace(',', ',,')},server=on,wait=off"])
+    if port := os.getenv("SCENARIO_LEGACY_MOCK"):
+        assert 0 < int(port) <= 65535
+        # These two single-exchange guest probes address a compiled-in peer.
+        # Give that address to a private SLIRP guest service for this VM.
+        opts.extend(["host=10.0.2.8", "guestfwd=tcp:10.0.2.2:18081-chardev:scenario_mock"])
+        args.extend(["-chardev", f"socket,id=scenario_mock,host=127.0.0.1,port={port}"])
+    args[net] = ",".join(opts)
+    original = os.environ["SCENARIO_ORIGINAL_PATH"]
+    qemu = shutil.which("qemu-system-x86_64", path=original)
+    os.execv(qemu, [qemu, *args])
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--stack-pages"]:
+        gateway(sys.argv[2], stack=(int(sys.argv[3], 16), int(sys.argv[4])))
+    elif sys.argv[1:2] == ["--vcpu-tids"]:
+        gateway(sys.argv[2], cpu_threads=True)
+    elif sys.argv[1:2] == ["--gateway-port"]:
+        gateway(sys.argv[2])
+    else:
+        launch(sys.argv[1:])

@@ -49,7 +49,10 @@ def main(argv):
     after = snapshot()
     (folder / "host-span.json").write_text(json.dumps(dict(before=before, after=after)))
     if report and placement.exists():
-        report["qemu_pid"] = json.loads(placement.read_bytes())["qemu_pid"]
+        placement_report = json.loads(placement.read_bytes())
+        if rc and "qemu_pid" not in placement_report:
+            return rc
+        report["qemu_pid"] = placement_report["qemu_pid"]
         evidence = assess_load(before, after, report, count)
         (folder / "load.json").write_text(json.dumps(evidence))
     return rc
