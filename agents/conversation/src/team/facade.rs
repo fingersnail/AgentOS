@@ -180,9 +180,9 @@ impl Desk {
             "retry":t.backlog_retries,"exhausted":exhausted,"reason":reason})
         });
         let text = if exhausted {
-            format!("分工重试已用尽，本次请求已结束。{reason}")
+            format!("No retries remain for this assignment. Request closed. {reason}")
         } else {
-            format!("消息已进入待分工队列，30 秒后重试。{reason}")
+            format!("Message has entered the pending assignment queue, will retry in 30 seconds. {reason}")
         };
         self.status_line(&link, text, exhausted)
     }
@@ -200,7 +200,7 @@ impl Desk {
         let input = self.create_input(Assignment {
             message: t.message.clone(),
             recipient: facade.agent.clone(),
-            instruction: "报告分工进度".into(),
+            instruction: "Report task assignment progress".into(),
             environment: None,
             subscriptions: Vec::new(),
         })?;
@@ -396,13 +396,13 @@ impl Desk {
                 id,
                 t,
                 Role::Router,
-                "选中的承接者不在可用候选中。",
+                "The selected worker is not in the available candidates.",
             );
         };
         self.timing(&t.message, "routed");
         let compute = t.decision.get("environment").and_then(Json::as_str) == Some("compute");
         if compute && self.streams.is_none() {
-            return Err("本次计算交付需要程序流服务".into());
+            return Err("This calculation delivery requires program stream service".into());
         }
         let mut trial = self.work_environment(caller, &recipient, &t.message)?;
         let mut instruction = t
@@ -413,7 +413,7 @@ impl Desk {
             .to_string();
         if t.decision.get("worker_declares") == Some(&Json::Bool(true)) {
             trial.require_worker_declaration();
-            instruction.push_str("\n这是直接点名的委托。先用 work.declare_delivery 声明交付方式。在输入数据上计算结果时选择 compute，列明结果文件，以 work.run_file 执行并从区域导出；纯数值用 work.compute。其他任务选择 ordinary。");
+            instruction.push_str("\nThis is a direct named delegation. First use work.declare_delivery to declare the delivery method. When computing results on input data, select compute, list the result file, execute with work.run_file and export from the area; use work.compute for pure numerical values. For other tasks, select ordinary.");
         }
         if compute {
             let paths = t.decision["outputs"]
@@ -424,7 +424,7 @@ impl Desk {
                 .map(String::from)
                 .collect();
             trial.use_compute_environment(paths)?;
-            instruction.push_str("\n计算委托。仅交付数值时可用 work.compute 返回寄存器。需要结果文件时直接调用 work.run_file(name, source, path, capacity)。按附件的区域名读取原始字节，把实际输出写入已提供的 work_result 区域，r8 返回字节数。每个结果文件均由成功执行的接口导出；相同接口可更换输入后再次调用。无需创建输出缓冲区，也无需另外写文件。");
+            instruction.push_str("\nCompute delegate. Use work.compute to return the register when only numerical values are delivered. Call work.run_file(name, source, path, capacity) directly when needing result files. Read the original bytes by the area name in the attachment, write the actual output to the provided work_result area, and r8 returns the number of bytes. Each result file is exported by a successfully executed interface; the same interface can be called again with changed inputs. No output buffer needs to be created, and no additional file writing is required.");
         }
         let Some(input) = trial.handoff(
             &t.message,
@@ -497,7 +497,7 @@ impl Desk {
             return self.status_line(
                 link,
                 format!(
-                    "重新分工已达上限，本次请求已结束。{}",
+                    "The reassignment of roles has reached the upper limit, and this request has ended. {}",
                     public_reason(reason)
                 ),
                 true,
@@ -508,7 +508,7 @@ impl Desk {
             _ => None,
         });
         let mut reason = format!(
-            "旧输入 {}，承接 Agent {}。{}",
+            "Old input {}, worker Agent {}. {}",
             link.input.to_string(),
             link.recipient.to_string(),
             reason
@@ -516,7 +516,7 @@ impl Desk {
         if let Some(revision) = previous {
             let output = self.outputs.read_output(revision).map_err(err)?;
             reason.push_str(&format!(
-                " 最近输出 {}@{}：{}",
+                " Recently output {}@{}: {}",
                 revision.id.to_string(),
                 revision.version,
                 output.text.chars().take(512).collect::<String>()
@@ -524,7 +524,7 @@ impl Desk {
         }
         self.status_line(
             link,
-            "承接中断，已保留已有进度，正在重新分工。".into(),
+            "The interruption has been taken over, existing progress has been preserved, and the task is being reallocated.".into(),
             false,
         )?;
         self.route(caller, &link.message, Some(link.input.clone()), &reason)
@@ -539,7 +539,7 @@ impl Desk {
         self.report_inner(caller, input, text, done, false)
     }
     pub fn receive_work(&self, caller: &CallContext, input: &ObjectId) -> Result<(), String> {
-        self.report_inner(caller, input, "已接收任务，正在处理。", false, true)
+        self.report_inner(caller, input, "The task has been received and is being processed.", false, true)
             .map(|_| ())
     }
     fn report_inner(
@@ -551,7 +551,7 @@ impl Desk {
         receipt: bool,
     ) -> Result<Option<ObjectVersion>, String> {
         if done && text.trim().is_empty() {
-            return Err("模型没有返回可显示的内容。".into());
+            return Err("The model did not return any content that can be displayed.".into());
         }
         let work: Assignment = self.get(input)?;
         if work.recipient != caller.agent
@@ -781,7 +781,7 @@ impl Desk {
                     self.store.as_ref(),
                     &key(&format!("web-title-{}", revision.version), &revision.id),
                 )?
-                .unwrap_or_else(|| "展示".into());
+                .unwrap_or_else(|| "Show".into());
                 Some(DisplayLink { revision, title })
             }
             None => {
@@ -799,7 +799,7 @@ impl Ticket {
             return false;
         }
         self.decision_retries += 1;
-        self.reason = format!("上次决定无效。{reason} 请重新给出一个 JSON 对象。");
+        self.reason = format!("The last decision was invalid. {reason} Please provide a JSON object again.");
         true
     }
     fn defer(&mut self, now: u64) -> bool {
@@ -852,26 +852,26 @@ pub(super) fn candidate(candidates: &Json, agent: &ObjectId) -> bool {
 
 pub(super) fn public_reason(reason: &str) -> &str {
     match reason {
-        "OutputLimit" => "模型输出达到长度上限，未能完成答复。",
-        "ContentFiltered" => "模型服务的内容过滤中止了答复。",
-        "InvalidResponse" | "incomplete model reply" => "模型返回的答复格式无效。",
-        "model round limit" => "模型处理轮数已达上限。",
-        "consecutive tool failure limit" => "工具连续调用失败。",
-        "Transport" => "模型服务连接中断或超时。",
+        "OutputLimit" => "Model output has reached the maximum length limit and could not complete the response.",
+        "ContentFiltered" => "The model service's content filtering has stopped the response.",
+        "InvalidResponse" | "incomplete model reply" => "The response format returned by the model is invalid.",
+        "model round limit" => "The maximum number of model processing rounds has been reached.",
+        "consecutive tool failure limit" => "Tool call failed consecutively.",
+        "Transport" => "Model service connection interrupted or timeout.",
         _ if reason
             .chars()
             .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) =>
         {
             reason
         }
-        _ => "本次处理失败，未能完成答复。",
+        _ => "This processing failed and the response could not be completed.",
     }
 }
 
 pub(super) fn interrupted(state: Result<State, ActivityError>) -> Option<String> {
     match state {
         Ok(State::Ended(EndState::Failed(reason))) => Some(reason),
-        Ok(State::Ended(EndState::Cancelled)) => Some("活动已取消".into()),
+        Ok(State::Ended(EndState::Cancelled)) => Some("Activity has been canceled".into()),
         _ => None,
     }
 }
@@ -931,7 +931,8 @@ mod tests {
         assert_eq!(ticket.stage, Stage::Exhausted);
         assert_eq!(ticket.backlog_retries, MAX_BACKLOG_RETRIES);
         for reason in ["InvalidResponse", "OutputLimit", "ContentFiltered"] {
-            assert!(public_reason(reason).chars().any(|c| !c.is_ascii()));
+            assert_ne!(public_reason(reason), public_reason("unknown"));
+            assert!(public_reason(reason).is_ascii());
         }
     }
 

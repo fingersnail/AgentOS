@@ -31,7 +31,7 @@ function prompt() {
 
 function motd() {
   const node = element("pre", "motd", "");
-  node.append(element("b", "", "Agent OS"), " · 门面终端\n输入消息后按 Enter 发送，Shift+Enter 换行，↑/↓ 翻看历史命令。");
+  node.append(element("b", "", "Agent OS"), " · Chat terminal\nPress Enter to send, Shift+Enter for a new line, or Up/Down to recall a message.");
   historyView.append(node);
 }
 
@@ -52,13 +52,13 @@ function updateSend() {
 }
 
 function request(command) {
-  if (!ready || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("连接已断开"));
+  if (!ready || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Disconnected"));
   do { nextRequest = (nextRequest + 1) >>> 0; } while (pending.has(nextRequest));
   const key = nextRequest;
   return new Promise((resolve, reject) => {
     try {
       const message = JSON.stringify({ request: key, command });
-      if (new TextEncoder().encode(message).length > 65536) throw new Error("消息超过 64 KiB");
+      if (new TextEncoder().encode(message).length > 65536) throw new Error("Message exceeds 64 KiB");
       socket.send(message);
       pending.set(key, { resolve, reject });
     } catch (error) {
@@ -78,7 +78,7 @@ function setDisplay(link) {
   byId("empty").hidden = Boolean(link);
   byId("close-display").hidden = !link;
   byId("version").textContent = link ? "v" + selected.version : "";
-  byId("display-title").textContent = link ? "展示 — " + link.title : "展示";
+  byId("display-title").textContent = link ? "View — " + link.title : "View";
   if (!link) return;
   frame = document.createElement("iframe");
   // Package HTML can paint controls while a blocking script still loads.
@@ -120,12 +120,12 @@ async function downloadFile(message, path) {
     if (size.kind !== "u64" || !Number.isSafeInteger(total) || total < offset ||
         data.kind !== "bytes" || assignment.kind !== "object" ||
         (input !== undefined && (input !== assignment.value || length !== total))) {
-      throw new Error("交付文件已变化，请重新下载");
+      throw new Error("The file has changed. Download it again.");
     }
     input = assignment.value;
     length = total;
     const bytes = Uint8Array.from(data.value);
-    if (bytes.length > total - offset || (!bytes.length && offset < total)) throw new Error("文件数据不完整");
+    if (bytes.length > total - offset || (!bytes.length && offset < total)) throw new Error("Incomplete file data");
     chunks.push(bytes);
     offset += bytes.length;
   } while (offset < length);
@@ -150,8 +150,8 @@ async function showFiles(message, exchange) {
       exchange.downloads.append(element("span", "directory", path + "/ " + permissions));
       continue;
     }
-    const button = element("button", "download", "下载 " + path);
-    if (permissions) button.title = "权限 " + permissions;
+    const button = element("button", "download", "Download " + path);
+    if (permissions) button.title = "Permissions " + permissions;
     button.type = "button";
     button.addEventListener("click", () => downloadFile(message, path).catch(report));
     exchange.downloads.append(button);
@@ -160,12 +160,12 @@ async function showFiles(message, exchange) {
 
 function projection(event) {
   const exchange = exchanges.get(event.message);
-  if (!exchange) throw new Error("进度缺少对应的原消息");
+  if (!exchange) throw new Error("The original message for this update is missing");
   let previous = exchange.outputs.get(event.output.id);
   const version = BigInt(event.output.version);
   if (previous && previous.version >= version) return;
   if (!previous) {
-    if (!exchange.outputs.size) exchange.response.append(element("p", "speaker", "门面"));
+    if (!exchange.outputs.size) exchange.response.append(element("p", "speaker", "Agent"));
     previous = { block: element("div", "output", "") };
     previous.block.dataset.output = event.output.id;
     exchange.outputs.set(event.output.id, previous);
@@ -204,7 +204,7 @@ function receive(event) {
       break;
     case "ready":
       ready = true;
-      byId("connection").textContent = "已连接";
+      byId("connection").textContent = "Connected";
       byId("connection").dataset.ready = "true";
       updateSend();
       setDisplay(replayDisplay);
@@ -245,9 +245,9 @@ function connect() {
   socket.onclose = () => {
     ready = false;
     updateSend();
-    byId("connection").textContent = "正在重连";
+    byId("connection").textContent = "Reconnecting";
     byId("connection").dataset.ready = "false";
-    for (const waiter of pending.values()) waiter.reject(new Error("连接已断开，请核对对话记录"));
+    for (const waiter of pending.values()) waiter.reject(new Error("Disconnected. Check the conversation history."));
     pending.clear();
     setTimeout(connect, 1500);
   };
@@ -266,7 +266,7 @@ window.addEventListener("message", async (event) => {
     let command;
     if (cmd?.type === "interact") command = { type: "interact", display: seen, operation: cmd.operation, content: cmd.content };
     else if (cmd?.type === "call") command = { type: "call", display: seen, name: cmd.name, arguments: cmd.arguments };
-    else throw new Error("展示请求类型无效");
+    else throw new Error("Unknown display request type");
     reply.values = await request(command);
     reply.ok = true;
   } catch (error) {
@@ -280,7 +280,7 @@ byId("close-display").addEventListener("click", () => request({ type: "close" })
 const pickers = [byId("attachments"), byId("attachment-directory")];
 function updateAttachments() {
   const count = pickers.reduce((n, picker) => n + picker.files.length, 0);
-  byId("attachment-count").textContent = count ? "附件（" + count + "）" : "附件";
+  byId("attachment-count").textContent = count ? "Attachments(" + count + ")" : "Attachments";
 }
 for (const picker of pickers) picker.addEventListener("change", updateAttachments);
 async function sendMessage(text, files) {
@@ -288,7 +288,7 @@ async function sendMessage(text, files) {
   const connection = socket;
   const {sendAttachmentChunks, inlineEnvelope} = await import("./attachments.mjs");
   const send = command => {
-    if (connection !== socket) throw new Error("上传连接已断开");
+    if (connection !== socket) throw new Error("Upload disconnected");
     return request(command);
   };
   const named = files.map(blob => ({path: blob.webkitRelativePath || blob.name, blob}));

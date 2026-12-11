@@ -163,7 +163,7 @@ fn main() -> io::Result<()> {
         .parse()
         .map_err(invalid)?;
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    println!("Agent OS 预览 http://{}/", listener.local_addr()?);
+    println!("Agent OS Preview http://{}/", listener.local_addr()?);
     let shared = Arc::new(Mutex::new(Echo::new().map_err(invalid)?));
     for connection in listener.incoming() {
         let socket = connection?;

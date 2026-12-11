@@ -12,17 +12,17 @@ const WORDS: &[ValueType] = &[ValueType::U64; 4];
 
 pub(super) const COMPUTE: CallSpec = CallSpec {
     name: "work.compute",
-    description: "在本委托环境提交一个 ISA 片段，将它绑定为新命名的无参计算接口并立即执行。以 ret 返回 r8、r9、r10、r11 四个 u64。支持直接读取附件区域、写入工作区；调用会等待结果。后续可直接按名字再调用这个接口。开放出口与跨片段编辑请用 stream.submit/create/start。",
+    description: "Submit an ISA fragment in this delegation environment, bind it as a new named parameterless computation interface, and execute it immediately. Return r8, r9, r10, r11 as four u64 via ret. Supports direct reading from the attachment area and writing to the workspace; the call will wait for the result. Subsequent calls can directly use the name to invoke this interface. Use stream.submit/create/start for open exports and cross-fragment editing.",
     parameters: &[
         (
             "name",
             ValueType::Text,
-            "本委托中尚未使用的接口名，例如 total",
+            "This interface name is not yet used in this task, for example total",
         ),
         (
             "source",
             ValueType::Text,
-            "符合 stream.isa 的完整单入口片段；用 ret 结束，不声明开放出口",
+            "A complete single-entry fragment that conforms to stream.isa; ends with ret, does not declare an open exit",
         ),
     ],
     returns: WORDS,
@@ -30,16 +30,16 @@ pub(super) const COMPUTE: CallSpec = CallSpec {
 
 pub(super) const RUN_FILE: CallSpec = CallSpec {
     name: "work.run_file",
-    description: "计算并交付文件。将片段引用的输入绑定好，首次用完整 ISA 定义命名接口。片段写入全零区域 work_result，ret 时 r8 指定导出的字节数。换输入后用同名和空 source 重新计算。修改算法时用新接口名提交源码，沿用原交付 path。该路径采用最后一次成功执行的结果。",
+    description: "Calculate and deliver the file. Bind the input referenced by the fragment, initially naming the interface with the full ISA definition. Write the fragment to the all-zero area work_result, with ret specifying the number of exported bytes via r8. Recalculate using the same name and empty source when changing the input. Submit the source code with a new interface name when modifying the algorithm, continuing to use the original delivery path. This path uses the result from the last successful execution.",
     parameters: &[
-        ("name", ValueType::Text, "此次委托中可重用的计算接口名"),
+        ("name", ValueType::Text, "Reusable computation interface name in this delegation"),
         (
             "source",
             ValueType::Text,
-            "带 .entry 及 ret 的完整 ISA。读取附件区域，写 work_result；空串调用先前定义",
+            "Full ISA with .entry and ret. Read attachment area, write work_result; empty string call previously defined",
         ),
-        ("path", ValueType::Text, "交付文件绝对路径，或含 inputs、outputs 的 v1 计算 I/O 描述"),
-        ("capacity", ValueType::U64, "为本次结果预留的字节容量"),
+        ("path", ValueType::Text, "Absolute path of the delivery file, or v1 compute I/O description containing inputs and outputs"),
+        ("capacity", ValueType::U64, "Byte capacity reserved for this result"),
     ],
     returns: WORDS,
 };
@@ -85,7 +85,7 @@ impl FileIo {
                 (path != "stdout" && !path_ok(path)) || !paths.insert(path)
             })
         {
-            return Err("计算 I/O 需要合法的输入别名和互不重复的输出路径或 stdout".into());
+            return Err("Calculating I/O requires valid input aliases and non-repeating output paths or stdout".into());
         }
         Ok(io)
     }
@@ -99,14 +99,14 @@ impl FileIo {
         let mut rest = bytes.as_slice();
         let mut fields = Vec::with_capacity(self.outputs.len());
         for _ in &self.outputs {
-            let (size, tail) = rest.split_at_checked(8).ok_or("缺少计算输出长度")?;
+            let (size, tail) = rest.split_at_checked(8).ok_or("Missing calculation output length")?;
             let size = usize::try_from(u64::from_le_bytes(size.try_into().map_err(err)?)).map_err(err)?;
-            let (field, tail) = tail.split_at_checked(size).ok_or("计算输出超出返回长度")?;
+            let (field, tail) = tail.split_at_checked(size).ok_or("The calculation output exceeds the return length")?;
             fields.push(field.to_vec());
             rest = tail;
         }
         if !rest.is_empty() {
-            return Err("计算输出帧末尾有多余字节".into());
+            return Err("Output frame has extra bytes at the end".into());
         }
         Ok(fields)
     }
@@ -139,13 +139,13 @@ impl Desk {
         name: &str,
         source: &str,
     ) -> Result<(Slot, Interface), String> {
-        let streams = self.streams.as_ref().ok_or("程序流服务不可用")?;
+        let streams = self.streams.as_ref().ok_or("Program stream service is unavailable")?;
         let fragment = streams.submit_for_agent(&caller.agent, source, execution_view).map_err(err)?;
         if self.trace_enabled {
             self.metrics.segment(input);
         }
         if !fragment.exits.is_empty() {
-            return Err("work.compute 的计算片段用 ret 返回；开放出口请用 stream.create 和 stream.edit 连接".into());
+            return Err("The compute fragment of work.compute returns using ret; open outlets please connect with stream.create and stream.edit".into());
         }
         let slot = new_slot(&*self.env, view, name, TargetKind::Interface)?;
         if execution_view != view
@@ -233,7 +233,7 @@ impl Desk {
                     self.env.resolve(view, slot).map_err(err)?.target,
                     Target::Region(_)
                 ) => {}
-            Ok(_) => return Err("work_result 已被绑定为其他类型".into()),
+            Ok(_) => return Err("work_result has been bound to another type".into()),
             Err(error) => return Err(err(error)),
         }
         let run_view = self.env.fork(view, ForkMode::TrialCopyOnWrite).map_err(err)?;
@@ -251,17 +251,17 @@ impl Desk {
                 let slot = self.env.find(view, name).map_err(err)?;
                 let Target::Interface(interface) = self.env.resolve(view, slot).map_err(err)?.target
                 else {
-                    return Err("指定名字尚未绑定程序流接口".into());
+                    return Err("The name has not been bound to a program stream interface".into());
                 };
                 interface
             } else {
                 self.define_function(caller, input, view, &run_view, name, source)?.1
             };
             let Implementor::Stream { ref flow, entry, .. } = interface.implementor else {
-                return Err("请指定本次委托的程序流接口".into());
+                return Err("Please specify the program stream interface for this delegation".into());
             };
             if crate::handoff::lookup(self.store.as_ref(), flow)?.as_ref() != Some(input) {
-                return Err("计算接口不属于本次委托".into());
+                return Err("The calculation interface does not belong to this delegation".into());
             }
             let definition = if source.is_empty() { view } else { &run_view };
             let inputs = self.file_input_names(definition, flow, entry)?;
@@ -276,7 +276,7 @@ impl Desk {
                     Ok(binding) if !matches!(binding.target, Target::Open(_)) => continue,
                     Ok(_) | Err(EnvironmentError::Unknown) => {
                         return Err(format!(
-                            "接口 {name} 引用的 {binding} 尚未绑定。请在工作环境绑定该名字，再以相同 name 和空 source 调用 work.run_file。"
+                            "The interface {name} references {binding} which has not been bound. Please bind this name in the work environment, then call work.run_file with the same name and empty source."
                         ));
                     }
                     Err(error) => return Err(err(error)),
@@ -329,14 +329,14 @@ impl Desk {
         let mut slices = Vec::with_capacity(io.inputs.len());
         for (name, path) in &io.inputs {
             let FileEntry::File(binding) = self.env.lookup_file(view, path).map_err(err)? else {
-                return Err(format!("缺少计算输入文件 {path}"));
+                return Err(format!("Missing calculation input file {path}"));
             };
             let Target::Region(region) = binding.target else {
-                return Err(format!("计算输入 {path} 不是文件区域"));
+                return Err(format!("The input {path} is not a file area"));
             };
             let length = self.file_metadata.as_ref()
                 .map_or(region.length, |metadata| metadata.committed_len(&region));
-            let size = usize::try_from(length).map_err(err)?.checked_add(8).ok_or("输入长度溢出")?;
+            let size = usize::try_from(length).map_err(err)?.checked_add(8).ok_or("Input length overflow")?;
             let offset = bytes.len();
             bytes.try_reserve_exact(size).map_err(err)?;
             bytes.extend_from_slice(&length.to_le_bytes());
@@ -383,7 +383,7 @@ impl Desk {
     ) -> Result<Vec<Value>, CallError> {
         let k = key("web-file-run", &caller.activity);
         let Some(run) = read::<FileRun>(self.store.as_ref(), &k).map_err(CallError::Failed)? else {
-            return result.and_then(|_| Err(CallError::Failed("缺少文件计算的执行记录".into())));
+            return result.and_then(|_| Err(CallError::Failed("Missing execution record of file calculation".into())));
         };
         if run.input != *input {
             return Err(CallError::InvalidArguments);
@@ -405,7 +405,7 @@ impl Desk {
                     .map(|h| &h.input)
                     != Some(input)
                 {
-                    return Err("这次转交已结束".into());
+                    return Err("This handover has ended".into());
                 }
                 let io = FileIo::parse(&run.path, &run.name)?;
                 let bytes = self.region_bytes(&run.view, RESULT, length)?;
@@ -414,11 +414,11 @@ impl Desk {
                     for path in io.outputs.iter().filter(|p| p.starts_with('/')) {
                         for (i, _) in path.match_indices('/').skip(1) {
                             if matches!(self.env.lookup_file(parent, &path[..i]).map_err(err)?, FileEntry::File(_)) {
-                                return Err(format!("计算输出的父路径不是目录 {}", &path[..i]));
+                                return Err(format!("The computed output parent path is not a directory {}", &path[..i]));
                             }
                         }
                         if self.env.lookup_file(parent, path).map_err(err)? == FileEntry::Directory {
-                            return Err(format!("计算输出路径是目录 {path}"));
+                            return Err(format!("Compute output path is directory {path}"));
                         }
                     }
                 }

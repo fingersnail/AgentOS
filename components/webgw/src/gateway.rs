@@ -398,7 +398,7 @@ impl Gateway {
                                 .current(&self.chat)
                                 .map(|d| d.as_ref().map(|v| &v.revision) == Some(pinned))
                                 .map_err(|e| {
-                                    CommandError::new(None, &format!("读取展示失败（{e:?}）"))
+                                    CommandError::new(None, &format!("Read display failed ({e:?})"))
                                 })
                         },
                         &mut peer.uploads,

@@ -178,7 +178,7 @@ impl Desk {
         ) {
             return Ok(Some(Gap::Reassign(
                 link.input.clone(),
-                "承接 Agent 已删除".into(),
+                "Assigned agent was deleted".into(),
             )));
         }
         let Some(activity) = self.linked("web-received", &link.input)? else {
@@ -245,7 +245,7 @@ impl Desk {
         }
         match gap {
             Gap::Project => unreachable!(),
-            Gap::Route => self.route(caller, &subject, None, "恢复未路由的原消息")?,
+            Gap::Route => self.route(caller, &subject, None, "Resume routing the original message")?,
             Gap::Ticket(id, stage) => match stage {
                 Stage::Backlog => {
                     let mut ticket: Ticket = self.get(&id)?;
@@ -255,7 +255,7 @@ impl Desk {
                 }
                 Stage::Steward | Stage::Router => {
                     let mut ticket: Ticket = self.get(&id)?;
-                    self.backlog(&id, &mut ticket, "分工决定等待超时。")?;
+                    self.backlog(&id, &mut ticket, "Timed out waiting for an assignment decision.")?;
                 }
                 Stage::Candidates => {
                     self.route_result(caller, &id, &self.member(Role::Steward)?.agent)?

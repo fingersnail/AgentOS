@@ -24,7 +24,7 @@ use webgw::{
     records::WebRecords,
 };
 
-const CATEGORIES: [(&str, &str); 3] = [("letters", "文字"), ("numbers", "数字"), ("other", "其他")];
+const CATEGORIES: [(&str, &str); 3] = [("letters", "Letters"), ("numbers", "Numbers"), ("other", "Other")];
 
 struct Sample {
     handoff: Handoff,
@@ -63,9 +63,9 @@ impl From<CallError> for Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Object(e) => write!(f, "对象操作失败（{e:?}）"),
-            Self::Call(CallError::UnknownInterface) => f.write_str("展示环境未绑定该接口"),
-            Self::Call(e) => write!(f, "展示调用失败（{e:?}）"),
+            Self::Object(e) => write!(f, "Object operation failed ({e:?})"),
+            Self::Call(CallError::UnknownInterface) => f.write_str("The environment is not bound to this interface"),
+            Self::Call(e) => write!(f, "Show call failed ({e:?})"),
             Self::Message(s) => f.write_str(s),
         }
     }
@@ -107,7 +107,7 @@ fn payload(text: String) -> TextOutput {
 fn link(revision: ObjectVersion) -> DisplayLink {
     DisplayLink {
         revision,
-        title: "字符分布".into(),
+        title: "Character Distribution".into(),
     }
 }
 
@@ -243,7 +243,7 @@ impl Echo {
             &handoff,
             ProjectionKind::Progress,
             None,
-            payload("正在统计字符…".into()),
+            payload("Counting characters...".into()),
         )?;
         self.selection += 1;
         Ok(Work {
@@ -276,12 +276,12 @@ impl Echo {
             .records()
             .environments
             .create()
-            .map_err(|_| Failure::Message("无法创建展示环境"))?;
+            .map_err(|_| Failure::Message("Unable to create presentation environment"))?;
         let slot = self
             .records()
             .environments
             .declare(&env, "chart.data", TargetKind::Interface, None)
-            .map_err(|_| Failure::Message("无法声明展示接口"))?;
+            .map_err(|_| Failure::Message("Cannot declare display interface"))?;
         self.records()
             .environments
             .bind(
@@ -300,7 +300,7 @@ impl Echo {
                     implementor: Implementor::Kernel { name: name.clone() },
                 }),
             )
-            .map_err(|_| Failure::Message("无法绑定展示接口"))?;
+            .map_err(|_| Failure::Message("Cannot bind display interface"))?;
         let display =
             self.records()
                 .publish(&self.owner, &env, self.package, self.display.as_ref())?;
@@ -318,14 +318,14 @@ impl Echo {
             &sample.handoff,
             ProjectionKind::Progress,
             Some(&work.progress),
-            payload("字符统计完成".into()),
+            payload("Character statistics completed".into()),
         )?;
         self.project(
             &sample.handoff,
             ProjectionKind::Reply,
             Some(reply),
             TextOutput {
-                text: format!("收到：{}", sample.text),
+                text: format!("Received: {}", sample.text),
                 displays: vec![link.clone()],
             },
         )?;
@@ -346,13 +346,13 @@ impl Echo {
             .events
             .drain(&self.owner, Delivery::Wake, 1)
             .pop()
-            .ok_or(Failure::Message("展示事件未送达"))?;
+            .ok_or(Failure::Message("Event not delivered"))?;
         let picked = event
             .attributes
             .iter()
             .any(|a| a.name == "operation" && a.value == Value::Text("pick".into()));
         if !picked {
-            return Err(Failure::Message("未知的展示操作"));
+            return Err(Failure::Message("Unknown display operation"));
         }
         let version = event
             .attributes
@@ -361,16 +361,16 @@ impl Echo {
                 ("version", Value::U64(v)) => Some(*v),
                 _ => None,
             })
-            .ok_or(Failure::Message("展示版本缺失"))?;
+            .ok_or(Failure::Message("Version missing"))?;
         let Value::Text(body) = event.content else {
-            return Err(Failure::Message("操作内容无效"));
+            return Err(Failure::Message("Operation content is invalid"));
         };
         let pick: Pick =
-            serde_json::from_str(&body).map_err(|_| Failure::Message("请选择字符类别"))?;
+            serde_json::from_str(&body).map_err(|_| Failure::Message("Please select character category"))?;
         let i = CATEGORIES
             .iter()
             .position(|(key, _)| *key == pick.category)
-            .ok_or(Failure::Message("未知的字符类别"))?;
+            .ok_or(Failure::Message("Unknown character category"))?;
         let sample = self
             .samples
             .get(&version)
@@ -381,7 +381,7 @@ impl Echo {
             ProjectionKind::Reply,
             None,
             payload(format!(
-                "这条消息中的“{}”有 {} 个字符。",
+                "This message's \"{}\" has {} characters.",
                 CATEGORIES[i].1, sample.counts[i]
             )),
         )?;
@@ -396,11 +396,11 @@ impl Echo {
                 match self.records().invoke(&display, &id("activity", 1), call)? {
                     CallOutcome::Returned(values) => return Ok((values, None)),
                     CallOutcome::Pending(_) => {
-                        return Err(Failure::Message("示例接口只提供即时结果"));
+                        return Err(Failure::Message("The example interface only provides immediate results"));
                     }
                 }
             }
-            _ => return Err(Failure::Message("此回显示例只接受文本及展示操作")),
+            _ => return Err(Failure::Message("This example only accepts text and display operations")),
         }
         Ok((vec![], None))
     }
@@ -409,7 +409,7 @@ impl Echo {
         let (_, uploads) = self.peers.get_mut(&peer)?;
         let parsed = receive(msg, |display| {
             current.map(|d| d.as_ref().map(|d| &d.revision) == Some(display))
-                .map_err(|e| CommandError::new(None, &format!("读取展示失败（{e:?}）")))
+                .map_err(|e| CommandError::new(None, &format!("Read display failed ({e:?})")))
         }, uploads);
         let (event, work) = match parsed {
             Ok(Some((request, BrowserAction::Acknowledge))) => (Update::Result { request, values: vec![] }, None),
@@ -444,7 +444,7 @@ pub fn submit(shared: &SharedEcho, peer: u64, msg: SocketMessage) {
                     &work.sample.handoff,
                     ProjectionKind::Reply,
                     None,
-                    payload(format!("收到：{start}")),
+                    payload(format!("Received: {start}")),
                 )?;
                 thread::sleep(Duration::from_millis(180));
                 shared.lock().unwrap().finish(work, &reply)

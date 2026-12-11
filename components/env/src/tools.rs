@@ -17,40 +17,40 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 type Param = (&'static str, ValueType, &'static str);
-const ENV: Param = ("environment", ValueType::Object, "要管理的环境对象 ID");
-const NAME: Param = ("name", ValueType::Text, "绑定表中的名字，区分大小写");
-const LENGTH: Param = ("length", ValueType::U64, "字节数");
-const OFFSET: Param = ("offset", ValueType::U64, "相对绑定区域起点的字节偏移");
+const ENV: Param = ("environment", ValueType::Object, "Environment object ID to manage");
+const NAME: Param = ("name", ValueType::Text, "The name in the binding table is case-sensitive.");
+const LENGTH: Param = ("length", ValueType::U64, "Byte count");
+const OFFSET: Param = ("offset", ValueType::U64, "Relative byte offset from the start of the binding area");
 use ValueType::{Bytes, Object, Text, U64};
 const CALLS: &[CallSpec] = &[
     CallSpec {
         name: "env.create",
         parameters: &[],
         returns: &[Object],
-        description: "创建含已登记内置工具的环境，返回环境 ID。调用 Agent 默认接收环境缺失事件。存储或订阅失败时返回错误。",
+        description: "Create an environment containing the registered built-in tools and return the environment ID. Calling Agent defaults to receiving environment missing events. Return an error when storage or subscription fails.",
     },
     CallSpec {
         name: "env.list",
         parameters: &[ENV],
         returns: &[Text],
-        description: "返回按槽号排列的 JSON 绑定数组，含名字、类别、开放状态、路径、签名和工具说明。未知环境报 Unknown。",
+        description: "Return JSON binding array sorted by slot number, containing name, category, open status, path, signature, and tool description. Unknown environment reports Unknown.",
     },
     CallSpec {
         name: "env.declare",
         parameters: &[
             ENV,
             NAME,
-            ("kind", Text, "region 或 interface"),
-            ("path", Text, "文件视图绝对路径，空串表示无路径"),
+            ("kind", Text, "region or interface"),
+            ("path", Text, "File view absolute path, empty string indicates no path"),
         ],
         returns: &[U64],
-        description: "声明开放名字或复用同类别已有槽，返回槽号。名称类别冲突报 TypeMismatch，路径冲突报 InvalidPath。",
+        description: "Declare open name or reuse existing slot of same category, return slot number. Name category conflict report TypeMismatch, path conflict report InvalidPath.",
     },
     CallSpec {
         name: "env.resolve",
         parameters: &[ENV, NAME],
         returns: &[Text],
-        description: "返回一个绑定的 JSON 对象，格式同 env.list 的一项。找不到名字报 Unknown。open 为 true 的项等待填补。",
+        description: "Return a bound JSON object with the same format as env.list's item. Report Unknown if the name is not found. Items with open set to true wait to be filled.",
     },
     CallSpec {
         name: "env.bind",
@@ -60,65 +60,65 @@ const CALLS: &[CallSpec] = &[
             (
                 "target",
                 Text,
-                r#"含一个 JSON 对象的字符串，kind 为 region（object、offset、length）、new_region（length）、alias（environment、name）、stream（flow、entry、environment）或 agent（agent）。entry 为 32 字节数组。stream/agent 可附 signature，例如 {"parameters":[{"name":"n","kind":"u64","description":"输入"}],"returns":["u64"],"description":"返回双倍"}。对象写作 类型_32位十六进制。"#,
+                r#"A string containing a JSON object, kind is region (object, offset, length), new_region (length), alias (environment, name), stream (flow, entry, environment) or agent (agent). entry is a 32-byte array. stream/agent may have a signature, for example {"parameters":[{"name":"n","kind":"u64","description":"input"}],"returns":["u64"],"description":"return double"}. Objects are written as type_32-bit hexadecimal."#,
             ),
         ],
         returns: &[],
-        description: "填补或改绑已声明的名字。alias 复用源环境中已绑定名字的当前目标。成功返回空，开放项立即唤醒等待者，改绑立即更新环境表，运行中的片段在自己的下一边界看到修改。未知名字须先 env.declare，类别错误、无效 JSON 或区域越界会失败。",
+        description: "Fill or rebind a declared name. alias reuses the current target of a name already bound in the source environment. On success, returns empty, open items immediately wake up waiters, rebinding immediately updates the environment table, and running fragments see the modification on their next boundary. Unnamed names must first be env.declare; category error, invalid JSON, or out of bounds will fail.",
     },
     CallSpec {
         name: "env.unbind",
         parameters: &[ENV, NAME],
         returns: &[],
-        description: "从环境表移除已声明的名字及路径。运行中的片段保留入口时的绑定至下一边界。返回空；找不到名字报 Unknown。",
+        description: "Remove declared names and paths from the environment table. Bindings to the next boundary are retained when a fragment is running and has an entry point. Return empty; report Unknown if the name is not found.",
     },
     CallSpec {
         name: "env.region.create",
         parameters: &[LENGTH],
         returns: &[Object],
-        description: "创建指定字节数的全零区域并返回对象 ID，可用 env.bind 的 region 目标绑定它。空间不足报 Exhausted。",
+        description: "Create a zero-filled region of specified bytes and return object ID, which can be bound to a region target with env.bind. Report Exhausted if space is insufficient.",
     },
     CallSpec {
         name: "env.region.read",
         parameters: &[ENV, NAME, OFFSET, LENGTH],
         returns: &[Bytes],
-        description: "按偏移读取 length 个字节并返回字节数组。用 env.list 的 path 或名字识别文件，name 参数传绑定名。开放项、种类错误或越界会失败。",
+        description: "Read length bytes starting at offset and return byte array. Use env.list's path or name to identify the file, pass name parameter as binding name. Fails on open item, type error, or out of bounds.",
     },
     CallSpec {
         name: "env.region.write",
-        parameters: &[ENV, NAME, OFFSET, ("data", Bytes, "要写入的字节")],
+        parameters: &[ENV, NAME, OFFSET, ("data", Bytes, "Bytes to write")],
         returns: &[],
-        description: "写入已绑定区域，成功返回空。试运行写入私有副本，开放项或越界会失败。",
+        description: "Write to a bound area, success returns empty. Trial write to private copy, open item or out of bounds will fail.",
     },
     CallSpec {
         name: "env.fork",
-        parameters: &[ENV, ("mode", Text, "shared 共享区域，trial 写时复制")],
+        parameters: &[ENV, ("mode", Text, "shared shared area, trial write-copy")],
         returns: &[Object],
-        description: "以已生效绑定派生独立环境，返回子环境 ID，调用 Agent 接收子环境缺失事件。模式错误或无法固定区域版本时失败。",
+        description: "With an already effective binding-derived independent environment, return the child environment ID, call Agent to receive child environment missing event. Fail if pattern is incorrect or area version cannot be fixed.",
     },
     CallSpec {
         name: "env.save",
         parameters: &[ENV],
         returns: &[U64],
-        description: "保存已生效的绑定及接口说明，返回版本号。需要保留该版本期间可反复恢复，用完后调用 env.release_save。未知环境或存储错误时失败。",
+        description: "Save the effective bindings and interface description, return the version number. The version can be restored repeatedly during its retention period, and env.release_save is called after use. Fail if unknown environment or storage error occurs.",
     },
     CallSpec {
         name: "env.restore",
-        parameters: &[ENV, ("version", U64, "env.save 返回的版本号")],
+        parameters: &[ENV, ("version", U64, "version number returned by env.save")],
         returns: &[Object],
-        description: "从保存版本创建独立环境，返回新环境 ID。版本或环境不存在时失败。",
+        description: "Create an independent environment from a saved version, return new environment ID. Fail if the version or environment does not exist.",
     },
     CallSpec {
         name: "env.release_save",
-        parameters: &[ENV, ("version", U64, "env.save 返回的版本号")],
+        parameters: &[ENV, ("version", U64, "version number returned by env.save")],
         returns: &[],
-        description: "释放此环境对保存版本的持有，允许回收旧版本。已恢复的环境独立可用。重复释放成功，未知环境失败。",
+        description: "Release this environment's hold on the saved version, allowing recovery of old versions. The restored environment is independently available. Releasing again is successful, unknown environment fails.",
     },
     CallSpec {
         name: "env.destroy",
         parameters: &[ENV],
         returns: &[],
-        description: "销毁环境和它持有的试运行私有区域，释放默认订阅。成功返回空，未知环境报 Unknown。",
+        description: "Destroy the environment and its held trial private area, release the default subscription. Return empty on success, Unknown for unknown environment.",
     },
 ];
 
@@ -382,7 +382,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> KernelInterface for Ma
             }
             ("env.bind", [Object(e), Text(name), Text(target)]) => {
                 let target = serde_json::from_str(target)
-                    .map_err(|e| CallError::Failed(format!("无效绑定目标，{e}")))?;
+                    .map_err(|e| CallError::Failed(format!("Invalid binding target, {e}")))?;
                 env.bind_tool_target(e, name, target)?;
                 vec![]
             }

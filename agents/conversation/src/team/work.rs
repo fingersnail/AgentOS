@@ -15,14 +15,14 @@ pub(super) fn new_slot(
     kind: TargetKind,
 ) -> Result<Slot, String> {
     if !valid_name(name) {
-        return Err("名字须符合 stream.isa 的标识符规则".into());
+        return Err("The name must comply with the stream.isa identifier rules".into());
     }
     match env.find(view, name) {
         Ok(slot) if env.resolve(view, slot).map_err(err)?.target == Target::Open(kind) => Ok(slot),
         Ok(_) if kind == TargetKind::Interface => Err(format!(
-            "名字 {name} 已绑定。修改源码请选新接口名。用 work.run_file 修正文件时沿用原交付路径，新接口成功执行后会替换该路径的结果。"
+            "Name {name} has been bound. Modify source code by selecting a new interface name. When using work.run_file to correct the file, continue using the original delivery path. The result at this path will be replaced after the new interface is successfully executed."
         )),
-        Ok(_) => Err(format!("名字 {name} 已绑定，请使用已有绑定或选择新名")),
+        Ok(_) => Err(format!("Name {name} is already bound, please use an existing binding or choose a new name")),
         Err(EnvironmentError::Unknown) => env.declare(view, name, kind, None).map_err(err),
         Err(error) => Err(err(error)),
     }
@@ -56,7 +56,7 @@ impl Desk {
         // its pending request immediately, before releasing the message writer.
         self.ordered(&work.message, || {
             if self.current(&work.message)?.as_ref().map(|h| &h.input) != Some(input) {
-                return Err("这次转交已结束".into());
+                return Err("This handover has ended".into());
             }
             if matches!(call.name.as_str(), "work.run_file" | "work.compute") {
                 self.check_compute_mode(input)?;
@@ -83,7 +83,7 @@ impl Desk {
                 ("work.save", [Value::Text(region), Value::U64(length), Value::Text(path)]) => {
                     self.save_region(view, region, *length, path)
                 }
-                _ => Err("参数与工具签名不符".into()),
+                _ => Err("Parameter does not match tool signature".into()),
             }
         })
         .map_err(CallError::Failed)

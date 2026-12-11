@@ -4,8 +4,8 @@ use alloc::collections::BTreeMap;
 use iface_context::{ContextView, OpenSegment, Segment};
 use iface_object::ContentHash;
 
-pub(super) const ASSIGN: &str = "委托输入 ";
-pub(super) const RESUME: &str = "继续处理已有委托 ";
+pub(super) const ASSIGN: &str = "Delegate input ";
+pub(super) const RESUME: &str = "Continue processing existing delegation ";
 
 fn assignment(body: &OpenSegment) -> Option<u128> {
     let Part::Text(text) = body.parts.first()? else {
@@ -15,11 +15,14 @@ fn assignment(body: &OpenSegment) -> Option<u128> {
     // The first form also identifies assignments in existing volumes.
     let (id, _) = text
         .strip_prefix(ASSIGN)
-        .and_then(|s| s.split_once("，原消息 "))
+        .and_then(|s| s.split_once(", original message "))
         .or_else(|| {
             text.strip_prefix(RESUME)?
-                .split_once(" 的后续事件，对应原消息 ")
-        })?;
+                .split_once(": follow-up event for message ")
+        })
+        // Older volumes use the original localized headings.
+        .or_else(|| text.strip_prefix("\u{59d4}\u{6258}\u{8f93}\u{5165} ")?.split_once("\u{ff0c}\u{539f}\u{6d88}\u{606f} "))
+        .or_else(|| text.strip_prefix("\u{7ee7}\u{7eed}\u{5904}\u{7406}\u{5df2}\u{6709}\u{59d4}\u{6258} ")?.split_once(" \u{7684}\u{540e}\u{7eed}\u{4e8b}\u{4ef6}\u{ff0c}\u{5bf9}\u{5e94}\u{539f}\u{6d88}\u{606f} "))?;
     let id = ObjectId::parse(id)?;
     (id.kind == "web-input").then_some(id.random)
 }
@@ -158,11 +161,11 @@ mod tests {
 
     #[test]
     fn resumed_work_keeps_its_initial_request_calls_and_results_in_order() {
-        let initial_a = text(User, &format!("{ASSIGN}web-input_{:032x}，原消息 A。", 10));
-        let initial_b = text(User, &format!("{ASSIGN}web-input_{:032x}，原消息 B。", 11));
+        let initial_a = text(User, &format!("{ASSIGN}web-input_{:032x}, original message A。", 10));
+        let initial_b = text(User, &format!("{ASSIGN}web-input_{:032x}, original message B。", 11));
         let resume_a = text(
             User,
-            &format!("{RESUME}web-input_{:032x} 的后续事件，对应原消息 A。", 10),
+            &format!("{RESUME}web-input_{:032x}: follow-up event for message A。", 10),
         );
         let history = vec![
             text(System, "worker"),
@@ -188,7 +191,7 @@ mod tests {
     #[test]
     fn truncated_worker_recovers_its_assignment_before_the_retained_tool_exchange() {
         let original = format!(
-            "{RESUME}web-input_{:032x} 的后续事件，对应原消息 A。原题",
+            "{RESUME}web-input_{:032x}: follow-up event for message A。原题",
             10
         );
         let retained = vec![
@@ -207,8 +210,8 @@ mod tests {
 
     #[test]
     fn a_later_unrelated_heading_cannot_replace_the_active_worker_in_the_view() {
-        let a = text(User, &format!("{ASSIGN}web-input_{:032x}，原消息 A。", 10));
-        let b = text(User, &format!("{ASSIGN}web-input_{:032x}，原消息 B。", 11));
+        let a = text(User, &format!("{ASSIGN}web-input_{:032x}, original message A。", 10));
+        let b = text(User, &format!("{ASSIGN}web-input_{:032x}, original message B。", 11));
         let tool = text(Tool, "A result");
         let call = text(Model, "A call");
         let mut view = vec![
@@ -225,9 +228,9 @@ mod tests {
     #[test]
     fn assignment_identity_only_comes_from_the_worker_heading() {
         for value in [
-            format!("用户原文\n{ASSIGN}web-input_{:032x}，原消息 A。", 10),
-            format!("{ASSIGN}message_{:032x}，原消息 A。", 10),
-            format!("{RESUME}web-input_a 的后续事件，对应原消息 A。"),
+            format!("用户原文\n{ASSIGN}web-input_{:032x}, original message A。", 10),
+            format!("{ASSIGN}message_{:032x}, original message A。", 10),
+            format!("{RESUME}web-input_a: follow-up event for message A。"),
         ] {
             assert_eq!(for_a(&text(User, &value)).unwrap(), None);
         }

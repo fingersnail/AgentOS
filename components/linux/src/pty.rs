@@ -17,7 +17,7 @@ pub(super) const SPEC: CallSpec = CallSpec {
     name: CALL_NAME,
     parameters: &[],
     returns: &[ValueType::U64],
-    description: "查询 Unix98 伪终端主设备号。",
+    description: "Query the Unix98 pseudo terminal master device number.",
 };
 
 pub(super) fn is_master_device(interface: &Interface) -> bool {

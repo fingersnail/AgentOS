@@ -606,9 +606,9 @@ impl<L: Locked<StreamState> + Send + Sync> StreamRuntime<L> {
     fn publish_error(proof: &VerifiedFragment, error: ExecuteError) -> StreamError {
         let entry = crate::Diagnostic::new(
             proof.instructions()[0].line,
-            format!("发布片段机器码失败 ({error:?})"),
+            format!("Failed to publish fragment machine code ({error:?})"),
         );
-        StreamError::Fault(entry.report(&proof.text, "检查可执行页资源并重试，必要时将片段拆短。"))
+        StreamError::Fault(entry.report(&proof.text, "Check executable page resources and retry, optionally splitting the fragment into shorter parts."))
     }
 
     fn build_code(&self, proof: VerifiedFragment) -> Result<(Arc<Code>, u64), StreamError> {

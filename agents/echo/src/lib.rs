@@ -31,7 +31,7 @@ pub struct Echo {
 }
 fn user_text(segment: OpenSegment) -> Result<String, String> {
     if segment.kind != SegmentKind::User {
-        return Err("转交输入缺少用户消息".into());
+        return Err("Input transfer is missing user message".into());
     }
     let mut text = String::new();
     for part in segment.parts {
@@ -40,7 +40,7 @@ fn user_text(segment: OpenSegment) -> Result<String, String> {
         }
     }
     if text.is_empty() {
-        return Err("转交输入没有文本".into());
+        return Err("The input transfer has no text".into());
     }
     Ok(text)
 }
@@ -48,7 +48,7 @@ fn user_text(segment: OpenSegment) -> Result<String, String> {
 /// Read the user segment referenced by a conversation handoff.
 pub fn input_text(contexts: &dyn Contexts, id: &ObjectId) -> Result<String, String> {
     let view = contexts.view(id, &[0]).map_err(|e| format!("{e:?}"))?;
-    let segment = view.segments.into_iter().next().ok_or("缺少用户片段")?;
+    let segment = view.segments.into_iter().next().ok_or("Missing user fragment")?;
     user_text(match segment {
         Segment::Open(s) => s,
         Segment::Sealed { hash, .. } => contexts.resolve(hash).map_err(|e| format!("{e:?}"))?,
@@ -61,15 +61,15 @@ impl Harness for Echo {
                 continue;
             }
             let Value::Object(id) = &event.content else {
-                return Err("缺少转交输入".into());
+                return Err("Missing transfer input".into());
             };
             let link = self
                 .records
                 .handoff_for_input(id)
                 .map_err(|e| format!("{e:?}"))?
-                .ok_or("找不到转交关系")?;
+                .ok_or("No transfer relationship found")?;
             if link.recipient != input.caller.agent {
-                return Err("转交对象与唤醒对象不符".into());
+                return Err("The target of transfer does not match the wake-up object".into());
             }
             self.observer.wake(&input.caller, event, &link.message);
             let text = input_text(self.contexts.as_ref(), id)?;

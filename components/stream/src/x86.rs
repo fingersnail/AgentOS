@@ -769,12 +769,12 @@ fn translation_report(
 ) -> alloc::string::String {
     let (reason, repair) = match error {
         TranslationError::BranchOutOfRange => (
-            "机器码相对跳转超过 rel32 范围",
-            "将长跳转两端拆为较短片段，用出口连接。",
+            "Machine code relative jump exceeds rel32 range",
+            "Split the long jump into shorter fragments and connect them with exits.",
         ),
         TranslationError::ViewTableTooLarge => (
-            "访存站点超出机器码视图表的寻址范围",
-            "把含大量访存站点的片段拆为较短片段。",
+            "Memory access site exceeds the addressing range of the machine code view table",
+            "Split fragments with a large number of memory access sites into shorter fragments.",
         ),
     };
     Diagnostic::new(f.code[pc].line, reason)
@@ -792,9 +792,9 @@ fn translation_limits_report_the_source_instruction_and_repair() {
     ] {
         let message = translation_report(&f, 1, error);
         assert!(
-            message.contains("第 4 行")
+            message.contains("line 4")
                 && message.contains("mov r9,[data+0]")
-                && message.contains("拆")
+                && message.contains("Split")
         );
     }
 }

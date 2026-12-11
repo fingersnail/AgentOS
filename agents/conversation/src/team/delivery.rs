@@ -6,13 +6,13 @@ use web_agent_services::program::{bind_input, input_region};
 
 pub(super) const DECLARE: CallSpec = CallSpec {
     name: "work.declare_delivery",
-    description: "收到直接点名委托时，先声明交付方式。计算输入数据得到结果用 compute，其余用 ordinary。",
+    description: "When receiving a direct assignment, first declare the delivery method. Use compute for calculating input data to get results, and ordinary for the rest.",
     parameters: &[
-        ("mode", ValueType::Text, "compute、mixed（计算和普通文件共同交付）或 ordinary"),
+        ("mode", ValueType::Text, "compute, mixed (compute and ordinary files delivered together) or ordinary"),
         (
             "outputs",
             ValueType::Text,
-            "结果文件或目录的 JSON 绝对路径数组。普通委托交付整个工作区改动时用 []；选择具体路径时，列入就地修改的文件和程序生成的交付物，可在交接前用同一模式追加。纯数值计算用 []",
+            "Result file or directory JSON absolute path array. Use [] for ordinary delegation when delivering the entire workspace changes; list the files and generated deliverables to be modified in place when selecting specific paths, and append using the same pattern before handover. Use [] for pure numerical calculations.",
         ),
     ],
     returns: &[],
@@ -20,14 +20,14 @@ pub(super) const DECLARE: CallSpec = CallSpec {
 
 pub(super) const BUFFER: CallSpec = CallSpec {
     name: "work.buffer",
-    description: "在本委托环境创建一个命名的可写内存区域，用 UTF-8 文本初始化，其余填零，返回容量。可用于消息内的数据、计算结果和临时空间。附件已经有可直接使用的区域名。",
+    description: "Create a named writable memory region in this delegation environment, initialized with UTF-8 text and the rest filled with zeros, returning the capacity. It can be used for data within messages, computation results, and temporary space. The attachment already has available region names.",
     parameters: &[
-        ("name", ValueType::Text, "新的区域名，例如 logs 或 scratch"),
-        ("text", ValueType::Text, "初始文本。空串表示全零"),
+        ("name", ValueType::Text, "New area name, such as logs or scratch"),
+        ("text", ValueType::Text, "Initial text. Empty string represents all zeros"),
         (
             "capacity",
             ValueType::U64,
-            "字节容量，0 表示取文本的 UTF-8 长度",
+            "Byte capacity, 0 means take the UTF-8 length of the text",
         ),
     ],
     returns: &[ValueType::U64],
@@ -35,11 +35,11 @@ pub(super) const BUFFER: CallSpec = CallSpec {
 
 pub(super) const SAVE: CallSpec = CallSpec {
     name: "work.save",
-    description: "把工作区域的前 length 个字节保存为委托文件。文件保存调用时的原始字节，工作区域可继续复用。length 可取计算返回的长度。",
+    description: "Save the first length bytes of the work area as a delegate file. The file saves the original bytes at the time of the call, and the work area can be reused. length can take the calculated length.",
     parameters: &[
-        ("region", ValueType::Text, "已绑定的结果区域名"),
-        ("length", ValueType::U64, "结果的实际字节数，从区域起点计算"),
-        ("path", ValueType::Text, "委托环境中的绝对文件路径"),
+        ("region", ValueType::Text, "Bound result area name"),
+        ("length", ValueType::U64, "The actual number of bytes in the result, calculated from the region start"),
+        ("path", ValueType::Text, "Absolute file path in the delegate environment"),
     ],
     returns: &[ValueType::U64],
 };
@@ -53,7 +53,7 @@ impl Desk {
         path: &str,
     ) -> Result<CallOutcome, String> {
         if !path.strip_prefix('/').is_some_and(valid_file_path) {
-            return Err("请输入有效的绝对文件路径".into());
+            return Err("Please enter a valid absolute file path".into());
         }
         self.publish_snapshot(view, path, self.region_bytes(view, name, length)?, bind_input)?;
         Ok(CallOutcome::Returned(vec![Value::U64(length)]))
@@ -62,10 +62,10 @@ impl Desk {
     pub(super) fn region_bytes(&self, view: &ObjectId, name: &str, length: u64) -> Result<Vec<u8>, String> {
         let slot = self.env.find(view, name).map_err(err)?;
         let Target::Region(region) = self.env.resolve(view, slot).map_err(err)?.target else {
-            return Err("源绑定不是内存区域".into());
+            return Err("Source binding is not a memory area".into());
         };
         if length > region.length {
-            return Err("输出长度超过区域容量".into());
+            return Err("Output length exceeds area capacity".into());
         }
         // Publish a snapshot so later writes to scratch space cannot change an
         // earlier result, even when the same worker exports several files.
@@ -108,7 +108,7 @@ impl Desk {
             usize::try_from(capacity).map_err(err)?
         };
         if text.len() > size {
-            return Err("容量小于初始文本的 UTF-8 长度".into());
+            return Err("Capacity is less than the initial text's UTF-8 length".into());
         }
         let slot = new_slot(&*self.env, view, name, TargetKind::Region)?;
         let mut bytes = Vec::new();

@@ -49,7 +49,7 @@ pub(crate) fn notify_gateway() {
 use crate::persist::{read, save, wire_revision};
 use data::*;
 
-const WORKER_DUTY: &str = "承接用户委托，分析输入、运行程序并交付结果";
+const WORKER_DUTY: &str = "Worker accepts user commission, analyzes input, runs program, and delivers results";
 
 struct Desk {
     route_writers: [operation_order::OperationQueue; 64],
@@ -147,7 +147,7 @@ impl Desk {
             .append(
                 &context,
                 Part::Text(format!(
-                    "{}\n职责：{duty}。当前环境 {}。",
+                    "{}\n Responsibilities: {duty}. Current environment {}.",
                     roles::instructions(role),
                     environment.to_string()
                 )),
@@ -343,13 +343,13 @@ fn mount_desk(
         }
     }
     for (role, duty) in [
-        (Role::Facade, "用户对话与展示"),
-        (Role::Steward, "分工与积压"),
-        (Role::Router, "选择合适的承接者"),
+        (Role::Facade, "User conversation and display"),
+        (Role::Steward, "Division of Labor and Backlog"),
+        (Role::Router, "Select appropriate worker"),
         (Role::Worker, WORKER_DUTY),
         (
             Role::Inspector,
-            "检查未投递的工作、路由和输出，通知相应角色",
+            "Check unsubmitted work, routing, and output, and notify the corresponding roles",
         ),
     ] {
         desk.mount(role, duty)?;
@@ -393,7 +393,7 @@ pub fn serve_gateway<G: GatewaySession>(
     if let Some(count) = config.get("GATEWAY_WORKERS") {
         let count = count.parse::<usize>().map_err(err)?;
         if !(1..=128).contains(&count) {
-            return Err("具名工作者规模须为 1 至 128".into());
+            return Err("Named worker count must be 1 to 128".into());
         }
         let start = desk.clock.now_ns();
         let worker = desk.member(Role::Worker)?;

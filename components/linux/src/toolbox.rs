@@ -125,7 +125,7 @@ impl Toolbox {
         }
         let missing = || {
             CallError::Failed(
-                "启动文件缺少 linux-tools.json 或 linux-tools.pack，须装入运行工具包。".into(),
+                "The startup file is missing linux-tools.json or linux-tools.pack; install the runtime tool package.".into(),
             )
         };
         let boot = self.boot.as_ref().ok_or_else(missing)?;
@@ -143,7 +143,7 @@ impl Toolbox {
                     .any(|(i, _)| windows.contains_key(&path[..i]))
             {
                 return Err(CallError::Failed(format!(
-                    "无效的工具文件路径或字节范围：{path}"
+                    "Invalid tool file path or byte range: {path}"
                 )));
             }
         }
@@ -218,7 +218,7 @@ impl Toolbox {
             });
             if conflict {
                 return Err(CallError::Failed(
-                    "工具目录中同一路径同时是文件和目录".into(),
+                    "The same path in the tool directory is both a file and a directory".into(),
                 ));
             }
         }
@@ -233,7 +233,7 @@ impl Toolbox {
             let target = move || Target::Region(Region { object: object.clone(), offset, length });
             if directories.binary_search(path).is_ok() {
                 return Err(CallError::Failed(format!(
-                    "工具文件路径已被目录占用：{path}"
+                    "Tool file path is occupied by directory: {path}"
                 )));
             }
             let slot = match paths.get(path.as_str()) {
@@ -243,7 +243,7 @@ impl Toolbox {
                         .env
                         .fill_if_open(env, binding.slot, target())
                         .map_err(|e| {
-                            CallError::Failed(format!("工具文件路径已被占用：{path} ({e:?})"))
+                            CallError::Failed(format!("Tool file path is occupied: {path} ({e:?})"))
                         })?;
                     continue;
                 }
@@ -254,7 +254,7 @@ impl Toolbox {
                 {
                     None
                 }
-                _ => return Err(CallError::Failed(format!("工具文件路径已被占用：{path}"))),
+                _ => return Err(CallError::Failed(format!("Tool file path is occupied: {path}"))),
             };
             pending.push((path, slot, target));
         }

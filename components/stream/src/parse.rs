@@ -103,7 +103,7 @@ impl<'s> Cursor<'_, 's> {
     fn next(&mut self, expected: &str) -> Result<&'s str> {
         let Some((word, tail)) = self.tokens.split_first() else {
             self.column = self.end_column;
-            return Err(self.error(format!("行尾缺少{expected}")));
+            return Err(self.error(format!("The line ends without {expected}")));
         };
         self.column = word.column;
         self.tokens = tail;
@@ -122,7 +122,7 @@ impl<'s> Cursor<'_, 's> {
     fn expect(&mut self, token: &str) -> Result<()> {
         let found = self.next(token)?;
         if found != token {
-            return Err(self.error(format!("此处需要 {token}，读到 {found}")));
+            return Err(self.error(format!("Here needs {token}, read to {found}")));
         }
         Ok(())
     }
@@ -131,38 +131,38 @@ impl<'s> Cursor<'_, 's> {
         match self.tokens.first() {
             Some(word) => Err(Diagnostic {
                 column: word.column,
-                ..self.error(format!("多余的操作数或记号 {}", word.text))
+                ..self.error(format!("Extra operand or token {}", word.text))
             }),
             None => Ok(()),
         }
     }
 
     fn name(&mut self) -> Result<&'s str> {
-        let name = self.next("名字")?;
+        let name = self.next("Name")?;
         let mut chars = name.chars();
         if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
             || !chars.all(|c| c == '_' || c == '.' || c.is_alphanumeric())
         {
-            return Err(self.error(format!("无效名字 {name}")));
+            return Err(self.error(format!("Invalid name {name}")));
         }
         Ok(name)
     }
 
     fn register(&mut self) -> Result<Gpr> {
-        let s = self.next("通用寄存器")?;
-        gpr(s).ok_or_else(|| self.error(format!("需要 r8..r15，读到 {s}")))
+        let s = self.next("General Register")?;
+        gpr(s).ok_or_else(|| self.error(format!("Need r8..r15, read to {s}")))
     }
 
     fn vector(&mut self) -> Result<Xmm> {
-        let s = self.next("向量寄存器")?;
-        xmm(s).ok_or_else(|| self.error(format!("需要 xmm0..xmm7，读到 {s}")))
+        let s = self.next("Vector Register")?;
+        xmm(s).ok_or_else(|| self.error(format!("Need xmm0..xmm7, read to {s}")))
     }
 
     fn value_type(&mut self) -> Result<ValueType> {
-        match self.next("类型")? {
+        match self.next("Type")? {
             "u64" => Ok(ValueType::U64),
             "i64" => Ok(ValueType::I64),
-            s => Err(self.error(format!("接口类型须为 u64 或 i64，读到 {s}"))),
+            s => Err(self.error(format!("Interface type must be u64 or i64, read {s}"))),
         }
     }
 
@@ -185,17 +185,17 @@ impl<'s> Cursor<'_, 's> {
         self.expect("[")?;
         let name = self.name()?;
         if gpr(name).is_some() || xmm(name).is_some() {
-            return Err(self.error(format!("地址需要 [区域 + 偏移]，{name} 是寄存器")));
+            return Err(self.error(format!("The address needs [region + offset], {name} is the register")));
         }
         if self.take("]") {
             return Ok(Address { name, offset: Offset::Constant(0) });
         }
         self.expect("+")?;
-        let raw = self.next("偏移")?;
+        let raw = self.next("Offset")?;
         let offset = gpr(raw)
             .map(Offset::Register)
             .or_else(|| integer(raw).map(Offset::Constant))
-            .ok_or_else(|| self.error(format!("偏移须为 u64 字节数或 r8..r15，读到 {raw}")))?;
+            .ok_or_else(|| self.error(format!("Offset must be u64 bytes or r8..r15, read to {raw}")))?;
         self.expect("]")?;
         Ok(Address { name, offset })
     }
@@ -205,17 +205,17 @@ impl<'s> Cursor<'_, 's> {
             return self.address().map(Operand::Memory);
         }
         if self.take("-") {
-            let raw = self.next("整数")?;
+            let raw = self.next("Integer")?;
             let value = integer(raw).filter(|&n| n <= 1 << 63)
-                .ok_or_else(|| self.error("负立即数超出 i64 范围"))?;
+                .ok_or_else(|| self.error("Negative immediate value out of i64 range"))?;
             return Ok(Operand::Immediate(value.wrapping_neg()));
         }
-        let raw = self.next("操作数")?;
+        let raw = self.next("Operand")?;
         gpr(raw)
             .map(Operand::Word)
             .or_else(|| xmm(raw).map(Operand::Vector))
             .or_else(|| integer(raw).map(Operand::Immediate))
-            .ok_or_else(|| self.error(format!("无效寄存器或 u64 常量 {raw}")))
+            .ok_or_else(|| self.error(format!("Invalid register or u64 constant {raw}")))
     }
 
     fn effective_address(&mut self) -> Result<EffectiveAddress> {
@@ -228,9 +228,9 @@ impl<'s> Cursor<'_, 's> {
             self.expect("+")?;
             let register = self.register()?;
             let scale = if self.take("*") {
-                match self.next("比例")? {
+                match self.next("Ratio")? {
                     "1" => 1, "2" => 2, "4" => 4, "8" => 8,
-                    _ => return Err(self.error("lea 的比例须为 1、2、4 或 8")),
+                    _ => return Err(self.error("The lea ratio must be 1, 2, 4, or 8")),
                 }
             } else { 1 };
             index = Some((register, scale));
@@ -239,9 +239,9 @@ impl<'s> Cursor<'_, 's> {
         if !self.take("]") {
             let negative = self.take("-");
             if !negative { self.expect("+")?; }
-            let value = integer(self.next("i32 位移")?).ok_or_else(|| self.error("lea 需要整数位移"))?;
+            let value = integer(self.next("i32 shift")?).ok_or_else(|| self.error("lea requires integer displacement"))?;
             let signed = if negative { -i128::from(value) } else { i128::from(value) };
-            displacement = i32::try_from(signed).map_err(|_| self.error("lea 位移超出 i32 范围"))?;
+            displacement = i32::try_from(signed).map_err(|_| self.error("lea displacement exceeds i32 range"))?;
             self.expect("]")?;
         }
         Ok(EffectiveAddress { base, index, displacement })
@@ -295,25 +295,25 @@ impl<'s> Source<'s> {
             };
             if first.starts_with('.') {
                 if in_body {
-                    return Err(cursor.error("请把声明放在所有标签和指令之前"));
+                    return Err(cursor.error("Please place the declaration before all tags and instructions"));
                 }
-                cursor.next("声明")?;
+                cursor.next("Declaration")?;
                 match first {
                     ".entry" => {
                         if source.entry.is_some() {
-                            return Err(cursor.error("重复的 .entry 声明"));
+                            return Err(cursor.error("Duplicate .entry declaration"));
                         }
                         source.entry = Some((cursor.name()?, line));
                     }
                     ".exit" => {
                         let name = cursor.name()?;
                         let n = u32::try_from(source.exit_names.len())
-                            .map_err(|_| cursor.error("出口号超出 u32"))?;
+                            .map_err(|_| cursor.error("Export ID exceeds u32"))?;
                         if n == u32::MAX {
-                            return Err(cursor.error("出口表太长"));
+                            return Err(cursor.error("Export table is too long"));
                         }
                         if source.exits.insert(name, (n, line)).is_some() {
-                            return Err(cursor.error(format!("重复的出口 {name}")));
+                            return Err(cursor.error(format!("Duplicate exit {name}")));
                         }
                         source.exit_names.push(name.into());
                     }
@@ -333,25 +333,25 @@ impl<'s> Source<'s> {
                             )
                             .is_some()
                         {
-                            return Err(cursor.error(format!("重复的接口声明 {name}")));
+                            return Err(cursor.error(format!("Duplicate interface declaration {name}")));
                         }
                     }
-                    _ => return Err(cursor.error(format!("未知声明 {first}"))),
+                    _ => return Err(cursor.error(format!("Unknown declaration {first}"))),
                 }
                 cursor.finish()?;
             } else {
                 in_body = true;
                 let pc =
-                    u32::try_from(source.body.len()).map_err(|_| cursor.error("指令号超出 u32"))?;
+                    u32::try_from(source.body.len()).map_err(|_| cursor.error("Instruction number exceeds u32"))?;
                 if pc == u32::MAX {
-                    return Err(cursor.error("片段指令过多"));
+                    return Err(cursor.error("Too many fragment instructions"));
                 }
                 if words.get(1).is_some_and(|word| word.text == ":") {
                     let name = cursor.name()?;
                     cursor.expect(":")?;
                     cursor.finish()?;
                     if source.labels.insert(name, (pc, line)).is_some() {
-                        return Err(cursor.error(format!("重复的标签 {name}")));
+                        return Err(cursor.error(format!("Duplicate label {name}")));
                     }
                 } else {
                     source.body.push((line, end_column, words));
@@ -396,7 +396,7 @@ impl<'s> Decoder<'_, 's> {
         if self.source.interfaces.contains_key(address.name) {
             return Err(Diagnostic::new(
                 line,
-                format!("接口 {} 不能用作内存区域", address.name),
+                format!("Interface {} cannot be used as a memory area", address.name),
             ));
         }
         let name = self.name_index(address.name, line);
@@ -404,7 +404,7 @@ impl<'s> Decoder<'_, 's> {
             Offset::Constant(start) => {
                 start
                     .checked_add(u64::from(op.width()))
-                    .ok_or_else(|| Diagnostic::new(line, "偏移加访问宽度超出 u64"))?;
+                    .ok_or_else(|| Diagnostic::new(line, "Offset plus access width exceeds u64"))?;
                 BoundsCheck::AtBinding
             }
             Offset::Register(_) => BoundsCheck::AtAccess,
@@ -428,7 +428,7 @@ impl<'s> Decoder<'_, 's> {
             .source
             .exits
             .get(name)
-            .ok_or_else(|| cursor.error(format!("出口 {name} 缺少 .exit 声明")))?;
+            .ok_or_else(|| cursor.error(format!("Exit {name} lacks .exit declaration")))?;
         self.used_exits[number as usize] = true;
         Ok(number)
     }
@@ -451,7 +451,7 @@ impl<'s> Decoder<'_, 's> {
             ("movdqu", Vector(d), Vector(s)) => Ok(Op::Vector(VectorOp::Move, d, s)),
             ("movdqu", Vector(d), Memory(a)) => self.memory(pc, line, a, MemoryOp::LoadVector(d)),
             ("movdqu", Memory(a), Vector(s)) => self.memory(pc, line, a, MemoryOp::StoreVector(s)),
-            _ => Err(cursor.error(format!("{mnemonic} 的源与目的操作数类别不匹配"))),
+            _ => Err(cursor.error(format!("{mnemonic}'s source and destination operand types do not match"))),
         }
     }
 
@@ -461,13 +461,13 @@ impl<'s> Decoder<'_, 's> {
             .source
             .interfaces
             .get(name)
-            .ok_or_else(|| cursor.error(format!("接口 {name} 缺少 .interface 声明")))?;
+            .ok_or_else(|| cursor.error(format!("Interface {name} lacks .interface declaration")))?;
         let arguments = cursor.list(Cursor::register)?;
         cursor.expect("->")?;
         let results = cursor.list(Cursor::register)?;
         if arguments.len() != types.parameters.len() || results.len() != types.returns.len() {
             return Err(cursor.error(format!(
-                "接口 {name} 需要 {} 个参数和 {} 个结果，读到 {} 和 {}",
+                "Interface {name} requires {} parameters and {} results, reads {} and {}",
                 types.parameters.len(),
                 types.returns.len(),
                 arguments.len(),
@@ -476,7 +476,7 @@ impl<'s> Decoder<'_, 's> {
         }
         for (i, result) in results.iter().enumerate() {
             if results[..i].contains(result) {
-                return Err(cursor.error("结果寄存器必须互异"));
+                return Err(cursor.error("Result registers must be distinct"));
             }
         }
         Ok(Op::Call {
@@ -487,7 +487,7 @@ impl<'s> Decoder<'_, 's> {
     }
 
     fn instruction(&mut self, pc: u32, cursor: &mut Cursor<'_, 's>) -> Result<Op> {
-        let mnemonic = cursor.next("指令")?;
+        let mnemonic = cursor.next("Instruction")?;
         let op = match mnemonic {
             "mov" | "movb" | "movsd" | "movdqu" => self.move_op(pc, mnemonic, cursor)?,
             "lea" => {
@@ -535,7 +535,7 @@ impl<'s> Decoder<'_, 's> {
                     .source
                     .labels
                     .get(label)
-                    .ok_or_else(|| cursor.error(format!("片段内没有标签 {label}")))?;
+                    .ok_or_else(|| cursor.error(format!("Fragment has no tag {label}")))?;
                 Op::Jump { condition, target }
             }
             "addsd" | "subsd" | "mulsd" | "divsd" | "paddq" | "pxor" => {
@@ -565,14 +565,14 @@ impl<'s> Decoder<'_, 's> {
                     "shl" | "sal" => WordOp::ShiftLeft,
                     "shr" => WordOp::ShiftRight,
                     "sar" => WordOp::ShiftArithmetic,
-                    _ => return Err(cursor.error(format!("未知指令 {mnemonic}"))),
+                    _ => return Err(cursor.error(format!("Unknown instruction {mnemonic}"))),
                 };
                 let dst = cursor.register()?;
                 cursor.expect(",")?;
                 match cursor.operand()? {
                     Operand::Word(src) => Op::Word(operation, dst, src),
                     Operand::Immediate(value) => Op::WordImmediate(operation, dst, value),
-                    _ => return Err(cursor.error("源操作数须为通用寄存器或整数常量")),
+                    _ => return Err(cursor.error("The source operand must be a general register or integer constant")),
                 }
             }
         };
@@ -585,17 +585,17 @@ pub(crate) fn decode(text: &str) -> Result<VerifiedFragment> {
     let source = Source::collect(text)?;
     let (entry, entry_line) = source
         .entry
-        .ok_or_else(|| Diagnostic::new(1, "缺少 .entry 标签声明"))?;
+        .ok_or_else(|| Diagnostic::new(1, "Missing .entry tag declaration"))?;
     if source.labels.get(entry).map(|label| label.0) != Some(0) || source.body.is_empty() {
         return Err(Diagnostic::new(
             entry_line,
-            format!("入口 {entry} 必须标记第一条指令"),
+            format!("Entry {entry} must be marked with the first instruction"),
         ));
     }
     let mut labelled = vec![false; source.body.len()];
     for (name, &(pc, line)) in &source.labels {
         let Some(mark) = labelled.get_mut(pc as usize) else {
-            return Err(Diagnostic::new(line, format!("标签 {name} 后缺少指令")));
+            return Err(Diagnostic::new(line, format!("Label {name} is missing instruction")));
         };
         *mark = true;
     }
@@ -630,7 +630,7 @@ pub(crate) fn decode(text: &str) -> Result<VerifiedFragment> {
             {
                 return Err(Diagnostic::new(
                     *line,
-                    "条件跳转须紧接 cmp 或 test，两条指令之间不能有标签",
+                    "Conditional jump must follow immediately after cmp or test, there must be no label between the two instructions",
                 ));
             }
             if target <= pc {
@@ -641,7 +641,7 @@ pub(crate) fn decode(text: &str) -> Result<VerifiedFragment> {
     }
     for (name, &(number, line)) in &source.exits {
         if !decoder.used_exits[number as usize] {
-            return Err(Diagnostic::new(line, format!("出口 {name} 从未引用")));
+            return Err(Diagnostic::new(line, format!("Export {name} has never been referenced")));
         }
     }
     crate::verify::control_flow(&code)?;

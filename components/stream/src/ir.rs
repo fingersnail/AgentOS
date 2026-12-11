@@ -6,7 +6,7 @@ use iface_stream::Fragment;
 use sha2::{Digest, Sha256};
 
 pub(crate) const FALLTHROUGH_REASON: &str =
-    "片段末尾会落出代码，请使用 exit、call.edge、ret 或 jmp";
+    "Control falls through the end of the fragment. Use exit, call.edge, ret or jmp";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -28,35 +28,35 @@ impl Diagnostic {
     pub(crate) fn report(&self, source: &str, repair: &str) -> String {
         let hash = Sha256::digest(source.as_bytes());
         let line = source.lines().nth(self.line - 1).unwrap_or("").trim();
-        format!("片段 {hash:x}，{self}。源码「{line}」。修复：{repair}")
+        format!("Fragment {hash:x}, {self}. Source: `{line}`. Fix: {repair}")
     }
 
     pub(crate) fn submission(&self, source: &str) -> String {
         if self.reason == FALLTHROUGH_REASON {
-            return self.report(source, "最后一条指令之后须明确转移控制。若此处完成独立活动或返回接口结果，在下一行写 ret。需要接续时用已声明并连接的出口。");
+            return self.report(source, "After the last instruction, control transfer must be explicitly specified. If an independent activity is completed or a return interface result is obtained here, write ret on the next line. Use an already declared and connected exit when continuing.");
         }
         let statement = source.lines().nth(self.line - 1).unwrap_or("").trim_start();
         let op = statement.split_whitespace().next().unwrap_or("");
         let repair = match op {
             "mov" | "movb" | "movsd" | "movdqu" | "xadd" | "xchg" | "cmpxchg" => {
-                "按 stream.isa 的操作数组合修改；访存写作 [区域名+字节偏移]，使偏移加宽度不超过绑定长度。"
+                "Modify according to the operation sequence of stream.isa; memory access writes as [region name + byte offset], ensuring that the offset plus width does not exceed the bound length."
             }
             "add" | "sub" | "imul" | "div" | "xor" | "and" | "or" | "cmp" |
             "test" | "shl" | "shr" | "sar" => {
-                "目的操作数用通用寄存器，源操作数用通用寄存器或整数常量。"
+                "The destination operand uses a general-purpose register, and the source operand uses a general-purpose register or an integer constant."
             }
             "je" | "jne" | "jb" | "jae" | "jl" | "jge" => {
-                "使用本片段已定义的标签。先 cmp 或 test，再紧接条件跳转，中间不要插标签。"
+                "Use the labels defined in this fragment. First cmp or test, then immediately followed by a conditional jump, no labels in between."
             }
-            "jmp" => "使用本片段已定义的标签作为跳转目标。",
+            "jmp" => "Use the tags defined in this fragment as jump targets.",
             ".interface" | "call" => {
-                "用 env.resolve 核对签名，在标签前声明 .interface 名 (类型列表) -> (类型列表)，call 的两组寄存器与声明逐项匹配。"
+                "Use env.resolve to verify the signature, declare the .interface name (type list) -> (type list) before the tag, and match the two sets of registers from call item by item."
             }
             ".exit" | "exit" | "call.edge" => {
-                "在标签前用 .exit 名 声明每个用到的出口；exit 和 call.edge 按名字引用它们。"
+                "Declare each used exit with .exit before the label; refer to exit and call.edge by their names."
             }
             _ => {
-                "按 stream.isa 核对指令名、操作数和标点，保留一个 .entry 和同名入口标签，改好后重新 stream.submit。"
+                "Check instruction name, operands, and punctuation against stream.isa, retain one .entry and the same named entry label, fix and then re-submit with stream.submit."
             }
         };
         self.report(source, repair)
@@ -77,7 +77,7 @@ impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "第 {} 行第 {} 列，{}",
+            "line {}, column {}: {}",
             self.line, self.column, self.reason
         )
     }

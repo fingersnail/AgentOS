@@ -1172,51 +1172,51 @@ impl Linux {
 const RUN: CallSpec = CallSpec {
     name: "linux.run",
     parameters: &[
-        ("environment", ValueType::Object, "程序使用的环境"),
+        ("environment", ValueType::Object, "The environment used by the program"),
         (
             "program",
             ValueType::Text,
-            "Linux ELF 程序对象 ID 或文件视图绝对路径",
+            "Linux ELF program object ID or file view absolute path",
         ),
-        ("argv", ValueType::Text, "包含 argv[0] 的 JSON 字符串数组"),
-        ("envp", ValueType::Text, "NAME=value 字符串的 JSON 数组"),
-        ("closed_paths", ValueType::Bool, "为 true 时未声明的路径返回 ENOENT。为 false 时等待绑定。子进程继承此设置。"),
+        ("argv", ValueType::Text, "Array of JSON strings containing argv[0]"),
+        ("envp", ValueType::Text, "JSON array of NAME=value strings"),
+        ("closed_paths", ValueType::Bool, "When true, returns ENOENT for undeclared paths. When false, waits for binding. Child processes inherit this setting."),
     ],
     returns: &[ValueType::Object],
-    description: "在指定环境运行 ELF 或带绝对解释器路径的 #! 脚本，返回本 Agent 的活动 ID。按路径启动会检查执行权限，报告缺失文件、解释器或格式错误。",
+    description: "Run ELF or #! script with absolute interpreter path in specified environment, return this Agent's activity ID. Starting by path will check execute permission, report missing file, interpreter or format error.",
 };
 
 const MOUNT_TOOLS: CallSpec = CallSpec {
     name: "linux.mount_tools",
-    parameters: &[("environment", ValueType::Object, "要装入运行文件的环境 ID")],
+    parameters: &[("environment", ValueType::Object, "Environment ID to load the runtime file")],
     returns: &[ValueType::U64],
-    description: "将启动工具包的只读文件绑定到环境，并准备可写工作目录 /app 和临时目录，返回装入的文件数。可重复调用。使用 shell_run、file_read/write 或 Python 前先在当前环境装入工具。启动包缺失或路径被其他文件占用时报告原因。",
+    description: "Bind the read-only files of the startup toolkit to the environment, prepare the writable working directory /app and temporary directory, and return the number of mounted files. Can be called repeatedly. Use shell_run, file_read/write, or Python before using the toolkit in the current environment. Report the reason if the startup package is missing or the path is occupied by other files.",
 };
 
 const SPECS: &[CallSpec] = &[
     CallSpec {
         name: "linux.output",
-        parameters: &[("activity", ValueType::Object, "linux.run 返回的活动")],
+        parameters: &[("activity", ValueType::Object, "activity returned by linux.run")],
         returns: &[ValueType::Object],
-        description: "读取本 Agent 的 Linux 活动已发布输出的区域对象。",
+        description: "Read the Linux activity object that has been published for this Agent's output area.",
     },
     CallSpec {
         name: "linux.import",
-        parameters: &[("elf", ValueType::Bytes, "完整的 x86-64 静态 ELF 字节")],
+        parameters: &[("elf", ValueType::Bytes, "Complete x86-64 static ELF bytes")],
         returns: &[ValueType::Object],
-        description: "校验并按内容哈希保存 ELF，返回可运行的程序对象。",
+        description: "Validate and save ELF by content hash, return a runnable program object.",
     },
     CallSpec {
         name: "linux.result",
-        parameters: &[("activity", ValueType::Object, "linux.run 返回的活动")],
+        parameters: &[("activity", ValueType::Object, "activity returned by linux.run")],
         returns: &[ValueType::I64, ValueType::Object],
-        description: "读取已结束活动的退出码和包含标准输出及错误的区域对象，活动尚未结束时报错。",
+        description: "Read the exit code of a completed activity and the area object containing standard output and error, report an error if the activity has not yet ended.",
     },
     CallSpec {
         name: "linux.deny_path",
-        parameters: &[("activity", ValueType::Object, "正在等待文件的本 Agent 活动")],
+        parameters: &[("activity", ValueType::Object, "This Agent activity is waiting for the file")],
         returns: &[],
-        description: "令本次打开缺失路径返回 ENOENT。可传 shell_output 返回的作业活动，包括正在等待本 Agent 前台子进程的作业。没有等待打开的文件时返回 InvalidArguments。",
+        description: "Return ENOENT for the missing path this time. You can pass the job activity returned by shell_output, including jobs waiting for this Agent's foreground child process. Return InvalidArguments when there is no file waiting to be opened.",
     },
 ];
 impl KernelInterface for Linux {
@@ -1242,7 +1242,7 @@ impl KernelInterface for Linux {
                 let environment = vfs::JobEnvironment::attach(self, env);
                 let program = if target.starts_with('/') {
                     self.path_program(&environment, target, &mut argv).map_err(|errno|
-                        CallError::Failed(format!("无法启动 {target} (errno {errno})。检查文件绑定、执行权限及解释器路径。启动工具包可用 linux.mount_tools 装入当前环境。")))?
+                        CallError::Failed(format!("Unable to start {target} (errno {errno}). Check file binding, execution permissions, and interpreter path. The startup toolkit can be loaded into the current environment using linux.mount_tools.")))?
                 } else {
                     let id = ObjectId::parse(target).ok_or(CallError::InvalidArguments)?;
                     self.objects.read(&id, None).map_err(failed)?.revision

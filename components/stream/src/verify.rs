@@ -34,7 +34,7 @@ pub(crate) fn control_flow(code: &[Instruction]) -> Result<(), Diagnostic> {
         }
         pending.push(pc + 1);
     }
-    Err(Diagnostic::new(code[0].line, "没有从入口可达的出口或返回"))
+    Err(Diagnostic::new(code[0].line, "No exit or return is reachable from the entrance"))
 }
 
 pub(crate) fn binding_state(
@@ -47,7 +47,7 @@ pub(crate) fn binding_state(
     if binding.name != required.name {
         return Err(Diagnostic::new(
             required.line,
-            format!("槽号 {} 对应的名字与 {} 不符", binding.slot, required.name),
+            format!("Slot number {} corresponds to a name that does not match {}", binding.slot, required.name),
         ));
     }
     match (&required.expected, &binding.target) {
@@ -64,12 +64,12 @@ pub(crate) fn binding_state(
             }
             Err(Diagnostic::new(
                 required.line,
-                format!("接口 {} 的参数或返回类型与绑定签名不符", required.name),
+                format!("The parameters or return type of interface {} do not match the binding signature", required.name),
             ))
         }
         _ => Err(Diagnostic::new(
             required.line,
-            format!("环境名字 {} 的区域/接口种类冲突", required.name),
+            format!("Environment name {} has conflicting region/activity type", required.name),
         )),
     }
 }
@@ -88,7 +88,7 @@ fn check_bounds(fragment: &mut VerifiedFragment) -> Result<(), Diagnostic> {
                     return Err(Diagnostic::new(
                         fragment.code[site.pc as usize].line,
                         format!(
-                            "区域 {} 的范围 [{offset}, {end}) 超过长度 {length}",
+                            "The range [{offset}, {end}) of area {} exceeds length {length}",
                             name.name
                         ),
                     ));
@@ -107,7 +107,7 @@ pub(crate) fn index_bindings(bindings: &[Binding]) -> Result<BTreeMap<&str, &Bin
         if snapshot.insert(binding.name.as_str(), binding).is_some() {
             return Err(Diagnostic::new(
                 1,
-                format!("快照中重复的绑定名 {}", binding.name),
+                format!("Duplicate binding name {} in snapshot", binding.name),
             ));
         }
     }
@@ -138,7 +138,7 @@ fn resolve_names(
     let error = |name: &NameUse, e| {
         Diagnostic::new(
             name.line,
-            format!("解析环境名字 {} 失败 ({e:?})", name.name),
+            format!("Parse environment name {} failed ({e:?})", name.name),
         )
     };
     for name in &mut fragment.names {

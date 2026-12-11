@@ -657,7 +657,7 @@ fn removing_an_output_or_selected_display_keeps_the_conversation_readable() {
     r.project_version(p).unwrap();
     let updates = r.snapshot(&chat).unwrap();
     assert!(
-        matches!(&updates[1],iface_display::gateway::Update::Projection{text,..} if text.contains("已删除"))
+        matches!(&updates[1],iface_display::gateway::Update::Projection{text,..} if text.contains("deleted"))
     );
     assert!(matches!(
         &updates[2],

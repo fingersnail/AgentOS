@@ -254,8 +254,8 @@ fn malformed_operands_report_the_source_line() {
         let error = verify(&fragment(body), &[]).unwrap_err();
         assert_eq!(error.line, 4, "{body} => {error}");
         let message = error.submission(&fragment(body));
-        assert!(message.contains("片段 ") && message.contains("第 4 行") && message.contains(body));
-        assert!(message.contains(&error.reason) && message.contains("修复："));
+        assert!(message.contains("Fragment ") && message.contains("line 4") && message.contains(body));
+        assert!(message.contains(&error.reason) && message.contains("Fix:"));
     }
     let f = verify(&fragment("mov r8 , 0xffffffffffffffff # max"), &[]).unwrap();
     assert_eq!(f.instructions()[0].op, Op::Immediate(Gpr(0), u64::MAX));

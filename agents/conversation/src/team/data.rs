@@ -191,13 +191,13 @@ mod trace_tests {
         batch.record("tool", 39, json!({"detail":"a\nb","ok":true}));
         batch.flush(&serial, false).unwrap();
         assert!(!serial.0.with(|bytes| bytes.is_empty()));
-        batch.record("reply", 27, json!({"text":"收到"}));
+        batch.record("reply", 27, json!({"text":"received"}));
         batch.flush(&serial, true).unwrap();
         batch.record("late", 42, json!({}));
         batch.flush(&serial, true).unwrap();
         let expected = concat!(
             "m4 demo {\"detail\":\"a\\nb\",\"kind\":\"tool\",\"ok\":true,\"time_ns\":\"39\"}\n",
-            "m4 demo {\"kind\":\"reply\",\"text\":\"收到\",\"time_ns\":\"27\"}\n"
+            "m4 demo {\"kind\":\"reply\",\"text\":\"received\",\"time_ns\":\"27\"}\n"
         );
         serial
             .0

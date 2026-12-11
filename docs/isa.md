@@ -1,55 +1,55 @@
-# 程序流指令集
+# Program stream instruction set
 
-片段只有一个入口，跳转限于本段。离开时保存边界帧并按出口查边表。片段哈希是原始 UTF-8 字节的 SHA-256，含注释、行尾和末尾换行。指令号从 0、诊断行号从 1 起算。
+Each fragment has one entry. Branches are local. At an exit the runtime saves the frame and consults the edge table. The ID hashes all original UTF-8 bytes with SHA-256, including comments and newlines. Instructions are zero-indexed and diagnostic lines start at one.
 
-## 文本
+## Source syntax
 
-声明各占一行，置于所有标签和指令之前。必须有一个 `.entry 标签`，该标签标记第一条指令。每个 `.exit 名字` 分配一个边表项，按声明顺序从 0 编号，新建时为开放，走到它会等待接续。命名为 done 或 end 的出口也遵循此规则。接口用 `.interface 名字 (参数类型, ...) -> (结果类型, ...)` 声明。两侧括号都是必需的，空列表写作 `()`。区域由访存操作数引入。
+Declare one item per line before labels and instructions. The required `.entry label` names the first instruction. Each `.exit name` allocates an open edge, numbered from zero in declaration order. Even `done` and `end` wait for a target. Declare interfaces with `.interface name (argument types) -> (result types)`. Use `()` for empty lists. Memory operands introduce regions.
 
-每行一条指令。`名字:` 独占一行，标记下条指令。名字区分大小写，以 Unicode 字母或下划线开头，后续可含数字和点。标签、出口和环境名各有命名空间，每个环境名限一种目标。忽略空行及 `#` 行尾注释。十进制或 `0x` 十六进制立即数可表示完整 u64，负数限 i64。
+Write one instruction per line. A separate `name:` labels the next instruction. Names are case-sensitive. Start with a Unicode letter or underscore, then optionally use letters, underscores, digits or periods. Labels, exits and environment names have separate namespaces. Each environment name has one target kind. Blank lines and trailing `#` comments are ignored. Decimal and hex (`0x`) literals span u64. Negative literals must fit i64.
 
-## 寄存器与指令
+## Registers and instructions
 
-`r8..r15` 各 64 位，`xmm0..xmm7` 各 128 位，供浮点与向量运算。边界帧传递全部十六个寄存器，初值为零。其余寄存器、栈与控制状态归可信代码管理。
+The frame carries eight 64-bit integer registers (`r8..r15`) and eight 128-bit vector registers (`xmm0..xmm7`) across boundaries. All start at zero. Trusted code manages the remaining registers, stack and control state.
 
-下表 `G` 是通用寄存器，`V` 是通用寄存器或整数立即数，`X` 是向量寄存器，`M` 是 `[区域名 + 偏移]`。字节偏移可以是无符号常量或 G，`[区域名]` 等价于 `[区域名+0]`。第一个操作数是目的。内存按小端读写。
+G is an integer register, V a register or immediate, X a vector register and M a little-endian memory operand `[region + offset]`. The byte offset is unsigned or G and defaults to zero. The destination comes first.
 
-| 写法 | 效果 |
+| Instruction | Effect |
 |---|---|
-| `mov G, G`、`mov G, 常量`、`mov G, M`、`mov M, G` | 复制 64 位，访存宽度 8 |
-| `movb G, M`、`movb M, G` | 读取一个字节并零扩展至 64 位，或写入 G 的低 8 位。可访问窗口的最后一个字节 |
-| `add G, V`、`sub G, V`、`imul G, V` | 加、减、乘，保留低 64 位 |
-| `and G, V`、`or G, V`、`xor G, V` | 位运算 |
-| `div G, V` | 无符号整除，商写回第一个寄存器。除数为零则在写回前暂停 |
-| `shl G, V`（或 `sal`）、`shr G, V`、`sar G, V` | 左移、逻辑右移、带符号右移，计数取低 6 位 |
-| `lea G, [基数+索引*比例+位移]` | 基数与索引是通用寄存器，比例为 1、2、4 或 8，位移为有符号 i32。索引和位移均可省略。计算 64 位整数偏移，可随后用于区域访问 |
-| `movsd X, M`、`movsd M, X` | 读写低 64 位的 binary64。读入时目的高 64 位清零 |
-| `addsd X, X`、`subsd X, X`、`mulsd X, X`、`divsd X, X` | 低位标量双精度运算，高 64 位保持。SSE2，最近偶数舍入，异常掩码全开，保留次正规数 |
-| `movdqu X, X`、`movdqu X, M`、`movdqu M, X` | 复制 128 位，允许非对齐，访存宽度 16 |
-| `paddq X, X`、`pxor X, X` | 两个 64 位 lane 分别模加、128 位按位异或 |
-| `xadd M, G`、`xchg M, G` | 顺序一致的 64 位原子读改写。内存分别得到旧值加 G、G 的原值。G 得到旧内存值。有效地址须自然对齐 |
-| `cmpxchg M, 期望G, 新值G` | 比较自然对齐的 64 位内存与期望值，相等则原子写入新值。期望寄存器总是得到旧内存值，操作顺序一致 |
-| `cmp G, V`、`test G, V` | cmp 比较两数，test 将按位与的结果与零比较。两者都保留操作数，后面可以紧接条件跳转 |
-| `je 标签`、`jne 标签`、`jb 标签`、`jae 标签`、`jl 标签`、`jge 标签` | 等于、不等于、无符号小于或大于等于、有符号小于或大于等于。未取分支时执行下一条 |
-| `jmp 标签` | 片段内无条件跳转 |
-| `exit 出口` | 从对应边表项转移 |
-| `call.edge 被调出口, 续行出口` | 在该次流执行的调用栈压入（当前片段哈希，续行出口号），按被调出口转移 |
-| `ret` | 从 call.edge 返回时取调用者的续行边。接口实现顶层返回签名规定的寄存器。独立活动顶层正常结束，无需声明出口 |
-| `call 接口名 (G, ...) -> (G, ...)` | 经所在环境按声明调用接口。按顺序取参数，正常返回时按顺序写结果，从下一条恢复。结果寄存器须互异，其余寄存器保持 |
+| `mov G, G`, `mov G, imm`, `mov G, M`, `mov M, G` | Copy 64 bits. A memory access covers eight bytes. |
+| `movb G, M`, `movb M, G` | Load one byte and zero-extend it, or store the low byte of G. The last byte in a region is accessible. |
+| `add G, V`, `sub G, V`, `imul G, V` | Add, subtract, or multiply and keep the low 64 bits. |
+| `and G, V`, `or G, V`, `xor G, V` | Apply the bitwise operation. |
+| `div G, V` | Write the unsigned quotient to G. A zero divisor pauses execution before writeback. |
+| `shl G, V` (also `sal`), `shr G, V`, `sar G, V` | Shift left, logically right, or arithmetically right. Only the low six bits of the count are used. |
+| `lea G, [base+index*scale+disp]` | Compute a 64-bit integer offset. Base and index are integer registers. Scale is 1, 2, 4, or 8. Displacement is a signed i32. The index and displacement are optional. |
+| `movsd X, M`, `movsd M, X` | Load or store the low binary64 value. A load clears the upper 64 bits. |
+| `addsd X, X`, `subsd X, X`, `mulsd X, X`, `divsd X, X` | Perform scalar double-precision arithmetic in the low lane and preserve the upper lane. SSE2 uses round-to-nearest, ties-to-even, with exceptions masked and subnormals preserved. |
+| `movdqu X, X`, `movdqu X, M`, `movdqu M, X` | Copy 128 bits. Memory operands may be unaligned. |
+| `paddq X, X`, `pxor X, X` | Add the two 64-bit lanes separately modulo 2^64, or XOR all 128 bits. |
+| `xadd M, G`, `xchg M, G` | Atomically add G to memory or exchange G with memory. G receives the old memory value. Both operations are sequentially consistent and require eight-byte alignment. |
+| `cmpxchg M, expectedG, newG` | Atomically store newG if the old value equals expectedG. In either case expectedG receives the old value. Requires eight-byte alignment and is sequentially consistent. |
+| `cmp G, V`, `test G, V` | Compare operands or test their bitwise AND against zero. Both operands are preserved. A conditional branch may follow immediately. |
+| `je label`, `jne label`, `jb label`, `jae label`, `jl label`, `jge label` | Branch on equality, inequality, unsigned below, unsigned at least, signed less than, or signed at least. Otherwise continue at the following instruction. |
+| `jmp label` | Jump within the fragment. |
+| `exit name` | Follow the named exit's edge. |
+| `call.edge callee, continuation` | Push the current fragment hash and continuation exit index on the execution's call stack, then follow the callee edge. |
+| `ret` | Follow the caller's continuation edge. At the top of an interface implementation, return the registers specified by its signature. At the top of a standalone activity, finish normally. |
+| `call name (G, ...) -> (G, ...)` | Call the declared interface in the current environment. Read arguments and write returned values in order. Result registers must be distinct. Preserve the other registers and resume at the following instruction. |
 
-每个活动的 `call.edge` 和程序流接口调用合计最多 64 层。第 65 层在调用处暂停，发出 `stream.fault`（`call stack overflow`）。
+Edge and stream interface calls share a nesting limit of 64. A 65th pauses with a `stream.fault` for `call stack overflow`.
 
-接口寄存器传输类型是 `u64` 和 `i64`，二者按相同 64 位位型传输，类型按声明解释。无参数和无返回值各用空列表表示。实参个数和结果个数须分别与声明一致。环境中已绑定接口的参数及返回类型序列须与声明逐项相同。执行者通过可信分派路径带入 Agent、活动和当前环境。接口返回等待时保留调用点，已有请求的回复只消费一次。开放接口尚未发出请求，填补后从调用指令重试。
+Interfaces pass i64 and u64 as 64-bit patterns. Both signatures and argument counts must match. Trusted dispatch supplies agent, activity and environment. A pending call consumes its reply once. An open interface sends no request until bound.
 
-区域原子写立即可见。抢占、故障保留已完成的写入，脏步结束时固定共享页。
+Atomic writes are visible immediately. Completed writes survive faults and preemption. Each step versions the pages it dirtied.
 
-## 常见写法
+## Using streams
 
-`stream.submit(environment,text)` 返回 32 字节哈希数组，传给 `stream.create(entry,environment)` 创建流。`stream.start(flow,environment)` 返回活动 ID，`stream.describe(activity)` 返回暂停原因、位置和可用操作。等待开放边时补边，等待开放绑定时填补该槽，活动会被唤醒。可重试的指令故障用 `stream.repair(activity)` 从故障指令继续。
+`stream.submit(environment,text)` returns a 32-byte hash. Pass it to `stream.create(entry,environment)` to create a stream. `stream.start(flow,environment)` returns an activity ID. `stream.describe(activity)` reports the pause reason, location, and available actions. Filling an open edge or binding wakes an activity waiting there. Use `stream.repair(activity)` to retry a recoverable fault at the faulting instruction.
 
-### 出口、追加与重定向
+### Append and redirect
 
-第一段从出口 0 携带 r8=42。开放边触发代码缺失。设两段哈希为 A、B，`stream.edit(flow,A,0,"append",B)` 接上开放边。已有目标的边可用 `stream.edit(flow,A,0,"redirect",C)` 改指同一流中已有的片段 C。改动在片段边界按序生效。`stream.edit(flow,B,0,"disconnect",[1])` 把第二段出口接到结束。
+The first fragment reaches exit 0 with r8 set to 42. An open edge raises a code-missing fault. For fragment hashes A and B, `stream.edit(flow,A,0,"append",B)` connects that edge to B. Use `stream.edit(flow,A,0,"redirect",C)` to redirect an existing edge to a fragment C already in the stream. Edits take effect in order at fragment boundaries. Use `stream.edit(flow,B,0,"disconnect",[1])` to terminate at B's exit.
 
 ```stream
 .entry add42
@@ -61,7 +61,7 @@ add42:
     exit next
 ```
 
-第二段先将 r8 加 1，再比较。接在第一段后得到 43，从零帧独立启动时循环至 3。
+The second fragment increments r8 before comparing it. It produces 43 after the first fragment, or 3 when started with a zeroed frame.
 
 ```stream
 .entry count
@@ -76,23 +76,23 @@ again:
     exit done
 ```
 
-### 区域、开放项与改绑
+### Bind and rebind a region
 
-这段代码使用 `结果` 的字节 8 至 15。提交时没有这个名字，会声明开放区域。访问时仍开放，活动等待环境缺失。用 `env.bind(environment,"结果",'{"kind":"new_region","length":16}')` 填补后，原指令继续。要改绑已有名字，可用同一工具传入 `{"kind":"region","object":"已创建的区域ID","offset":0,"length":16}` 的 JSON 文本，下一片段边界起使用新对象。区域的路径是文件视图中的名称，指令内使用绑定名。
+The fragment accesses bytes 8 through 15 of `result`. Submitting it declares an open region if that name is missing. Accessing the open region pauses the activity. Bind it with `env.bind(environment,"result",'{"kind":"new_region","length":16}')` to resume at the same instruction. Rebinding an existing name to `{"kind":"region","object":"existing-region-id","offset":0,"length":16}` selects the new object from the next fragment boundary. The region path names it in the file view. Instructions use its binding name.
 
 ```stream
 .entry write
 .exit done
 write:
     mov r8, 17
-    mov [结果+8], r8
-    mov r10, [结果+8]
+    mov [result+8], r8
+    mov r10, [result+8]
     exit done
 ```
 
-### 逐字节循环、ASCII 数字和整除
+### Byte loops, ASCII digits, and division
 
-`输入` 恰有两个 ASCII 十进制数字，`输出` 至少有两个字节。本例将输入解析为 0 至 99 的整数并保留在 r8，再输出两位十进制文本。数字字符的字节值从 48 到 57。指令 `div` 写回商，余数可由原值减去商乘除数得到。
+Parse two ASCII digits (48 to 57) from `input` into r8 and write two digits to `output`. The remainder is the dividend minus the quotient times the divisor.
 
 ```stream
 .entry decimal
@@ -100,7 +100,7 @@ decimal:
     mov r8, 0
     mov r9, 0
 digit:
-    movb r10, [输入+r9]
+    movb r10, [input+r9]
     sub r10, 48
     imul r8, 10
     add r8, r10
@@ -115,22 +115,22 @@ digit:
     sub r11, r10
     add r9, 48
     add r11, 48
-    movb [输出+0], r9
-    movb [输出+1], r11
+    movb [output+0], r9
+    movb [output+1], r11
     ret
 ```
 
-### 调用接口与实现接口
+### Call and implement an interface
 
-调用者按参数顺序读寄存器，结果只写入箭头右侧指定的寄存器。两个片段分别提交。第二段所属流可实现 `双倍`，其入口从 r8 起顺序接收参数，以 `ret` 从 r8 起返回结果。绑定时使用 `env.bind` 的 stream 目标，指定实现流、入口哈希、实现环境和匹配的签名。调用者的 r8 保持 21，r10 得到 42。
+Submit the following fragments separately. Bind `twice` with an `env.bind` stream target specifying the implementation stream, entry hash, environment, and matching signature. The implementation receives arguments in consecutive registers starting at r8 and returns results there with `ret`. The caller's result list places 42 in r10 and leaves r8 at 21.
 
 ```stream
 .entry caller
-.interface 双倍 (u64) -> (u64)
+.interface twice (u64) -> (u64)
 .exit done
 caller:
     mov r8, 21
-    call 双倍 (r8) -> (r10)
+    call twice (r8) -> (r10)
     exit done
 ```
 
@@ -143,76 +143,76 @@ double:
 
 <!-- end-stream-reference -->
 
-## 验证与绑定
+## Verification and binding
 
-一条成功的区域原子写执行后，其他活动即可读到新值。抢占后从已执行指令之后继续，后续指令发生故障时保留此前的原子写。活动结束一个写过区域的步时，把脏页此刻的内容固定为新版本，其中可能包括其他活动已经执行的写入。另一个活动结束自己的脏步时再次发布版本。历史版本保留原内容，派生试运行的写入只作用于它的区域副本。
+Other activities can read a successful atomic write immediately. Preemption resumes after the completed instruction. A later fault preserves the write. When a step publishes dirty pages as a new version, those pages may include writes from other activities. Each dirty step publishes its own version. Earlier versions retain their contents. A forked trial writes to its own copy.
 
-1. 先解析整段文本，检查声明唯一、操作数个数、寄存器类别、地址形式及立即数范围。每条指令，包括不可达指令，都要通过验证。
-2. 入口必须指向指令 0。每个标签必须指向实际指令。所有跳转目标都由本片段的标签解析。条件跳转的前一条指令必须是 `cmp` 或 `test`，两者之间不能有标签。这样每条进入条件跳转的路径都有已定义的标志。边界不传递标志。最后一条须是 `jmp`、`exit`、`call.edge` 或 `ret`。从入口至少能到达一个出口（含调用或返回出口，按控制流图判断）。
-3. `exit` 与 `call.edge` 的出口操作数必须有声明。每个声明的出口至少引用一次。返回所用的边表项由调用者的续行出口声明。只有 `ret` 的片段可以没有普通出口声明。
-4. 收集区域名及接口名、接口声明、每个访存点的区域、偏移、宽度及写入性质。按名字查环境绑定表，记录已有槽号。缺少的名字登记为对应种类的开放项。开放项允许提交，只有执行到该访问才暂停。已占用名字的种类或签名冲突，拒绝提交。
-5. 字节范围为半开区间。常量偏移与宽度的和须可用 u64 表示。已绑定且长度已知时，常量范围完全在区域内即可静态证明。越界拒绝提交。开放区域的常量范围在绑定可用时检查。每次进入新绑定快照或填补开放项，可信装配方按同一规则重建访存视图，在恢复前钉住对应内存。常量站点直接使用核验过的子范围。重绑后过短的区域记作越界视图，执行到该站点时暂停。
-6. 寄存器偏移在每次使用时先检查 `长度 >= 宽度`，再检查 `偏移 <= 长度 - 宽度`，两次比较均为无符号。只有通过后才形成访问地址。原子操作还检查最终地址的 8 字节对齐。一次跨界的存储不写入任何字节。
-7. 每条目标指令号小于或等于自身指令号的显式跳转都标记检查点。只在该边被取时读调度标志。标志置位时保存帧、让出 CPU，恢复位置是已决定的目标指令。每个片段内的环都经过至少一条这样的边。
+1. The verifier parses the entire fragment and checks declaration uniqueness, operand counts, register classes, addressing modes, and immediate ranges. It checks unreachable instructions too.
+2. The entry must point to instruction zero. Every label must identify an instruction, and every jump must resolve within the fragment. A conditional branch must immediately follow `cmp` or `test`, with no intervening label. Flags are local to the fragment. The last instruction must be `jmp`, `exit`, `call.edge`, or `ret`. At least one exit, call exit, or return must be reachable from the entry.
+3. Every exit used by `exit` or `call.edge` must be declared. Each declared exit must be referenced. A return uses the continuation exit declared by its caller. A fragment that uses only `ret` to leave needs no ordinary exit declaration.
+4. For each memory access the verifier records the region, offset, width, and whether it writes. It resolves region and interface names in the environment, checks interface declarations, and records existing slot numbers. Missing names become open entries of the appropriate kind. Submission succeeds with open entries. Execution pauses only if it reaches one. A conflicting binding kind or signature rejects submission.
+5. Byte ranges are half-open. A constant offset plus its width must fit in u64. For a bound region of known length, the verifier proves that the whole range fits, or rejects submission. For an open region it checks the range when the binding becomes available. On a new binding snapshot or when filling an open slot, trusted code rebuilds the memory view and pins the mapping before resuming. Constant accesses use the verified subrange directly. If rebinding makes the region too short, execution pauses on the affected access.
+6. For a register offset, each access checks `length >= width` and then `offset <= length - width`, both unsigned, before forming the address. Atomic accesses also check final eight-byte alignment. A store that crosses the boundary writes no bytes.
+7. Each explicit jump to its own or an earlier instruction index is a checkpoint. Only a taken edge checks the scheduling flag. If set, the runtime saves the frame, yields the CPU, and resumes at the chosen target. Every loop within a fragment traverses such an edge.
 
-提交失败的诊断给出源码行、列和原因。行和列从 1 起算，列按 Unicode 字符计数。语法诊断定位记号，整条指令的验证诊断定位行首指令。执行越界、整数除零、原子地址未对齐等错误暂停活动，保留现场和出错指令号，由程序流发出错误事件。发生错误的指令还没有写回，其前面已经完成的操作保持。开放区域或接口产生环境缺失，开放边产生代码缺失。
+Submission diagnostics report the reason and a one-based line and column. Columns count Unicode characters. Syntax errors point to the token. Whole-instruction errors point to the instruction at the start of the line. At run time, an out-of-bounds access, integer division by zero, or misaligned atomic access pauses the activity and emits a stream fault with the instruction index. The faulting instruction has not written its result. Earlier instructions retain their effects. Open regions and interfaces raise environment-missing faults. Open edges raise code-missing faults.
 
-## x86-64 跳入与返回
+## x86-64 entry and return
 
-第 0 层以 System V AMD64 调用约定进入翻译器发布的入口或恢复入口，启用 SSE2 并建立上述 MXCSR 运算环境。下表给出入口参数。
+Layer 0 enters the translated entry point or resume entry using the System V AMD64 calling convention. It enables SSE2 and configures MXCSR as described above.
 
-| 寄存器 | 可信参数 |
+| Register | Argument supplied by trusted code |
 |---|---|
-| RDI | 活动帧地址。偏移 0 至 63 为 r8 至 r15，从偏移 64 开始依次放 xmm0 至 xmm7，总长 192 字节。边界帧的读取与写入均使用此布局 |
-| RSI | 当前快照的访存视图数组。每条访存指令按文本出现顺序占一个 16 字节项，两字段分别为 64 位基址和字节数。动态偏移项指向整个区域。常量项直接指向已核验的子范围。基址 0 且字节数 0 表示开放。基址 0 且字节数 1 表示常量子范围越界 |
-| RDX | 让出标志字节的地址。值非零请求在下一条取到的回跳边上让出 |
+| RDI | Address of the 192-byte activity frame. Offsets 0 through 63 hold r8 through r15. Starting at offset 64, the frame holds xmm0 through xmm7. Entry and exit use the same layout. |
+| RSI | Array of memory views for the current snapshot. Each memory instruction, in source order, has one 16-byte entry containing a 64-bit base and byte count. Dynamic offsets use the whole region. Constant offsets use the verified subrange. A zero base with count 0 means open. A zero base with count 1 means the constant subrange is out of bounds. |
+| RDX | Address of the yield flag byte. A nonzero value requests a yield at the next taken backward edge. |
 
-翻译代码装载帧，用 r8..r15 和 xmm0..xmm7 直接计算。RAX、RCX、RDX 供模板暂用，RDI、RSI 持有可信参数。所有停止路径先把十六个寄存器存回帧，再按 ABI 返回。入口偏移仅从对应片段的翻译结果取得。恢复指令号须命中翻译器发布的恢复点。第 0 层保证表项数量、指向的映射及生命周期正确，区域与帧、表、栈及可执行页隔离，代码页写入后按 W^X 切换。机器码模板不含环境编号、对象地址或边的当前目标，因而同一哈希的机器码可在不同环境复用。
+Translated code loads the frame and operates directly on r8 through r15 and xmm0 through xmm7. Templates use RAX, RCX, and RDX as temporary registers. RDI and RSI retain trusted arguments. Every stop path saves all sixteen registers before returning. Entry offsets must come from the translation of the corresponding fragment. A resume index must identify a published resume point. Layer 0 maintains the view count, mappings, and lifetimes. It keeps regions separate from the frame, view table, stack, and executable pages, and switches code pages from writable to executable after generation. Templates embed no environment IDs, object addresses, or current edge targets, so the same fragment hash can reuse machine code across environments.
 
-RAX 高 32 位给出停止类别，低 32 位给出下表的数据。普通出口的整个 RAX 就是出口号。
+RAX encodes the stop kind in the upper 32 bits and its payload in the lower 32 bits. For an ordinary exit, RAX is simply the exit index.
 
-| 高位 | 含义 | 低位 |
+| Upper bits | Stop kind | Lower bits |
 |---:|---|---|
-| 0 | exit | 出口号 |
-| 1 | call.edge | 指令号，由已验证指令读取被调及续行出口 |
-| 2 | ret | 指令号 |
-| 3 | call 接口 | 指令号，由已验证指令读取名字及参数/结果映射 |
-| 4 | 让出 | 已取分支的目标指令号 |
-| 5 | 区域开放 | 访存指令号 |
-| 6 | 访问越界 | 访存指令号 |
-| 7 | 整数除零 | div 指令号 |
-| 8 | 原子地址未对齐 | 访存指令号 |
-| 9 | 运行时记录写入 | 刚完成的写指令号 |
-| 10 | 运行时记录出口位置 | 实际执行的 exit 指令号，由验证后的指令取出口号 |
+| 0 | Exit | Exit index |
+| 1 | Edge call | Instruction index identifying the callee and continuation exits |
+| 2 | Return | Instruction index |
+| 3 | Interface call | Instruction index identifying the name and argument/result mapping |
+| 4 | Yield | Target index of the taken branch |
+| 5 | Open region | Memory instruction index |
+| 6 | Out-of-bounds access | Memory instruction index |
+| 7 | Integer division by zero | Division instruction index |
+| 8 | Misaligned atomic access | Memory instruction index |
+| 9 | Record a write | Index of the completed store |
+| 10 | Record an exit location | Index of the executed exit instruction, which identifies the exit |
 
-## 可执行样例
+## Executable examples
 
-以下片段从 `数据` 的第一个字开始计数，加到 3 后写回。若 `数据` 未绑定，第一次加载即等待。相同的循环在调度标志置位时可让出并恢复。
+This fragment loads the first word of `data`, increments it until the unsigned result reaches at least 3, and writes it back. If the region is open, the first load waits. The loop can yield and resume at its backward edge.
 
 ```stream
 .entry start
 .exit next
 start:
-    mov r8, [数据 + 0]
+    mov r8, [data + 0]
     mov r9, 1
     mov r10, 3
 loop:
     add r8, r9
     cmp r8, r10
     jb loop
-    mov [数据 + 0], r8
+    mov [data + 0], r8
     exit next
 ```
 
-接口调用与片段调用各有一个明确的续行位置。
+An interface call and an edge call each have an explicit continuation.
 
 ```stream
 .entry main
 .exit child
 .exit after
-.interface 汇总 (u64) -> (i64)
+.interface aggregate (u64) -> (i64)
 main:
-    call 汇总 (r8) -> (r9)
+    call aggregate (r8) -> (r9)
     call.edge child, after
 ```
 
@@ -222,7 +222,7 @@ child:
     ret
 ```
 
-下面三段分别因非法地址形式、未知标签、接口实参数量错误而拒绝。
+The following fragments fail verification because they use an invalid address, an unknown label, and an incorrect interface argument count, respectively.
 
 ```stream-error
 .entry start
@@ -243,8 +243,8 @@ start:
 ```stream-error
 .entry start
 .exit next
-.interface 汇总 (u64) -> (i64)
+.interface aggregate (u64) -> (i64)
 start:
-    call 汇总 () -> (r9)
+    call aggregate () -> (r9)
     exit next
 ```

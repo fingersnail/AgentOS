@@ -41,16 +41,16 @@ fn attr(name: &str, value: Value) -> Attribute {
 pub(crate) fn summary(m: &BindingMissing, resume: &ResumeState) -> String {
     let at = match resume {
         ResumeState::Linux { pc, registers } => format!(
-            "Linux 指令地址 {pc:#x}，寄存器 {:?}",
+            "Linux instruction address {pc:#x}, register {:?}",
             &registers[..registers.len().min(4)]
         ),
-        ResumeState::System { step, .. } => format!("系统程序步骤 {step}"),
+        ResumeState::System { step, .. } => format!("System program steps {step}"),
         ResumeState::Stream {
             fragment,
             instruction,
             frame,
         } => format!(
-            "片段 {:02x?} 指令 {instruction}，整数帧 {:?}",
+            "Fragment {:02x?} instruction {instruction}, integer frame {:?}",
             fragment.0, frame.registers
         ),
     };
@@ -64,17 +64,17 @@ pub(crate) fn summary(m: &BindingMissing, resume: &ResumeState) -> String {
             length,
             write,
         } => format!(
-            "{}偏移 {offset} 起的 {length} 字节",
-            if *write { "写入" } else { "读取" }
+            "{} offset {offset} starting {length} bytes",
+            if *write { "Write" } else { "Read" }
         ),
-        Access::Call(args) => format!("调用参数 {args:?}"),
-        Access::OpenPath(path) => format!("打开路径 {path:?}"),
+        Access::Call(args) => format!("Call parameter {args:?}"),
+        Access::OpenPath(path) => format!("Open path {path:?}"),
     };
     let env = &m.environment;
     let activity = &m.activity;
     let name = &m.name;
     format!(
-        "活动 {activity} 在{at}等待环境 {env} 的 {kind} 名字 {name:?}，需要{access}。用 env.resolve({env}, {name:?}) 查看槽，env.bind({env}, {name:?}, 目标 JSON 文本) 填补后将重试。"
+        "Activity {activity} at {at} is waiting for {kind} {name:?} in environment {env} and needs {access}. Inspect the slot with env.resolve({env}, {name:?}). Bind it with env.bind({env}, {name:?}, target JSON text) to retry."
     )
 }
 

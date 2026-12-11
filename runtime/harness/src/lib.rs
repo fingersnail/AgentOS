@@ -22,8 +22,8 @@ use iface_model::{Chunk, ModelIo, Request, SubmitOptions, Tool};
 use iface_object::{ObjectId, Objects};
 use journal::{Invocation, Offered, Phase, Turn};
 
-pub const EMPTY_MODEL_REPLY: &str = "模型没有返回可显示的内容。";
-pub const UNEXPECTED_TOOL_REPLY: &str = "本回合需要文本决定，模型却返回了工具调用。";
+pub const EMPTY_MODEL_REPLY: &str = "The model did not return any content that can be displayed.";
+pub const UNEXPECTED_TOOL_REPLY: &str = "This round requires a text decision, but the model returned a tool call.";
 
 pub struct Services {
     pub activities: Arc<dyn Activities>,
@@ -672,7 +672,7 @@ impl RunningTurn<'_> {
                     if t.failures < self.config.max_consecutive_errors {
                         return self.request(input, t, || {
                             context::wake_text(self.services.contexts.as_ref(), &input.context,
-                                "上一轮输出达到长度上限，未完成的工具调用未执行。已写入的文件仍在工作环境。先读取文件核对结尾，再分几次用 file_edit 接续，或用 shell_run 追加小段内容。".into())
+                                "The previous output reached the length limit, and the incomplete tool call was not executed. The written files are still in the working environment. First read the file to check the end, then use file_edit in several steps to continue, or use shell_run to append small segments.".into())
                         });
                     }
                 }

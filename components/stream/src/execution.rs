@@ -910,13 +910,13 @@ impl Cursor {
                 }
             }
             NativeStop::Bounds(_) => {
-                StopAction::Fault(format!("第 {} 行区域访问越界", instruction.line))
+                StopAction::Fault(format!("Line {} region access out of bounds", instruction.line))
             }
             NativeStop::DivideByZero(_) => {
-                StopAction::Fault(format!("第 {} 行整数除零", instruction.line))
+                StopAction::Fault(format!("Line {} integer division by zero", instruction.line))
             }
             NativeStop::Unaligned(_) => {
-                StopAction::Fault(format!("第 {} 行原子地址未对齐", instruction.line))
+                StopAction::Fault(format!("The atomic address on line {} is misaligned", instruction.line))
             }
             NativeStop::Exit(_)
             | NativeStop::TransferBatch

@@ -37,7 +37,7 @@ pub fn mount_tools(
         .map_err(err)?;
     if !matches!(outcome, CallOutcome::Returned(ref values) if matches!(values.as_slice(), [Value::U64(_)]))
     {
-        return Err("无法确认已挂载的 Linux 工具包".into());
+        return Err("Cannot confirm the mounted Linux tool package".into());
     }
     env.boundary(view).map_err(err)
 }
@@ -83,7 +83,7 @@ fn missing_ordinary_path(paths: &[String], files: &[Artifact]) -> Option<String>
                 .iter()
                 .any(|f| path.strip_prefix('/') == Some(f.path.as_str()))
         })
-        .map(|path| format!("请先在委托环境中交付声明的文件 {path}。"))
+        .map(|path| format!("Please deliver the declared file {path} first in the entrusted environment."))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -110,7 +110,7 @@ impl Computation {
         match self.delivery {
             DeliveryMode::Undeclared => {
                 return Some(
-                    "先调用 work.declare_delivery 判定是否需要在输入数据上计算结果。".into(),
+                    "First call work.declare_delivery to determine whether to compute the result on the input data.".into(),
                 );
             }
             DeliveryMode::Ordinary => return None,
@@ -129,14 +129,14 @@ impl Computation {
             .collect();
         if !missing.is_empty() {
             return Some(format!(
-                "计算交付尚缺少文件 {missing:?}。调用 work.run_file，以 r8 返回 work_result 中写出的字节数。"
+                "The delivery calculation is missing the file {missing:?}. Call work.run_file to return the number of bytes written in work_result as r8."
             ));
         }
         self.missing_call()
     }
 
     fn missing_call(&self) -> Option<String> {
-        (self.files.is_empty() && self.scalar.is_none()).then(|| "请先调用计算接口。数值用 work.compute 返回，文件用 work.run_file 从本次运行的 work_result 区域导出。".into())
+        (self.files.is_empty() && self.scalar.is_none()).then(|| "Please call the compute interface first. The numerical value is returned by work.compute, and the file is exported from the work_result area using work.run_file.".into())
     }
 }
 
@@ -356,7 +356,7 @@ impl Desk {
                             &input.text,
                             core::mem::take(&mut input.files),
                         )
-                        .map_err(|e| format!("保存用户消息失败 {e:?}"))?;
+                        .map_err(|e| format!("Save user message failed {e:?}"))?;
                     let addressed = match addressed_worker(&input.text) {
                         Some(id) if self.named_worker(&id)?.is_some() => Some(id),
                         _ => None,
@@ -367,8 +367,8 @@ impl Desk {
                         Role::Steward
                     };
                     let ticket = self
-                        .stage_route(&message, None, "新请求", addressed.as_ref())
-                        .map_err(|e| format!("登记路由失败 {e}"))?;
+                        .stage_route(&message, None, "New request", addressed.as_ref())
+                        .map_err(|e| format!("Register route failed {e}"))?;
                     Ok((message, ticket, to))
                 })
                 .collect::<Vec<Result<_, String>>>())
@@ -495,7 +495,7 @@ impl Desk {
             match self.env.lookup_file(view, &path).map_err(err)? {
                 FileEntry::Directory => (),
                 FileEntry::Absent => self.env.mkdir(view, &path, 0o755).map_err(err)?,
-                FileEntry::File(_) => return Err(format!("附件目录与文件冲突 {path}")),
+                FileEntry::File(_) => return Err(format!("Attachment directory and file conflict {path}")),
             }
             // An uploaded directory is part of this worker's writable workspace.
             // Linux applies its mode on every access. Keep inherited creation quotas.
@@ -532,7 +532,7 @@ impl Desk {
             let name = self.attachment_name(view, index, &region)?;
             let existing = self.env.lookup_file(view, &path).map_err(err)?;
             let file_slot = match existing {
-                FileEntry::Directory => return Err(format!("附件路径是目录 {path}")),
+                FileEntry::Directory => return Err(format!("Attachment path is directory {path}")),
                 FileEntry::File(binding) => binding.slot,
                 FileEntry::Absent => self
                     .env
@@ -663,10 +663,10 @@ impl Desk {
                 let file = files
                     .iter()
                     .find(|f| f.path == path)
-                    .ok_or("产物中没有该路径")?;
+                    .ok_or("The path is not found in the product")?;
                 let Some(revision) = file.object.as_ref() else {
                     if !metadata || offset != 0 {
-                        return Err("目录没有文件内容".into());
+                        return Err("Directory has no file content".into());
                     }
                     return Ok(BrowserReply::Ready(vec![
                         Value::U64(0),
@@ -678,15 +678,15 @@ impl Desk {
                 let length = file
                     .length
                     .checked_sub(offset)
-                    .ok_or("偏移超出文件末尾")?
+                    .ok_or("Offset exceeds end of file")?
                     .min(8192);
-                let start = usize::try_from(file.offset.checked_add(offset).ok_or("偏移溢出")?)
+                let start = usize::try_from(file.offset.checked_add(offset).ok_or("Offset Overflow")?)
                     .map_err(err)?;
-                let end = start.checked_add(length as usize).ok_or("偏移溢出")?;
+                let end = start.checked_add(length as usize).ok_or("Offset Overflow")?;
                 let pin = self
                     .artifact_pins
                     .with(|pins| pins.get(revision).cloned())
-                    .ok_or("产物文件版本未保留")?;
+                    .ok_or("Product file version not retained")?;
                 let pages = match self.objects.region_pages(pin.revision()) {
                     Err(iface_object::ObjectError::Unsupported) => {
                         self.store.read_pages(pin.revision()).map(|r| r.pages)
@@ -708,7 +708,7 @@ impl Desk {
                         .data
                         .bytes
                         .get(start..end)
-                        .ok_or("文件范围无效")?
+                        .ok_or("Invalid file scope")?
                         .to_vec(),
                     Err(error) => return Err(err(error)),
                 };
@@ -727,13 +727,13 @@ impl Desk {
         self.records
             .message_files(&self.chat, message)
             .map_err(err)?;
-        let h = self.current(message)?.ok_or("消息尚未交接")?;
+        let h = self.current(message)?.ok_or("Message has not been handed over")?;
         if self.linked("web-delivered", &h.input)?.is_none() {
-            return Err("承接者尚未交付文件".into());
+            return Err("Worker has not delivered the file yet".into());
         }
         let files = self
             .saved_artifacts(&key("web-artifacts", &h.input))?
-            .ok_or("此交接缺少已固定的交付清单")?;
+            .ok_or("The handoff is missing its pinned delivery manifest")?;
         Ok((h, files))
     }
 
@@ -795,7 +795,7 @@ impl Desk {
         let base = self
             .members
             .with(|m| m.iter().find(|m| m.agent == work.recipient).cloned())
-            .ok_or("承接者不存在")?;
+            .ok_or("Worker does not exist")?;
         let entries = self
             .records
             .message_files(&self.chat, &work.message)
@@ -964,7 +964,7 @@ impl Desk {
         if let Some(c) = read::<Computation>(self.store.as_ref(), &key("web-computation", input))?
             && !matches!(c.delivery, DeliveryMode::Compute | DeliveryMode::Mixed)
         {
-            return Err("请先为计算委托声明 compute 交付方式".into());
+            return Err("Select the compute delivery mode for this assignment first".into());
         }
         Ok(())
     }
@@ -981,16 +981,16 @@ impl Desk {
             .iter()
             .any(|p| !p.strip_prefix('/').is_some_and(valid_file_path))
         {
-            return Err("结果文件需要有效的绝对路径".into());
+            return Err("The result file needs a valid absolute path".into());
         }
         let delivery = match mode {
             "compute" => DeliveryMode::Compute,
             "mixed" => DeliveryMode::Mixed,
             "ordinary" => DeliveryMode::Ordinary,
-            _ => return Err("请选择 compute、mixed 或 ordinary 交付方式".into()),
+            _ => return Err("Please select compute, mixed, or ordinary delivery method".into()),
         };
         if c.delivery != DeliveryMode::Undeclared && c.delivery != delivery {
-            return Err("本次委托的交付方式已确定".into());
+            return Err("The delivery method for this commission has been determined.".into());
         }
         let mut changed = c.delivery != delivery;
         c.delivery = delivery;
@@ -1004,7 +1004,7 @@ impl Desk {
             // The caller holds the message writer through this update. Once
             // published, the handoff names exactly the revisions already pinned.
             match self.store.latest_version(&key("web-artifacts", input)) {
-                Ok(_) => return Err("本次交接的文件清单已封存".into()),
+                Ok(_) => return Err("The list of documents to be transferred has been sealed.".into()),
                 Err(iface_object::ObjectError::NotFound) => {}
                 Err(error) => return Err(err(error)),
             }
@@ -1062,7 +1062,7 @@ impl Desk {
         Ok(c.and_then(|c| match c.delivery {
             DeliveryMode::Compute if !c.paths.is_empty() => c.missing_delivery(),
             DeliveryMode::Ordinary if !c.paths.is_empty() => Some(format!(
-                "当前普通交付清单：{:?}。只导出这些路径及所列目录的子项。请对照用户要求，包括运行程序生成的文件；遗漏的路径可在终答前用 work.declare_delivery 以同一模式追加。",
+                "Current standard delivery list: {:?}. Export only these paths and their sub-items under the listed directories. Please refer to the user's requirements, including files generated by running the program; any missing paths can be appended using work.declare_delivery in the same pattern before the final answer.",
                 c.paths
             )),
             _ => None,
@@ -1169,14 +1169,14 @@ impl Desk {
                     let mut files: Vec<_> = c.files.into_iter().map(|f| f.artifact).collect();
                     if !files.is_empty() {
                         let work: Assignment = self.get(&handoff.input)?;
-                        let env = work.environment.ok_or("计算交付缺少环境")?;
+                        let env = work.environment.ok_or("Calculation delivery is missing environment")?;
                         for f in &mut files {
                             // work.run_file publishes a fresh writable output region.
                             f.mode = Some(self.env.file_mode(&env, &format!("/{}", f.path))
                                 .map_err(err)?.unwrap_or(0o777));
                         }
                         let base = self.members.with(|m| m.iter().find(|m| m.agent == work.recipient).cloned())
-                            .ok_or("承接者不存在")?;
+                            .ok_or("Worker does not exist")?;
                         let attached = self.records.message_files(&self.chat, &work.message).map_err(err)?
                             .into_iter().filter(|f| f.object.is_none()).map(|f| format!("/{}", f.path)).collect();
                         self.append_directories(&env, &base.environment, &attached, &paths, &mut files)?;

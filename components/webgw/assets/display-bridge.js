@@ -6,7 +6,7 @@
   const pending = new Map();
 
   function request(command) {
-    if (window.parent === window) return Promise.reject(new Error("请在展示区打开这个网页包"));
+    if (window.parent === window) return Promise.reject(new Error("Open this page in the display pane"));
     const id = nextId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });

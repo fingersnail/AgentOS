@@ -4,32 +4,32 @@ use iface_environment::{
 };
 
 type Param = (&'static str, ValueType, &'static str);
-const ENV: Param = ("environment", Object, "解析区域和接口名的环境 ID");
-const FLOW: Param = ("flow", Object, "被操作的程序流 ID");
-const ACTIVITY: Param = ("activity", Object, "stream.start 返回的活动 ID");
-const FRAGMENT: Param = ("fragment", Bytes, "边的来源片段，32 字节 SHA-256");
-const EXIT: Param = ("exit", U64, "来源片段内按 .exit 声明顺序从 0 开始的出口号");
-const POINT: Param = ("observation", Object, "标识观测点的对象 ID");
-const REGION: Param = ("name", Text, "活动当前环境中的区域名");
-const OFFSET: Param = ("offset", U64, "相对区域起点的字节偏移");
-const TRIAL_FLOW: Param = ("trial_flow", Object, "stream.trial.fork 返回的副本流");
-const TRIAL_ENV: Param = ("trial_environment", Object, "同一次派生返回的写时复制环境");
-const TRIAL_ACTIVITY: Param = ("trial_activity", Object, "同一次派生返回的活动");
+const ENV: Param = ("environment", Object, "Environment ID for parsing region and interface name");
+const FLOW: Param = ("flow", Object, "Program stream ID being operated on");
+const ACTIVITY: Param = ("activity", Object, "activity ID returned by stream.start");
+const FRAGMENT: Param = ("fragment", Bytes, "Edge source fragment, 32-byte SHA-256");
+const EXIT: Param = ("exit", U64, "Exit numbers in the source fragment are declared in order from 0 starting with .exit");
+const POINT: Param = ("observation", Object, "Object ID of the observation point");
+const REGION: Param = ("name", Text, "Activity current environment area name");
+const OFFSET: Param = ("offset", U64, "Relative byte offset from the region start");
+const TRIAL_FLOW: Param = ("trial_flow", Object, "stream.trial.fork returns a copy of the stream");
+const TRIAL_ENV: Param = ("trial_environment", Object, "write-time copy environment returned from the same derivation");
+const TRIAL_ACTIVITY: Param = ("trial_activity", Object, "The activity returned from the same derivation");
 
 pub const STREAM_CALLS: &[CallSpec] = &[
     CallSpec {
         name: "stream.reply.values",
         parameters: &[
             ACTIVITY,
-            ("request", Object, "待回复的请求 ID"),
+            ("request", Object, "Pending reply request ID"),
             (
                 "values",
                 Text,
-                "按签名排列的 Value JSON 数组，例如 [{\"U64\":3},{\"I64\":-1}]，无返回值用 []",
+                "Array of Value JSON objects sorted by signature, for example [{\"U64\":3},{\"I64\":-1}], use [] for no return value",
             ),
         ],
         returns: &[],
-        description: "按接口签名交付所有返回值并唤醒活动，成功返回空。调用 Agent、请求和各值类型必须匹配。",
+        description: "Deliver all return values according to the interface signature and wake up the activity, return empty on success. The call to Agent, request, and each value type must match.",
     },
     CallSpec {
         name: "stream.observe.region",
@@ -40,34 +40,34 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             EXIT,
             REGION,
             OFFSET,
-            ("length", U64, "采样字节数"),
+            ("length", U64, "Sample byte count"),
         ],
         returns: &[],
-        description: "在指定出口登记区域采样，经过时将指定范围的字节放入观测事件。无效出口、区域、范围或重复 ID 会失败。",
+        description: "Sample in the specified exit registration area, placing bytes within the specified range into the observation event when passing through. Invalid exit, area, range, or duplicate ID will fail.",
     },
     CallSpec {
         name: "stream.describe",
         parameters: &[ACTIVITY],
         returns: &[Text],
-        description: "读取活动当前的执行摘要，返回文本。代码缺失、环境缺失或片段错误处给出与事件相同的摘要和修复参数。未知活动或载体正持有帧时失败。",
+        description: "Read the current execution summary of the activity and return the text. Provide the same summary and fix parameters as the event for missing code, missing environment, or fragment errors. Fail if the activity is unknown or the carrier is holding a frame.",
     },
     CallSpec {
         name: "stream.repair.at",
-        parameters: &[ACTIVITY, ("entry", Bytes, "替代片段的32字节哈希")],
+        parameters: &[ACTIVITY, ("entry", Bytes, "32-byte hash of the alternative fragment")],
         returns: &[],
-        description: "保留故障活动的帧，从新提交的替代片段恢复。成功返回空，活动未发生故障或哈希无效时失败。",
+        description: "Keep the frame of the failed activity and recover from the newly submitted alternative fragment. Return empty on success, fail if the activity did not fail or the hash is invalid.",
     },
     CallSpec {
         name: "stream.isa",
         parameters: &[],
         returns: &[Text],
-        description: "读取 指令集速查，返回含完整片段示例的 UTF-8 文本。此调用不接受参数。",
+        description: "Read instruction set quick reference, return UTF-8 text containing complete fragment examples. This call does not accept parameters.",
     },
     CallSpec {
         name: "stream.submit",
-        parameters: &[ENV, ("text", Text, "从 .entry 声明开始的完整片段源码")],
+        parameters: &[ENV, ("text", Text, "The complete fragment source code starting from the .entry declaration")],
         returns: &[Bytes],
-        description: "在指定环境验证并翻译片段，返回 32 字节内容哈希。缺少的名字声明为开放项。校验和翻译失败返回源文哈希、行、列、指令、原因及修复方法。",
+        description: "Validate and translate the fragment in the specified environment, returning the 32-byte content hash. Missing name declarations are marked as open items. If checksum and translation fail, return the source text hash, line, column, instruction, reason, and fix method.",
     },
     CallSpec {
         name: "stream.create",
@@ -75,18 +75,18 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             (
                 "entry",
                 Bytes,
-                "已提交入口的 32 字节哈希，或空数组以创建只有开放出口 0 的入口",
+                "The 32-byte hash of the submitted entry, or an empty array to create an entry with only open exit 0",
             ),
             ENV,
         ],
         returns: &[Object],
-        description: "创建程序流并返回流 ID。可先创建空入口，等代码缺失时补边。未知哈希、长度错误或无效环境会失败。",
+        description: "Create program stream and return stream ID. You can first create an empty entry, and add edges later when code is missing. It will fail if the hash is unknown, length is wrong, or environment is invalid.",
     },
     CallSpec {
         name: "stream.start",
         parameters: &[FLOW, ENV],
         returns: &[Object],
-        description: "在给定环境以调用 Agent 身份启动程序流，返回子活动 ID。活动及后代结束时自动回收记录和终帧。流须已创建，错误的流或活动状态会失败。",
+        description: "Start the program stream with Agent identity in the given environment, return the sub-activity ID. The activity and its descendants automatically recycle records and end frames when they end. The stream must have been created, errors in stream or activity status will fail.",
     },
     CallSpec {
         name: "stream.edit",
@@ -97,22 +97,22 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             (
                 "operation",
                 Text,
-                "append 填开放边，replace 替换，redirect 改指，insert 插入，disconnect 断开或结束",
+                "append fill open edge, replace replace, redirect redirect, insert insert, disconnect disconnect or end",
             ),
             (
                 "target",
                 Bytes,
-                "append、replace 传已提交片段的 32 字节哈希；redirect 传本流已有成员的哈希。insert 传 32 字节哈希加 4 字节小端续行出口号。disconnect 传 [0] 开放或 [1] 结束。",
+                "append, replace pass the 32-byte hash of the submitted fragment; redirect pass the hash of existing members in this stream. insert pass 32-byte hash plus 4-byte little-endian continuation token. disconnect pass [0] open or [1] close.",
             ),
         ],
         returns: &[],
-        description: "提交边修改并返回空。改动按序在边界生效，填好等待中的边会唤醒活动。disconnect 的 [1] 也能让停在开放出口的活动正常结束或返回。来源或目标未知、出口号错误、目标与操作不匹配会失败。",
+        description: "Submit changes and return empty. Modifications take effect in order at the boundary, filling pending edges will wake up the activity. Disconnecting [1] can also let activities that are stopped at open exits end normally or return. Failure occurs if source or target is unknown, exit number is wrong, or target does not match the operation.",
     },
     CallSpec {
         name: "stream.frame.read",
         parameters: &[ACTIVITY],
         returns: &[Bytes],
-        description: "读取边界、故障或结束处的帧。返回 192 字节，前 64 字节依次为小端 r8 到 r15，其后是 xmm0 到 xmm7。活动运行中报 Running。",
+        description: "Read frames at boundaries, faults, or ends. Return 192 bytes, the first 64 bytes are little-endian r8 to r15 in sequence, followed by xmm0 to xmm7. Activity is running.",
     },
     CallSpec {
         name: "stream.frame.write",
@@ -121,49 +121,49 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             (
                 "frame",
                 Bytes,
-                "按 stream.frame.read 布局修改的完整 192 字节帧",
+                "Full 192-byte frame modified according to stream.frame.read layout",
             ),
         ],
         returns: &[],
-        description: "在边界或故障处替换寄存器帧，返回空。帧长度不符或活动未暂停时失败。",
+        description: "Replace register frame at boundary or fault, return empty. Fail if frame length mismatch or activity not paused.",
     },
     CallSpec {
         name: "stream.region.read",
-        parameters: &[ACTIVITY, REGION, OFFSET, ("length", U64, "读取的字节数")],
+        parameters: &[ACTIVITY, REGION, OFFSET, ("length", U64, "Number of bytes read")],
         returns: &[Bytes],
-        description: "从边界或故障活动的区域读取字节，返回字节数组。区域未绑定、范围越界或活动运行中会失败。",
+        description: "Read bytes from the boundary or faulty activity area, returning a byte array. Failure occurs if the area is unbound, out of range, or the activity is running.",
     },
     CallSpec {
         name: "stream.region.write",
-        parameters: &[ACTIVITY, REGION, OFFSET, ("data", Bytes, "要写入的字节")],
+        parameters: &[ACTIVITY, REGION, OFFSET, ("data", Bytes, "Bytes to write")],
         returns: &[],
-        description: "在边界或故障处改写区域，返回空。区域未绑定、范围越界或活动运行中会失败。",
+        description: "Rewrite the region at the boundary or on failure, return empty. Region not bound, out of range, or activity is running will fail.",
     },
     CallSpec {
         name: "stream.repair",
         parameters: &[ACTIVITY],
         returns: &[],
-        description: "修正帧或区域后重试故障指令，返回空。活动须在可重试故障处。需要换片段时用 stream.repair.at。",
+        description: "After repairing the frame or region, retry the failed instruction, return empty. Activity must be at retryable failure point. Use stream.repair.at when needing to replace a fragment.",
     },
     CallSpec {
         name: "stream.end",
         parameters: &[ACTIVITY],
         returns: &[],
-        description: "取消程序流活动并返回空。未知活动或活动正在执行时失败。",
+        description: "Cancel program stream activity and return empty. Fail if unknown activity or activity is in execution.",
     },
     CallSpec {
         name: "stream.reply",
         parameters: &[
             ACTIVITY,
-            ("request", Object, "接口消息事件中的请求 ID"),
+            ("request", Object, "Request ID in interface message event"),
             (
                 "result",
                 U64,
-                "单个 u64 返回值。多个值、i64 或空返回列表用 stream.reply.values。",
+                "Single u64 return value. Multiple values, i64, or empty return list use stream.reply.values.",
             ),
         ],
         returns: &[],
-        description: "交付 Agent 接口的回复并唤醒调用活动，返回空。调用 Agent、请求 ID 及返回值须匹配待处理调用。",
+        description: "Deliver the Agent interface response to reply and wake up the calling activity, return empty. The called Agent, request ID, and return value must match the pending call.",
     },
     CallSpec {
         name: "stream.observe",
@@ -172,23 +172,23 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             POINT,
             FRAGMENT,
             EXIT,
-            ("capture", Text, "register 采整数或 vector 采向量"),
-            ("index", U64, "索引 0 至 7，register 对应 r8 至 r15，vector 对应 xmm0 至 xmm7"),
+            ("capture", Text, "register worker or vector worker"),
+            ("index", U64, "Index 0 to 7, register corresponds to r8 to r15, vector corresponds to xmm0 to xmm7"),
         ],
         returns: &[],
-        description: "在边上放一个寄存器观测点，经过时发 stream.observation，返回空。区域采样用 stream.observe.region。无效边、索引或重复 ID 会失败。",
+        description: "Place a register observation point on the edge, which emits stream.observation when passed, returning empty. Regional sampling uses stream.observe.region. Invalid edges, indices, or duplicate IDs will fail.",
     },
     CallSpec {
         name: "stream.unobserve",
         parameters: &[FLOW, POINT],
         returns: &[],
-        description: "移除指定流上的观测点，返回空。未知流或观测点会失败。",
+        description: "Remove the breakpoint on the specified stream, return empty. Unknown stream or breakpoint will fail.",
     },
     CallSpec {
         name: "stream.trial.fork",
         parameters: &[ACTIVITY],
         returns: &[Object, Object, Object],
-        description: "从活动边界派生试运行，依次返回副本流、写时复制环境和活动。活动未停在边界时失败。",
+        description: "Derive a trial run from the activity boundary, returning sequentially the copy stream, copy-on-write environment, and activity. Fail if the activity does not stop at the boundary.",
     },
     CallSpec {
         name: "stream.trial.commit",
@@ -196,15 +196,15 @@ pub const STREAM_CALLS: &[CallSpec] = &[
             TRIAL_FLOW,
             TRIAL_ENV,
             TRIAL_ACTIVITY,
-            ("main", Object, "副本来源的主流 ID"),
+            ("main", Object, "Mainstream ID of the copy source"),
         ],
         returns: &[],
-        description: "把副本上的边修改提交到主流，返回空。区域数据留在副本，对象组合或边版本冲突时失败。",
+        description: "Submit the modified edges from the replica to the main stream, return empty. The area data remains on the replica, and it fails when object composition or edge version conflicts.",
     },
     CallSpec {
         name: "stream.trial.discard",
         parameters: &[TRIAL_FLOW, TRIAL_ENV, TRIAL_ACTIVITY],
         returns: &[],
-        description: "结束并销毁试运行的流、活动执行状态和私有环境，返回空。对象须来自同一次派生。",
+        description: "End and destroy the trial run stream, activity execution state, and private environment, return empty. The object must come from the same derivation.",
     },
 ];

@@ -49,20 +49,20 @@ fn native_workloads_check_files_results_and_missing_command_resume() {
             include_str!("../test_support/model-open-exit.stream"),
         )
         .unwrap_err();
-    for detail in ["代码缺失", "exit done", "disconnect", "[1]", "ret"] {
+    for detail in ["Code missing", "exit done", "disconnect", "[1]", "ret"] {
         assert!(missing.contains(detail), "missing {detail} in {missing}");
     }
     // The immediate is valid, but the following conditional requires a comparison.
     let branch = rig.evaluate(workloads::Task::Statistics,
         include_str!("../test_support/model-immediate.stream")).unwrap_err();
-    for detail in ["第 13 行", "je newline", "cmp 或 test"] {
+    for detail in ["line 13", "je newline", "cmp or test"] {
         assert!(branch.contains(detail), "missing {detail} in {branch}");
     }
     let fallthrough = include_str!("../test_support/model-fallthrough.stream");
     let error = rig
         .evaluate(workloads::Task::Decimal, fallthrough)
         .unwrap_err();
-    for detail in ["第 24 行", "movb [out+2], r10", "落出代码", "下一行写 ret"] {
+    for detail in ["line 24", "movb [out+2], r10", "falls through", "write ret"] {
         assert!(error.contains(detail), "missing {detail} in {error}");
     }
     assert_eq!(
@@ -573,7 +573,7 @@ fn ten_thousand_ended_streams_release_the_run_and_preserve_the_last_frame() {
         f.stream
             .describe(&first)
             .unwrap()
-            .ends_with("r8=42, r9=0, r10=0, r11=0, r12=0, r13=0, r14=0, r15=0。活动已结束。")
+            .ends_with("r8=42, r9=0, r10=0, r11=0, r12=0, r13=0, r14=0, r15=0. Activity has ended.")
     );
     assert_eq!(
         f.stream.write_frame(&first, frame),
@@ -638,7 +638,7 @@ fn public_starts_release_terminal_records_and_their_frame_attachments() {
         };
         let before = f.tool("stream.describe", vec![Value::Object(child.clone())]).unwrap();
         assert!(matches!(before.as_slice(), [Value::Text(description)]
-            if description.contains("尚未运行（0 帧）") && description.ends_with("继续。")));
+            if description.contains("has not run yet (0 frames)") && description.ends_with("instruction 0.")));
         let attachment = Arc::downgrade(&f.activities.attachment(&child).unwrap());
         let scheduled = f.activities.next(1).unwrap();
         assert_eq!(scheduled.id, child);
@@ -923,7 +923,7 @@ fn cancelled_code_wait_keeps_the_published_frame_after_observers_receive_the_eve
         f.stream
             .describe(&activity)
             .unwrap()
-            .ends_with("活动已结束。")
+            .ends_with("Activity has ended.")
     );
 }
 
@@ -1340,9 +1340,9 @@ fn submit_reports_token_end_of_line_and_statement_columns() {
     let f = Fixture::new();
     for (line, column, reason) in [
         ("    mov r8, 错字", 13, "错字"),
-        ("    mov [结果+坏], r8", 13, "偏移"),
-        ("    mov r8,", 12, "行尾"),
-        ("    ret extra", 9, "多余"),
+        ("    mov [结果+坏], r8", 13, "Offset"),
+        ("    mov r8,", 12, "line ends"),
+        ("    ret extra", 9, "Extra"),
     ] {
         let src = alloc::format!(".entry e\ne:\n{line}");
         let err = f
@@ -1355,7 +1355,7 @@ fn submit_reports_token_end_of_line_and_statement_columns() {
             panic!("diagnostic")
         };
         assert!(
-            message.contains(&alloc::format!("第 3 行第 {column} 列")) && message.contains(reason),
+            message.contains(&alloc::format!("line 3, column {column}")) && message.contains(reason),
             "{message}"
         );
     }
@@ -1404,7 +1404,7 @@ fn model_reference_examples_submit_and_run() {
         panic!("unexpected model reference fragments")
     };
     let double_flow = f.stream.create(double, &callee_env).unwrap();
-    let slot = f.env.find(&f.environment, "双倍").unwrap();
+    let slot = f.env.find(&f.environment, "twice").unwrap();
     f.env
         .bind(
             &f.environment,
@@ -1423,9 +1423,9 @@ fn model_reference_examples_submit_and_run() {
         )
         .unwrap();
     for (name, bytes) in [
-        ("结果", vec![0; 16]),
-        ("输入", b"37".to_vec()),
-        ("输出", vec![0; 2]),
+        ("result", vec![0; 16]),
+        ("input", b"37".to_vec()),
+        ("output", vec![0; 2]),
     ] {
         let length = bytes.len() as u64;
         let object = f
@@ -1492,8 +1492,8 @@ fn model_reference_examples_submit_and_run() {
         }
     }
     let mut word = [0; 8];
-    let slot = f.env.find(&f.environment, "结果").unwrap();
-    let output = f.env.find(&f.environment, "输出").unwrap();
+    let slot = f.env.find(&f.environment, "result").unwrap();
+    let output = f.env.find(&f.environment, "output").unwrap();
     let mut digits = [0; 2];
     f.env
         .read_region(&f.environment, output, 0, &mut digits)
@@ -1538,8 +1538,8 @@ fn subscribed_agent_extends_open_edge_and_repairs_the_faulting_instruction() {
         &id,
         miss[0],
         &[
-            "第 9 行，exit next",
-            "出口 0（next）",
+            "Line 9, exit next",
+            "exit 0 (next)",
             "r8=10",
             "stream.submit(",
             "stream.edit(",
@@ -1590,11 +1590,11 @@ fn subscribed_agent_extends_open_edge_and_repairs_the_faulting_instruction() {
         &id,
         &faults[0],
         &[
-            "整数除零",
-            "指令 2",
+            "integer division by zero",
+            "Instruction 2",
             "div r8,r9",
             "r8=12",
-            "除数 r9",
+            "divisor r9",
             "stream.frame.write(",
             "stream.repair(",
         ],
@@ -1705,7 +1705,7 @@ fn missing_interface_switches_environment_and_agent_reply_resumes_once() {
         &id,
         &misses[0],
         &[
-            "指令 2",
+            "Instruction 2",
             "call sum",
             "U64(7)",
             "returns",
@@ -1841,8 +1841,8 @@ fn memory_fault_summaries_identify_the_instruction_and_register_offset() {
         )
         .unwrap();
     for (offset, op, reason) in [
-        (15, "mov r10,[buf+r8]", "越界"),
-        (1, "xadd [buf+r8],r9", "未对齐"),
+        (15, "mov r10,[buf+r8]", "out of bounds"),
+        (1, "xadd [buf+r8],r9", "misaligned"),
     ] {
         let src = f.source(&alloc::format!(
             ".entry e\n.exit done\ne:\nmov r8,{offset}\n{op}\nexit done"
@@ -1866,9 +1866,9 @@ fn memory_fault_summaries_identify_the_instruction_and_register_offset() {
             &event,
             &[
                 reason,
-                "指令 1",
+                "Instruction 1",
                 op,
-                "宽度 8",
+                "width 8",
                 &alloc::format!("r8={offset}"),
                 "stream.repair",
             ],
@@ -2014,10 +2014,10 @@ fn nested_region_miss_names_the_callee_flow_environment_and_frame() {
         &a,
         &event,
         &[
-            &alloc::format!("流 {child}"),
-            "指令 0",
-            "开放区域 \"out\"",
-            "偏移 8 写入 8",
+            &alloc::format!("stream {child}"),
+            "Instruction 0",
+            "open region \"out\"",
+            "write 8 bytes at offset 8",
             "[8, 16)",
             "r8=8",
             "env.bind(",

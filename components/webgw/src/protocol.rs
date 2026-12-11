@@ -31,7 +31,7 @@ impl Upload {
         let bytes = match (self.kind, self.bytes) {
             (EntryKind::File, Some(bytes)) => bytes,
             (EntryKind::Directory, bytes) if bytes.as_ref().is_none_or(Vec::is_empty) => Vec::new(),
-            _ => return Err("附件内容与类型不符"),
+            _ => return Err("Attachment content does not match the type"),
         };
         Ok(UploadedFile {
             path: self.path,
@@ -111,14 +111,14 @@ impl Command<'_> {
             Self::Message { text, attachments, upload } if !text.trim().is_empty() => {
                 let files = if let Some(upload) = upload {
                     if !attachments.is_empty() {
-                        return Err("提交上传附件不能同时附带内联文件");
+                        return Err("Submit upload attachment cannot be combined with inline file simultaneously");
                     }
                     uploads.finish(upload)?
                 } else {
                     if !iface_display::valid_workspace_paths(
                         attachments.iter().map(|f| (f.path.as_str(), f.kind, f.mode)),
                     ) {
-                        return Err("附件路径无效、重复或与文件目录冲突");
+                        return Err("Attachment path is invalid, duplicated, or conflicts with file directory");
                     }
                     attachments.into_iter().map(Upload::into_entry).collect::<Result<_, _>>()?
                 };
@@ -145,7 +145,7 @@ impl Command<'_> {
                 let call = Call { name, arguments: arguments.into_iter().map(|arg| arg.0).collect() };
                 GatewayCommand::Call { display, call }
             }
-            _ => return Err("消息、操作名和接口名须有内容"),
+            _ => return Err("Messages, operation names, and interface names must have content"),
         };
         Ok(BrowserAction::Execute(command))
     }
@@ -166,19 +166,19 @@ pub fn receive(
     let text = match message {
         SocketMessage::Text(text) => text,
         SocketMessage::Close { .. } => return Ok(None),
-        SocketMessage::Binary(_) => return Err(CommandError::new(None, "只接受 JSON 文本消息")),
+        SocketMessage::Binary(_) => return Err(CommandError::new(None, "Only accept JSON text messages")),
     };
     if text.len() > MAX_COMMAND_BYTES {
-        return Err(CommandError::new(None, "消息超过 64 KiB"));
+        return Err(CommandError::new(None, "Message exceeds 64 KiB"));
     }
     let envelope: Envelope =
-        serde_json::from_str(&text).map_err(|_| CommandError::new(None, "请求信封无效"))?;
+        serde_json::from_str(&text).map_err(|_| CommandError::new(None, "Request envelope is invalid"))?;
     let req = Some(envelope.request);
     let command: Command = serde_json::from_str(envelope.command.get())
-        .map_err(|_| CommandError::new(req, "命令或参数无效"))?;
+        .map_err(|_| CommandError::new(req, "Invalid command or parameter"))?;
     if let Command::Call { display, .. } | Command::Interact { display, .. } = &command {
         if !is_current(display)? {
-            return Err(CommandError::new(req, "展示版本已切换"));
+            return Err(CommandError::new(req, "Version display has been switched"));
         }
     }
     let command = command.accept(uploads).map_err(|reason| CommandError::new(req, reason))?;

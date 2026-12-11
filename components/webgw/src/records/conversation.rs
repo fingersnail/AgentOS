@@ -70,7 +70,7 @@ impl WebRecords {
             .resolve_selection(selected.as_ref())?
             .map(|display| DisplayLink {
                 revision: display.revision,
-                title: "展示".into(),
+                title: "Show".into(),
             });
         Ok(Snapshot {
             rows,
@@ -132,7 +132,7 @@ impl Snapshot {
                     let out = match records.read_output(&p.content) {
                         Ok(out) => out,
                         Err(ObjectError::NotFound) => TextOutput {
-                            text: "此版本的输出已删除。".into(),
+                            text: "This version's output has been deleted.".into(),
                             displays: Vec::new(),
                         },
                         Err(error) => return Err(error),

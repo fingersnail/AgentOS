@@ -1,35 +1,35 @@
-# T0427 航空题 128 路交付故障定位
+# T0427 Airline Question 128 Route Delivery Fault Localization
 
-E1 的 `aimo-airline-departures`、Mode A 在两种延迟条件下，最早可证实的偏差都发生在 **Linux 对照端收取交付声明**时。CLI 已返回 `complete`，采集器随后读取会话工作目录中的 `.declared-output`，得到 `FileNotFoundError`。此时采集器尚未打包交付，原判也尚未收到这些会话的输入。
+E1's `aimo-airline-departures`, Mode A, the earliest detectable deviation occurs at **Linux control end receiving delivery declaration** under both delay conditions. CLI has returned `complete`, and the collector then reads `.declared-output` from the session working directory, obtaining `FileNotFoundError`. At this point, the collector has not yet packaged the delivery, and the original judgment has not yet received the input for these sessions.
 
-| E1 条件 | 网关交付并通过原判 | Linux 交付并通过原判 | 出现缺件的 Linux 配置 | 缺件会话编号（从 0 起） |
+| E1 Condition | Gateway delivery and original judgment passed | Linux Delivered and Passed the Original Judgment | Missing Linux configuration | Missing piece session number (starting from 0) |
 | --- | ---: | ---: | --- | --- |
 | `none` | 128/128 | 1009/1024 | `128-claude-off-default-terminal-mix` | 1, 4, 12, 14, 30, 36, 50, 52, 65, 66, 73, 81, 91, 100, 121 |
 | `uniform` | 128/128 | 1023/1024 | `128-claude-on-default-terminal-mix` | 105 |
 
-Linux 每个条件含 8 种配置，每种各跑 128 个会话。两组中所有已交付的 Linux 答案摘要均与网关一致。网关交付包为 19,066 字节，SHA-256 为 `a6e76cffb18ec3852335e3b30a62f57576e3188274af9950b79e348f56870b01`。两侧采集步骤和网关评分步骤均返回 0，Linux 评分步骤返回 1。Linux 原判统计里，两组的 `first_failed` 和 `rechecked` 都是 0。16 条缺件记录的 `sha256`、`first`、`recheck` 均为空。
+Linux each condition has 8 configurations, each running 128 sessions. All delivered Linux answer summaries from both groups are consistent with the gateway. Gateway delivery package is 19,066 bytes, SHA-256 is `a6e76cffb18ec3852335e3b30a62f57576e3188274af9950b79e348f56870b01`. Both sides collection steps and gateway scoring steps return 0, Linux scoring step returns 1. In Linux original judgment statistics, both groups' `first_failed` and `rechecked` are 0. The `sha256`, `first`, and `recheck` of the 16 missing condition records are all empty.
 
-## Linux 交付和超时记录
+## Linux Delivery and Timeout Records
 
-1. 两个受影响配置的模型代理各完成 640/640 次调用。对每个缺件会话，代理也走完逻辑轮次 0–4，发出四次 Bash 工具调用和最终回复。每一轮内，代理向成功与缺件会话发出的响应字节摘要相同。`linux-wire-counts.json` 的 `missing_model_calls` 统计缺少会话级计数字段的行数，两组分别为 15 和 1。代理日志记录了每路的五次调用。
-2. 登记计划在第 0 轮声明 `/app/airline_analysis.py` 和 `/app/results.txt`。封存版本的 `tools/linux-ext/terminal_bundles.py` 第 79–83 行生成写声明的语句。`tools/linux-ext/bench.py` 第 370–387 行先检查 CLI 退出码和最终文本，再读声明，最后才打包工作区。16 个异常行均止于第 377 行。失败会话的 Bash 返回内容、退出码和临时工作区没有进入封存件，无法据此确定声明为什么缺失，也无法判定两个目标文件当时是否存在。
-3. 两组的单元时限都是 7200 秒，无进展时限 1800 秒。网关未设独立会话时限，Linux 的有效会话时限为 7200 秒。已执行的航空题原判记录给出的检查时限为 180 秒。两个受影响的 Linux 来宾均以 0 退出，控制台分别在启动后 35.18 秒和 52.12 秒记录正常关机。主机干扰确有记录，`none` 命中 `timing-core-busy` 和 `host-load1`，`uniform` 命中 `timing-core-busy`。Linux 计时核的外部忙碌占比分别为 65.06% 和 72.02%。这些指标不能确定单路声明缺失的原因。
+Two affected configuration model agents each complete 640/640 calls. For each missing component session, the agent also goes through the logic rounds 0–4, issuing four Bash tool calls and a final response. Within each round, the agent sends the same response byte digest to both successful and missing component sessions. `linux-wire-counts.json`'s `missing_model_calls` statistics count the number of rows missing the session-level count field, with the two groups being 15 and 1 respectively. The agent logs five calls per channel.
+2. The plan registers `/app/airline_analysis.py` and `/app/results.txt` in round 0. The `tools/linux-ext/terminal_bundles.py` lines 79–83 generate the write statement for the declaration. `tools/linux-ext/bench.py` lines 370–387 first check the CLI exit code and final text, then read the declaration, and finally package the workspace. All 16 exception lines end at line 377. The Bash return content, exit code, and temporary workspace of failed sessions are not included in the archive, making it impossible to determine why the declaration is missing or whether the two target files existed at that time.
+3. Both groups have a unit time limit of 7200 seconds, no progress time limit of 1800 seconds. The gateway does not have an independent session time limit, and the effective session time limit on Linux is 7200 seconds. The executed aviation question's original judgment record gives a check time limit of 180 seconds. Both affected Linux guests exited with 0, and the consoles recorded normal shutdowns 35.18 seconds and 52.12 seconds after startup respectively. Host interference is indeed recorded, `none` hit `timing-core-busy` and `host-load1`, `uniform` hit `timing-core-busy`. The external busy percentage of the Linux timing core were 65.06% and 72.02% respectively. These metrics cannot determine the cause of the single path declaration missing.
 
-## E6 model-io 128 路对照
+E6 model-io 128 channel mapping
 
-E6 比较网关 model-io 的 `on` 和 `off`。按会话编号核对 5 个任务、每任务 2 次重复，共 10 个配对。20 个运行组的 2,560 路全部完成并交付，1,280 对同编号答案的摘要全部相同。没有出现 E1 的交付缺失现象。
+Compare the `on` and `off` of model-io gateway E6. Verify 5 tasks with 2 repetitions each, totaling 10 pairs, by session number. All 2,560 paths of 20 run groups are completed and delivered, with all 1,280 pairs of answers with the same session number having identical summaries. No E1 delivery missing phenomenon occurred.
 
-航空题两次重复的开关两侧均为 128/128 原判通过，答案摘要与 E1 相同。第一次的 `on` 命中 `host-load1`，第二次两侧均命中 `timing-core-busy` 和 `host-load1`，因此两个配对都没有可用的速度比。E6 的 512 个首次原判失败全部来自 `cancel-async-tasks`，这 512 路都有交付和原判结果。
+The aviation question had two repeated switches with both sides as 128/128 original judgment passes, and the answer summary is the same as E1. The first `on` hit `host-load1`, and the second switch both sides hit `timing-core-busy` and `host-load1`, so neither pair has available speed ratios. All 512 initial original judgments of E6 failed and came from `cancel-async-tasks`, and all 512 paths have delivery and original judgment results.
 
-## 原件与离线验证
+## Original and Offline Verification
 
-归档父目录为 `gpusrv62:/data/agent-os-results/`，运行前缀为 `t0427-656bdf9558-20261210T185223Z-aeb39b6f14`。单元根目录按 `<前缀>-e1-<单元名>-r01/E1/<单元名>/` 或对应的 `e6`、`E6` 组成。E1 单元名为 `aimo-airline-departures-A-128-{none,uniform}-1`。两份 E1 的 `capture-seal.json` 文件摘要均与各自 `phase.json` 的 `seal_sha256` 一致。以下路径均相对于单元根目录。
+Archive parent directory is `gpusrv62:/data/agent-os-results/`, run prefix is `t0427-656bdf9558-20261210T185223Z-aeb39b6f14`. Unit root directory is composed of `<prefix>-e1-<cell>-r01/E1/<cell>/` or corresponding `e6`, `E6`. E1 unit name is `aimo-airline-departures-A-128-{none,uniform}-1`. The `capture-seal.json` file digest of two E1s are consistent with their respective `phase.json`'s `seal_sha256`. The following paths are relative to the unit root directory.
 
-| 核对内容 | 原件 |
+| Check content | Original |
 | --- | --- |
-| E1 网关交付、首次原判、分步退出码 | `raw/pair/data/gateway/capture.json`、`pair/data/gateway/trial.json`、其行内的 `check_record`、`pair/data/steps.json` |
-| E1 Linux 采集与模型调用 | `raw/pair/data/linux/round-1/guest/cells/<配置>/` 下的 `raw/<配置>.json`、`provider.json`、`delay.jsonl`、`linux-wire-counts.json`、`console.log` 和 `guest-exit` |
-| E1 Linux 原判和时限、干扰 | `pair/data/linux/round-1/checks/<配置>/<编号>/check.json`、`pair/data/linux/series.json`、`pair/data/time-limits.json`、`pair/data/timing.json`、`pair/load.json`。单元及无进展时限见 Lineage 索引 `experiment-results/t0427/t0427-656bdf9558-20261210T185223Z/union/attempts.csv` |
-| E6 逐路交付、原判及计时资格 | `raw/<on或off>/data/capture.json`、`<on或off>/data/trial.json`、`<on或off>/load.json` 和单元 `result.json` |
+| E1 Gateway Delivery, Initial Verdict, Step-by-Step Exit Code | `raw/pair/data/gateway/capture.json`, `pair/data/gateway/trial.json`, its internal `check_record`, `pair/data/steps.json` |
+| E1 Linux Data Collection and Model Invocation | `raw/pair/data/linux/round-1/guest/cells/<configuration>/`'s `raw/<configuration>.json`, `provider.json`, `delay.jsonl`, `linux-wire-counts.json`, `console.log`, and `guest-exit` |
+| E1 Linux Original Judgment and Time Limit, Interference | `pair/data/linux/round-1/checks/<configuration>/<id>/check.json`, `pair/data/linux/series.json`, `pair/data/time-limits.json`, `pair/data/timing.json`, `pair/load.json`. Unit and no progress time limit see Lineage index `experiment-results/t0427/t0427-656bdf9558-20261210T185223Z/union/attempts.csv` |
+| E6 Sequential Delivery, Original Judgment and Timing Qualification | `raw/<on-or-off>/data/capture.json`, `<on-or-off>/data/trial.json`, `<on-or-off>/load.json` and unit `result.json` |
 
-离线功能验证使用采集工具提交 `eb39b6f14147f8e50d75c7d3d1733724f56f38dc` 的 `q1.grading`。在两种条件下分别取受影响配置的 0 号成功会话，从封存交付字节重算摘要，并用 `outcome` 读回原判，均为 4 项通过。再取 `none` 的 1 号和 `uniform` 的 105 号，向 `assess` 提供封存记录对应的空交付，在内存中截获评分记录。两条记录逐字段吻合，原判入口调用次数均为 0。验证只涉及已封存的数据和评分函数。
+Offline function verification uses the collection tool to submit `eb39b6f14147f8e50d75c7d3d1733724f56f38dc`'s `q1.grading`. Under two conditions, respectively take the 0th successful session of the affected configuration, recalculate the digest from the stored delivery bytes, and use `outcome` to read back the original judgment, both passing 4 items. Then take `none`'s 1st and `uniform`'s 105th, provide the empty delivery corresponding to the stored record to `assess`, and intercept the scoring record in memory. The two records match field by field, and the original judgment entry call counts are both 0. The verification only involves stored data and scoring functions.

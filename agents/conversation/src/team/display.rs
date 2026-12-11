@@ -2,18 +2,18 @@ use super::*;
 
 pub(super) const PROGRESS: CallSpec = CallSpec {
     name: "progress.publish",
-    description: "把承接者选定的进度文字发给门面，返回公开输出的 ID 和版本。",
-    parameters: &[("text", ValueType::Text, "对用户可见的进度")],
+    description: "Send the progress text selected by the worker to the front end, return the public output ID and version.",
+    parameters: &[("text", ValueType::Text, "Visible progress to the user")],
     returns: &[ValueType::Object, ValueType::U64],
 };
 
 pub(super) const PUBLISH: CallSpec = CallSpec {
     name: "display.publish",
-    description: "把一个交互式网页发布到用户界面右侧的展示区，作为这次委托的汇报，返回展示 ID。用图示、分步演示、图表或表格把结果讲明白，内容按这次的问题制作。HTML 是自包含的 UTF-8 文本，不能引用外部资源，使用 /display-bridge.js 发送用户操作。",
+    description: "Display an interactive web page in the right-side presentation area of the user interface as the report for this task, and return the presentation ID. Use diagrams, step-by-step demonstrations, charts, or tables to explain the results, tailored to this problem. The HTML is a self-contained UTF-8 text that cannot reference external resources, and use /display-bridge.js to send user operations.",
     parameters: &[
-        ("environment", ValueType::Object, "此版本网页使用的环境 ID"),
-        ("title", ValueType::Text, "展示标题"),
-        ("entry_html", ValueType::Text, "完整的 index.html"),
+        ("environment", ValueType::Object, "Environment ID used by this page"),
+        ("title", ValueType::Text, "Show title"),
+        ("entry_html", ValueType::Text, "Complete index.html"),
     ],
     returns: &[ValueType::Object],
 };
@@ -32,12 +32,12 @@ impl Desk {
         html: &str,
     ) -> Result<ObjectId, String> {
         let input = crate::handoff::lookup(self.store.as_ref(), &caller.activity)?
-            .ok_or("发布者没有承接输入")?;
+            .ok_or("Publisher has no worker input")?;
         let work: Assignment = self.get(&input)?;
         if work.recipient != caller.agent
             || self.current(&work.message)?.as_ref().map(|h| &h.input) != Some(&input)
         {
-            return Err("这次转交已结束".into());
+            return Err("This handover has ended".into());
         }
         let last: Option<Link> = read(self.store.as_ref(), &key("web-input-display", &input))?;
         let package = self

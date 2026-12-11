@@ -4,13 +4,13 @@ use iface_event::Attribute;
 
 pub(super) fn instructions(role: Role) -> &'static str {
     match role {
-        Role::Facade => "保存原消息，按转交输入投影回复。",
-        Role::Inspector => "启动时和定时检查中断的工作，向管家及门面报告。",
+        Role::Facade => "Save the original message, and reply with the transferred input projection.",
+        Role::Inspector => "The work of starting up and checking for interrupts periodically, reporting to the steward and front end.",
         Role::Steward => {
-            "你是管家。阅读原文与分工表。每个新委托同时选人和选交付方式，只输出 JSON。计算数据、汇总、合并或排序已有数据时，用 work.run_file 交付可再次执行的程序流接口：例如 {\"candidates\":[1],\"environment\":\"compute\",\"outputs\":[\"/用户给出的结果路径\"],\"reason\":\"在附件区域上计算并导出\"}。即使输入很短，或任务提到排序，也按此方式交付结果文件。交付脚本、修复可执行程序或普通编辑时写 {\"candidates\":[1],\"environment\":\"program\",\"reason\":\"交付并验证程序\"}；展示或对话用 general。编号来自分工表，已点名只列该人，列出所有胜任者，需要新职责返回空数组。唯一候选直接收到委托。"
+            "You are the steward. Read the request and the assignment table. Select workers and a delivery mode for each new assignment. Return JSON only. For calculations, aggregation, merging, or sorting, use work.run_file to deliver a reusable program stream interface, for example {\"candidates\":[1],\"environment\":\"compute\",\"outputs\":[\"/requested/output/path\"],\"reason\":\"Compute over attachments and export results\"}. Deliver the result file this way even for short inputs. For scripts, executable repairs, or edits, use {\"candidates\":[1],\"environment\":\"program\",\"reason\":\"Deliver and verify the program\"}. Use general for display or conversation. Use IDs from the table. If the request names a worker, list only that worker. Otherwise list all qualified workers, or an empty array if a new role is needed. A sole candidate receives the assignment directly."
         }
         Role::Router => {
-            "你是路由。阅读原文和候选，追问优先交回原承接者。每个决定都写 environment 和 reason。汇总、排序、合并输入数据等计算委托用 {\"choice\":1,\"environment\":\"compute\",\"outputs\":[\"/用户给出的结果路径\"],\"reason\":\"在绑定输入上计算并导出\"}，承接者须用 work.run_file 交付可再次调用的程序流接口。交付脚本、修复程序或普通编辑用 program，展示及对话用 general。缺少合适候选时用 {\"create\":{\"responsibility\":\"新 Agent 职责\"}} 替换 choice，保留交付方式和输出路径。只输出 JSON。"
+            "You are the router. Read the request and the candidates. Send follow-up questions to the original worker when possible. Include environment and reason in each decision. For aggregation, sorting, or merging inputs, use {\"choice\":1,\"environment\":\"compute\",\"outputs\":[\"/requested/output/path\"],\"reason\":\"Compute over bound inputs and export the result\"}. The worker must deliver a reusable program stream interface with work.run_file. Use program for scripts, repairs, or edits, and general for display or conversation. If no candidate fits, replace choice with {\"create\":{\"responsibility\":\"New agent role\"}} and keep the delivery mode and output paths. Return JSON only."
         }
         Role::Worker => include_str!("worker.md"),
     }
@@ -20,7 +20,7 @@ fn choice_index(value: &Json) -> Option<usize> {
     usize::try_from(number).ok()?.checked_sub(1)
 }
 
-const DELIVERY_PROMPT: &str = "在原选择中声明 environment：数据计算用 compute，并在 outputs 中列出所需的绝对文件路径；交付程序用 program，其他工作用 general。";
+const DELIVERY_PROMPT: &str = "In the original selection, declare environment: data computation uses compute, and list the required absolute file paths in outputs; delivery program uses program, other work uses general.";
 
 fn delivery_mode(result: &Json) -> bool {
     match result["environment"].as_str() {
@@ -42,13 +42,13 @@ fn steward_choices(decision: &Json, offered: &[OfferedWorker]) -> Result<Json, &
     let choices = decision
         .get("candidates")
         .and_then(Json::as_array)
-        .ok_or("缺少候选列表。")?;
+        .ok_or("Missing candidate list.")?;
     let mut candidates = Vec::new();
     let mut seen = alloc::collections::BTreeSet::new();
     for choice in choices {
         let worker = choice_index(choice)
             .and_then(|index| offered.get(index))
-            .ok_or("推荐的承接者不在本次分工表中。")?;
+            .ok_or("The recommended worker is not listed in this assignment table.")?;
         if seen.insert(&worker.recipient) {
             candidates.push(json!({"number": candidates.len() + 1,
                 "recipient": worker.recipient.to_string(), "responsibility": worker.responsibility}));
@@ -88,8 +88,8 @@ fn decision(text: &str) -> Result<Json, String> {
             }
         }
     }
-    let (start, end) = first.ok_or("决定中没有完整的 JSON 对象。")?;
-    serde_json::from_str(&text[start..end]).map_err(|_| "决定中的 JSON 格式有误。".into())
+    let (start, end) = first.ok_or("The decision does not contain a complete JSON object.")?;
+    serde_json::from_str(&text[start..end]).map_err(|_| "The JSON format in the decision is incorrect.".into())
 }
 fn attr<'a>(e: &'a Event, n: &str) -> Option<&'a Value> {
     e.attributes.iter().find(|a| a.name == n).map(|a| &a.value)
@@ -329,27 +329,27 @@ impl Desk {
             String::new()
         } else {
             format!(
-                "\n附件的可写区域（与文件共享字节）：{}",
+                "\nWritable area of the attachment (with file shared bytes): {}",
                 Json::from(regions)
             )
         };
         let heading = if resumed {
             format!(
-                "{}{id} 的后续事件，对应原消息 {message}。沿用该委托在历史中已有的工具调用和结果。原委托内容如下。",
+                "{}{id}: follow-up event for message {message}. Reuse the tool calls and results from the original assignment, shown below.",
                 worker_history::RESUME,
                 id = id.to_string(),
                 message = work.message.to_string()
             )
         } else {
             format!(
-                "{}{}，原消息 {}。",
+                "{}{}, original message {}.",
                 worker_history::ASSIGN,
                 id.to_string(),
                 work.message.to_string()
             )
         };
         Ok(format!(
-            "{heading}{}\n{}\n工作环境 {}，附件路径 {}{layout}",
+            "{heading}{}\n{}\nWork Environment {}, Attachment Path {}{layout}",
             work.instruction,
             desk.original(&work.message)?,
             work.environment
@@ -431,7 +431,7 @@ impl RoleHarness {
         }
         let original = desk.original(&t.message)?;
         Ok(Some(format!(
-            "用户原消息 {}\n{original}\n{}\n可用承接者共 {total} 个。下列分工列出与本消息有关的承接者及最近分工。\n分工与积压\n{}\n管家候选\n{}",
+            "User message {}\n{original}\n{}\nAvailable workers: {total}. The following assignments list the workers related to this message and their recent assignments. \nAssignment and backlog\n{}\nSteward candidates\n{}",
             t.message.to_string(),
             t.reason,
             Json::Array(candidates),
@@ -480,7 +480,7 @@ impl RoleHarness {
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     format!(
-                        "用户原消息 {}\n{original}\n{}\n分工与积压\n{}\n管家候选\n{}",
+                        "{}\n{original}\n{}\nWorker and Backlog\n{}\nSteward Candidates\n{}",
                         t.message.to_string(),
                         t.reason,
                         serde_json::to_string(candidates).map_err(err)?,
@@ -557,7 +557,7 @@ impl RoleHarness {
                     (
                         source,
                         format!(
-                            "{assignment}\n用户在展示 {revision} 中操作 {operation}，内容 {content}。回答用户。"
+                            "{assignment}\n user operates {operation} in the display {revision}, content {content}. Answer the user."
                         ),
                     )
                 } else {
@@ -958,7 +958,7 @@ impl RoleObserver {
             if result.get("recipient").is_some()
                 || (result.get("choice").is_some() == result.get("create").is_some())
             {
-                return desk.retry_decision(caller, source, &mut t, self.role, "请选择候选编号或声明新职责。");
+                return desk.retry_decision(caller, source, &mut t, self.role, "Please select a candidate number or declare a new responsibility.");
             }
             if let Some(choice) = result.get("choice") {
                 let selected = choice_index(choice)
@@ -969,7 +969,7 @@ impl RoleObserver {
                         source,
                         &mut t,
                         self.role,
-                        "候选编号无效。",
+                        "Candidate number is invalid.",
                     );
                 };
                 result["recipient"] = recipient.clone();
@@ -1031,8 +1031,8 @@ mod decision_tests {
             random: 33,
         };
         let ids = [
-            OfferedWorker { recipient: a.clone(), responsibility: "分析".into() },
-            OfferedWorker { recipient: b.clone(), responsibility: "归档".into() },
+            OfferedWorker { recipient: a.clone(), responsibility: "Analyze".into() },
+            OfferedWorker { recipient: b.clone(), responsibility: "Archive".into() },
         ];
         let result = steward_choices(
             &json!({"candidates":[2,1,2]}),
@@ -1060,10 +1060,10 @@ mod decision_tests {
     fn first_balanced_object_can_be_surrounded_by_prose_or_any_fence() {
         let payload = r#"{"recipient":"agent","detail":{"text":"a } \" { b"}}"#;
         for text in [
-            format!("说明\n```JSON\n{payload}\n```\n结束"),
-            format!("先查候选：{payload}，其余请忽略。"),
+            format!("Instruction \n `` `JSON\n{payload}\n` `` \n ends"),
+            format!("First check the candidate: {payload}, the rest please ignore."),
             format!("{payload}\n{{\"other\":true}}"),
-            format!("参考未配平的 {{ 之后是 {payload}"),
+            format!("Reference unbalanced {{ followed by {payload}"),
             format!("~~~whatever\n{payload}\n~~~"),
         ] {
             assert_eq!(

@@ -361,29 +361,29 @@ def tool_result_record(ordinal, message, full):
 def reassignment_cause(messages):
     """Keep the public cause of a named worker's handoff without retaining message text."""
     if (len(messages) != 2 or messages[0].get("role") != "system"
-            or "你是管家" not in str(messages[0].get("content", ""))
+            or "You are the steward" not in str(messages[0].get("content", ""))
             or messages[1].get("role") != "user"):
         return None
     content = messages[1].get("content")
-    if not isinstance(content, str) or not content.startswith("用户原消息 message_"):
+    if not isinstance(content, str) or not content.startswith("User message message_"):
         return None
-    summary, roster, _ = content.rpartition("\n可用承接者共 ")
+    summary, roster, _ = content.rpartition("\nAvailable workers: ")
     if not roster:
         return None
-    _, marker, handoff = summary.rpartition("\n旧输入 ")
-    match = re.match(r"web-input_[0-9a-f]{32}，承接 Agent agent_[0-9a-f]{32}。", handoff)
+    _, marker, handoff = summary.rpartition("\nOld input ")
+    match = re.match(r"web-input_[0-9a-f]{32}, worker Agent agent_[0-9a-f]{32}\. ", handoff)
     if not marker or not match:
         return None
-    reason = handoff[match.end():].partition(" 最近输出 ")[0]
+    reason = handoff[match.end():].partition(" Recently output ")[0]
     return {
-        "模型输出达到长度上限，未能完成答复。": "output_limit",
-        "模型服务的内容过滤中止了答复。": "content_filtered",
-        "模型返回的答复格式无效。": "invalid_response",
-        "模型处理轮数已达上限。": "round_limit",
-        "工具连续调用失败。": "consecutive_tool_failures",
-        "模型服务连接中断或超时。": "transport",
-        "活动已取消": "activity_cancelled",
-        "本次处理失败，未能完成答复。": "unspecified_worker_failure",
+        "Model output has reached the maximum length limit and could not complete the response.": "output_limit",
+        "The model service's content filtering has stopped the response.": "content_filtered",
+        "The response format returned by the model is invalid.": "invalid_response",
+        "The maximum number of model processing rounds has been reached.": "round_limit",
+        "Tool call failed consecutively.": "consecutive_tool_failures",
+        "Model service connection interrupted or timeout.": "transport",
+        "Activity has been canceled": "activity_cancelled",
+        "This processing failed and the response could not be completed.": "unspecified_worker_failure",
     }.get(reason, "other")
 
 
@@ -417,9 +417,9 @@ def replay(args, pack, task):
             last = messages[-1]
             content = str(last.get("content", ""))
             reason = next((label for prefix, label in (
-                ("请先在委托环境中交付声明的文件", "missing_ordinary_path"),
-                ("先调用 work.declare_delivery", "undeclared_delivery"),
-                ("计算交付尚缺少文件", "missing_computed_file"),
+                ("Please deliver the declared file", "missing_ordinary_path"),
+                ("First call work.declare_delivery", "undeclared_delivery"),
+                ("The delivery calculation is missing the file", "missing_computed_file"),
             ) if prefix in content), None)
             with (root / "request-shapes.jsonl").open("a") as shape:
                 shape.write(json.dumps(dict(request=ordinal, message_count=len(messages), last_role=last.get("role"),

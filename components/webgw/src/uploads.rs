@@ -31,10 +31,10 @@ impl Chunk<'_> {
     fn decoded_len(&self) -> Result<usize, &'static str> {
         let data = self.data.as_bytes();
         if data.len() % 4 != 0 {
-            return Err("附件分块编码无效");
+            return Err("Attachment chunk encoding is invalid");
         }
         let padding = usize::from(data.ends_with(b"=")) + usize::from(data.ends_with(b"=="));
-        (data.len() / 4 * 3).checked_sub(padding).ok_or("附件分块编码无效")
+        (data.len() / 4 * 3).checked_sub(padding).ok_or("Attachment chunk encoding is invalid")
     }
 
     // The file already has room for its declared size. Roll back partial
@@ -44,7 +44,7 @@ impl Chunk<'_> {
         output.resize(end, 0);
         if STANDARD.decode_slice(self.data.as_bytes(), &mut output[start..]).ok() != Some(end - start) {
             output.truncate(start);
-            return Err("附件分块编码无效");
+            return Err("Attachment chunk encoding is invalid");
         }
         Ok(())
     }
@@ -93,15 +93,15 @@ impl Uploads {
             || chunk.mode.is_some_and(|m| m > 0o777)
             || (chunk.kind == EntryKind::Directory && chunk.size != 0)
         {
-            return Err("附件路径无效");
+            return Err("Attachment path is invalid");
         }
         let decoded = chunk.decoded_len()?;
         let end = chunk
             .offset
             .checked_add(decoded)
-            .ok_or("附件分块越界")?;
+            .ok_or("Attachment fragment out of bounds")?;
         if end > chunk.size || (decoded == 0 && chunk.size != 0) {
-            return Err("附件分块长度无效");
+            return Err("Attachment fragment length is invalid");
         }
         if let Some(part) = self
             .drafts
@@ -111,19 +111,19 @@ impl Uploads {
             if part.size != chunk.size || part.file.path != chunk.path
                 || part.file.kind != chunk.kind || part.file.mode != chunk.mode
             {
-                return Err("附件分块与文件不一致");
+                return Err("Attachment fragments do not match the file");
             }
             let written = part.file.bytes.len();
             if chunk.offset == written {
                 return chunk.append_to(&mut part.file.bytes, end);
             }
             if end <= written {
-                let bytes = STANDARD.decode(chunk.data.as_bytes()).map_err(|_| "附件分块编码无效")?;
+                let bytes = STANDARD.decode(chunk.data.as_bytes()).map_err(|_| "Attachment chunk encoding is invalid")?;
                 if part.file.bytes[chunk.offset..end] == bytes {
                     return Ok(());
                 }
             }
-            return Err("附件分块偏移无效");
+            return Err("Attachment fragment offset is invalid");
         }
         let files = self
             .drafts
@@ -133,21 +133,21 @@ impl Uploads {
             || chunk.offset != 0
             || files.last().is_some_and(|p| p.size != p.file.bytes.len())
         {
-            return Err("附件文件顺序无效");
+            return Err("Attachment file order is invalid");
         }
         let cost = chunk
             .size
             .checked_add(chunk.path.len() + FILE_OVERHEAD)
-            .ok_or("附件暂存空间不足")?;
+            .ok_or("Attachment temporary storage space is insufficient")?;
         self.pool
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(cost).filter(|n| *n <= STAGING_LIMIT)
             })
-            .map_err(|_| "附件暂存空间不足")?;
+            .map_err(|_| "Attachment temporary storage space is insufficient")?;
         let mut content = Vec::new();
         if content.try_reserve_exact(chunk.size).is_err() {
             self.pool.fetch_sub(cost, Ordering::Relaxed);
-            return Err("附件暂存空间不足");
+            return Err("Attachment temporary storage space is insufficient");
         }
         if let Err(error) = chunk.append_to(&mut content, end) {
             self.pool.fetch_sub(cost, Ordering::Relaxed);
@@ -172,11 +172,11 @@ impl Uploads {
     }
 
     pub(crate) fn finish(&mut self, upload: UploadRef) -> Result<Vec<UploadedFile>, &'static str> {
-        let draft = self.drafts.get(&upload.id).ok_or("附件上传不存在")?;
+        let draft = self.drafts.get(&upload.id).ok_or("Attachment upload does not exist")?;
         if draft.files.len() != upload.files
             || draft.files.iter().any(|p| p.file.bytes.len() != p.size)
         {
-            return Err("附件上传尚未完成");
+            return Err("Attachment upload is not yet complete");
         }
         if !valid_workspace_paths(
             draft
@@ -184,7 +184,7 @@ impl Uploads {
                 .iter()
                 .map(|p| (p.file.path.as_str(), p.file.kind, p.file.mode)),
         ) {
-            return Err("附件路径无效、重复或与文件目录冲突");
+            return Err("Attachment path is invalid, duplicated, or conflicts with file directory");
         }
         let mut draft = self.drafts.remove(&upload.id).unwrap();
         Ok(mem::take(&mut draft.files)

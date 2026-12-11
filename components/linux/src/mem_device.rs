@@ -79,11 +79,11 @@ impl MemDevice {
     pub(super) fn spec(self) -> CallSpec {
         CallSpec {
             name: self.name(),
-            parameters: &[("length", ValueType::U64, "最多读取的字节数")],
+            parameters: &[("length", ValueType::U64, "Maximum number of bytes to read")],
             returns: &[ValueType::Bytes],
             description: match self {
-                Self::Null => "读取空设备，始终返回零字节。",
-                _ => "从平台熵服务读取随机字节，单次最多 64 KiB。",
+                Self::Null => "Read empty device, always return zero bytes.",
+                _ => "Read random bytes from the platform entropy service, up to 64 KiB at a time.",
             },
         }
     }

@@ -190,7 +190,7 @@ impl VerifiedFragment {
             };
             let line = self.code[site.pc as usize].line;
             region.offset.checked_add(region.length).ok_or_else(|| {
-                Diagnostic::new(line, format!("绑定区域 {name} 的对象范围超出 u64"))
+                Diagnostic::new(line, format!("Binding object range of area {name} exceeds u64"))
             })?;
             let mut range = region.clone();
             if let Offset::Constant(start) = site.offset {
@@ -229,7 +229,7 @@ impl VerifiedFragment {
             NativeStop::ExitAt(pc) => {
                 let instruction = self.at(pc)?;
                 let Op::Exit(n) = instruction.op else {
-                    return Err(Diagnostic::new(instruction.line, "停止位置须为 exit"));
+                    return Err(Diagnostic::new(instruction.line, "The stop position must be exit"));
                 };
                 n
             }
@@ -240,7 +240,7 @@ impl VerifiedFragment {
                     continuation,
                 } = instruction.op
                 else {
-                    return Err(Diagnostic::new(instruction.line, "停止位置须为 call.edge"));
+                    return Err(Diagnostic::new(instruction.line, "The stop position must be call.edge"));
                 };
                 if caller_depth + stack.len() >= crate::MAX_CALL_DEPTH {
                     return Err(Diagnostic::new(instruction.line, crate::STACK_OVERFLOW));
@@ -254,13 +254,13 @@ impl VerifiedFragment {
             NativeStop::Return(pc) => {
                 let instruction = self.at(pc)?;
                 if instruction.op != Op::Return {
-                    return Err(Diagnostic::new(instruction.line, "停止位置须为 ret"));
+                    return Err(Diagnostic::new(instruction.line, "The stop position must be ret"));
                 }
                 return stack
                     .pop()
-                    .ok_or_else(|| Diagnostic::new(instruction.line, "ret 时流调用栈为空"));
+                    .ok_or_else(|| Diagnostic::new(instruction.line, "Stream call stack is empty at ret"));
             }
-            _ => return Err(Diagnostic::new(1, "停止原因或出口号不能用于边转移")),
+            _ => return Err(Diagnostic::new(1, "The stop reason or exit number cannot be used for edge transfer")),
         };
         Ok(Exit {
             fragment: self.hash,
@@ -271,7 +271,7 @@ impl VerifiedFragment {
     fn at(&self, pc: u32) -> Result<&Instruction, Diagnostic> {
         self.code
             .get(pc as usize)
-            .ok_or_else(|| Diagnostic::new(1, format!("无效指令号 {pc}")))
+            .ok_or_else(|| Diagnostic::new(1, format!("Invalid instruction number {pc}")))
     }
 
     pub(crate) fn interface_call(&self, pc: u32) -> Result<InterfaceCall<'_>, Diagnostic> {
@@ -282,7 +282,7 @@ impl VerifiedFragment {
             results,
         } = &instruction.op
         else {
-            return Err(Diagnostic::new(instruction.line, "停止位置须为 call 接口"));
+            return Err(Diagnostic::new(instruction.line, "The stop position must be a call interface"));
         };
         let Expected::Interface(types) = &self.names[*name].expected else {
             unreachable!("verified call")
@@ -361,14 +361,14 @@ impl InterfaceCall<'_> {
     /// Apply a completed reply atomically and give the dispatcher its resume PC.
     pub(crate) fn complete(&self, frame: &mut NativeFrame, values: &[Value]) -> Result<u32, Diagnostic> {
         if values.len() != self.results.len() {
-            return Err(Diagnostic::new(self.line, "接口回复的结果数与声明不符"));
+            return Err(Diagnostic::new(self.line, "The number of results returned by the interface does not match the declaration"));
         }
         let mut words = frame.words;
         for ((r, ty), value) in self.results.iter().zip(&self.types.returns).zip(values) {
             words[r.index()] = match (ty, value) {
                 (ValueType::U64, Value::U64(n)) => *n,
                 (ValueType::I64, Value::I64(n)) => *n as u64,
-                _ => return Err(Diagnostic::new(self.line, "接口回复的结果类型与声明不符")),
+                _ => return Err(Diagnostic::new(self.line, "The result type of the interface response does not match the declaration")),
             };
         }
         frame.words = words;

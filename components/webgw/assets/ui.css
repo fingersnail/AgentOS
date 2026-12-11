@@ -68,8 +68,8 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, summary:focus-visible { outline: 1px dashed var(--cyan); outline-offset: 2px; }
 .open-display, .download { color: var(--cyan); margin: .15rem 1rem 0 0; text-align: left; }
-.open-display::before { content: "[打开] "; color: var(--dim); }
-.download::before { content: "[文件] "; color: var(--dim); }
+.open-display::before { content: "[Open] "; color: var(--dim); }
+.download::before { content: "[File] "; color: var(--dim); }
 .open-display:hover, .download:hover { text-decoration: underline; }
 #close-display { margin-left: auto; color: var(--dim); font-size: .78rem; }
 #close-display::before { content: "[× "; }
