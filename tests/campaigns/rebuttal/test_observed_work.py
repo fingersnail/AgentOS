@@ -47,3 +47,25 @@ class TraceWorkTest(unittest.TestCase):
             arm("linux", 2, 100, 124)
             self.assertIsNone(result())
 
+
+class RecoveryWorkTest(unittest.TestCase):
+    def test_guest_recovery_measures_each_registered_fault_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "linux"
+            table = folder / "data/run/recovery.csv"
+            table.parent.mkdir(parents=True)
+            rows = ["0,command,MEASURED,10", "0,dependency,MEASURED,12", "0,file,MEASURED,16"]
+
+            def run(observed):
+                table.write_text("trial,failure,status,after_failure_ns\n" + "\n".join(observed) + "\n")
+                (folder / "receipt.json").write_text(json.dumps(dict(experiment="E0", key="recovery-guest",
+                    side="linux", status="complete", exit_code=0, evidence={"data/run/recovery.csv": digest_file(table)})))
+                return review(root, "E0", "recovery-guest", [("linux", ["--repeat", "1"])], [0], {"status": "complete"})
+
+            status, _, samples, _ = run(rows)
+            self.assertEqual(status, "complete")
+            self.assertEqual([r["value"] for r in samples], [10, 12, 16])
+            self.assertEqual(run(rows[:2])[0], "incomplete-work")
+            self.assertEqual(run([rows[0], rows[0], rows[2]])[0], "incomplete-work")
+            self.assertEqual(run([*rows[:2], rows[2].replace("MEASURED", "FAIL")])[0], "collection-failed")

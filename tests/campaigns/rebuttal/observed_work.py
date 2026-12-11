@@ -149,6 +149,26 @@ def native(folder, receipt, command):
                    n, len(r["samples_ns"]), "p99_ns", r["p99_ns"])]
 
 
+def recovery(folder, receipt, command):
+    path = evidence(folder, receipt, "data/**/recovery.csv")
+    repeats = int(option(command, "--repeat"))
+    planned = {(trial, fault) for trial in range(repeats) for fault in ("command", "dependency", "file")}
+    results = []
+    seen = set()
+    for row in rows(path):
+        trial, fault = int(row["trial"]), row["failure"]
+        if (trial, fault) not in planned or (trial, fault) in seen:
+            raise ShortWork("unexpected or repeated recovery trial")
+        seen.add((trial, fault))
+        if row["status"] != "MEASURED":
+            raise ValueError(row.get("reason") or f"{fault} recovery failed")
+        results.append(sample(path, folder, receipt, "recovered faults", 1, 1, "after_failure_ns",
+                              int(row["after_failure_ns"]), variant=fault, trial=trial))
+    if seen != planned:
+        raise ShortWork(f"{len(seen)}/{len(planned)} registered recovery trials")
+    return results
+
+
 def waiting(folder, receipt, command):
     path = evidence(folder, receipt, "data/**/waiting-cli.csv")
     counts = set()
@@ -174,7 +194,9 @@ def waiting(folder, receipt, command):
 
 def review(path, exp, key, arms, cpus, result):
     """Return a derived verdict alongside original per-arm statuses and measured amounts."""
-    supported = exp == "E3" or exp == "E5" or (exp, key) in {("E0", "waiting"), ("E4", "subscription-order"), ("E6", "index")}
+    supported = exp in ("E3", "E5") or (exp, key) in {
+        ("E0", "waiting"), ("E0", "recovery-guest"), ("E4", "subscription-order"), ("E6", "index"),
+    }
     if not supported or not arms or not result or not cpus:
         return None
     samples, recovered, short = [], set(), []
@@ -201,6 +223,8 @@ def review(path, exp, key, arms, cpus, result):
                 samples.extend(benchmark(folder, receipt, command))
             elif "baselines.e5" in command:
                 samples.extend(native(folder, receipt, command))
+            elif (exp, key, side) == ("E0", "recovery-guest", "linux"):
+                samples.extend(recovery(folder, receipt, command))
             elif side == "linux-clis" or (exp, key, side) == ("E0", "waiting", "linux"):
                 samples.extend(waiting(folder, receipt, command))
             else:
