@@ -280,6 +280,13 @@ class Replay:
         if self.plan:
             if turn != len(self.sent):
                 raise ValueError("request outside the fixed sequence")
+            # A foreground-only round needs its matching tool result even when
+            # the next response is just the transport closeout.
+            if (route == "messages" and not self.persistent and 0 < turn <= len(self.tools)
+                    and self.tools[turn - 1][1] == "Bash"
+                    and turn - 1 not in self.plan.get("terminal_observations", ())):
+                from shell_continuation import require_foreground_bash_result
+                require_foreground_bash_result(req, f"call_{ordinal - 1}", turn - 1)
             if turn == len(self.plan["rounds"]):
                 script = self.plan.get("sha256")
                 if (self.plan.get("final_tool_reply") is True and 0 < turn == len(self.codes) and script

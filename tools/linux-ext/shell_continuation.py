@@ -25,9 +25,10 @@ def native_result(route, req, call_id, logical, pending):
         for message in reversed(req.get("messages", [])):
             for block in reversed(message.get("content", []) if isinstance(message.get("content"), list) else []):
                 if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == call_id:
-                    content = block.get("content")
+                    content = block.get("content", "")
                     if isinstance(content, list):
-                        if not all(b.get("type") == "text" for b in content):
+                        if not all(isinstance(b, dict) and b.get("type") == "text"
+                                   and isinstance(b.get("text"), str) for b in content):
                             return None
                         content = "".join(b["text"] for b in content)
                     if block.get("is_error"):
@@ -70,6 +71,15 @@ def claude_page(text, pending):
     if state != "running" and value is None:
         raise ValueError("CLI task returned no terminal exit")
     return pending["activity"], None if state == "running" else int(value), data
+
+
+def require_foreground_bash_result(req, call_id, logical):
+    text = native_result("messages", req, call_id, logical, None)
+    if not isinstance(text, str):
+        raise ValueError(f"missing native Bash result for {call_id} at round {logical}")
+    running = claude_page(text, None)
+    if running:
+        raise ValueError(f"native Bash {call_id} is still running as {running[0]} at fixed round {logical}")
 
 
 def observe(route, req, tools, logical, ordinal, pending, catalog):

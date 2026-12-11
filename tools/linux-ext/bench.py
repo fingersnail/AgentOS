@@ -372,9 +372,16 @@ def trial(cli, mode, task, steps, out, timeout, clock, scheduler, repeat, slot=N
                 f"{cli} {mode} rc={proc.returncode} {fixture.errors[:2] if fixture else []} "
                 f"{proc.stderr[-600:]} {proc.stdout[-500:]}"
             )
+        step_file = work / "steps.jsonl"
+        observations = [json.loads(s) for s in step_file.read_bytes().splitlines()] if step_file.exists() else []
+        observed = [r["step"] for r in observations]
         if task:
             if plan:
-                marker = (work / ".declared-output").read_text()
+                try:
+                    marker = (work / ".declared-output").read_text()
+                except FileNotFoundError as exc:
+                    raise ValueError(f"missing .declared-output after CLI completion, "
+                                     f"recorded tool steps {observed} of {steps}") from exc
                 if bundle and task.file_set:
                     declared = json.loads(marker)
                     if declared != task.delivery_paths:
@@ -405,9 +412,6 @@ def trial(cli, mode, task, steps, out, timeout, clock, scheduler, repeat, slot=N
         else:
             expect = sum((v + steps * (steps + 1) // 2) % 65521 for v in values)
             ok, detail = int((work / "answer").read_text()) == expect, "sum of all transformed rows"
-        step_file = work / "steps.jsonl"
-        observations = [json.loads(s) for s in step_file.read_bytes().splitlines()] if step_file.exists() else []
-        observed = [r["step"] for r in observations]
         if observed != list(range(1, steps + 1)):
             raise ValueError(f"tool step records differ from the registered sequence: expected 1..{steps}, observed {observed}")
         previews = {}

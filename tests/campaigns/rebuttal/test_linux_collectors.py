@@ -16,6 +16,59 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_fixed_bash_round_needs_its_own_foreground_result(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+            from shell_continuation import NativeShellError
+
+            tools = [{"name": "Bash", "input_schema": {"properties": {"command": {"type": "string"}}}}]
+            plan = {"rounds": [[{"tool": "exec_command"}], [{"tool": "complete"}]]}
+            for result, error in (
+                ({"content": [{"type": "text", "text": "written"}]}, None),
+                ({}, None),  # A tool result can acknowledge a command with no output.
+                ({"is_error": True, "content": "native tool refused the command"}, NativeShellError),
+                ({"tool_use_id": "unrelated", "content": "written"}, ValueError),
+                ({"content": "Command running in background with ID: job1. Output is being written to: /tmp/log"}, ValueError),
+            ):
+                with self.subTest(result=result):
+                    replay = Replay(["pass"], False, None, plan=plan, cli="claude")
+                    first, _ = replay.response("messages", {"tools": tools})
+                    call = first["content"][0]
+                    block = {"type": "tool_result", "tool_use_id": call["id"], **result}
+                    request = {"tools": tools, "messages": [{"role": "user", "content": [block]}]}
+                    if error:
+                        with self.assertRaises(error) as caught:
+                            replay.response("messages", request)
+                        if error is NativeShellError:
+                            self.assertEqual(caught.exception.receipt["result"], result["content"])
+                        self.assertEqual(len(replay.sent), 1)
+                        self.assertEqual(replay.polls, 0)
+                    else:
+                        reply, _ = replay.response("messages", request)
+                        self.assertEqual(reply["content"][0]["text"], "complete")
+
+    def test_registered_background_bash_round_keeps_its_poll_and_exit(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+
+            tools = [{"name": "Bash"}, {"name": "TaskOutput"}]
+            plan = {"rounds": [[{"tool": "exec_command"}], [{"tool": "complete"}]], "terminal_observations": [0]}
+            replay = Replay(["pass"], False, None, plan=plan, cli="claude")
+            reply, _ = replay.response("messages", {"tools": tools})
+            for content in (
+                "Command running in background with ID: job1. Output is being written to: /tmp/log",
+                "<task_id>job1</task_id><status>completed</status><exit_code>0</exit_code><output>ok</output>",
+            ):
+                call = reply["content"][0]
+                block = {"type": "tool_result", "tool_use_id": call["id"], "content": content}
+                reply, _ = replay.response("messages", {"tools": tools, "messages": [{"role": "user", "content": [block]}]})
+            self.assertEqual(reply["content"][0]["text"], "complete")
+            self.assertEqual([row["kind"] for row in replay.shell_controls], ["TaskOutput"])
+            self.assertEqual([row["exit_code"] for row in replay.shell_terminals], [0])
+            self.assertEqual(len(replay.sent), 2)
+
     def test_failed_linux_peer_reports_only_confirmed_global_oom_victims(self):
         from campaigns.rebuttal import waiting_memory
         from export import linux_guest_oom
