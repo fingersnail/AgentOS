@@ -98,6 +98,17 @@ pub(crate) fn memory_usage(r: &Registry) {
     ));
 }
 
+fn serial_transmit(r: &Registry) {
+    let serial = r.require::<Arc<dyn SerialDevice>>();
+    let files = r.require::<Arc<dyn BootFiles>>();
+    let data = files.get("tx").expect("serial fixture");
+    let (first, second) = data.split_at(data.len() / 2);
+    serial.write(b"serial-tx begin\n").unwrap();
+    serial.write(first).unwrap();
+    serial.write(second).unwrap();
+    serial.write(b"serial-tx end\n").unwrap();
+}
+
 pub(crate) fn boot_files(r: &Registry) {
     use agent_base::sha256::{Digest, Sha256};
 
@@ -160,6 +171,7 @@ pub(crate) fn install(r: &mut agent_assembly::Registry) {
     }
     r.scenario("smp", smp);
     r.scenario("serial-ready", serial_ready);
+    r.scenario("serial-tx", serial_transmit);
     r.scenario("memory-usage", memory_usage);
     r.scenario("boot-files", boot_files);
     r.scenario("exception", exception);

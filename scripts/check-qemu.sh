@@ -19,6 +19,7 @@ tools/smoke.sh domain-basic 'domain-basic: ok'
 tools/smoke.sh echo 'smoke: ok'
 tools/smoke.sh arp 'arp: ok'
 python3 -B tools/test_boot_files.py --kernel "$kernel"
+python3 -B tests/serial_tx.py --kernel "$kernel"
 python3 tools/tls-client.py --kernel "$kernel"
 python3 tools/tls-proxy.py check --kernel "$kernel"
 tools/smoke.sh smp 'smp: ok' --smp 4

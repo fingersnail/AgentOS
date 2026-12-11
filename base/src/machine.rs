@@ -2,7 +2,7 @@
 use crate::apic::DeferredPoll;
 use crate::sync::{InstallSlot, IrqGuard, IrqSpinLock, ThreadLock, irq_lock};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use core::{
     arch::asm,
     fmt::{self, Write},
@@ -39,6 +39,9 @@ const FIFO_WAITER: u8 = 2;
 // Set on shutdown. An in-flight owner clears its own bits after its port write.
 const FIFO_CLOSING: u8 = 4;
 static DRAINING: AtomicU8 = AtomicU8::new(FIFO_FREE);
+// Only the FIFO owner advances this after its port write. Queue length also
+// reflects concurrent producers and cannot tell a waiting writer about progress.
+static TX_SENT: AtomicU64 = AtomicU64::new(0);
 static TX_POLL: InstallSlot<DeferredPoll> = InstallSlot::new();
 static TX: ThreadLock<VecDeque<u8>> = ThreadLock::new(VecDeque::new());
 struct Uart {
@@ -220,6 +223,7 @@ enum TxProgress {
     Remaining(usize),
     HardwareBusy,
     Contended,
+    Unavailable,
 }
 
 // A continuously writable UART gets one bounded batch per deferred poll.
@@ -230,7 +234,7 @@ fn poll_output() {
     report_wait_notices();
     for _ in 0..TX_BATCH_BYTES / FIFO {
         match pump_fifo() {
-            TxProgress::Remaining(0) => return,
+            TxProgress::Remaining(0) | TxProgress::Unavailable => return,
             TxProgress::Remaining(_) => {}
             TxProgress::Contended => {
                 // The owner posts the next poll on release. If release already
@@ -267,7 +271,10 @@ fn pump_fifo() -> TxProgress {
     {
         return TxProgress::Contended;
     }
-    let progress = if unsafe { in8(COM1 + 5) } & 0x20 != 0 {
+    let status = unsafe { in8(COM1 + 5) };
+    let progress = if status == 0xff {
+        TxProgress::Unavailable
+    } else if status & 0x20 != 0 {
         let mut bytes = [0u8; FIFO];
         let (n, remaining) = TX.with(|q| {
             let n = q.len().min(FIFO);
@@ -278,6 +285,8 @@ fn pump_fifo() -> TxProgress {
         });
         if n != 0 {
             write_fifo(&bytes[..n]);
+            let sent = TX_SENT.load(Ordering::Relaxed);
+            TX_SENT.store(sent.wrapping_add(n as u64), Ordering::Relaxed);
         }
         TxProgress::Remaining(remaining)
     } else {
@@ -305,42 +314,45 @@ fn enqueue(fill: impl FnOnce(&mut VecDeque<u8>)) -> bool {
     {
         return false;
     }
-    let (idle, backlog) = TX.with(|q| {
+    // Apply backpressure before admission. Once accepted, the queue owns the
+    // entire write, including bytes a concurrent FIFO owner may already have sent.
+    let start_output = TX.with(|q| {
         let idle = q.is_empty();
         fill(q);
-        (idle, q.len())
+        idle && !q.is_empty()
     });
-    if idle && backlog != 0 {
+    if start_output {
         schedule_output();
-    }
-    if backlog >= HIGH_WATER && !crate::carriers::on_interrupt_worker() {
-        return drain_to(HIGH_WATER / 2);
     }
     true
 }
 
 fn drain_to(limit: usize) -> bool {
-    let mut stalled = 0;
-    let mut previous = usize::MAX;
-    while stalled < UART_POLLS {
-        if let TxProgress::Remaining(remaining) = pump_fifo() {
-            if remaining <= limit {
-                return true;
-            }
-            if remaining < previous {
-                stalled = 0;
-            }
-            previous = remaining;
+    let stall_ticks = crate::apic::timer_rates_hz().0;
+    let mut last_sent = TX_SENT.load(Ordering::Relaxed);
+    let mut since = crate::apic::tsc();
+    loop {
+        match pump_fifo() {
+            TxProgress::Remaining(n) if n <= limit => return true,
+            TxProgress::Unavailable => return false,
+            _ => {}
         }
-        stalled += 1;
+        let now = crate::apic::tsc();
+        let sent = TX_SENT.load(Ordering::Relaxed);
+        if sent != last_sent {
+            since = now;
+            last_sent = sent;
+        } else if now.saturating_sub(since) >= stall_ticks {
+            return false;
+        }
         core::hint::spin_loop();
     }
-    false
 }
 
 /// Wait until buffered writes have reached the UART data register.
 pub fn flush_console() {
-    if CONSOLE_PRESENT.load(Ordering::Acquire) && drain_to(0) {
+    if CONSOLE_PRESENT.load(Ordering::Acquire) && (!BUFFERED.load(Ordering::Acquire) || drain_to(0))
+    {
         wait_line_status(0x40);
     }
 }
