@@ -342,6 +342,41 @@ mod tests {
     use iface_display::ConversationOutputs;
 
     #[test]
+    fn workspace_page_writers_can_copy_an_uploaded_revision() {
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use core::sync::atomic::Ordering;
+        use iface_object::{AtomicPageAdmission, RegionPages};
+
+        let records = crate::records::tests::mounted_records();
+        let source = records.objects.create(WebType::Attachment.name(), ObjectData {
+            bytes: b"original".to_vec(), references: Vec::new(),
+        }).unwrap();
+        for atomic in [false, true] {
+            let file = iface_environment::Region::from_revision(records.objects.as_ref(), &source, 8).unwrap();
+            let pin = records.environments.mapping_pin(&file.object).unwrap();
+            if atomic {
+                let AtomicPageAdmission::Granted(step) = records.objects.clone()
+                    .begin_atomic_pages(core::slice::from_ref(&pin), None).unwrap()
+                else { panic!("fresh workspace is already in use") };
+                step.with_operands(&mut |words| {
+                    let previous = words[0].writable().unwrap()[0].swap(u64::from_le_bytes(*b"modified"), Ordering::SeqCst);
+                    assert_eq!(previous.to_le_bytes(), *b"original");
+                });
+                step.publish(&[BTreeSet::from([0])]).unwrap();
+            } else {
+                let mut lease = records.objects.clone().borrow_pages(&pin).unwrap();
+                assert_eq!(lease.view().to_bytes(), b"original");
+                let page = RegionPages::page_from_bytes(b"modified").unwrap();
+                lease.commit(&BTreeMap::from([(0, page)])).unwrap();
+            }
+            let mut bytes = [0; 8];
+            records.environments.read_resolved_region(&file, 0, &mut bytes).unwrap();
+            assert_eq!(&bytes, b"modified");
+            assert_eq!(records.objects.region_pages(&source).unwrap().to_bytes(), b"original");
+        }
+    }
+
+    #[test]
     fn attachments_share_read_only_pages_across_distinct_live_revisions() {
         let records = crate::records::tests::mounted_records();
         let body = alloc::vec![0x42; 64 * 1024 + 3];

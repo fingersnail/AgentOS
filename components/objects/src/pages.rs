@@ -2,7 +2,7 @@ pub(super) mod atomic;
 mod group;
 pub(super) mod retained;
 use super::{Manager, Registry};
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use iface_object::{
     ByteBacking, BytePin, ChangeKind, ObjectError, ObjectVersion, Objects, PageRecord, RegionLease,
     RegionPage, RegionPages, Version, VersionHandle,
@@ -40,11 +40,17 @@ impl<L: Locked<Registry>> Manager<L> {
         })
     }
 
-    pub(super) fn page_record(&self, revision: &ObjectVersion) -> Result<PageRecord, ObjectError> {
-        self.page_provider(revision)?
-            .byte_backing(revision, revision)
+    fn lease_record(&self, pin: &BytePin) -> Result<PageRecord, ObjectError> {
+        let provider = self.page_provider(&pin.source)?;
+        if pin.target != pin.source {
+            // A private copy inherits only the source bytes. The source provider
+            // can supply immutable pages without supporting replacement leases.
+            return Ok(PageRecord { pages: provider.read_only_pages(&pin.source)?, references: Vec::new() });
+        }
+        provider
+            .byte_backing(&pin.target, &pin.source)
             .ok_or(ObjectError::Unsupported)?
-            .read_pages(revision)
+            .read_pages(&pin.source)
     }
 }
 
@@ -186,11 +192,7 @@ impl<L: Locked<Registry> + Send + Sync> Manager<L> {
             if published != pin.target.version {
                 return Err(ObjectError::Conflict);
             }
-            let mut record = self.page_record(&pin.source)?;
-            if pin.target != pin.source {
-                record.references.clear();
-            }
-            Ok(record)
+            self.lease_record(pin)
         })();
         let data = match result {
             Ok(data) => data,

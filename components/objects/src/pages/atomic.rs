@@ -23,10 +23,7 @@ pub(crate) struct LiveRegion {
 }
 
 impl LiveRegion {
-    fn new(pin: &BytePin, mut record: PageRecord, retained: VersionHandle) -> Result<Self, ObjectError> {
-        if pin.target != pin.source {
-            record.references.clear();
-        }
+    fn new(pin: &BytePin, record: PageRecord, retained: VersionHandle) -> Result<Self, ObjectError> {
         let len = record.pages.len();
         let mut words = Vec::new();
         words.try_reserve_exact(len.div_ceil(8)).map_err(|_| ObjectError::OutOfMemory)?;
@@ -349,7 +346,7 @@ impl<L: Locked<Registry> + Send + Sync + 'static> Manager<L> {
                     if version != pin.target.version {
                         return Ok(AtomicPageAdmission::Contended(pin.clone()));
                     }
-                    let record = self.page_record(&pin.source)?;
+                    let record = self.lease_record(pin)?;
                     let retained = self.retain_version(&pin.target)?;
                     let live = LiveRegion::new(pin, record, retained)?;
                     regions.push(Arc::try_new(live).map_err(|_| ObjectError::OutOfMemory)?);
