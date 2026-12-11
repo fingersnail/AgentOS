@@ -3,6 +3,7 @@ from collections import Counter
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import re
 
@@ -11,7 +12,8 @@ from .task_protocol import EXTENDED, declaration
 from .terminalbench import CACHE, COMMIT, read_index
 
 GUEST_MEMORY_MIB = 4096
-COHORT = Path(__file__).resolve().parents[1] / "fixtures/t0324/recording-cohort.json"
+REPLAY_EVIDENCE = Path(os.environ.get("AGENT_OS_REPLAY_EVIDENCE", Path(__file__).resolve().parents[1])).resolve()
+COHORT = REPLAY_EVIDENCE / "fixtures/t0324/recording-cohort.json"
 BATCH2 = COHORT.with_name("recording-batch2.json")
 RULES = (
     ("offline", "Task inputs, tools and the original checker are available offline."),

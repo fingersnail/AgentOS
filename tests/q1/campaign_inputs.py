@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from .eligibility import COHORT, BATCH2, METADATA_ONLY, approved_cohort
+from .eligibility import COHORT, BATCH2, METADATA_ONLY, REPLAY_EVIDENCE, approved_cohort
 from .file_plan import canonical, digest
 from .reference_volume import digest as file_digest
 from .replay_bundle import build, validate
@@ -15,7 +15,7 @@ from .stage_terminal import check_mode
 from .terminalbench import CACHE
 
 ROOT = Path(__file__).resolve().parents[2]
-NATIVE = ROOT / "tests/guest-probes/workloads/terminal/native"
+NATIVE = REPLAY_EVIDENCE / "guest-probes/workloads/terminal/native"
 LEDGER = ROOT / "tests/fixtures/t0337/tasks.csv"
 
 

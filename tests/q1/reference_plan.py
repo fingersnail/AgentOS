@@ -9,14 +9,13 @@ from urllib.request import urlopen
 
 import yaml
 
-from .eligibility import paired_references
+from .eligibility import REPLAY_EVIDENCE, paired_references
 from .file_plan import canonical, digest
 from .recorded_plan import round_identity, script_digest
 from .terminalbench import COMMIT, REPO, verified
 from .task_protocol import declaration
 
-TESTS = Path(__file__).resolve().parents[1]
-INDEX = TESTS / "fixtures/terminal-bench-solutions.json"
+INDEX = REPLAY_EVIDENCE / "fixtures/terminal-bench-solutions.json"
 
 
 def shell_commands(source):
@@ -130,7 +129,7 @@ def main(argv=None):
         "--source", type=Path, required=True, help="root containing original-tasks/"
     )
     p.add_argument(
-        "--references", type=Path, default=TESTS / "fixtures/t0324/references.json"
+        "--references", type=Path, default=REPLAY_EVIDENCE / "fixtures/t0324/references.json"
     )
     p.add_argument("--out", required=True, type=Path)
     p.add_argument(
