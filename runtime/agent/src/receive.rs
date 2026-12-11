@@ -386,10 +386,22 @@ impl WakeReceiver {
         }
         let state = &self.lanes[receiver].0;
         let notified = state.swap(0, Ordering::AcqRel) & PENDING != 0;
-        let mut pending = if notified { 1 << receiver } else { 0 };
-        if rt.services.events.has_reservable_wake(partition)
+        let events = &rt.services.events;
+        let mut pending = if events.has_reservable_wake(partition) {
+            1 << partition
+        } else {
+            0
+        };
+        // A peer can claim the work that set PENDING before this handoff.
+        // Disarm first so a later publisher can submit its own worker.
+        // Preserve blocked heads, held retries and a mailbox being filled.
+        if notified
+            && (pending != 0
+                || self.direct[receiver].try_with(|slot| slot.is_some()).unwrap_or(true)
+                || rt.host.deliveries.has_held()
+                || (0..WAKE_PARTITIONS).any(|i| events.first_sequence(i).is_some()))
         {
-            pending |= 1 << partition;
+            pending |= 1 << receiver;
         }
         if pending != 0 {
             self.notify(pending);
@@ -499,6 +511,51 @@ impl WakeReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_skips_a_consumed_notice_and_resubmits_a_waiting_mailbox_once() {
+        let (rt, host) = super::super::tests::setup();
+        let jobs = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let submissions = jobs.clone();
+        let receiver = rt.enable_wake_receiver(
+            host,
+            1,
+            || {},
+            Some(Arc::new(move |_, step| submissions.lock().unwrap().push_back(step))),
+            |e| panic!("{e:?}"),
+        );
+        receiver.enable_executor_dispatch();
+        let id = |random| ObjectId {
+            kind: "activity".into(),
+            random,
+        };
+
+        // The last receipt was already claimed when its notification arrived.
+        receiver.lanes[0].0.store(ACTIVE, Ordering::Release);
+        receiver.notify(1);
+        assert!(receiver.serve(&rt, 0, 0, 0, Activation::Prepared(id(1))));
+        assert!(jobs.lock().unwrap().is_empty());
+
+        // A publisher still holding the mailbox lock can finish the transfer
+        // after handoff. The old carrier must allow its successor to start.
+        receiver.notify(1);
+        let (done, handed_off) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let result = receiver.direct[0].with(|slot| {
+                scope.spawn(|| {
+                    done.send(receiver.serve(&rt, 0, 0, 0, Activation::Prepared(id(2)))).unwrap();
+                });
+                let result = handed_off.recv_timeout(std::time::Duration::from_secs(5));
+                *slot = Some((0, id(3)));
+                result
+            });
+            assert_eq!(result, Ok(false));
+        });
+        let job = jobs.lock().unwrap().pop_front().unwrap();
+        assert_eq!(job(), 1);
+        assert!(jobs.lock().unwrap().is_empty());
+        assert_eq!(receiver.lanes[0].0.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn a_continuously_refilled_prepared_mailbox_yields_every_eight_receipts() {

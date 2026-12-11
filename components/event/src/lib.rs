@@ -1654,7 +1654,9 @@ impl<L: Locked<EventState>> EventBus<L> {
 
 impl<L: Locked<EventState> + Send + Sync> iface_event::PartitionedWakes for EventBus<L> {
     fn has_reservable_wake(&self, partition: usize) -> bool {
-        partition < iface_event::WAKE_PARTITIONS
+        // The publisher installs the head before notifying the receiver. An
+        // enqueue racing an empty observation supplies its own notification.
+        self.first_sequence(partition).is_some()
             && self.partition(partition, |q| q.has_reservable_wake())
     }
 

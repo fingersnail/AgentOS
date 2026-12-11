@@ -114,14 +114,9 @@ impl Admissions {
     }
 
     pub fn pending(&self, index: &dyn PartitionedWakes) -> bool {
-        let mut examined = 0;
-        while let Some(i) = index.oldest_partition(0, examined) {
-            if index.has_reservable_wake(i) {
-                return true;
-            }
-            examined |= 1 << i;
-        }
-        self.has_held()
+        // Disarming only needs to know whether work exists. The next claim
+        // still chooses the oldest publication, including its CPU tie-break.
+        (0..WAKE_PARTITIONS).any(|i| index.has_reservable_wake(i)) || self.has_held()
     }
 
     pub fn resume(&self, receipt: Receipt, live: impl FnOnce() -> bool) {

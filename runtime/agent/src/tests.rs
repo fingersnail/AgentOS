@@ -127,6 +127,7 @@ pub(super) struct HostFixture {
     providers: Mutex<BTreeMap<String, Box<dyn TypeProvider>>>,
     subs: Mutex<BTreeMap<ObjectId, Subscription>>,
     wakes: Arc<Mutex<VecDeque<(ObjectId, Event)>>>,
+    wake_sequence_reads: AtomicU64,
     published: Mutex<Vec<Event>>,
     runtime: Mutex<alloc::sync::Weak<Runtime>>,
     categories: Mutex<BTreeMap<ObjectVersion, iface_activity::ExecutorCategory>>,
@@ -275,6 +276,7 @@ impl iface_event::PartitionedWakes for HostFixture {
     }
 
     fn first_sequence(&self, partition: usize) -> Option<u64> {
+        self.wake_sequence_reads.fetch_add(1, SeqCst);
         self.wakes
             .lock()
             .unwrap()
@@ -1000,6 +1002,75 @@ fn a_busy_wake_root_waits_for_completion_before_retrying_its_next_event() {
     host.cancel(&second_roots[0]).unwrap();
     host.join();
     assert_eq!(roots_for(&third).len(), 1);
+    assert!(rt.wake_one().unwrap().is_none());
+}
+
+#[test]
+fn checking_for_pending_admission_preserves_busy_heads_without_ranking_them() {
+    use iface_event::PartitionedWakes;
+
+    let (rt, host) = setup();
+    let owner = rt.create(spec(&rt, Arc::new(HarnessFn(|_| finished())))).unwrap();
+    let lane = iface_event::wake_partition(&owner);
+    let first = rt.send(&owner, &owner, None, Value::U64(1)).unwrap();
+    let second = rt.send(&owner, &owner, None, Value::U64(2)).unwrap();
+    let claim = || host.reserve_shared_wake(lane, &Default::default()).unwrap();
+    let pending = || rt.host.deliveries.pending(host.as_ref());
+    let before = host.wake_sequence_reads.load(SeqCst);
+    let (_, event, permit) = claim();
+    assert_eq!(event.id, first);
+    assert!(!pending());
+    drop(permit);
+    assert!(pending());
+    assert_eq!(claim().1.id, second);
+    assert!(!pending());
+    assert_eq!(host.wake_sequence_reads.load(SeqCst), before);
+}
+
+#[test]
+fn publication_during_receiver_handoff_reaches_both_harnesses_once() {
+    use iface_event::{WakeMeasurements, WakeObserver};
+
+    struct PublishNext {
+        host: Arc<HostFixture>,
+        event: Mutex<Option<Event>>,
+    }
+    impl WakeObserver for PublishNext {
+        fn started(&self, _: CpuId) -> Option<u64> { Some(0) }
+        fn finished(&self, _: CpuId, _: u64) {}
+        fn admitted(&self, _: CpuId, _: &ObjectId, _: u64, _: u64) {
+            if let Some(event) = self.event.lock().unwrap().take() {
+                self.host.publish(event).unwrap();
+            }
+        }
+    }
+
+    let (rt, host) = setup();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let spec = spec(&rt, Arc::new(HarnessFn(move |input: Input| {
+        recorder.lock().unwrap().push((input.caller.agent, input.events[0].id.clone()));
+        finished()
+    })));
+    let a = rt.create(spec.clone()).unwrap();
+    let b = rt.create(spec).unwrap();
+    let receiver = rt.enable_wake_receiver(host.clone(), 1, || {}, None, |e| panic!("{e:?}"));
+    receiver.enable_executor_dispatch();
+
+    // The first owner is bound, but its receiver has not yet reclaimed the
+    // lane. Publish to the other owner on that same receiver lane.
+    let next = rt.message_event(&a, &b, None, Value::U64(2)).unwrap();
+    let second = next.id.clone();
+    let _observation = receiver.subscribe(Arc::new(PublishNext {
+        host: host.clone(),
+        event: Mutex::new(Some(next)),
+    })).unwrap();
+    let first = rt.send(&a, &a, None, Value::U64(1)).unwrap();
+    host.join();
+    while let Some(activity) = host.next(0) {
+        rt.run_step(&activity.id).unwrap();
+    }
+    assert_eq!(*seen.lock().unwrap(), [(a, first), (b, second)]);
     assert!(rt.wake_one().unwrap().is_none());
 }
 

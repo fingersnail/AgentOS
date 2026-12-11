@@ -905,6 +905,43 @@ fn wake_timing_follows_the_delivered_owner_and_can_be_detached() {
 }
 
 #[test]
+fn empty_wake_partitions_need_no_queue_lock_and_reopen_on_publication() {
+    use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+
+    struct Counted<T>(Mutex<T>, Arc<AtomicUsize>);
+    impl<T> iface_platform::Locked<T> for Counted<T> {
+        fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            f(&mut self.0.lock().unwrap())
+        }
+    }
+    let locks = Arc::new(AtomicUsize::new(0));
+    let bus = EventBus::new(agent_base::sync::ThreadLock::new(EventState::new(4)))
+        .with_delivery_partitions(|p| Counted(Mutex::new(p), locks.clone()));
+    let owner = id("agent", 9);
+    let lane = iface_event::wake_partition(&owner);
+    bus.subscribe(sub(1, &owner, Delivery::Wake)).unwrap();
+    let empty = || {
+        let before = locks.load(Ordering::Relaxed);
+        for i in 0..=iface_event::WAKE_PARTITIONS {
+            assert!(!bus.has_reservable_wake(i));
+        }
+        assert_eq!(locks.load(Ordering::Relaxed), before);
+    };
+    empty();
+    bus.publish(event(20, "change", &owner)).unwrap();
+    let (_, first, permit) = bus.reserve_shared_wake(lane, &Default::default()).unwrap();
+    assert_eq!(first.id.random, 20);
+    empty();
+    bus.publish(event(21, "change", &owner)).unwrap();
+    assert!(!bus.has_reservable_wake(lane));
+    drop(permit);
+    assert!(bus.has_reservable_wake(lane));
+    assert_eq!(bus.take_partition(lane).unwrap().1.id.random, 21);
+    empty();
+}
+
+#[test]
 fn reservation_skips_a_busy_recipient_in_the_same_partition() {
     let bus = bus(8);
     let a = id("agent", 1);
