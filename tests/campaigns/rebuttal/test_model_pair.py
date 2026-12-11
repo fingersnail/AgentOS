@@ -11,6 +11,7 @@ from unittest.mock import patch
 import checker_vm
 import model_pair
 from campaigns.rebuttal import slots
+from campaigns.rebuttal.checker_fixture import write_checker_bundle
 
 
 class ReplayEntryTest(unittest.TestCase):
@@ -28,11 +29,11 @@ class ReplayEntryTest(unittest.TestCase):
             (self.image / "grade-job" / name).touch()
         (self.data / "capture.json").write_text("{}")
         (self.root / "kernel").write_bytes(b"kernel")
-        (bundle / "check.py").write_text(
-            "from pathlib import Path\nimport sys\n"
-            "sys.exit(0 if Path(sys.argv[1]).read_text() == 'accepted' else 23)\n")
+        bundle_sha = write_checker_bundle(bundle, "reference_solution", outputs=["/app/answer"], checker=(
+            b"from pathlib import Path\nimport sys\n"
+            b"sys.exit(0 if Path(sys.argv[1]).read_text() == 'accepted' else 23)\n"))
         self.command = ["replay", "--out", str(self.data), "--cache", str(cache),
-                        "--bundle", str(bundle), "--sha256", "bundle-sha", "--width", "1",
+                        "--bundle", str(bundle), "--sha256", bundle_sha, "--width", "1",
                         "--kernel", str(self.root / "kernel")]
 
     def test_original_checker_launch_and_exit(self):
@@ -49,9 +50,10 @@ class ReplayEntryTest(unittest.TestCase):
             job, arm = shares["job"], shares["results"]
             self.assertEqual((job / "grade-in-guest.py").read_bytes(), Path(checker_vm.__file__).read_bytes())
             self.assertEqual(json.loads((job / "input.json").read_bytes())["width"], 1)
+            oracle = json.loads((job / "bundle/bundle.json").read_bytes())["oracle"]["/tests/test_outputs.py"]
             # The transport runs the one-file checker and forwards its process status through the guest exit file.
-            return original_popen(["sh", "-c", '"$1" -B "$2/bundle/check.py" "$3/data/answer"; echo "$?" > "$3/guest-exit"',
-                                   "transport", sys.executable, job, arm], **kwargs)
+            return original_popen(["sh", "-c", '"$1" -B "$2" "$3/data/answer"; echo "$?" > "$3/guest-exit"',
+                                   "transport", sys.executable, job / "bundle/blobs" / oracle, arm], **kwargs)
 
         cases = [
             ([], [], model_pair.DEFAULT_CELL_TIMEOUT, "accepted", 0),
