@@ -280,6 +280,9 @@ class Replay:
         if self.plan:
             if turn != len(self.sent):
                 raise ValueError("request outside the fixed sequence")
+            if self.persistent and 0 < turn <= len(self.tools):
+                from shell_continuation import require_interpreter_result
+                require_interpreter_result(route, req, f"call_{ordinal - 1}", turn - 1)
             # A foreground-only round needs its matching tool result even when
             # the next response is just the transport closeout.
             if (route == "messages" and not self.persistent and 0 < turn <= len(self.tools)

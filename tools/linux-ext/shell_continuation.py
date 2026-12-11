@@ -1,5 +1,6 @@
-"""Follow a native CLI process using the tool that owns its output cursor."""
+"""Validate native CLI tool results and follow their shell output cursors."""
 import hashlib
+import json
 import re
 import time
 
@@ -16,27 +17,72 @@ class NativeShellError(ValueError):
         super().__init__(f"native {origin} {details} at round {logical} ({call_id})")
 
 
-def native_result(route, req, call_id, logical, pending):
+def tool_result_block(route, req, call_id):
     if route == "responses":
         for item in reversed(req.get("input", [])):
             if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id") == call_id:
-                return item.get("output")
+                return item
     else:
         for message in reversed(req.get("messages", [])):
             for block in reversed(message.get("content", []) if isinstance(message.get("content"), list) else []):
                 if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == call_id:
-                    content = block.get("content", "")
-                    if isinstance(content, list):
-                        if not all(isinstance(b, dict) and b.get("type") == "text"
-                                   and isinstance(b.get("text"), str) for b in content):
-                            return None
-                        content = "".join(b["text"] for b in content)
-                    if block.get("is_error"):
-                        if not isinstance(content, str):
-                            raise ValueError("native tool error has no text result")
-                        raise NativeShellError(call_id, logical, pending, content)
-                    return content
+                    return block
     return None
+
+
+def native_result(route, req, call_id, logical, pending):
+    block = tool_result_block(route, req, call_id)
+    if block is None:
+        return None
+    if route == "responses":
+        return block.get("output")
+    content = block.get("content", "")
+    if isinstance(content, list):
+        if not all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in content):
+            return None
+        content = "".join(b["text"] for b in content)
+    if block.get("is_error"):
+        if not isinstance(content, str):
+            raise ValueError("native tool error has no text result")
+        raise NativeShellError(call_id, logical, pending, content)
+    return content
+
+
+class InterpreterResultError(ValueError):
+    receipt_field = "native_interpreter_error"
+
+    def __init__(self, call_id, logical, block, status):
+        result = json.dumps(block, ensure_ascii=False, separators=(",", ":"))
+        raw = result.encode()
+        self.receipt = dict(call_id=call_id, logical_round=logical, exit_code=status.get("exit_code"),
+                            reason=status.get("reason"), result=result, result_bytes=len(raw),
+                            result_sha256=hashlib.sha256(raw).hexdigest())
+        super().__init__(f"resident interpreter {call_id} did not complete round {logical}: "
+                         f"{self.receipt['reason']} (exit {self.receipt['exit_code']})")
+
+
+def require_interpreter_result(route, req, call_id, logical):
+    block = tool_result_block(route, req, call_id)
+    if block is None:
+        raise InterpreterResultError(call_id, logical, None, {"reason": "missing tool result"})
+    content = block.get("output" if route == "responses" else "content")
+    # Codex may put a timing prefix before the MCP server's JSON text block.
+    texts = ([part.get("text") for part in content if isinstance(part, dict) and part.get("type") in ("text", "input_text")]
+             if isinstance(content, list) else [content])
+    statuses = []
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        try:
+            status = json.loads(text)
+        except ValueError:
+            continue
+        if (isinstance(status, dict) and type(status.get("exit_code")) is int
+                and isinstance(status.get("reason"), str) and isinstance(status.get("output"), str)):
+            statuses.append(status)
+    status = statuses[0] if len(statuses) == 1 else {"reason": "missing or ambiguous interpreter status"}
+    if block.get("is_error") or status["reason"] != "exit" or status.get("exit_code") != 0:
+        raise InterpreterResultError(call_id, logical, block, status)
 
 
 def codex_page(text):

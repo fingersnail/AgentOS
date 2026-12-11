@@ -133,7 +133,7 @@ def serving(job, out, options, on_progress=None):
                 self.close_connection = True
                 row = dict(mode=options.delay, session=index, start_ns=started, status="error", reason=str(exc))
                 if receipt := getattr(exc, "receipt", None):
-                    row["native_shell_error"] = receipt
+                    row[getattr(exc, "receipt_field", "native_shell_error")] = receipt
                 if not response_started and isinstance(exc, (KeyError, TypeError, ValueError)):
                     message = str(exc)
                     if fixture.errors[0] != message:

@@ -16,6 +16,43 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_fixed_resident_round_requires_a_successful_interpreter_result(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+
+            tools = [{"name": "mcp__session__python", "input_schema": {"properties": {"code": {}}}}]
+            plan = {"rounds": [[{"tool": "exec_command"}], [{"tool": "complete"}]]}
+            for route, cli in (("messages", "claude"), ("responses", "codex")):
+                for code, reason, call, denied in ((0, "exit", "call_0", False), (1, "exit", "call_0", False),
+                                                   (124, "timeout", "call_0", False), (0, "exit", "unrelated", False),
+                                                   (None, None, "call_0", True)):
+                    with self.subTest(cli=cli, code=code, call=call):
+                        replay = Replay(["pass"], True, None, plan=plan, cli=cli)
+                        replay.response(route, {"tools": tools})
+                        content = "tool call refused" if denied else json.dumps(dict(output="result", exit_code=code, reason=reason))
+                        if route == "messages":
+                            block = dict(type="tool_result", tool_use_id=call, is_error=denied,
+                                         content=[dict(type="text", text=content)])
+                            request = {"messages": [{"role": "user", "content": [block]}]}
+                        else:
+                            output = [dict(type="input_text", text="Wall time: 0.1 seconds"),
+                                      dict(type="input_text", text=content)]
+                            request = {"input": [dict(type="function_call_output", call_id=call, output=output)]}
+                        if code == 0 and call == "call_0":
+                            replay.response(route, request)
+                            self.assertEqual(len(replay.sent), 2)
+                        else:
+                            with self.assertRaises(ValueError) as caught:
+                                replay.response(route, request)
+                            receipt = caught.exception.receipt
+                            self.assertEqual(receipt["call_id"], "call_0")
+                            self.assertEqual(receipt["logical_round"], 0)
+                            if call == "call_0":
+                                self.assertIn("tool call refused" if denied else "result", receipt["result"])
+                                self.assertEqual(receipt["exit_code"], code)
+                            self.assertEqual(len(replay.sent), 1)
+
     def test_fixed_bash_round_needs_its_own_foreground_result(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):
