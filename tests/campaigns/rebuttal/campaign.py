@@ -19,7 +19,7 @@ from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
 from benchmarks.core import measurement_gap
 from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs
-from model_pair import DEFAULT_CELL_TIMEOUT, comparison, native_comparison
+from model_pair import DEFAULT_CELL_TIMEOUT, replay_pair_result
 from slots import HELPERS, capture_lease, pinned, timing_cpus
 from phases import collection, grading_queue, seal
 from progress import monitored
@@ -293,17 +293,8 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
         except (KeyError, ValueError, OSError) as exc:
             status = "failed"
             pair["reason"] = str(exc)
-    if exp == "E6" and key.startswith("model-io-") and status == "complete":
-        task = key.removeprefix("model-io-").rsplit("-", 2)[0]
-        pair = comparison(group, arms, cell["elf_sha256"], timing_cpus(a.slot), task)
-        if pair["off_over_on"] is None:
-            status = "failed"
-    if exp == "E6" and key.startswith("native-") and status == "complete":
-        try:
-            pair.update(native_comparison(group, arms, cell["elf_sha256"], timing_cpus(a.slot)))
-        except (ValueError, KeyError, OSError) as exc:
-            status = "failed"
-            pair["reason"] = str(exc)
+    if exp == "E6" and key.startswith(("model-io-", "native-")) and status == "complete":
+        status, pair = replay_pair_result(group, key, arms, cell["elf_sha256"], timing_cpus(a.slot))
     if exp == "E6" and key in ("context", "original-trace-ablation") and status == "complete":
         trials = []
         for table in group.glob("*/data/*/trials.csv"):
@@ -314,7 +305,7 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                              for row in trials):
             status = "switch-unverified"
     save(group / "result.json",dict(status=status, key=key, experiment=exp, **cell, **pair))
-    return status == "complete"
+    return status == "complete" or (phase == "grade" and status == "timing-ineligible")
 
 
 def parse_args(argv=None):

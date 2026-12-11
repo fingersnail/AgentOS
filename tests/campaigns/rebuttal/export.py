@@ -163,28 +163,41 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 actual = pair_evidence(path, key, arms, reg["checker_image_sha256"], reg["smoke"])
                 if actual != result.get("quality"):
                     raise ValueError(f"{exp}/{key}: paired quality verdicts differ")
+        replay_pair = exp == "E6" and key.startswith(("native-", "model-io-"))
+        if replay_pair and reg.get("cpus") and result.get("status") in ("complete", "timing-ineligible", "failed"):
+            finished = all((path/side/"receipt.json").is_file()
+                           and (receipt := read(path/side/"receipt.json")).get("status") == "complete"
+                           and receipt.get("exit_code") == 0 for side, _ in arms)
+            if status in ("complete", "timing-ineligible") and not finished:
+                raise ValueError(f"E6/{key}: replay pair lacks successful arm receipts")
+            if arms and finished and (not phases or phases["grading_status"] in ("complete", "failed")):
+                from model_pair import replay_pair_result
+                checked, actual = replay_pair_result(path, key, arms, cell["elf_sha256"], reg["cpus"])
+                if checked == "timing-ineligible":
+                    # Keep the recorded grading phase of older archives. A timing exclusion
+                    # requires an independent check of every delivery and original grade.
+                    issues = actual["timing_issues"]
+                    status = checked
+                elif status in ("complete", "timing-ineligible"):
+                    if checked != status:
+                        raise ValueError(f"E6/{key}: archived verdict differs from the paired observations")
+                    if any(result.get(k) != v for k, v in actual.items()):
+                        raise ValueError(f"E6/{key}: archived comparison differs from the deliveries or timing")
+                if checked != "failed" and status in ("complete", "timing-ineligible"):
+                    if key.startswith("native-"):
+                        clocks.extend(clock_rows(exp, key, key[7:].rsplit("-",1)[0], "",
+                                                 actual["delivery"].get("clock_fields", []), ("B","A")))
+                    else:
+                        task = key.removeprefix("model-io-").rsplit("-", 2)[0]
+                        clocks.extend(clock_rows(exp, key, task, "", actual.get("clock_fields", []), ("on","off")))
         coverage.append(dict(**cell, **phases, experiment=exp, key=key, status=status, expected_arms=len(arms),
                              timing_issues=json.dumps(issues, sort_keys=True) if issues else None,
                              off_over_on=result.get("off_over_on") if status == "complete" else None,
                              a_over_b=result.get("a_over_b") if status == "complete" else None))
         if not published:
             continue
-        if exp == "E6" and key.startswith("native-") and status == "complete":
-            from model_pair import native_comparison
-            actual = native_comparison(path, arms, cell["elf_sha256"], reg["cpus"])
-            if any(result.get(k) != value for k,value in actual.items()):
-                raise ValueError(f"E6/{key}: native delivery or timing comparison differs")
-            clocks.extend(clock_rows(exp, key, key[7:].rsplit("-",1)[0], "", actual["delivery"].get("clock_fields", []), ("B","A")))
         shared_trace = exp == "E3" and any("{trace-plan}" in command for _, command in arms)
         trace_sha = digest_file(path/"paired-trace.json") if shared_trace and status == "complete" else None
-        if exp == "E6" and key.startswith("model-io-") and status == "complete" and (
-                result.get("clock_fields") or reg.get("clock_protocol")):
-            from model_pair import comparison
-            task = key.removeprefix("model-io-").rsplit("-", 2)[0]
-            verified = comparison(path, arms, cell["elf_sha256"], reg["cpus"], task)
-            if verified["off_over_on"] != result["off_over_on"] or verified.get("clock_fields") != result.get("clock_fields"):
-                raise ValueError(f"E6/{key}: archived comparison differs from the deliveries or timing")
-            clocks.extend(clock_rows(exp, key, task, "", verified.get("clock_fields", []), ("on", "off")))
         for side, _ in arms:
             waiting_peer = exp == "E5" and key in waiting.get("cells", {}) and side == "linux-clis"
             folder = path / side

@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import csv
 import fcntl
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -234,6 +235,15 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(self.coverage("sealed")["status"], "grading-pending")
 
     def test_registered_campaign_resumes_only_grading_and_exports_capture_clocks(self):
+        self.check_replay_pair(noise=False, passed=True)
+
+    def test_disturbed_pair_finishes_original_grading_without_a_ratio(self):
+        self.check_replay_pair(noise=True, passed=True)
+
+    def test_disturbed_pair_keeps_original_grade_failure(self):
+        self.check_replay_pair(noise=True, passed=False)
+
+    def check_replay_pair(self, *, noise, passed):
         import campaign
         import score
         kernel = self.tmp / "kernel"
@@ -247,8 +257,9 @@ class PhaseTests(unittest.TestCase):
         assets = dict(kernel=str(kernel), probe_kernel=str(kernel), cache=str(self.tmp),
                       checker_image=None, toolbox=None, budget_ledger=None)
         reg = self.archive / "registration.json"
+        timing_group = sorted(os.sched_getaffinity(0))
         save_json(reg, dict(phase_protocol=1, smoke=True, jobs=[[exp, key, arms]], elf_sha256=sha,
-                            adapter_commit="adapter"))
+                            adapter_commit="adapter", **({"cpus": timing_group} if noise else {})))
         plan = dict(kind="campaign", experiment=exp, key=key, arms=arms, sides=["on", "off"],
                     identity=identity, assets=assets, slot="0", timeout=30, idle_timeout=10,
                     registration_sha256=digest_file(reg))
@@ -256,7 +267,6 @@ class PhaseTests(unittest.TestCase):
         group.mkdir()
         options = SimpleNamespace(kernel=kernel, probe_kernel=kernel, slot="0", timeout=30,
                                   idle_timeout=10, toolbox=None, checker_image=None)
-        timing_group = sorted(os.sched_getaffinity(0))
         commands = []
         def child(argv, folder, stage, env, cwd, idle, limit):
             phase = argv[argv.index("--phase") + 1]
@@ -267,10 +277,11 @@ class PhaseTests(unittest.TestCase):
                           bundle_sha256="bundle", model_io=int(folder.name == "on"),
                           rows=[dict(id=0, answer_sha256="answer", start_ns=1, end_ns=11)]))
                 save_json(folder / "placement.json", dict(assigned=timing_group))
-                save_json(folder / "load.json", dict(causes=[], external_busy_fraction=0.01))
+                causes = [dict(criterion="timing-core-busy")] if noise and folder.name == "on" else []
+                save_json(folder / "load.json", dict(causes=causes, external_busy_fraction=0.51 if causes else 0.01))
             else:
                 raw = read_json(data / "capture.json")
-                raw["rows"][0]["passed"] = True
+                raw["rows"][0]["passed"] = passed or folder.name == "off"
                 save_json(data / "trial.json", dict(raw, status="complete"))
             return 0
         with (patch.object(campaign, "timing_cpus", return_value=timing_group),
@@ -279,10 +290,16 @@ class PhaseTests(unittest.TestCase):
                 ok = campaign.execute_cell(options, group, plan, self.tmp, self.tmp, "capture", env)
                 phases.seal(cell, group, plan, ok)
             self.assertEqual(self.coverage("campaign-pending")["status"], "grading-pending")
-            self.assertTrue(score.run_cell(cell))
+            self.assertEqual(score.run_cell(cell), passed)
         self.assertEqual(commands, [("on", "capture"), ("off", "capture"), ("on", "grade"), ("off", "grade")])
         result = self.coverage("campaign-graded")
-        self.assertEqual((result["grading_status"], result["off_over_on"]), ("complete", "1.0"))
+        self.assertEqual(result["grading_status"], "complete" if passed else "failed")
+        self.assertEqual(result["off_over_on"], "" if noise else "1.0")
+        if noise and passed:
+            self.assertEqual(result["status"], "timing-ineligible")
+            self.assertEqual(json.loads(result["timing_issues"]), {"on": "D71 disturbance timing-core-busy"})
+        if not passed:
+            self.assertEqual(result["status"], "grading-failed")
         for side, _ in arms:
             self.assertEqual(read_json(cell / side / "receipt.json")["elapsed_ns"],
                              read_json(cell / "raw" / side / "receipt.json")["elapsed_ns"])

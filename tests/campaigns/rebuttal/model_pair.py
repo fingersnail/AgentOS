@@ -51,24 +51,36 @@ def run(command, image, phase="all", checker_timeout=None):
     return rc or checked
 
 
+def paired_timing(group, arms, cpus):
+    from repro import load_issue, read
+    issues = {}
+    for side, _ in arms:
+        folder = group / side
+        load = read(folder / "load.json") if (folder / "load.json").is_file() else {}
+        placement = read(folder / "placement.json") if (folder / "placement.json").is_file() else {}
+        assigned = placement.get("assigned")
+        # Earlier captures recorded the CPU assignment only in the placement receipt.
+        load.setdefault("timing_cpus", assigned)
+        if problem := load_issue([load] if assigned == list(cpus) else [], cpus):
+            issues[side] = problem
+    return issues
+
+
 def comparison(group, arms, kernel_sha, cpus, task=None):
     from q1.clock_fields import compare_gateway_deliveries
-    from repro import diagnostics, read
+    from repro import diagnostics
 
     observed = {}
     for side, cmd in arms:
         width = int(cmd[cmd.index("--width") + 1])
         folder = group / side
         diagnostic = diagnostics(folder, width)
-        load = read(folder / "load.json") if (folder / "load.json").is_file() else {}
-        placement = read(folder / "placement.json") if (folder / "placement.json").is_file() else {}
         if (diagnostic["valid"] != width or diagnostic["delivered"] != width
                 or diagnostic["elf_sha256"] != kernel_sha or diagnostic["status"] != "complete"
                 or diagnostic["model_io"] != int(side == "on") or not diagnostic["wall_ns"]
                 or diagnostic["bundle_sha256"] != cmd[cmd.index("--sha256") + 1]
-                or not diagnostic["script_sha256"] or placement.get("assigned") != list(cpus)
-                or load.get("external_busy_fraction") is None or load.get("causes") != []):
-            return dict(reason=f"{side} delivery, checker, timing, placement or load ineligible", off_over_on=None)
+                or not diagnostic["script_sha256"]):
+            return dict(reason=f"{side} lacks valid deliveries, original grades or replay measurements", off_over_on=None)
         observed[side] = diagnostic
     on, off = observed["on"], observed["off"]
     if any(on[key] != off[key] for key in ("bundle_sha256", "script_sha256")):
@@ -77,27 +89,46 @@ def comparison(group, arms, kernel_sha, cpus, task=None):
         clocks = compare_gateway_deliveries(group, task, on["script_sha256"], on["answers_sha256"], off["answers_sha256"])
     except (KeyError, TypeError, ValueError, OSError) as exc:
         return dict(reason=str(exc), off_over_on=None)
-    return dict(reason=None, off_over_on=off["wall_ns"] / on["wall_ns"], **({"clock_fields": clocks} if clocks else {}))
+    pair = dict(reason=None, off_over_on=None, **({"clock_fields": clocks} if clocks else {}))
+    if issues := paired_timing(group, arms, cpus):
+        pair["timing_issues"] = issues
+    else:
+        pair["off_over_on"] = off["wall_ns"] / on["wall_ns"]
+    return pair
 
 
 def native_comparison(group, arms, kernel_sha, cpus):
     from experiments.terminal import compare_switch
-    from repro import diagnostics, read
+    from repro import diagnostics
     elapsed = {}
     for side, cmd in arms:
         folder = group/side
         width = int(cmd[cmd.index("--width")+1])
         expected_bundle = cmd[cmd.index("--sha256")+1]
         result = diagnostics(folder, width)
-        load = read(folder/"load.json")
         if (result["status"] != "complete" or result["valid"] != width or result["delivered"] != width
                 or not result["wall_ns"] or result["elf_sha256"] != kernel_sha
-                or result["bundle_sha256"] != expected_bundle or read(folder/"placement.json").get("assigned") != list(cpus)
-                or load.get("external_busy_fraction") is None or load.get("causes") != []):
-            raise ValueError(f"{side}: native comparison lacks complete deliveries, original grades or a clean timed window")
+                or result["bundle_sha256"] != expected_bundle):
+            raise ValueError(f"{side}: native comparison lacks valid deliveries, original grades or replay measurements")
         elapsed[side] = result["wall_ns"]
     delivery = compare_switch(group, ("B","A"))
+    if issues := paired_timing(group, arms, cpus):
+        return dict(a_over_b=None, delivery=delivery, timing_issues=issues)
     return dict(a_over_b=elapsed["A"]/elapsed["B"], delivery=delivery)
+
+
+def replay_pair_result(group, key, arms, kernel_sha, cpus):
+    try:
+        if key.startswith("native-"):
+            result = native_comparison(group, arms, kernel_sha, cpus)
+        else:
+            task = key.removeprefix("model-io-").rsplit("-", 2)[0]
+            result = comparison(group, arms, kernel_sha, cpus, task)
+    except (KeyError, ValueError, OSError) as exc:
+        return "failed", dict(reason=str(exc))
+    if result.get("reason"):
+        return "failed", result
+    return ("timing-ineligible" if result.get("timing_issues") else "complete"), result
 
 
 def main(argv=None):

@@ -36,6 +36,17 @@ def arm_load_windows(folder, experiment, command):
     return [read(path)] if path.is_file() else []
 
 
+def load_issue(windows, cpus):
+    if not windows or any(load.get("timing_cpus") != list(cpus)
+            or not isinstance(load.get("external_busy_fraction"), (int, float))
+            or not 0 <= load["external_busy_fraction"] <= 1
+            or not isinstance(load.get("causes"), list) for load in windows):
+        return "D71 timing window unavailable for the registered CPUs"
+    criteria = {cause["criterion"] for load in windows for cause in load["causes"]}
+    if criteria:
+        return "D71 disturbance " + ",".join(sorted(criteria))
+
+
 def timing_issues(group, experiment, arms, cpus):
     """Check traced VMs, native probes, and the retained microbenchmark trials against their timed CPUs."""
     issues = {}
@@ -43,15 +54,8 @@ def timing_issues(group, experiment, arms, cpus):
         windows = arm_load_windows(group / side, experiment, command)
         if windows is None:
             continue
-        if not windows or any(load.get("timing_cpus") != list(cpus)
-                or not isinstance(load.get("external_busy_fraction"), (int, float))
-                or not 0 <= load["external_busy_fraction"] <= 1
-                or not isinstance(load.get("causes"), list) for load in windows):
-            issues[side] = "D71 timing window unavailable for the registered CPUs"
-            continue
-        criteria = {cause["criterion"] for load in windows for cause in load["causes"]}
-        if criteria:
-            issues[side] = "D71 disturbance " + ",".join(sorted(criteria))
+        if problem := load_issue(windows, cpus):
+            issues[side] = problem
     return issues
 
 
