@@ -178,6 +178,9 @@ class LinuxCollectorTest(unittest.TestCase):
             native = [("linux", ["-m", "baselines.e5"])]
             self.assertIn("unavailable", timing_issues(group, "E5", native, cpus)["linux"])
             (group / "linux/data").mkdir()
+            save(group / "linux/data/result.json", {"cpu_affinity": cpus})
+            self.assertEqual(timing_issues(group, "E5", native, cpus), {})
+            self.assertIn("unavailable", timing_issues(group, "E5", native, [0, 1])["linux"])
             save(group / "linux/data/load.json", clean)
             self.assertEqual(timing_issues(group, "E5", native, cpus), {})
             self.assertIn("unavailable", timing_issues(group, "E5", native, [0, 1])["linux"])

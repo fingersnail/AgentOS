@@ -45,9 +45,19 @@ def timing_issues(group, experiment, arms, cpus):
     """Check traced VMs, native probes, and the retained microbenchmark trials against their timed CPUs."""
     issues = {}
     for side, command in arms:
-        windows = arm_load_windows(group / side, experiment, command)
+        folder = group / side
+        windows = arm_load_windows(folder, experiment, command)
         if windows is None:
             continue
+        # Some early native and VM receipts contain the actual CPU mask but no host telemetry.
+        if not windows or any(not w.get("timing_cpus") for w in windows):
+            observed = None
+            if "baselines.e5" in command and (folder / "data/result.json").is_file():
+                observed = read(folder / "data/result.json").get("cpu_affinity")
+            elif (folder / "placement.json").is_file():
+                observed = read(folder / "placement.json").get("assigned")
+            if observed is not None:
+                windows = [dict(w, timing_cpus=w.get("timing_cpus") or observed) for w in windows or [{}]]
         if problem := load_issue(windows, cpus):
             issues[side] = problem
     return issues
