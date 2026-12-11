@@ -1,4 +1,5 @@
 /tests/results/
+/tests/campaigns/t0387/toolchain/node_modules
 
 /target
 **/target/

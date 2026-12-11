@@ -14,6 +14,24 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_dsh_uses_the_registered_installation(self):
+        from benchmarks.artifacts import digest_file
+        from campaigns.t0387.adapter import installed_toolchain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            campaign = Path(tmp) / "campaign"
+            registered = campaign / "toolchain/package-lock.json"
+            registered.parent.mkdir(parents=True)
+            registered.write_text("registered")
+            modules = Path(tmp) / "external/node_modules"
+            with patch.dict(os.environ, {"AGENT_OS_DSH_MODULES": str(modules)}):
+                with self.assertRaisesRegex(FileNotFoundError, "pinned dsh installation"):
+                    installed_toolchain(campaign, digest_file)
+                modules.mkdir(parents=True)
+                (modules.parent / "package-lock.json").write_text("different")
+                with self.assertRaisesRegex(ValueError, "digest differs for package-lock.json"):
+                    installed_toolchain(campaign, digest_file)
+
     def test_host_probe_accounts_for_its_own_reaped_children(self):
         from benchmarks.host_load import assess_load
 

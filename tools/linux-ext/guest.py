@@ -163,29 +163,10 @@ def prepare_job(job, cache):
 
 def prepare_dsh(job, usr, out):
     campaign = Path("tests/campaigns/t0387")
-    modules = Path(os.environ.get("AGENT_OS_DSH_MODULES", REPO / campaign / "toolchain/node_modules")).resolve()
-    node = Path("node-linux-x64/bin/node")
-    entry = Path("@deepseek-ai/dsh/lib/bin.js")
-    lock = modules.parent / "package-lock.json"
+    sys.path.insert(1, str(REPO / "tests"))
+    from campaigns.t0387.adapter import NODE, installed_toolchain
     from terminal_bundles import fingerprint
-    pins = {
-        "lock_sha256": (lock, fingerprint(REPO / campaign / "toolchain/package-lock.json")),
-        "node_sha256": (modules / node, "53fb205ae78805130177e24bcb459a69a1518c8d98f8965f31d85aae7ea840fc"),
-        "entry_sha256": (modules / entry, "36f86742e0c3cc1c3b2dbaa6582ee00b0c37bc4f5a190f7531b5303bf3efb6d9"),
-    }
-    receipt = {}
-    for field, (path, expected) in pins.items():
-        digest = fingerprint(path)
-        if digest != expected:
-            raise ValueError(f"dsh toolchain digest differs for {path.name}")
-        receipt[field] = digest
-    packages = json.loads(lock.read_bytes())["packages"]
-    for field, package in (("dsh", "@deepseek-ai/dsh"), ("node", "node-linux-x64")):
-        version = json.loads((modules / package / "package.json").read_bytes())["version"]
-        if version != packages["node_modules/" + package]["version"]:
-            raise ValueError(f"dsh toolchain version differs for {package}")
-        receipt[field] = version
-    receipt["model_config_sha256"] = fingerprint(REPO / campaign / "model.yml")
+    modules, receipt = installed_toolchain(REPO / campaign, fingerprint)
     for name in ("adapter.py", "model.yml"):
         copy_file(REPO / campaign / name, job / campaign / name)
     dest = job / campaign / "toolchain/node_modules"
@@ -194,7 +175,7 @@ def prepare_dsh(job, usr, out):
     link = ["--link-dest=" + str(modules)] if modules.stat().st_dev == dest.stat().st_dev else []
     subprocess.run(["rsync", "-rlpt", "--safe-links", "--chmod=a+rX", *link,
                     str(modules) + "/", str(dest)], check=True)
-    libraries(modules / node, usr)
+    libraries(modules / NODE, usr)
     (out / "dsh-toolchain.json").write_text(json.dumps(receipt) + "\n")
 
 

@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from campaigns.rebuttal.waiting_memory import DEPLOYMENT
+from campaigns.t0387.adapter import installed_toolchain
 from benchmarks.host_load import assess_load, load_snapshot
 from repro import ROOT, digest_file, read, save
 
@@ -65,9 +66,9 @@ def run(a):
                 binaries[name] = digest_file(binary)
         if a.side == "dsh":
             toolchain = Path("tests/campaigns/t0387/toolchain")
-            modules = Path(os.environ.get("AGENT_OS_DSH_MODULES", ROOT / toolchain / "node_modules")).resolve(strict=True)
-            if digest_file(modules.parent / "package-lock.json") != digest_file(ROOT / toolchain / "package-lock.json"):
-                raise ValueError("dsh installation differs from the registered toolchain lock")
+            modules, receipt = installed_toolchain(ROOT / toolchain.parent, digest_file)
+            binaries.update(dsh=receipt["entry_sha256"], node=receipt["node_sha256"])
+            save(out / "dsh-toolchain.json", receipt)
             subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", str(modules),
                             "--transform", f"flags=rh;s,^\\.,src/{toolchain}/node_modules,", "."], check=True)
         entry = Path(__file__).with_name("linux_guest.py")
