@@ -304,6 +304,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                              or row.get("reason") == "trace counters did not demonstrate the disabled path"
                              for row in trials):
             status = "switch-unverified"
+    if status == "complete" and exp in ("E3", "E4", "E5", "E6"):
+        from campaigns.rebuttal.observed_work import review
+        observed = review(group, exp, key, arms, list(timing_cpus(a.slot)), {"status": status})
+        if observed and observed[0] != "complete":
+            status, pair["reason"] = observed[:2]
     save(group / "result.json",dict(status=status, key=key, experiment=exp, **cell, **pair))
     return status == "complete" or (phase == "grade" and status == "timing-ineligible")
 

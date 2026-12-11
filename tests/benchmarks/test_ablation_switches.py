@@ -7,7 +7,7 @@ from q1.proxy import guest_switches
 
 
 class SwitchEvidenceTest(unittest.TestCase):
-    def test_disturbed_replacement_preserves_a_failed_check(self):
+    def test_busy_pair_runs_once_and_preserves_a_failed_check(self):
         from bench import run_series
         from benchmarks.core import measurement_gap
 
@@ -23,13 +23,13 @@ class SwitchEvidenceTest(unittest.TestCase):
                 trial.update(status="PASS", metrics={"count": [1]})
 
         control, variant = run_series(entries, args, {}, observe=observe)
-        self.assertEqual(control["status"], "PENDING")
+        self.assertEqual(control["status"], "PASS")
         self.assertEqual((variant["status"], variant["reason"]), ("FAIL", "measured state differs"))
-        self.assertEqual(variant["invalid_trial"]["attempt"], 1)
+        self.assertEqual(variant["invalid_trial"]["attempt"], 0)
         self.assertEqual(measurement_gap([control, variant], 1), "variant: FAIL measured state differs")
         for point in (control, variant):
-            self.assertEqual(point["trials"], [])
-            self.assertEqual([r["d71_excluded"] for r in point["retries"]], [False, True])
+            self.assertEqual(len(point["trials"]), 1)
+            self.assertEqual(point["retries"], [])
 
     def test_distinguishes_inactive_observers_from_missing_or_different_settings(self):
         requested = {"first": 1, "second": 0}

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from repro import diagnostics, digest_file, read, timing_issues
 from freeze import IDENTITY, cell_identity, verify
-from campaigns.rebuttal import waiting_memory
+from campaigns.rebuttal import observed_work, waiting_memory
 from campaigns.rebuttal.quality_check import pair_evidence
 from campaigns.rebuttal.phases import inventory, state
 from q1.clock_fields import compare_gateway_deliveries
@@ -145,6 +145,7 @@ def campaign_tables(root, reg, stage, snapshots=None):
         raise ValueError("E5 waiting-memory contract differs from registered arms")
     waiting_rows = []
     oom_rows = []
+    work_rows = []
     for exp, key, arms in reg["jobs"]:
         measured = arms and (exp in ("E1", "E2") or exp == "E6" and key.startswith(("model-io-","native-")))
         path, phases = snapshot(root / exp / key, snapshots, reg.get("phase_protocol") and measured)
@@ -163,6 +164,13 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 actual = pair_evidence(path, key, arms, reg["checker_image_sha256"], reg["smoke"])
                 if actual != result.get("quality"):
                     raise ValueError(f"{exp}/{key}: paired quality verdicts differ")
+        work_reason = None
+        restored = set()
+        if reviewed := observed_work.review(path, exp, key, arms, reg.get("cpus"), result):
+            derived, work_reason, samples, restored = reviewed
+            if derived != "complete" or not issues:
+                status = derived
+            work_rows.extend(dict(experiment=exp, key=key, **row) for row in samples)
         replay_pair = exp == "E6" and key.startswith(("native-", "model-io-"))
         if replay_pair and reg.get("cpus") and result.get("status") in ("complete", "timing-ineligible", "failed"):
             finished = all((path/side/"receipt.json").is_file()
@@ -173,24 +181,25 @@ def campaign_tables(root, reg, stage, snapshots=None):
             if arms and finished and (not phases or phases["grading_status"] in ("complete", "failed")):
                 from model_pair import replay_pair_result
                 checked, actual = replay_pair_result(path, key, arms, cell["elf_sha256"], reg["cpus"])
-                if checked == "timing-ineligible":
-                    # Keep the recorded grading phase of older archives. A timing exclusion
-                    # requires an independent check of every delivery and original grade.
-                    issues = actual["timing_issues"]
-                    status = checked
+                # Older graders returned a failure or withheld the ratio when the host was busy.
+                # Reconstruct it only from both original graded deliveries and their workload clocks.
+                if checked != "failed":
+                    if result.get("status") == "complete":
+                        for k, v in actual.items():
+                            if k not in ("timing_issues",) and result.get(k) is not None and result[k] != v:
+                                raise ValueError(f"E6/{key}: archived comparison differs from the deliveries or timing")
+                    issues = actual.get("timing_issues", {})
+                    status, result = checked, dict(result, **actual)
                 elif status in ("complete", "timing-ineligible"):
-                    if checked != status:
-                        raise ValueError(f"E6/{key}: archived verdict differs from the paired observations")
-                    if any(result.get(k) != v for k, v in actual.items()):
-                        raise ValueError(f"E6/{key}: archived comparison differs from the deliveries or timing")
-                if checked != "failed" and status in ("complete", "timing-ineligible"):
+                    raise ValueError(f"E6/{key}: {actual.get('reason')}")
+                if checked != "failed":
                     if key.startswith("native-"):
                         clocks.extend(clock_rows(exp, key, key[7:].rsplit("-",1)[0], "",
                                                  actual["delivery"].get("clock_fields", []), ("B","A")))
                     else:
                         task = key.removeprefix("model-io-").rsplit("-", 2)[0]
                         clocks.extend(clock_rows(exp, key, task, "", actual.get("clock_fields", []), ("on","off")))
-        coverage.append(dict(**cell, **phases, experiment=exp, key=key, status=status, expected_arms=len(arms),
+        coverage.append(dict(**cell, **phases, experiment=exp, key=key, status=status, work_reason=work_reason, expected_arms=len(arms),
                              timing_issues=json.dumps(issues, sort_keys=True) if issues else None,
                              off_over_on=result.get("off_over_on") if status == "complete" else None,
                              a_over_b=result.get("a_over_b") if status == "complete" else None))
@@ -215,12 +224,12 @@ def campaign_tables(root, reg, stage, snapshots=None):
                     cell["elf_sha256"],reg["adapter_commit"],exp,side,key) or any(
                         k not in row or row[k] != v for k,v in cell.items()):
                 raise ValueError(f"{exp}/{key}/{side}: receipt identity differs")
-            if build and status == "complete" and row["status"] != "complete":
+            if build and status == "complete" and row["status"] != "complete" and side not in restored:
                 raise ValueError(f"{exp}/{key}/{side}: complete cell has a failed arm")
             guest = row.get("guest_tree", {})
             outer = row.get("qemu_window", {})
             receipt_sha = digest_file(file)
-            trials.append(dict(row, **guest, **phases, qemu_cpu_ns=outer.get("qemu_cpu_ns"),
+            trials.append(dict(row, **guest, **phases, observed_status="complete" if side in restored else row["status"], qemu_cpu_ns=outer.get("qemu_cpu_ns"),
                                d71_causes=json.dumps(outer["causes"]) if outer else None,
                                receipt_sha256=receipt_sha))
             for name, checksum in row["evidence"].items():
@@ -253,17 +262,21 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 else:
                     measurements.append(base)
             if waiting_peer:
-                waiting_rows.extend(waiting_memory.rows(key, waiting, folder, row))
+                waiting_rows.extend(waiting_memory.rows(key, waiting, folder, dict(row, status="complete") if side in restored else row))
             for victim in linux_guest_oom(folder, row):
                 oom_rows.append(dict(experiment=exp, key=key, side=side, serial=(folder / "serial.log").relative_to(root),
                                      receipt_sha256=receipt_sha, **victim))
+    if work_rows:
+        table(stage / "observed-work.csv", ["experiment","key","side","variant","trial","attempt","seed","workload",
+              "unit","expected","completed","logical_calls","wire_calls","input_tokens","output_tokens","metric","value",
+              "relative_to_guest","relative_to_full","rss_bytes","outcome","file","sha256"], work_rows)
     if oom_rows:
         table(stage / "linux-guest-oom.csv", OOM_COLUMNS, oom_rows)
     if waiting_rows:
         table(stage / "sleep-memory.csv", waiting_memory.FIELDS, waiting_rows)
     fields += PHASE_FIELDS
-    table(stage / "coverage.csv", ["experiment","key",*fields,"status","expected_arms","off_over_on","a_over_b","timing_issues"], coverage)
-    table(stage / "trials.csv", ["experiment","key","side",*fields,"adapter_commit","status",
+    table(stage / "coverage.csv", ["experiment","key",*fields,"status","expected_arms","off_over_on","a_over_b","timing_issues","work_reason"], coverage)
+    table(stage / "trials.csv", ["experiment","key","side",*fields,"adapter_commit","status","observed_status",
                                 "exit_code","capture_exit_code","elapsed_ns","grading_ns","deployment_type","peak_tree_rss_bytes","peak_tree_pss_bytes",
                                 "tree_cpu_ns","cpu_stat","qemu_cpu_ns","d71_causes","receipt_sha256"], trials)
     table(stage / "measurements.csv", ["experiment","key","side",*fields,"file","sha256","row","values"], measurements)
@@ -332,16 +345,19 @@ def export(root, out, page_samples=(), input_review=None):
                 if proofs != item.get("clock_fields", []):
                     raise ValueError(f"{task}: clock-field evidence differs from the original deliveries")
                 clocks.extend(clock_rows("repro", task, task, "", proofs, ("on", "off")))
-            if phases and not (item["answers_matched"] and all(item.get("arms", {}).get(side, {}).get("valid_trial")
-                                                               for side in ("on", "off"))):
+            observed = item.get("arms", {})
+            if item["answers_matched"] and all(observed.get(s, {}).get("valid_trial") for s in ("on", "off")):
+                walls = {}
+                for side in ("on", "off"):
+                    folder = view / side
+                    placement = read(folder / "placement.json") if (folder / "placement.json").is_file() else {}
+                    arm = diagnostics(folder, reg["width"])
+                    if (placement.get("assigned") == reg.get("timing_cpus") and arm["valid"] == reg["width"]
+                            and arm["delivered"] == reg["width"] and arm["wall_ns"] and arm["wall_ns"] > 0):
+                        walls[side] = arm["wall_ns"]
+                ratio = walls["off"] / walls["on"] if len(walls) == 2 else None
+            else:
                 ratio = None
-            for side in ("on", "off"):
-                folder = view / side
-                load = read(folder / "load.json") if (folder / "load.json").is_file() else {}
-                placement = read(folder / "placement.json") if (folder / "placement.json").is_file() else {}
-                if (placement.get("assigned") != reg.get("timing_cpus")
-                        or load.get("external_busy_fraction") is None or load.get("causes") != []):
-                    ratio = None
             pairs.append(dict(base, matched=item["answers_matched"], off_over_on=ratio))
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:

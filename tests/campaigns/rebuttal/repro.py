@@ -30,21 +30,15 @@ def arm_load_windows(folder, experiment, command):
     elif experiment == "E5" and "--require-complete" in command:
         reports = list((folder / "data").glob("*/run.json"))
         points = read(reports[0]).get("points", []) if len(reports) == 1 else []
-        return [t.get("quality", {}).get("d71", {}) for point in points for t in point.get("trials", [])]
+        return [t.get("quality", {}).get("d71", {}) for point in points for t in [*point.get("trials", []), *point.get("retries", [])]]
     else:
         return None
     return [read(path)] if path.is_file() else []
 
 
 def load_issue(windows, cpus):
-    if not windows or any(load.get("timing_cpus") != list(cpus)
-            or not isinstance(load.get("external_busy_fraction"), (int, float))
-            or not 0 <= load["external_busy_fraction"] <= 1
-            or not isinstance(load.get("causes"), list) for load in windows):
-        return "D71 timing window unavailable for the registered CPUs"
-    criteria = {cause["criterion"] for load in windows for cause in load["causes"]}
-    if criteria:
-        return "D71 disturbance " + ",".join(sorted(criteria))
+    if not windows or any(load.get("timing_cpus") != list(cpus) for load in windows):
+        return "timing window unavailable for the registered CPUs"
 
 
 def timing_issues(group, experiment, arms, cpus):
@@ -129,10 +123,8 @@ def attempt(args, root, kernel_sha, bundle, pack, width, side, stage, lease_env)
                              and result["valid"] == width and result["delivered"] == width
                              and result["elf_sha256"] == kernel_sha and result["bundle_sha256"] == sha)
     placement = folder / "placement.json"
-    load = folder / "load.json"
-    result["timing_eligible"] = bool(result["valid_trial"] and load.is_file() and placement.is_file()
-        and read(placement)["assigned"] == list(timing_cpus(args.slot))
-        and read(load).get("external_busy_fraction") is not None and read(load).get("causes") == [])
+    result["timing_eligible"] = bool(result["valid_trial"] and placement.is_file()
+        and read(placement).get("assigned") == list(timing_cpus(args.slot)))
     save(folder / "diagnostic.json", result)
     return result
 

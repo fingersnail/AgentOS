@@ -168,11 +168,10 @@ def exclusions(points):
     rows = []
     for point in points:
         for t in [*point.get("retries", []), *point["trials"]]:
-            quality = t.get("quality", {"status": "unknown", "exceeded": [], "unavailable": []})
-            if quality["status"] != "clean":
+            if t.get("status", "PASS") != "PASS":
                 rows.append({**{k: point[k] for k in ("experiment", "params", "medium", "allocation")},
-                             **{k: t[k] for k in ("seed", "trial", "attempt")}, "status": quality["status"],
-                             "exceeded": quality["exceeded"], "unavailable": quality["unavailable"]})
+                             **{k: t[k] for k in ("seed", "trial", "attempt")}, "status": t["status"],
+                             "reason": t.get("reason"), "exceeded": [], "unavailable": []})
     return rows
 
 
@@ -203,7 +202,7 @@ def compare(points):
         def by_seed(point):
             groups = {}
             for trial in [*point.get("retries", []), *point["trials"]]:
-                if "d71_excluded" in trial:
+                if trial.get("attempt", 0) != 0:
                     continue
                 groups.setdefault(trial["seed"], []).append(trial)
             return groups
@@ -280,7 +279,7 @@ def export(report, output):
             csv_file(stage / "q2-cpus.csv", ["cpus", "medium", "allocation", "scope", "trials", "events_per_s",
                      "wakes_per_s", "wake_median_ns", "wake_p99_ns", "efficiency_vs_1cpu", "placement"], report["cpu_scaling"])
         csv_file(stage / "excluded.csv", ["experiment", "params", "medium", "allocation", "seed", "trial", "attempt",
-                                         "status", "exceeded", "unavailable"], report["excluded"])
+                                         "status", "reason", "exceeded", "unavailable"], report["excluded"])
         if "baseline_comparison" in report:
             from .reporting import BASELINE_COLUMNS, markdown
             csv_file(stage / "baseline.csv", BASELINE_COLUMNS, report["baseline_comparison"])

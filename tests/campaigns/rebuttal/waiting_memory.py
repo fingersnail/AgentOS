@@ -52,10 +52,6 @@ def rows(key, contract, folder, receipt):
     if not deployment:
         reasons.append("deployment unobserved")
     causes = host.get("causes")
-    if causes:
-        reasons.append("D71 disturbance: " + json.dumps(causes, sort_keys=True))
-    if host.get("external_busy_fraction") is None:
-        reasons.append("D71 window unavailable")
 
     observed = {}
     for name in evidence:

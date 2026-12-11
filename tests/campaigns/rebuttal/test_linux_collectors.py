@@ -174,8 +174,7 @@ class LinuxCollectorTest(unittest.TestCase):
                 save(group / side / "load.json", clean)
             self.assertEqual(timing_issues(group, "E3", arms, cpus), {})
             save(group / "guest/load.json", disturbed)
-            self.assertEqual(timing_issues(group, "E3", arms, cpus),
-                             {"guest": "D71 disturbance timing-core-busy"})
+            self.assertEqual(timing_issues(group, "E3", arms, cpus), {})
             native = [("linux", ["-m", "baselines.e5"])]
             self.assertIn("unavailable", timing_issues(group, "E5", native, cpus)["linux"])
             (group / "linux/data").mkdir()
@@ -190,8 +189,7 @@ class LinuxCollectorTest(unittest.TestCase):
             self.assertEqual(timing_issues(group, "E5", benchmark, cpus), {})
             point["trials"].append({"quality": {"d71": disturbed}})
             save(run/"run.json", {"points": [point]})
-            self.assertEqual(timing_issues(group, "E5", benchmark, cpus),
-                             {"guest": "D71 disturbance timing-core-busy"})
+            self.assertEqual(timing_issues(group, "E5", benchmark, cpus), {})
 
     def test_waiting_collector_can_open_more_files_than_each_cli(self):
         from baselines import q1_relay

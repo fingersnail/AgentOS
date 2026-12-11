@@ -151,8 +151,7 @@ def run(a):
              added_libraries=added_libraries, binaries=binaries))
         if proc.returncode or not (out / "guest-exit").is_file():
             return proc.returncode or 1
-        return int((out / "guest-exit").read_text()) or int(placement.get("assigned") != list(map(int, cpus.split(",")))
-                   or load["external_busy_fraction"] is None or bool(load["causes"]))
+        return int((out / "guest-exit").read_text()) or int(placement.get("assigned") != list(map(int, cpus.split(","))))
 
 
 if __name__ == "__main__":

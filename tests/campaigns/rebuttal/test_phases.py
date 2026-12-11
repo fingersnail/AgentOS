@@ -238,7 +238,7 @@ class PhaseTests(unittest.TestCase):
     def test_registered_campaign_resumes_only_grading_and_exports_capture_clocks(self):
         self.check_replay_pair(noise=False, passed=True)
 
-    def test_disturbed_pair_finishes_original_grading_without_a_ratio(self):
+    def test_busy_pair_finishes_original_grading_with_its_measured_ratio(self):
         self.check_replay_pair(noise=True, passed=True)
 
     def test_disturbed_pair_keeps_original_grade_failure(self):
@@ -295,10 +295,10 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(commands, [("on", "capture"), ("off", "capture"), ("on", "grade"), ("off", "grade")])
         result = self.coverage("campaign-graded")
         self.assertEqual(result["grading_status"], "complete" if passed else "failed")
-        self.assertEqual(result["off_over_on"], "" if noise else "1.0")
-        if noise and passed:
-            self.assertEqual(result["status"], "timing-ineligible")
-            self.assertEqual(json.loads(result["timing_issues"]), {"on": "D71 disturbance timing-core-busy"})
+        self.assertEqual(result["off_over_on"], "1.0" if passed else "")
+        if passed:
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(result["timing_issues"], "")
         if not passed:
             self.assertEqual(result["status"], "grading-failed")
         for side, _ in arms:

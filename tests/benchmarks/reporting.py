@@ -4,7 +4,6 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .host_state import LIMITS
 
 BASELINE_COLUMNS = ["experiment", "params", "medium", "allocation", "metric", "scope", "status", "reason",
                     "current_trials", "baseline_trials", "current_median", "baseline_median", "delta", "delta_pct"]
@@ -73,15 +72,11 @@ def comparison_rows(current, base):
             continue
         a, b = conditions(current, p), conditions(base, old_points[key])
         reasons[key] = ", ".join(k for k in a if a[k] != b.get(k) or a[k] is None or a[k] == [""])
-    tunables = ["max_" + k for k in LIMITS]
-    quality_diff = [k for k in tunables if current["settings"].get(k) != base["settings"].get(k)]
     rows = []
-    for r in [*current["summary"], *(r for r in current["dispersion"] if r["scope"] == "clean")]:
+    for r in current["summary"]:
         key, scope = point_key(r), r["scope"]
         old = old_rows.get((key, r["metric"], scope))
         reason = reasons[key]
-        if not reason and scope == "clean" and quality_diff:
-            reason = ", ".join(quality_diff)
         if not reason and (old is None or r["median"] is None or old["median"] is None):
             reason = "no comparable samples"
         result = {k: r[k] for k in ("experiment", "params", "medium", "allocation", "metric", "scope")}
@@ -164,7 +159,7 @@ def markdown(report):
         outcome = p["status"] + (" " + p["reason"].replace("|", "\\|").replace("\n", " ") if "reason" in p else "")
         lines.append(f'| {p["experiment"]} | {p["medium"]} | `{params}` | {outcome} | {metric} | '
                      f'{fmt(row.get("median"))} | {fmt(row.get("p99"))} | {fmt(row.get("trial_cv"))} | {fmt(delta.get(key))} |')
-    lines += ["", "全部样本和 clean 样本的离散度见 [dispersion.csv](dispersion.csv)，干扰标记及缺失观测见 [excluded.csv](excluded.csv)。"
+    lines += ["", "全部样本的离散度见 [dispersion.csv](dispersion.csv)，未通过的尝试见 [excluded.csv](excluded.csv)。"
               "同次运行的 Linux、消融对照见 [comparisons.csv](comparisons.csv)，历史差值和匹配条件见 [baseline.csv](baseline.csv)。"
               "宿主压力、vCPU 原始计数和逐次数据见 [run.json](run.json)。", ""]
     if "cpu_scaling" in report:

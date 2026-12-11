@@ -84,23 +84,20 @@ def table(points):
     for p in points:
         if p["experiment"] != "q2-cpus" or p["status"] != "PASS":
             continue
-        for scope in ("all", "clean"):
-            trials = p.get("retries", []) + p["trials"]
-            if scope == "clean":
-                trials = [t for t in trials if t["quality"]["status"] == "clean"]
-            row = dict(cpus=p["params"]["cpus"], medium=p["medium"], allocation=p["allocation"],
-                       scope=scope, trials=len(trials), placement=[t.get("placement") for t in trials])
-            for name in ("events_per_s", "wakes_per_s", "wake_latency_ns"):
-                values = [v for t in trials for v in t["metrics"][name]]
-                distribution = stats(values) if values else {}
-                if name == "wake_latency_ns":
-                    row["wake_median_ns"] = distribution.get("median")
-                    row["wake_p99_ns"] = distribution.get("p99")
-                else:
-                    row[name] = distribution.get("median")
-            if row["cpus"] == 1:
-                baselines[scope, p["medium"], p["allocation"]] = row["wakes_per_s"]
-            rows.append(row)
+        trials = p["trials"]
+        row = dict(cpus=p["params"]["cpus"], medium=p["medium"], allocation=p["allocation"],
+                   scope="all", trials=len(trials), placement=[t.get("placement") for t in trials])
+        for name in ("events_per_s", "wakes_per_s", "wake_latency_ns"):
+            values = [v for t in trials for v in t["metrics"][name]]
+            distribution = stats(values) if values else {}
+            if name == "wake_latency_ns":
+                row["wake_median_ns"] = distribution.get("median")
+                row["wake_p99_ns"] = distribution.get("p99")
+            else:
+                row[name] = distribution.get("median")
+        if row["cpus"] == 1:
+            baselines["all", p["medium"], p["allocation"]] = row["wakes_per_s"]
+        rows.append(row)
     for row in rows:
         one = baselines.get((row["scope"], row["medium"], row["allocation"]))
         row["efficiency_vs_1cpu"] = row["wakes_per_s"] / (one * row["cpus"]) if one and row["trials"] else None

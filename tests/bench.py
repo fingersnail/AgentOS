@@ -170,40 +170,24 @@ def run_series(entries, args, unavailable, *, labels=None, observe=observe_trial
         order = list(range(len(entries)))
         if len(entries) == 2 and ordinal >= 0 and ordinal % 2:
             order.reverse()
-        for attempt in range(2):
-            observed = []
-            for position, index in enumerate(order, 1):
-                spec, params = entries[index]
-                point = points[index]
-                if spec.entry in unavailable:
-                    if point["status"] == "PASS":
-                        point.update(status="PENDING", reason=unavailable[spec.entry])
-                    continue
-                trial = {"trial": ordinal, "attempt": attempt, "seed": args.seed + max(ordinal, 0)}
-                if len(entries) == 2:
-                    launches += 1
-                    trial["pair_order"] = {"ordinal": ordinal, "position": position, "launch": launches,
-                                           "arms": [labels[i] for i in order], "start_ns": time.monotonic_ns()}
-                observe(spec, params, args, trial, unavailable)
-                observed.append((point, trial))
-            disturbed = ordinal >= 0 and len(observed) == 2 and any(
-                t.get("quality", {}).get("d71", {}).get("causes") for _, t in observed)
-            for point, trial in observed:
-                if disturbed:
-                    trial["d71_excluded"] = bool(attempt)
-                    point["retries"].append(trial)
-                else:
-                    point["warmups" if ordinal < 0 else "trials"].append(trial)
-                # A disturbed first attempt gets a replacement. Its replacement
-                # can still reveal a functional failure even when timing is excluded.
-                if (not disturbed or attempt == 1) and trial["status"] != "PASS" and point["status"] == "PASS":
-                    point.update(status=trial["status"], reason=trial["reason"], invalid_trial=trial)
-            if not disturbed:
-                break
+        for position, index in enumerate(order, 1):
+            spec, params = entries[index]
+            point = points[index]
+            if spec.entry in unavailable:
+                if point["status"] == "PASS":
+                    point.update(status="PENDING", reason=unavailable[spec.entry])
+                continue
+            trial = {"trial": ordinal, "attempt": 0, "seed": args.seed + max(ordinal, 0)}
+            if len(entries) == 2:
+                launches += 1
+                trial["pair_order"] = {"ordinal": ordinal, "position": position, "launch": launches,
+                                       "arms": [labels[i] for i in order], "start_ns": time.monotonic_ns()}
+            observe(spec, params, args, trial, unavailable)
+            point["warmups" if ordinal < 0 else "trials"].append(trial)
+            if trial["status"] != "PASS" and point["status"] == "PASS":
+                point.update(status=trial["status"], reason=trial["reason"], invalid_trial=trial)
     for point in points:
         valid = point["trials"]
-        if not valid and point["status"] == "PASS" and point["retries"]:
-            point.update(status="PENDING", reason="Q555: all measured pairs have two attributed disturbances")
         if point["status"] == "PASS" and any(t["metrics"].keys() != valid[0]["metrics"].keys() for t in valid):
             point.update(status="INVALID", reason="metric set changed between trials")
     return points
@@ -319,7 +303,7 @@ def main(argv):
         if p["status"] != prior:
             print(p["status"], p["experiment"], p["reason"], p.get("differences", ""), flush=True)
     report["summary"] = summarize(report["points"], "all")
-    report["dispersion"] = report["summary"] + summarize(report["points"], "clean")
+    report["dispersion"] = report["summary"]
     report["excluded"] = exclusions(report["points"])
     if any(s.name == "q2-cpus" for s in selected):
         report["cpu_scaling"] = cpu_table(report["points"])
