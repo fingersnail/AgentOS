@@ -65,11 +65,12 @@ def run(a):
                 shutil.copy2(binary, job / name)
                 binaries[name] = digest_file(binary)
         if a.side == "dsh":
-            modules = ROOT / "tests/campaigns/t0387/toolchain/node_modules"
-            if not modules.is_dir():
-                raise ValueError("install the locked t0387 dsh toolchain in the remote checkout")
-            subprocess.run(["tar", "rf", str(job / "adapter.tar"), "--transform", "s,^,src/,",
-                            str(modules.relative_to(ROOT))], cwd=ROOT, check=True)
+            toolchain = Path("tests/campaigns/t0387/toolchain")
+            modules = Path(os.environ.get("AGENT_OS_DSH_MODULES", ROOT / toolchain / "node_modules")).resolve(strict=True)
+            if digest_file(modules.parent / "package-lock.json") != digest_file(ROOT / toolchain / "package-lock.json"):
+                raise ValueError("dsh installation differs from the registered toolchain lock")
+            subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", str(modules),
+                            "--transform", f"flags=rh;s,^\\.,src/{toolchain}/node_modules,", "."], check=True)
         entry = Path(__file__).with_name("linux_guest.py")
         shutil.copyfile(entry, job / "grade-in-guest.py")
         # The shared bootstrap installs the readonly runtime and adapter.

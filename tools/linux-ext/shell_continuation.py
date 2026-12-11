@@ -1,0 +1,125 @@
+"""Follow a native CLI process using the tool that owns its output cursor."""
+import hashlib
+import re
+import time
+
+
+class NativeShellError(ValueError):
+    def __init__(self, call_id, logical, pending, content, exit_code=None):
+        raw = content.encode("utf-8")
+        self.receipt = dict(call_id=call_id, logical_round=logical, native_tool_error=True,
+                            activity=pending["activity"] if pending else None,
+                            result_bytes=len(raw), result_sha256=hashlib.sha256(raw).hexdigest(),
+                            result=content, exit_code=exit_code)
+        origin = "shell control" if pending else "recorded shell"
+        details = "returned an error" if exit_code is None else f"exited with code {exit_code}"
+        super().__init__(f"native {origin} {details} at round {logical} ({call_id})")
+
+
+def native_result(route, req, call_id, logical, pending):
+    if route == "responses":
+        for item in reversed(req.get("input", [])):
+            if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id") == call_id:
+                return item.get("output")
+    else:
+        for message in reversed(req.get("messages", [])):
+            for block in reversed(message.get("content", []) if isinstance(message.get("content"), list) else []):
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") == call_id:
+                    content = block.get("content")
+                    if isinstance(content, list):
+                        if not all(b.get("type") == "text" for b in content):
+                            return None
+                        content = "".join(b["text"] for b in content)
+                    if block.get("is_error"):
+                        if not isinstance(content, str):
+                            raise ValueError("native tool error has no text result")
+                        raise NativeShellError(call_id, logical, pending, content)
+                    return content
+    return None
+
+
+def codex_page(text):
+    parts = re.split(r"(?m)^(?:Final output|Output):\n", text, maxsplit=1)
+    header, content = parts if len(parts) == 2 else (text, "")
+    running = re.search(r"(?m)^Process running with session ID (\d+)\s*$", header)
+    exited = re.search(r"(?m)^Process exited with code (-?\d+)\s*$", header)
+    if bool(running) == bool(exited):
+        return None
+    return (running[1] if running else None, int(exited[1]) if exited else None, content.encode())
+
+
+def claude_page(text, pending):
+    if not pending:
+        match = re.fullmatch(r"Command running in background with ID: ([A-Za-z0-9_-]+)\. Output is being written to: [^\r\n]+\s*",text)
+        return (match[1], None, b"") if match else None
+    import xml.etree.ElementTree as ET
+    # A TaskOutput read returns accumulated output. The adapter stores its
+    # digest and verifies the already observed prefix before advancing.
+    try:
+        fields = ET.fromstring("<receipt>" + text + "</receipt>")
+    except ET.ParseError as exc:
+        raise ValueError("invalid CLI task output") from exc
+    state = fields.findtext("status")
+    if fields.findtext("task_id") != pending["activity"] or state not in ("running", "completed", "failed"):
+        raise ValueError("CLI task ended unexpectedly or changed identity")
+    data = (fields.findtext("output") or "").encode()
+    prefix = data[:pending["offset"]]
+    if len(prefix) != pending["offset"] or hashlib.sha256(prefix).hexdigest() != pending["prefix_sha256"]:
+        raise ValueError("CLI task returned different bytes before the current offset")
+    value = fields.findtext("exit_code")
+    if state != "running" and value is None:
+        raise ValueError("CLI task returned no terminal exit")
+    return pending["activity"], None if state == "running" else int(value), data
+
+
+def observe(route, req, tools, logical, ordinal, pending, catalog):
+    source = "call_" + str(ordinal-1)
+    text = native_result(route, req, source, logical, pending)
+    if not isinstance(text, str):
+        if pending:
+            raise ValueError("missing native result for the outstanding shell control")
+        return None
+    page = codex_page(text) if route == "responses" else claude_page(text,pending)
+    if page is None:
+        if pending:
+            raise ValueError("missing terminal status for native shell control")
+        return None
+    activity, code, data = page
+    if pending is None and code is not None:
+        if code != 0:
+            raise NativeShellError(source, logical, None, text, exit_code=code)
+        return None
+    if pending and activity is not None and activity != pending["activity"]:
+        raise ValueError("native shell continuation changed activity")
+    if pending:
+        activity = pending["activity"]
+    offset = pending["offset"] if pending else 0
+    chunk = data[offset:] if route == "messages" else data
+    if re.search(r"(?:…|\.\.\.)\s*\d+ (?:tokens|characters|bytes) truncated",text):
+        raise ValueError("CLI truncated the observed shell page")
+    receipt = dict(round=logical, source=source, activity=activity, state="running" if code is None else "completed",
+                   exit_code=code, offset=offset, next_offset=offset+len(chunk), page_sha256=hashlib.sha256(chunk).hexdigest(),
+                   result_sha256=hashlib.sha256(text.encode()).hexdigest(), result_bytes=len(text.encode()))
+    if pending:
+        receipt["since_control_ns"] = time.monotonic_ns()-pending["sent_ns"]
+    if code is not None:
+        return receipt, None, None
+    name = "write_stdin" if route == "responses" else "TaskOutput"
+    for ns, tool, schema in catalog(tools):
+        if tool == name:
+            args = (dict(session_id=int(activity), chars="", yield_time_ms=5000) if route == "responses"
+                    else dict(task_id=activity, block=True, timeout=30000))
+            if route == "responses" and "max_output_tokens" in (schema.get("properties") or {}):
+                args["max_output_tokens"] = 8192
+            receipt.update(kind=name,id="call_"+str(ordinal),arguments=args)
+            state = dict(activity=activity,offset=receipt["next_offset"],sent_ns=time.monotonic_ns())
+            if route == "messages":
+                state["prefix_sha256"] = hashlib.sha256(data).hexdigest()
+            return receipt, (ns,tool,args), state
+    raise ValueError("CLI returned a live process without its native polling tool")
+
+
+def verify_controls(row, plan):
+    # The guest uses observe() without the host-side evidence readers installed.
+    from q1.linux_wire import verify_controls as verify
+    return verify(row, plan)

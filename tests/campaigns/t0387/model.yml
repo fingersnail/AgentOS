@@ -1,0 +1,23 @@
+# Same Responses adapter endpoint and context budget as the Codex replay arm.
+- id: agent-default-model
+  config:
+    provider: q1
+    model: q1-trace
+- id: bash-sandbox
+  config:
+    maxTimeoutMs: !!js Number(process.env.Q1_DSH_BASH_MAX_MS || 600000)
+- id: tool-bash
+  config:
+    promoteOnTimeout: false
+- id: llm-pi-ai
+  config:
+    providers:
+      q1:
+        api: openai-responses
+        apiKeyEnv: Q1_LOCAL_KEY
+        baseURL: !!js process.env.Q1_DSH_URL
+        models:
+          - id: q1-trace
+            input: [text]
+            contextWindow: 258400
+            maxTokens: 8192

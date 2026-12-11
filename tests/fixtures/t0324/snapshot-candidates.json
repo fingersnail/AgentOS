@@ -1,0 +1,78 @@
+{
+  "cutoff_utc": "2026-07-11T05:19:08Z",
+  "resources": [
+    {
+      "task": "count-dataset-tokens",
+      "resource": "ryanmarten/OpenThoughts-1k-sample",
+      "revision": "a82400884621626d41bef89b7604f8054e7e00e0",
+      "updated": "2025-08-31T00:33:15.000Z",
+      "url": "https://huggingface.co/datasets/ryanmarten/OpenThoughts-1k-sample/tree/a82400884621626d41bef89b7604f8054e7e00e0",
+      "files": [
+        {
+          "path": "README.md",
+          "size": 8483,
+          "git_blob": "0c285fdab50801853b2ad44c326b0840a6c68d92"
+        },
+        {
+          "path": "metadata/train-00000-of-00001.parquet",
+          "size": 13308003,
+          "git_blob": "59b0f84a2c2c4fbcec6a4df4d5795c14c2c85078",
+          "lfs_sha256": "235faa2830b56e8e8bc863c72cdefe1cc2a6a402129ec9a623360f95a7215323"
+        }
+      ]
+    },
+    {
+      "task": "count-dataset-tokens",
+      "resource": "Qwen/Qwen2.5-1.5B-Instruct",
+      "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "updated": "2024-09-25T12:32:50.000Z",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/tree/989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 11343,
+          "git_blob": "6634c8cc3133b3848ec74b9f275acaaa1ea618ab"
+        },
+        {
+          "path": "config.json",
+          "size": 660,
+          "git_blob": "f81ead14ab072d65a07817f83a3ee0e5a1890d10"
+        },
+        {
+          "path": "merges.txt",
+          "size": 1671839,
+          "git_blob": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 7031645,
+          "git_blob": "443909a61d429dff23010e5bddd28ff530edda00"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 7305,
+          "git_blob": "07bfe0640cb5a0037f9322287fbfc682806cf672"
+        },
+        {
+          "path": "vocab.json",
+          "size": 2776833,
+          "git_blob": "4783fe10ac3adce15ac8f358ef5462739852c569"
+        }
+      ]
+    },
+    {
+      "task": "html-finance-verify",
+      "resource": "pimpalgaonkar/terminal-bench-files",
+      "revision": "1e9aed81248f1e61298e1e9cd891f2dd6a97062b",
+      "selection": "revision fixed in the upstream Dockerfile",
+      "url": "https://huggingface.co/datasets/pimpalgaonkar/terminal-bench-files/tree/1e9aed81248f1e61298e1e9cd891f2dd6a97062b",
+      "files": [
+        {
+          "path": "nvidia-corrupted.mhtml",
+          "size": 5056372,
+          "git_blob": "0e972b40d4e892238b6697bf28e45933bd265899"
+        }
+      ]
+    }
+  ]
+}
