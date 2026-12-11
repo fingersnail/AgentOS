@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 from repro import diagnostics, digest_file, read, timing_issues
@@ -16,6 +17,44 @@ from q1.clock_fields import compare_gateway_deliveries
 PHASE_FIELDS = ["capture_status", "grading_status", "grading_attempt", "grading_reason"]
 CLOCK_COLUMNS = ["experiment", "key", "task", "configuration", "lane", "side", "rule",
                  "value", "raw_sha256", "file_sha256", "masked_file_sha256", "masked_sha256"]
+OOM_COLUMNS = ["experiment", "key", "side", "memory_mib", "guest_exit_code", "pid", "uid",
+               "comm", "anon_rss_kib", "oom_line", "victim_line", "serial", "serial_sha256", "receipt_sha256"]
+OOM_CONTEXT = re.compile(rb"^\[\s*[\d.]+\]\s+oom-kill:(.*),pid=(\d+),uid=(\d+)\b")
+OOM_VICTIM = re.compile(rb"^\[\s*[\d.]+\]\s+Out of memory: Killed process (\d+) \((.*)\) "
+                        rb"total-vm:\d+kB, anon-rss:(\d+)kB, file-rss:\d+kB, shmem-rss:\d+kB, UID:(\d+)\b")
+
+
+def linux_guest_oom(folder, receipt):
+    if receipt.get("deployment_type") != waiting_memory.DEPLOYMENT or receipt["status"] != "failed":
+        return []
+    serial = folder / "serial.log"
+    tree = folder / "guest-tree.json"
+    if not tree.is_file() or not serial.is_file() or not (guest_exit := read(tree).get("exit_code")):
+        return []
+    if serial.is_symlink():
+        raise ValueError(f"unexpected serial log link at {serial}")
+    contexts = {}
+    victims = []
+    with serial.open("rb") as stream:
+        for number, line in enumerate(stream, 1):
+            if context := OOM_CONTEXT.match(line):
+                key = context[2], context[3]
+                if b"global_oom" in context[1].split(b","):
+                    contexts[key] = number
+                else:
+                    contexts.pop(key, None)
+            elif victim := OOM_VICTIM.match(line):
+                oom = contexts.pop((victim[1], victim[4]), None)
+                if oom is not None:
+                    victims.append(dict(pid=int(victim[1]), uid=int(victim[4]),
+                                        comm=victim[2].decode(errors="replace"), anon_rss_kib=int(victim[3]),
+                                        oom_line=oom, victim_line=number))
+    if victims:
+        checksum = digest_file(serial)
+        memory = read(folder / "deployment.json").get("memory_mib")
+        for row in victims:
+            row.update(serial_sha256=checksum, memory_mib=memory, guest_exit_code=guest_exit)
+    return victims
 
 
 def snapshot(cell, snapshots, registered=False):
@@ -105,6 +144,7 @@ def campaign_tables(root, reg, stage, snapshots=None):
     if waiting != waiting_memory.registration(reg["jobs"]):
         raise ValueError("E5 waiting-memory contract differs from registered arms")
     waiting_rows = []
+    oom_rows = []
     for exp, key, arms in reg["jobs"]:
         measured = arms and (exp in ("E1", "E2") or exp == "E6" and key.startswith(("model-io-","native-")))
         path, phases = snapshot(root / exp / key, snapshots, reg.get("phase_protocol") and measured)
@@ -166,9 +206,10 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 raise ValueError(f"{exp}/{key}/{side}: complete cell has a failed arm")
             guest = row.get("guest_tree", {})
             outer = row.get("qemu_window", {})
+            receipt_sha = digest_file(file)
             trials.append(dict(row, **guest, **phases, qemu_cpu_ns=outer.get("qemu_cpu_ns"),
                                d71_causes=json.dumps(outer["causes"]) if outer else None,
-                               receipt_sha256=digest_file(file)))
+                               receipt_sha256=receipt_sha))
             for name, checksum in row["evidence"].items():
                 source = (folder / name).resolve(strict=True)
                 if not source.is_relative_to(folder) or digest_file(source) != checksum:
@@ -200,6 +241,11 @@ def campaign_tables(root, reg, stage, snapshots=None):
                     measurements.append(base)
             if waiting_peer:
                 waiting_rows.extend(waiting_memory.rows(key, waiting, folder, row))
+            for victim in linux_guest_oom(folder, row):
+                oom_rows.append(dict(experiment=exp, key=key, side=side, serial=(folder / "serial.log").relative_to(root),
+                                     receipt_sha256=receipt_sha, **victim))
+    if oom_rows:
+        table(stage / "linux-guest-oom.csv", OOM_COLUMNS, oom_rows)
     if waiting_rows:
         table(stage / "sleep-memory.csv", waiting_memory.FIELDS, waiting_rows)
     fields += PHASE_FIELDS

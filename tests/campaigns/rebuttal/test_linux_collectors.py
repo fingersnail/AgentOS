@@ -16,6 +16,28 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_failed_linux_peer_reports_only_confirmed_global_oom_victims(self):
+        from campaigns.rebuttal import waiting_memory
+        from export import linux_guest_oom
+        from repro import digest_file, save
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arm = Path(tmp)
+            receipt = dict(deployment_type=waiting_memory.DEPLOYMENT, status="failed")
+            save(arm / "deployment.json", dict(memory_mib=32768))
+            save(arm / "guest-tree.json", dict(exit_code=1))
+            context = "[ 12.50] oom-kill:constraint=CONSTRAINT_NONE,{scope},task=worker,pid=34,uid=1000\n"
+            killed = ("[ 12.51] Out of memory: Killed process {pid} (worker) total-vm:200kB, "
+                      "anon-rss:144kB, file-rss:4kB, shmem-rss:16kB, UID:1000 pgtables:4kB\n")
+            log = arm / "serial.log"
+            log.write_text(context.format(scope="oom_memcg=/limited") + killed.format(pid=34)
+                           + context.format(scope="global_oom") + killed.format(pid=35) + killed.format(pid=34))
+            self.assertEqual(linux_guest_oom(arm, receipt), [
+                dict(pid=34, uid=1000, comm="worker", anon_rss_kib=144, oom_line=3, victim_line=5,
+                     serial_sha256=digest_file(log), memory_mib=32768, guest_exit_code=1)])
+            save(arm / "guest-tree.json", dict(exit_code=0))
+            self.assertEqual(linux_guest_oom(arm, receipt), [])
+
     def test_linux_runtime_keeps_base_libraries_and_adds_missing_dependencies_once(self):
         from benchmarks.artifacts import digest_file
         from linux_vm import add_runtime_libraries

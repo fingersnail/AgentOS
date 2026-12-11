@@ -254,6 +254,10 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             guest = read(folder / "guest-tree.json") if (folder / "guest-tree.json").is_file() else {}
             receipt["guest_tree"] = {k:guest.get(k) for k in ("peak_tree_rss_bytes", "peak_tree_pss_bytes", "tree_cpu_ns", "cpu_stat")}
             receipt["qemu_window"] = read(folder / "load.json")
+            if guest.get("exit_code") and receipt["deployment_type"] == waiting_memory.DEPLOYMENT:
+                for name in ("serial.log", "data/linux.log"):
+                    if (folder / name).is_file():
+                        files[name] = digest_file(folder / name)
         if exp == "E3" and trace_plan.is_file():
             receipt["trace_plan_sha256"] = digest_file(trace_plan)
         if phase == "capture":
