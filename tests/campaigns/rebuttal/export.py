@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from repro import diagnostics, digest_file, read
+from repro import diagnostics, digest_file, read, timing_issues
 from freeze import IDENTITY, cell_identity, verify
 from campaigns.rebuttal import waiting_memory
 from campaigns.rebuttal.quality_check import pair_evidence
@@ -111,6 +111,9 @@ def campaign_tables(root, reg, stage, snapshots=None):
         published = not phases or phases["capture_status"] in ("sealed", "failed") and (path / "result.json").is_file()
         result = read(path / "result.json") if published and (path / "result.json").is_file() else {}
         status = outcome(result.get("status", "missing"), phases)
+        issues = timing_issues(path, exp, arms, reg.get("cpus", [])) if result else {}
+        if status == "complete" and issues:
+            status = "timing-ineligible"
         cell = cell_identity(build, exp, key) if build else dict(elf_sha256=reg["elf_sha256"])
         if build:
             if reg["image_roles"].get(f"{exp}/{key}") != cell["image_role"] or (
@@ -121,6 +124,7 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 if actual != result.get("quality"):
                     raise ValueError(f"{exp}/{key}: paired quality verdicts differ")
         coverage.append(dict(**cell, **phases, experiment=exp, key=key, status=status, expected_arms=len(arms),
+                             timing_issues=json.dumps(issues, sort_keys=True) if issues else None,
                              off_over_on=result.get("off_over_on") if status == "complete" else None,
                              a_over_b=result.get("a_over_b") if status == "complete" else None))
         if not published:
@@ -199,7 +203,7 @@ def campaign_tables(root, reg, stage, snapshots=None):
     if waiting_rows:
         table(stage / "sleep-memory.csv", waiting_memory.FIELDS, waiting_rows)
     fields += PHASE_FIELDS
-    table(stage / "coverage.csv", ["experiment","key",*fields,"status","expected_arms","off_over_on","a_over_b"], coverage)
+    table(stage / "coverage.csv", ["experiment","key",*fields,"status","expected_arms","off_over_on","a_over_b","timing_issues"], coverage)
     table(stage / "trials.csv", ["experiment","key","side",*fields,"adapter_commit","status",
                                 "exit_code","capture_exit_code","elapsed_ns","grading_ns","deployment_type","peak_tree_rss_bytes","peak_tree_pss_bytes",
                                 "tree_cpu_ns","cpu_stat","qemu_cpu_ns","d71_causes","receipt_sha256"], trials)

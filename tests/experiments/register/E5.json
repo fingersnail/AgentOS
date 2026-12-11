@@ -13,7 +13,7 @@
   ],
   "input_sha256": {
     "tests/joint/catalog.py": "29fa08f5b9a0da8985d643cdbebf6752b5c1375f529879f5b2ab1c3ed3762a2b",
-    "tests/baselines/e5.py": "451ce86322c25b40d472faadab09c6feeb7dfe4447fd8934cc6f99a15e6bb8bc"
+    "tests/baselines/e5.py": "3fb8537a3b7241117d13c58ac3a95ea57bea57bc8ff181dfdb30bceb10621946"
   },
   "systems": [
     "same guest-probes ELF",

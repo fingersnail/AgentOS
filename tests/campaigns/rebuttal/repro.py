@@ -22,6 +22,28 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def timing_issues(group, experiment, arms, cpus):
+    """Check the registered trace arms and native Linux probes against their own observation windows."""
+    issues = {}
+    for side, command in arms:
+        if experiment == "E3":
+            path = group / side / "load.json"
+        elif "baselines.e5" in command:
+            path = group / side / "data/load.json"
+        else:
+            continue
+        load = read(path) if path.is_file() else {}
+        fraction = load.get("external_busy_fraction")
+        causes = load.get("causes")
+        if (load.get("timing_cpus") != list(cpus) or not isinstance(fraction, (int, float))
+                or not 0 <= fraction <= 1 or not isinstance(causes, list)):
+            issues[side] = "D71 timing window unavailable for the registered CPUs"
+        elif causes:
+            criteria = sorted({cause["criterion"] for cause in causes})
+            issues[side] = "D71 disturbance " + ",".join(criteria)
+    return issues
+
+
 def diagnostics(folder, width):
     data = folder / "data"
     trial = read(data / "trial.json") if (data / "trial.json").exists() else {}

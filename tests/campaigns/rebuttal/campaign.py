@@ -13,7 +13,7 @@ import sys
 from tempfile import mkdtemp
 import time
 
-from repro import ROOT as SUITE_ROOT, digest_file, read, save
+from repro import ROOT as SUITE_ROOT, digest_file, read, save, timing_issues
 from freeze import cell_identity, identify
 from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
@@ -245,12 +245,12 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             image_role=cell["image_role"], elf_sha256=cell["elf_sha256"], collector_error=reason,
             elapsed_ns=time.monotonic_ns()-start, exit_code=code, evidence=files,
             status="complete" if code==0 and files and not reason else "failed")
+        for name in ("deployment.json", "guest-tree.json", "placement.json", "load.json", "host-span.json"):
+            source = folder / name
+            if source.is_file():
+                files[name] = digest_file(source)
         if (folder / "deployment.json").is_file():
             receipt["deployment_type"] = read(folder / "deployment.json")["deployment"]
-            for name in ("deployment.json", "guest-tree.json", "placement.json", "load.json", "host-span.json"):
-                source = folder / name
-                if source.is_file():
-                    files[name] = digest_file(source)
             guest = read(folder / "guest-tree.json") if (folder / "guest-tree.json").is_file() else {}
             receipt["guest_tree"] = {k:guest.get(k) for k in ("peak_tree_rss_bytes", "peak_tree_pss_bytes", "tree_cpu_ns", "cpu_stat")}
             receipt["qemu_window"] = read(folder / "load.json")
@@ -277,6 +277,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
     status = "complete" if receipts and all(r["status"]=="complete" for r in receipts) else (
              "missing-mode-input" if not receipts else "failed")
     pair = {}
+    issues = timing_issues(group, exp, arms, timing_cpus(a.slot))
+    if issues:
+        pair["timing_issues"] = issues
+        if status == "complete":
+            status = "timing-ineligible"
     if exp == "E2" and status == "complete":
         try:
             pair["quality"] = pair_evidence(group, key, arms, identity["checker_image_sha256"],

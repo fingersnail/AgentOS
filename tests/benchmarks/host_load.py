@@ -29,8 +29,13 @@ def cpu_sample():
                 boottime_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
 
 
-def assess_load(before, after, qemu, vcpus):
-    """Missing evidence leaves the trial valid. Exclude only its own emulator."""
+def load_snapshot():
+    return dict(monotonic_ns=time.monotonic_ns(), cpu_sample=cpu_sample(),
+                loadavg=os.getloadavg(), online_cpus=os.cpu_count())
+
+
+def assess_load(before, after, qemu, vcpus, *, process_cpu_ns=None):
+    """Attribute activity outside the measured emulator or native process tree."""
     first, last = before.get("cpu_sample") or {}, after.get("cpu_sample") or {}
     elapsed = after.get("monotonic_ns", 0) - before.get("monotonic_ns", 0)
     seconds = elapsed / 1e9
@@ -50,7 +55,7 @@ def assess_load(before, after, qemu, vcpus):
         cap += end[1] - start[1]
     if not cap:
         return evidence
-    own_ns = qemu.get("qemu_cpu_ns")
+    own_ns = process_cpu_ns if process_cpu_ns is not None else qemu.get("qemu_cpu_ns")
     if own_ns is None and all(isinstance(qemu.get(k), int) for k in ("qemu_user_ns", "qemu_system_ns")):
         own_ns = qemu["qemu_user_ns"] + qemu["qemu_system_ns"]
     if not vcpus and own_ns is None:
@@ -61,7 +66,8 @@ def assess_load(before, after, qemu, vcpus):
     cpus = before.get("online_cpus")
     host_busy = bool(cpus and peak > 2 * cpus)
     local_busy = (evidence["external_busy_fraction"] or 0) > 0.5
-    evidence.update(timing_cpus=cores, busy_ticks=busy, capacity_ticks=cap, qemu_cpu_ns=own_ns,
+    evidence["process_cpu_ns" if process_cpu_ns is not None else "qemu_cpu_ns"] = own_ns
+    evidence.update(timing_cpus=cores, busy_ticks=busy, capacity_ticks=cap,
                     load1_peak=peak, online_cpus=cpus)
     if not (host_busy or local_busy):
         return evidence

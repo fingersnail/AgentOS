@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from baselines import q3
+from benchmarks.host_load import assess_load, load_snapshot
 from q1.coordination import available_resources
 
 
@@ -147,6 +148,11 @@ def stream_steps(count, work, seed):
     return dict(work=work, seed=seed, samples_ns=samples, events=rows, **distribution(samples))
 
 
+def process_tree_cpu_ns():
+    usage = (resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
+    return round(sum(r.ru_utime + r.ru_stime for r in usage) * 1e9)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", choices=("eventfd", "socket", "python"))
@@ -158,6 +164,8 @@ def main():
     if not 1 <= args.count <= 10000 or args.work <= 0 or (args.probe == "python" and args.count < 3):
         parser.error("counts must be 1..10000, with at least three steps for an online edit")
     args.out.mkdir(parents=True, exist_ok=False)
+    initial_cpu = process_tree_cpu_ns()
+    before = load_snapshot()
     start = time.monotonic_ns()
     if args.probe == "python":
         data = stream_steps(args.count, args.work, args.seed)
@@ -165,10 +173,14 @@ def main():
         data = event_wake(args.count)
     else:
         data = socket_calls(args.count)
-    use = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
-    data.update(probe=args.probe, count=args.count, elapsed_ns=time.monotonic_ns()-start,
-                host_cpu_ns=round(sum(r.ru_utime + r.ru_stime for r in use) * 1e9),
+    elapsed = time.monotonic_ns() - start
+    final_cpu = process_tree_cpu_ns()
+    after = load_snapshot()
+    load = assess_load(before, after, None, 0, process_cpu_ns=final_cpu-initial_cpu)
+    data.update(probe=args.probe, count=args.count, elapsed_ns=elapsed, host_cpu_ns=final_cpu,
                 cpu_affinity=sorted(os.sched_getaffinity(0)), clock="CLOCK_MONOTONIC")
+    (args.out / "host-span.json").write_text(json.dumps(dict(before=before, after=after)) + "\n")
+    (args.out / "load.json").write_text(json.dumps(load) + "\n")
     (args.out / "result.json").write_text(json.dumps(data) + "\n")
 
 

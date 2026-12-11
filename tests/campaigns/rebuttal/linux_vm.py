@@ -9,8 +9,7 @@ import sys
 import tempfile
 
 from campaigns.rebuttal.waiting_memory import DEPLOYMENT
-from launch import snapshot
-from benchmarks.host_load import assess_load
+from benchmarks.host_load import assess_load, load_snapshot
 from repro import ROOT, digest_file, read, save
 
 
@@ -91,7 +90,7 @@ def run(a):
         for tag, folder, mode in (("system", a.image / "grade-system", ",readonly=on"),
                                   ("job", job, ",readonly=on"), ("results", out, "")):
             command += ["-virtfs", f"local,path={folder},mount_tag={tag},security_model=none{mode}"]
-        before = snapshot()
+        before = load_snapshot()
         peaks = {}
         with (out / "serial.log").open("wb") as log:
             with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL) as proc:
@@ -103,7 +102,7 @@ def run(a):
                         except subprocess.TimeoutExpired:
                             continue
 
-        after = snapshot()
+        after = load_snapshot()
         placement = read(out / "placement.json") if (out / "placement.json").is_file() else {}
         report = placement.get("contention", {}) | {"qemu_pid":placement.get("qemu_pid")}
         load = assess_load(before, after, report, 8)

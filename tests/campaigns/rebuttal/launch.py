@@ -6,16 +6,10 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import time
 
-from benchmarks.host_load import assess_load, cpu_sample
+from benchmarks.host_load import assess_load, load_snapshot
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def snapshot():
-    return dict(monotonic_ns=time.monotonic_ns(), cpu_sample=cpu_sample(),
-                loadavg=os.getloadavg(), online_cpus=os.cpu_count())
 
 
 def main(argv):
@@ -32,7 +26,7 @@ def main(argv):
     if os.environ.get("AGENT_OS_REMOTE_WORKER") == "1" and os.environ.get("AGENT_OS_VM_RESERVED") != "1":
         reserve = str(ROOT / "tools/remote-vm-run.sh")
         os.execv(reserve, [reserve, sys.executable, __file__, *argv])
-    before = snapshot()
+    before = load_snapshot()
     cmd = [launcher, *argv, "--accel", "kvm", "--vcpu-map",
            ",".join(map(str, cpus[:count])), "--placement-log", str(placement)]
     report = None
@@ -46,7 +40,7 @@ def main(argv):
             sys.stderr.buffer.write(line)
             sys.stderr.buffer.flush()
         rc = proc.wait()
-    after = snapshot()
+    after = load_snapshot()
     (folder / "host-span.json").write_text(json.dumps(dict(before=before, after=after)))
     if report and placement.exists():
         placement_report = json.loads(placement.read_bytes())

@@ -14,6 +14,42 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_host_probe_accounts_for_its_own_reaped_children(self):
+        from benchmarks.host_load import assess_load
+
+        def sample(seconds, busy, total):
+            return dict(monotonic_ns=seconds * 10**9, online_cpus=1,
+                        cpu_sample=dict(cores={"0": [busy, total]}, affinity=[0], ticks_per_second=100))
+
+        before, after = sample(1, 0, 100), sample(2, 80, 200)
+        window = assess_load(before, after, None, 0, process_cpu_ns=600_000_000)
+        self.assertEqual(window["process_cpu_ns"], 600_000_000)
+        self.assertAlmostEqual(window["external_busy_fraction"], .20)
+        self.assertNotIn("qemu_cpu_ns", window)
+
+    def test_trace_and_native_comparisons_check_each_timed_arm(self):
+        from repro import save, timing_issues
+
+        cpus = [8, 9]
+        clean = dict(timing_cpus=cpus, external_busy_fraction=0.1, causes=[])
+        disturbed = dict(clean, external_busy_fraction=0.9, causes=[{"criterion":"timing-core-busy"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            arms = [("guest", []), ("linux", [])]
+            for side, _ in arms:
+                (group / side).mkdir()
+                save(group / side / "load.json", clean)
+            self.assertEqual(timing_issues(group, "E3", arms, cpus), {})
+            save(group / "guest/load.json", disturbed)
+            self.assertEqual(timing_issues(group, "E3", arms, cpus),
+                             {"guest": "D71 disturbance timing-core-busy"})
+            native = [("linux", ["-m", "baselines.e5"])]
+            self.assertIn("unavailable", timing_issues(group, "E5", native, cpus)["linux"])
+            (group / "linux/data").mkdir()
+            save(group / "linux/data/load.json", clean)
+            self.assertEqual(timing_issues(group, "E5", native, cpus), {})
+            self.assertIn("unavailable", timing_issues(group, "E5", native, [0, 1])["linux"])
+
     def test_waiting_collector_can_open_more_files_than_each_cli(self):
         from baselines import q1_relay
         from q1.coordination import collector_file_limits
