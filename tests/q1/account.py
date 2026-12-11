@@ -14,6 +14,22 @@ sys.path.insert(0, str(helpers))
 from process_account import run as account_child
 
 
+def proportional_memory(directory, rss):
+    try:
+        for line in (directory/"smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) * 1024, None
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        pass
+    # Linux releases the address space before a zombie is reaped. A live
+    # process with an unreadable rollup has unknown PSS, even if statm says 0.
+    try:
+        state = (directory/"stat").read_bytes().rsplit(b")", 1)[1].split()[0].decode("ascii")
+    except PermissionError:
+        return None, None
+    return (0 if rss == 0 and state in ("Z", "X", "x") else None), state
+
+
 def resident_bytes(root, processes=None):
     pending, seen, size = [root], set(), 0
     page = os.sysconf("SC_PAGE_SIZE")
@@ -26,17 +42,13 @@ def resident_bytes(root, processes=None):
         try:
             rss = int((directory/"statm").read_text().split()[1])*page
             threads = list((directory/"task").iterdir())
-            size += rss
             if processes is not None:
-                pss = None
-                try:
-                    for line in (directory/"smaps_rollup").read_text().splitlines():
-                        if line.startswith("Pss:"):
-                            pss = int(line.split()[1])*1024
-                            break
-                except (FileNotFoundError, PermissionError, ProcessLookupError):
-                    pass
-                processes.append(dict(pid=pid, threads=len(threads), rss_bytes=rss, pss_bytes=pss))
+                pss, state = proportional_memory(directory, rss)
+                row = dict(pid=pid, threads=len(threads), rss_bytes=rss, pss_bytes=pss)
+                if state is not None:
+                    row["state"] = state
+                processes.append(row)
+            size += rss
             for thread in threads:
                 try:
                     pending.extend(map(int, (thread/"children").read_text().split()))
@@ -55,8 +67,13 @@ def run(argv, dest):
     def sample(pid):
         nonlocal request, peak, samples
         if request and request.exists():
-            processes = []
-            size = resident_bytes(pid, processes)
+            # A short-lived helper may exit between procfs reads. Take one
+            # fresh tree snapshot while the model requests are still held.
+            for _ in range(2):
+                processes = []
+                size = resident_bytes(pid, processes)
+                if processes and all(p["pss_bytes"] is not None for p in processes):
+                    break
             output = request.with_name("waiting.json")
             temp = output.with_suffix(".tmp")
             temp.write_text(json.dumps(dict(at_ns=time.monotonic_ns(), processes=processes)))

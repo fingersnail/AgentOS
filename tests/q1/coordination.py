@@ -192,6 +192,8 @@ def waiting_grid(counts, dest, timeout):
                                f"(available memory {memory} bytes, remaining cgroup threads {tids})")
                     continue
                 row.update(waiting_cli(cli,count,dest/f"{cli}-{count}",timeout),status="MEASURED")
+                if row["pss_bytes"] is None:
+                    row.update(status="PENDING", reason=f"PSS available for {row['pss_processes']}/{row['processes']} waiting processes")
                 previous = row
             except (OSError, ValueError, RuntimeError) as error:
                 row.update(status="PENDING",reason=str(error))

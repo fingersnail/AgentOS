@@ -14,6 +14,39 @@ from benchmarks.core import ROOT
 
 
 class ProcessAccounting(unittest.TestCase):
+    def test_waiting_tree_measures_zero_pss_for_an_unreaped_child(self):
+        from q1.account import resident_bytes
+
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            processes = []
+            self.assertEqual(resident_bytes(pid, processes), 0)
+            child, = processes
+            self.assertEqual((child["pid"], child["rss_bytes"], child["pss_bytes"]), (pid, 0, 0))
+        finally:
+            os.waitpid(pid, 0)
+
+    def test_live_process_with_unavailable_pss_keeps_the_partial_observation(self):
+        from q1.account import proportional_memory
+        from q1.coordination import waiting_grid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "stat").write_text("123 (waiting process) S 0 0\n")
+            self.assertEqual(proportional_memory(folder, 0), (None, "S"))
+            measured = dict(rss_bytes=8192, pss_bytes=None, processes=2, pss_processes=1,
+                            pss_lower_bound_bytes=4096)
+            with patch("q1.coordination.available_resources", return_value=(1<<30, None)), \
+                    patch("q1.coordination.waiting_cli", return_value=measured):
+                rows = [r for r in waiting_grid([1], folder, 1) if r["size"] == 1]
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertEqual((row["status"], row["pss_bytes"], row["pss_lower_bound_bytes"]), ("PENDING", None, 4096))
+                self.assertIn("1/2", row["reason"])
+
     def test_remote_placement_preserves_the_accounted_child(self):
         tools = ROOT / "tools"
         with patch.object(sys, "path", [str(tools), *sys.path]):
