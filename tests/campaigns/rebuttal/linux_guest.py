@@ -33,6 +33,19 @@ def workload(spec, data=Path("/tmp/peer-data")):
     return int(row["status"] != "MEASURED")
 
 
+def remaining_processes(group):
+    events = dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())
+    populated = bool(int(events["populated"]))
+    pids = set()
+    if populated:
+        for membership in group.rglob("cgroup.procs"):
+            try:
+                pids.update(membership.read_text().split())
+            except FileNotFoundError:
+                continue  # An empty child group can disappear during enumeration.
+    return populated, sorted(pids, key=int)
+
+
 def supervise():
     from q1.account import resident_bytes
     spec = json.loads(Path("/m7/input.json").read_bytes())
@@ -51,8 +64,14 @@ def supervise():
     os.chown("/tmp/home", 1000, 1000)
     group = mount / "paper-peer"
     group.mkdir()
+    # Keep the outer accounting group supervisor-owned. The peer can create
+    # child meters and move its workers within its own workload subtree.
+    inner = group / "workload"
+    inner.mkdir()
+    os.chown(inner, 1000, 1000)
+    os.chown(inner / "cgroup.procs", 1000, 1000)
     def join():
-        (group / "cgroup.procs").write_text(str(os.getpid()))
+        (inner / "cgroup.procs").write_text(str(os.getpid()))
         os.setgroups([])
         os.setgid(1000)
         os.setuid(1000)
@@ -80,14 +99,14 @@ def supervise():
             samples += 1
             time.sleep(.05)
     counters = {line.split()[0]: int(line.split()[1]) for line in (group / "cpu.stat").read_text().splitlines()}
-    remaining = (group / "cgroup.procs").read_text().split()
+    populated, remaining = remaining_processes(group)
     receipt = dict(deployment="linux-kvm-gpusrv62", vcpus=len(os.sched_getaffinity(0)), elapsed_ns=time.monotonic_ns()-started,
                    exit_code=proc.returncode, memory_samples=samples, peak_tree_rss_bytes=peak_rss,
                    peak_tree_pss_bytes=peak_pss, cpu_stat=counters, tree_cpu_ns=counters["usage_usec"]*1000,
-                   pids_after_exit=remaining, **spec)
+                   populated_after_exit=populated, pids_after_exit=remaining, **spec)
     shutil.copytree(data, "/out/data")
     Path("/out/guest-tree.json").write_text(json.dumps(receipt))
-    return proc.returncode or int(bool(remaining) or peak_pss is None)
+    return proc.returncode or int(populated or peak_pss is None)
 
 
 if __name__ == "__main__":

@@ -9,11 +9,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from linux_guest import workload
+from linux_guest import remaining_processes, workload
 from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_guest_checks_descendants_after_the_direct_peer_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            worker = group / "workload" / "meter"
+            worker.mkdir(parents=True)
+            (group / "cgroup.procs").write_text("")
+            (worker / "cgroup.procs").write_text("23\n9\n")
+            events = group / "cgroup.events"
+            events.write_text("populated 1\nfrozen 0\n")
+            self.assertEqual(remaining_processes(group), (True, ["9", "23"]))
+            (worker / "cgroup.procs").write_text("")
+            self.assertEqual(remaining_processes(group), (True, []))
+            events.write_text("populated 0\nfrozen 0\n")
+            self.assertEqual(remaining_processes(group), (False, []))
+
     def test_dsh_uses_the_registered_installation(self):
         from benchmarks.artifacts import digest_file
         from campaigns.t0387.adapter import installed_toolchain
