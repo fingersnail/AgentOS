@@ -511,6 +511,8 @@ pub(super) fn run(r: &Registry) {
     );
     let config = r.require::<Arc<dyn BootConfig>>();
     let cpu_profile = config.profile() == Some(iface_platform::parameters::Profile::Cpu);
+    #[cfg(not(target_os = "none"))]
+    assert!(!cpu_profile, "trace CPU profiling requires the guest kernel");
     let periodic_memory = enabled_by_default(config.as_ref(), "TRACE_MEMORY_SAMPLE");
     let event_measure = enabled_by_default(config.as_ref(), "TRACE_EVENT_MEASURE");
     let mut samples = Samples::default();
@@ -562,6 +564,7 @@ pub(super) fn run(r: &Registry) {
         }
         counts
     };
+    #[cfg(target_os = "none")]
     if cpu_profile {
         agent_base::profile::advance("trace_setup", true);
     }
@@ -767,6 +770,7 @@ pub(super) fn run(r: &Registry) {
     if sample_steal {
         window_boundary(serial, b"q1-window end\n", b'E');
     }
+    #[cfg(target_os = "none")]
     if cpu_profile {
         agent_base::profile::finish("trace_replay");
     }
