@@ -44,6 +44,12 @@ When AI agents, rather than static human-written programs, become the primary wo
 
 ![AgentOS web interface](assets/ui-demo.png)
 
+### A future interface for a single task
+
+Imagine reviewing weekly sales. An agent could combine a mail digest with live spreadsheet totals in one temporary view, called an *Instant*. If you then asked for a trend chart, the agent could add it to the running program stream and update the same view. The view would close when you finished the review.
+
+![Mail and spreadsheet operations feed a live program stream that adds a trend chart to the same view.](assets/task-views.png)
+
 ---
 
 ## Core Kernel Abstractions
