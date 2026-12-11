@@ -193,6 +193,13 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 elif status in ("complete", "timing-ineligible"):
                     raise ValueError(f"E6/{key}: {actual.get('reason')}")
                 if checked != "failed":
+                    for side, command in arms:
+                        width = int(command[command.index("--width") + 1])
+                        arm = diagnostics(path / side, width)
+                        file = path / side / "data/trial.json"
+                        work_rows.append(dict(experiment=exp, key=key, side=side, unit="graded deliveries",
+                                              expected=width, completed=arm["valid"], metric="wall_ns", value=arm["wall_ns"],
+                                              file="data/trial.json", sha256=digest_file(file)))
                     if key.startswith("native-"):
                         clocks.extend(clock_rows(exp, key, key[7:].rsplit("-",1)[0], "",
                                                  actual["delivery"].get("clock_fields", []), ("B","A")))

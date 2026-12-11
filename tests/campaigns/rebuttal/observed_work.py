@@ -151,7 +151,11 @@ def native(folder, receipt, command):
 
 def waiting(folder, receipt, command):
     path = evidence(folder, receipt, "data/**/waiting-cli.csv")
-    counts = {int(i) for i in option(command, "--counts").split(",")}
+    counts = set()
+    for token in command[command.index("--counts") + 1:]:
+        if token.startswith("--"):
+            break
+        counts.update(map(int, token.split(",")))
     repeats = int(option(command, "--repeat"))
     results = []
     for r in rows(path):
@@ -170,7 +174,7 @@ def waiting(folder, receipt, command):
 
 def review(path, exp, key, arms, cpus, result):
     """Return a derived verdict alongside original per-arm statuses and measured amounts."""
-    supported = exp == "E3" or exp == "E5" or (exp, key) in {("E4", "subscription-order"), ("E6", "index")}
+    supported = exp == "E3" or exp == "E5" or (exp, key) in {("E0", "waiting"), ("E4", "subscription-order"), ("E6", "index")}
     if not supported or not arms or not result or not cpus:
         return None
     samples, recovered, short = [], set(), []
@@ -197,7 +201,7 @@ def review(path, exp, key, arms, cpus, result):
                 samples.extend(benchmark(folder, receipt, command))
             elif "baselines.e5" in command:
                 samples.extend(native(folder, receipt, command))
-            elif side == "linux-clis":
+            elif side == "linux-clis" or (exp, key, side) == ("E0", "waiting", "linux"):
                 samples.extend(waiting(folder, receipt, command))
             else:
                 return None
@@ -213,6 +217,11 @@ def review(path, exp, key, arms, cpus, result):
             guest = only(r for r in samples if r["side"] == "guest")
             for item in samples:
                 item["relative_to_guest"] = item["value"] / guest["value"]
+    if exp == "E5" and key.startswith(("call-", "stream-edit-", "missing-")) and samples:
+        if len({(r["unit"], r["expected"], r["completed"]) for r in samples}) != 1:
+            short.append("peer operation counts differ")
+        if key.startswith("missing-") and len({r["outcome"] for r in samples}) != 1:
+            short.append("peer workload outcomes differ")
     if short:
         return "incomplete-work", " | ".join(short), samples, recovered
     if (result["status"] == "complete" or result["status"] == "timing-ineligible" and result.get("timing_issues")
