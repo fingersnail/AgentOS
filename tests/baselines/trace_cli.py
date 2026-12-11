@@ -114,7 +114,7 @@ def run(cli, plan, directory, timeout):
             measurement = meter(sockets, directory)
             args.extend(["--ro-bind", str(here.parent/"campaigns/t0385/coverage.py"), "/driver/coverage.py"])
             account = ["/driver/coverage.py", "--account"]
-        args.extend(["python3", "-B", "/driver/relay.py", str(proxy.port),
+        args.extend(["python3", "-B", "/driver/relay.py", "--trace-lanes", str(proxy.port),
                      "python3", "-B", *account,
                      "python3", "-B", "/driver/trace.py"])
         with measurement, outside(sockets, [proxy.port]), (directory/"linux.log").open("w") as log:

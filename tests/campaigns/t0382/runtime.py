@@ -50,7 +50,7 @@ def run(plan, directory, timeout):
         args.extend(["--ro-bind", str(base/"plan.json"), "/driver/plan.json",
                      "--ro-bind", str(here/"worker.py"), "/driver/worker.py",
                      "--ro-bind", str(here.parents[1]/"baselines/trace_cli_effect.py"), "/opt/q1/q1_effect.py",
-                     "python3", "-B", "/driver/relay.py", "--backlog", str(backlog), str(proxy.port),
+                     "python3", "-B", "/driver/relay.py", "--trace-lanes", "--backlog", str(backlog), str(proxy.port),
                      "python3", "-B", "/driver/account.py", "/measure/usage.json",
                      "python3", "-B", "/driver/worker.py", str(proxy.port)])
         with outside(sockets, [proxy.port], backlog=backlog), (directory/"linux.log").open("x") as log:

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import resource
 import shutil
 from pathlib import Path
 import sys
@@ -123,6 +124,10 @@ async def replay(plan, out):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["entry"]:
+        lane_limit = os.environ.pop("Q1_LANE_NOFILE", None)
+        if lane_limit is not None:
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (int(lane_limit), hard))
         print(time.monotonic_ns(), flush=True)
         os.execvp(sys.argv[2], sys.argv[2:])
     folder = Path("/measure")

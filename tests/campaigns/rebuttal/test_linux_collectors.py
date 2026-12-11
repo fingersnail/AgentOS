@@ -6,6 +6,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -114,6 +115,47 @@ class LinuxCollectorTest(unittest.TestCase):
             self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (64, hard))
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_trace_dispatcher_keeps_the_original_limit_for_each_leaf(self):
+        from baselines import q1_relay, trace_cli_effect, trace_cli_worker
+        from campaigns.t0382.worker import sandbox_args
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 128:
+            self.skipTest("test needs a hard limit of at least 128 descriptors")
+        dispatcher = dedent("""\
+            import os, subprocess, sys
+            files = [open(os.devnull, "rb") for _ in range(80)]
+            subprocess.run(sys.argv[1:], check=True)
+            """)
+        probe = ("import json, os, resource; "
+                 "print(json.dumps([*resource.getrlimit(resource.RLIMIT_NOFILE), os.getenv('Q1_LANE_NOFILE')]))")
+        effect_probe = dedent("""\
+            import runpy, sys
+            sys.argv = [sys.argv[1], "group", "turn", "0"]
+            try:
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            except SystemExit as exited:
+                if exited.code != 0:
+                    raise
+            """) + probe
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".q1-ticket.json").write_text(json.dumps(
+                dict(turn=["group", "turn"], effects=[[]], boundaries=[None])))
+            with patch.dict(os.environ, {"Q1_LANE_NOFILE": "64"}):
+                sandbox = sandbox_args(Path(tmp))
+            setting = sandbox.index("Q1_LANE_NOFILE")
+            self.assertEqual(sandbox[setting - 1:setting + 2], ["--setenv", "Q1_LANE_NOFILE", "64"])
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+                for entry in ([trace_cli_worker.__file__, "entry", sys.executable, "-c", probe],
+                              ["-c", effect_probe, trace_cli_effect.__file__]):
+                    output = subprocess.check_output([
+                        sys.executable, "-B", q1_relay.__file__, "--trace-lanes", "0",
+                        sys.executable, "-c", dispatcher, sys.executable, "-B", *entry], cwd=tmp, text=True)
+                    self.assertEqual(json.loads(output.splitlines()[-1]), [64, hard, None])
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_recovery_runs_the_recovery_driver(self):
         with tempfile.TemporaryDirectory() as tmp, patch("linux_guest.subprocess.call", return_value=7) as child:

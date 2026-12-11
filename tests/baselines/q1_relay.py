@@ -1,6 +1,7 @@
 """Expose exactly two loopback services inside the Linux baseline's private network namespace."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import os
 from pathlib import Path
 import resource
 import selectors
@@ -15,6 +16,20 @@ def disable_nagle(sock):
     # This driver also runs standalone inside the CLI's network namespace.
     if sock.family in (socket.AF_INET, socket.AF_INET6):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+@contextmanager
+def collector_file_limits():
+    """Allow one collector to hold the pipes and sockets of all its lanes."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        yield soft
+        return
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    try:
+        yield soft
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 class Unix(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -69,7 +84,9 @@ def outside(folder, ports, *, backlog=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backlog", type=int)
-    parser.add_argument("--nofile", type=int, help="soft file descriptor limit for the isolated lane")
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--nofile", type=int, help="soft file descriptor limit for the isolated lane")
+    limits.add_argument("--trace-lanes", action="store_true", help="multiplex trace lanes with their original soft limit")
     parser.add_argument("ports")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -77,6 +94,10 @@ if __name__ == "__main__":
         _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (args.nofile, hard))
     with ExitStack() as stack:
+        env = None
+        if args.trace_lanes:
+            lane_limit = stack.enter_context(collector_file_limits())
+            env = dict(os.environ, Q1_LANE_NOFILE=str(lane_limit))
         for port in map(int, args.ports.split(",")):
             stack.enter_context(relay(("127.0.0.1", port), f"/relay/{port}", backlog=args.backlog))
-        sys.exit(subprocess.call(args.command))
+        sys.exit(subprocess.call(args.command, env=env))

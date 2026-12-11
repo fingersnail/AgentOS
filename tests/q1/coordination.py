@@ -1,11 +1,9 @@
 """D39 publication counts, simultaneous waiting CLI process trees, and Linux wake measurements."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-import resource
 from pathlib import Path
 import shlex
 import shutil
@@ -15,6 +13,7 @@ from threading import Condition, Event
 import time
 
 from baselines.q1_cli import execute
+from baselines.q1_relay import collector_file_limits
 from benchmarks import cgroup_memory
 from .fixture_provider import FixtureProvider
 from .metrics import read
@@ -77,21 +76,6 @@ def population(source, plan):
                 turns_missing_endpoints=untimed,watch_subscriptions=wires["watch"],route_wires=wires["route"],
                 target_wires=wires["target"],events=events,window_s=seconds or None,
                 events_per_s=events/seconds if seconds else None)
-
-
-@contextmanager
-def collector_file_limits():
-    # One collector multiplexes the pipes and relay sockets of every lane.
-    # Each measured CLI still starts with the original per-process soft limit.
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft == hard:
-        yield soft
-        return
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-    try:
-        yield soft
-    finally:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def waiting_cli(cli, count, dest, timeout):

@@ -1,6 +1,8 @@
 """Execute and receipt the recorded tool timers of a native Linux CLI turn."""
 import json
+import os
 from pathlib import Path
+import resource
 import sys
 import time
 
@@ -56,4 +58,8 @@ def main(scope, turn, ordinal):
 
 
 if __name__ == "__main__":
+    lane_limit = os.environ.pop("Q1_LANE_NOFILE", None)
+    if lane_limit is not None:
+        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (int(lane_limit), hard))
     sys.exit(main(sys.argv[1], sys.argv[2], int(sys.argv[3])))

@@ -2,6 +2,7 @@
 import asyncio
 import errno
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -85,11 +86,12 @@ class ModelPool:
 
 
 def sandbox_args(root):
+    lane_env = ["--setenv", "Q1_LANE_NOFILE", os.environ["Q1_LANE_NOFILE"]] if "Q1_LANE_NOFILE" in os.environ else []
     return ["bwrap", "--die-with-parent", "--unshare-all", "--new-session", "--clearenv",
            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-           "--bind", str(root), "/work", "--chdir", "/work", "--setenv", "HOME", "/work/home",
+           "--bind", str(root), "/work", "--chdir", "/work", "--setenv", "HOME", "/work/home", *lane_env,
            "--ro-bind", "/opt/q1/q1_effect.py", "/opt/q1/q1_effect.py"]
 
 
