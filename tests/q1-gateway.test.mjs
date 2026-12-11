@@ -7,9 +7,40 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gateway, gatewayBatch, mechanisms, toolAudit } from './q1/guest.mjs';
+import { gateway, gatewayBatch, mechanisms, reassignmentCauses, toolAudit } from './q1/guest.mjs';
 import { vcpuWindow } from './q1/vcpu-window.mjs';
 import { sendAttachmentChunks } from '../components/webgw/assets/attachments.mjs';
+
+test('a replacement inherits only an observed failure of its previous input', () => {
+  const handoff = (message, input) => ({kind:'handoff', message, input});
+  const failure = (message, input, reason) => ({kind:'failure', message, input, reason});
+  const records = [
+    handoff('a','a1'), handoff('b','b1'), failure('a','a1','Transport'),
+    failure('b','a1','OutputLimit'), handoff('a','a1'), handoff('b','b2'), handoff('a','a2'),
+    failure('a','a1','OutputLimit'), failure('a','a2','private 内部/path'),
+    handoff('a','a3'), failure('a','a3','Transport'), failure('a','a3','ContentFiltered'),
+    handoff('a','a4'),
+  ];
+  assert.deepEqual(reassignmentCauses(records), [
+    {message:'b', previous_input:'b1', input:'b2', cause:'unknown'},
+    {message:'a', previous_input:'a1', input:'a2', cause:'transport'},
+    {message:'a', previous_input:'a2', input:'a3', cause:'unknown'},
+    {message:'a', previous_input:'a3', input:'a4', cause:'unknown'},
+  ]);
+});
+
+test('inspection uses all 128 bits of the retired input when attributing a cancellation', () => {
+  const random = (1n << 120n) + 1n;
+  const old = 'web-input_' + random.toString(16).padStart(32, '0');
+  const inspection = id => 'm4 demo {"kind":"inspection-message","subject":"m","gap":{"Reassign":' +
+    '[{"kind":"web-input","random":' + id + '},"Activity has been canceled"]}}';
+  for (const [observed, cause] of [[random, 'activity_cancelled'], [random + 1n, 'unknown']]) {
+    const serial = ['m4 demo ' + JSON.stringify({kind:'handoff', message:'m', input:old}),
+      inspection(observed), 'm4 demo {"kind":"handoff","message":"m","input":"new"}'];
+    assert.deepEqual(reassignmentCauses(serial.map(line => JSON.parse(line.slice(8))), serial),
+      [{message:'m', previous_input:old, input:'new', cause}]);
+  }
+});
 
 test('a retired vCPU preserves its process boundary and records the missing thread', { skip: process.platform !== 'linux' }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'q1-vcpu-retired-'));

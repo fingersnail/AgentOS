@@ -605,12 +605,77 @@ fn output_limit_keeps_the_turn_and_caps_consecutive_retries() {
                 .unwrap()
                 .parts
                 .iter()
-                .any(|p| matches!(p, Part::Text(text) if text.contains("file_edit"))),
+                .any(|p| matches!(p, Part::Text(text)
+                    if text == "The previous model response reached its output limit.")),
             _ => false,
         }
     }));
     drop(prompts);
     assert!(h.step(limit(2)).unwrap_err().contains("OutputLimit"));
+}
+
+#[test]
+fn truncated_turn_continues_with_only_its_executed_tool_results() {
+    for offer_tools in [false, true] {
+        let f = Fixture::new();
+        let mut h = f.harness();
+        h.config.offer_tools = offer_tools;
+        h.config.reply_to_sender = false;
+        h.step(f.input.clone()).unwrap();
+        let mut round = 1;
+        if offer_tools {
+            h.step(f.model_reply(round, vec![tool("counted")])).unwrap();
+            round += 1;
+        }
+        let cut = Chunk::Finished(iface_model::Finished {
+            reason: iface_model::FinishReason::Length,
+            usage: Usage::default(),
+        });
+        let reply = f.model_outcome(round, Ok(vec![tool("unfinished"), cut]));
+        assert_eq!(
+            h.step(reply).unwrap().continuation,
+            Continuation::Wait(WaitCondition::Model(id("req", round + 1)))
+        );
+        let contexts = f.r.require::<Arc<dyn Contexts>>();
+        let requests = f.backend.requests.lock().unwrap();
+        let retry = requests.last().unwrap();
+        let results: Vec<_> = retry
+            .context
+            .segments
+            .iter()
+            .filter_map(|segment| match segment {
+                Segment::Sealed {
+                    kind: SegmentKind::Tool,
+                    hash,
+                } => {
+                    let body = contexts.resolve(*hash).unwrap();
+                    let [Part::Bytes(bytes)] = body.parts.as_slice() else {
+                        panic!("missing tool receipt")
+                    };
+                    Some(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), usize::from(offer_tools));
+        if offer_tools {
+            assert_eq!(results[0]["tool_call_id"], "counted");
+            assert_eq!(results[0]["content"], context::result_text(&[]));
+        } else {
+            assert!(retry.tools.is_empty());
+        }
+        drop(requests);
+        assert_eq!(
+            h.step(f.model_reply(round + 1, vec![Chunk::Text("Seven".into())]))
+                .unwrap()
+                .continuation,
+            Continuation::Finished
+        );
+        assert_eq!(
+            f.backend.calls.lock().unwrap().len(),
+            usize::from(offer_tools)
+        );
+    }
 }
 
 #[test]

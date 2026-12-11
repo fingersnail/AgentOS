@@ -468,6 +468,7 @@ impl Desk {
         link: &Handoff,
         reason: &str,
     ) -> Result<(), String> {
+        let reason = public_reason(reason);
         // A later wake of the same worker can fail after it delivered the answer.
         if self.linked("web-replied", &link.input)?.is_some()
             || read::<ObjectVersion>(
@@ -498,7 +499,7 @@ impl Desk {
                 link,
                 format!(
                     "The reassignment of roles has reached the upper limit, and this request has ended. {}",
-                    public_reason(reason)
+                    reason
                 ),
                 true,
             );
@@ -850,22 +851,47 @@ pub(super) fn candidate(candidates: &Json, agent: &ObjectId) -> bool {
         })
 }
 
-pub(super) fn public_reason(reason: &str) -> &str {
-    match reason {
-        "OutputLimit" => "Model output has reached the maximum length limit and could not complete the response.",
-        "ContentFiltered" => "The model service's content filtering has stopped the response.",
-        "InvalidResponse" | "incomplete model reply" => "The response format returned by the model is invalid.",
-        "model round limit" => "The maximum number of model processing rounds has been reached.",
-        "consecutive tool failure limit" => "Tool call failed consecutively.",
-        "Transport" => "Model service connection interrupted or timeout.",
-        _ if reason
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) =>
-        {
-            reason
-        }
-        _ => "This processing failed and the response could not be completed.",
-    }
+pub(super) fn public_reason(reason: &str) -> &'static str {
+    // A stored worker failure already contains its public description. Reassignment
+    // and inspection use the same allowlist, including for records from earlier boots.
+    const KNOWN: &[(&[&str], &str)] = &[
+        (
+            &["OutputLimit"],
+            "Model output has reached the maximum length limit and could not complete the response.",
+        ),
+        (
+            &["ContentFiltered"],
+            "The model service's content filtering has stopped the response.",
+        ),
+        (
+            &["InvalidResponse", "incomplete model reply"],
+            "The response format returned by the model is invalid.",
+        ),
+        (
+            &["model round limit"],
+            "The maximum number of model processing rounds has been reached.",
+        ),
+        (
+            &["consecutive tool failure limit"],
+            "Tool call failed consecutively.",
+        ),
+        (
+            &["Transport"],
+            "Model service connection interrupted or timeout.",
+        ),
+        (&["QueueFull"], "The model request queue is full."),
+        (&["Cancelled"], "The model request was canceled."),
+        (&[], model_harness::EMPTY_MODEL_REPLY),
+        (&[], model_harness::UNEXPECTED_TOOL_REPLY),
+        (&[], "Activity has been canceled"),
+        (&[], "Assigned agent was deleted"),
+    ];
+    KNOWN
+        .iter()
+        .find_map(|&(codes, public)| {
+            (reason == public || codes.contains(&reason)).then_some(public)
+        })
+        .unwrap_or("This processing failed and the response could not be completed.")
 }
 
 pub(super) fn interrupted(state: Result<State, ActivityError>) -> Option<String> {

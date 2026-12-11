@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { constants as bufferLimits } from 'node:buffer';
 import { appendFileSync, watch } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { GatewaySocketClosed, runScenario } from '../qemu.mjs';
 
@@ -96,6 +96,60 @@ export function mechanisms(records, message, count, complete) {
     }
   }
   return {input: handoffs[0]?.input ?? null, ...result};
+}
+
+// The failure belongs to the old input. Only a later handoff of the same
+// original message establishes a replacement. Never export free-form errors.
+export function reassignmentCauses(records, serial = []) {
+  const labels = new Map([
+    ['OutputLimit', 'output_limit'], ['ContentFiltered', 'content_filtered'],
+    ['InvalidResponse', 'invalid_response'], ['incomplete model reply', 'invalid_response'],
+    ['model round limit', 'round_limit'], ['consecutive tool failure limit', 'consecutive_tool_failures'],
+    ['Transport', 'transport'], ['Cancelled', 'model_cancelled'], ['QueueFull', 'queue_full'],
+    ['Activity has been canceled', 'activity_cancelled'], ['Assigned agent was deleted', 'agent_deleted'],
+  ]);
+  const current = new Map(), replacements = [];
+  for (const [index, record] of records.entries()) {
+    let {kind, message, input, reason} = record;
+    if (kind === 'inspection-message' && Array.isArray(record.gap?.Reassign)) {
+      const [id, failure] = record.gap.Reassign;
+      if (id?.kind !== 'web-input') continue;
+      // Inspection logs serialize ObjectId.random as a Rust u128. Recover its
+      // original JSON token before comparing it with a handoff's hex ID.
+      let random = id.random;
+      if (!Number.isSafeInteger(random)) {
+        if (!serial[index]) continue;
+        const exact = JSON.parse(serial[index].slice(8), (key, value, ctx) => key === 'random' ? ctx?.source : value);
+        random = exact.gap.Reassign[0].random;
+        if (typeof random !== 'string' || !/^\d{1,39}$/.test(random)) continue;
+      }
+      message = record.subject;
+      input = 'web-input_' + BigInt(random).toString(16).padStart(32, '0');
+      kind = 'failure';
+      reason = failure;
+    }
+    if (!message || !input) continue;
+    const previous = current.get(message);
+    if (kind === 'handoff' && previous?.input !== input) {
+      if (previous) replacements.push({message, previous_input: previous.input, input,
+        cause: previous.cause ?? 'unknown'});
+      current.set(message, {input});
+    } else if (kind === 'failure' && previous?.input === input) {
+      const cause = labels.get(reason) ?? 'unknown';
+      previous.cause = previous.cause === undefined || previous.cause === cause ? cause : 'unknown';
+    }
+  }
+  return replacements;
+}
+
+export async function writeHandoffCauses(spec, trace, serial) {
+  if (process.env.Q1_REQUEST_SHAPES !== '1' || !spec.env.Q1_FIXED_DIVERGENCES) return;
+  try {
+    const path = resolve(dirname(spec.public_outputs), 'handoff-causes.json');
+    await writeFile(path, JSON.stringify(reassignmentCauses(trace, serial)), {flag: 'wx'});
+  } catch (error) {
+    console.error('Could not write handoff diagnostics:', error.message);
+  }
 }
 
 export async function waitGatewayReady(socket) {
@@ -694,7 +748,9 @@ async function main(archive) {
       await guest.sendLine('quit');
       const lines = await guest.serialMatching(/^m4 demo \{|^m4-demo: ok$/);
       const complete = lines.at(-1) === 'm4-demo: ok';
-      const trace = lines.filter(l => l.startsWith('m4 demo {')).map(l => JSON.parse(l.slice(8)));
+      const serial = lines.filter(l => l.startsWith('m4 demo {'));
+      const trace = serial.map(l => JSON.parse(l.slice(8)));
+      await writeHandoffCauses(spec, trace, serial);
       const effective = effectiveAtBoot ?? trace.find(r => r.kind === 'mechanisms')?.effective ?? null;
       return rows.map(r => {
         const counts = mechanisms(trace, r.message, rows.length, complete);

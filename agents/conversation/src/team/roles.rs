@@ -179,13 +179,11 @@ impl RoleHarness {
                 .map_err(err)?;
             if let iface_activity::ResumeState::System { step: 0, saved } = a.resume
                 && !saved.is_empty()
-                && a.start.input.is_some()
+                && let Some(assignment) = &a.start.input
             {
                 let (receipt, id, kind, source, related, time_ns, cause, attributes, content) =
                     serde_json::from_slice(&saved).map_err(err)?;
-                if let Some(assignment) = &a.start.input
-                    && !self.accept_worker_event(&input.caller, assignment, receipt, &source)?
-                {
+                if !self.accept_worker_event(&input.caller, assignment, receipt, &source)? {
                     return Ok(false);
                 }
                 let cause = Option::<(bool, ObjectId)>::map(cause, |(activity, id)| {
@@ -195,7 +193,7 @@ impl RoleHarness {
                         iface_event::Cause::Event(id)
                     }
                 });
-                input.events.push(Event {
+                let mut wake = Event {
                     id,
                     kind,
                     source,
@@ -204,7 +202,9 @@ impl RoleHarness {
                     attributes,
                     content,
                     cause,
-                });
+                };
+                set_delegation(&mut wake, assignment.clone());
+                input.events.push(wake);
                 return Ok(true);
             }
         }
@@ -294,7 +294,6 @@ impl RoleHarness {
 impl Desk {
     fn assignment_text(
         &self,
-        id: &ObjectId,
         work: &Assignment,
         resumed: bool,
     ) -> Result<String, String> {
@@ -333,23 +332,14 @@ impl Desk {
                 Json::from(regions)
             )
         };
-        let heading = if resumed {
-            format!(
-                "{}{id}: follow-up event for message {message}. Reuse the tool calls and results from the original assignment, shown below.",
-                worker_history::RESUME,
-                id = id.to_string(),
-                message = work.message.to_string()
-            )
+        let continuation = if resumed {
+            " Reuse the tool calls and results from the original assignment, shown below."
         } else {
-            format!(
-                "{}{}, original message {}.",
-                worker_history::ASSIGN,
-                id.to_string(),
-                work.message.to_string()
-            )
+            ""
         };
         Ok(format!(
-            "{heading}{}\n{}\nWork Environment {}, Attachment Path {}{layout}",
+            ", original message {}.{continuation}{}\n{}\nWork Environment {}, Attachment Path {}{layout}",
+            work.message.to_string(),
             work.instruction,
             desk.original(&work.message)?,
             work.environment
@@ -521,7 +511,7 @@ impl RoleHarness {
                         id.random as u64,
                         work.message.random as u64,
                     );
-                    (id.clone(), self.desk.assignment_text(id, &work, false)?)
+                    (id.clone(), self.desk.assignment_text(&work, false)?)
                 } else if e.source.kind == "display" {
                     let Some(Value::U64(version)) = attr(e, "version") else {
                         return Ok(false);
@@ -553,7 +543,7 @@ impl RoleHarness {
                     let work: Assignment = desk.get(&source)?;
                     desk.timing(&work.message, "interaction");
                     desk.trace("interaction",|| json!({"activity":caller.activity.to_string(),"recipient":caller.agent.to_string(),"revision":revision,"operation":operation,"content":content}));
-                    let assignment = self.desk.assignment_text(&source, &work, true)?;
+                    let assignment = self.desk.assignment_text(&work, true)?;
                     (
                         source,
                         format!(
@@ -582,20 +572,25 @@ impl RoleHarness {
                     // Another assignment may have used this worker's context since
                     // this event was emitted. Name the work being resumed in the
                     // same turn as the event, including its original repair details.
-                    let assignment = self.desk.assignment_text(&id, &work, true)?;
+                    let assignment = self.desk.assignment_text(&work, true)?;
                     let wake = model_harness::event_summary(e);
                     (id, format!("{assignment}\n{wake}"))
                 }
             }
             Role::Facade | Role::Inspector => return Err("role has no model".into()),
         };
-        e.attributes.push(Attribute {
-            name: "delegation".into(),
-            value: Value::Object(source),
-        });
+        set_delegation(e, source);
         e.content = Value::Bytes(serde_json::to_vec(&json!({"summary":summary})).map_err(err)?);
         Ok(true)
     }
+}
+
+fn set_delegation(event: &mut Event, source: ObjectId) {
+    event.attributes.retain(|attr| attr.name != "delegation");
+    event.attributes.push(Attribute {
+        name: "delegation".into(),
+        value: Value::Object(source),
+    });
 }
 
 pub(super) struct RoleObserver {
@@ -604,6 +599,14 @@ pub(super) struct RoleObserver {
     pub history: worker_history::WorkerHistory,
 }
 impl Observer for RoleObserver {
+    fn wake_parts(&self, source: &ObjectId, summary: String) -> Vec<Part> {
+        if self.role == Role::Worker {
+            worker_history::assignment_parts(source, summary)
+        } else {
+            vec![Part::Text(summary)]
+        }
+    }
+
     fn complete_tool(
         &self,
         caller: &CallContext,
@@ -638,7 +641,7 @@ impl Observer for RoleObserver {
             self.history
                 .focus(self.desk.contexts.as_ref(), view, source, || {
                     let work: Assignment = self.desk.get(source)?;
-                    self.desk.assignment_text(source, &work, true)
+                    self.desk.assignment_text(&work, true)
                 })?;
             // Show the actual outstanding publications while the worker can
             // still call tools, including the turn immediately before a stop.

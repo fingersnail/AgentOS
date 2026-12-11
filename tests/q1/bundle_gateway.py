@@ -358,33 +358,67 @@ def tool_result_record(ordinal, message, full):
     return record
 
 
-def reassignment_cause(messages):
-    """Keep the public cause of a named worker's handoff without retaining message text."""
-    if (len(messages) != 2 or messages[0].get("role") != "system"
-            or "You are the steward" not in str(messages[0].get("content", ""))
-            or messages[1].get("role") != "user"):
-        return None
-    content = messages[1].get("content")
-    if not isinstance(content, str) or not content.startswith("User message message_"):
-        return None
-    summary, roster, _ = content.rpartition("\nAvailable workers: ")
-    if not roster:
-        return None
-    _, marker, handoff = summary.rpartition("\nOld input ")
-    match = re.match(r"web-input_[0-9a-f]{32}, worker Agent agent_[0-9a-f]{32}\. ", handoff)
-    if not marker or not match:
-        return None
-    reason = handoff[match.end():].partition(" Recently output ")[0]
-    return {
-        "Model output has reached the maximum length limit and could not complete the response.": "output_limit",
-        "The model service's content filtering has stopped the response.": "content_filtered",
-        "The response format returned by the model is invalid.": "invalid_response",
-        "The maximum number of model processing rounds has been reached.": "round_limit",
-        "Tool call failed consecutively.": "consecutive_tool_failures",
-        "Model service connection interrupted or timeout.": "transport",
-        "Activity has been canceled": "activity_cancelled",
-        "This processing failed and the response could not be completed.": "unspecified_worker_failure",
-    }.get(reason, "other")
+def write_request_shapes(root, shapes, calls):
+    """Join already captured evidence after replay. An HTTP ordinal alone has no delegation."""
+    errors = []
+    causes = {}
+    try:
+        handoffs = json.loads((root / "handoff-causes.json").read_bytes())
+        if not isinstance(handoffs, list):
+            raise ValueError("expected an array of handoffs")
+        for handoff in handoffs:
+            key = (handoff["message"], handoff["input"])
+            cause = handoff["cause"]
+            causes[key] = cause if causes.get(key, cause) == cause else "unknown"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        causes.clear()
+        errors.append(f"handoff-causes.json: {exc}")
+
+    # The listener supplies the same begin_ns for the tape and provider observation.
+    # Neither journal's append order is an identity under concurrent connections.
+    requests = {}
+    for call in calls:
+        stamp = call.get("start_ns")
+        if stamp is not None:
+            requests[stamp] = None if stamp in requests else call["ordinal"]
+    seen = set()
+    try:
+        with (root / "provider.jsonl").open() as stream:
+            for number, line in enumerate(stream, 1):
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError(f"line {number}: expected an observation")
+                ordinal = requests.get(event.get("begin_ns"))
+                if ordinal not in shapes:
+                    continue
+                shape = shapes[ordinal]
+                if ordinal in seen:
+                    shape.update(delivery_reason="unknown", reassignment_cause="unknown")
+                    continue
+                seen.add(ordinal)
+                proof = event.get("fixed_divergence") or {}
+                if not isinstance(proof, dict):
+                    raise ValueError(f"line {number}: invalid divergence")
+                if proof.get("state") == "missing_delivery" and proof.get("delivery_reason") in (
+                    "missing_ordinary_path", "undeclared_delivery", "missing_computed_file", "missing_computation",
+                ):
+                    shape["delivery_reason"] = proof["delivery_reason"]
+                subject = proof or event
+                shape["reassignment_cause"] = causes.get((subject.get("message"), subject.get("input")), "unknown")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # An unread suffix could contain a second observation for the same request.
+        for ordinal in seen:
+            shapes[ordinal].update(delivery_reason="unknown", reassignment_cause="unknown")
+        errors.append(f"provider.jsonl: {exc}")
+
+    try:
+        with (root / "request-shapes.jsonl").open("x") as stream:
+            for call in calls:
+                if shape := shapes.get(call["ordinal"]):
+                    stream.write(json.dumps(shape) + "\n")
+    except OSError as exc:
+        errors.append(f"request-shapes.jsonl: {exc}")
+    return errors
 
 
 def replay(args, pack, task):
@@ -405,27 +439,20 @@ def replay(args, pack, task):
         (root / "clock-rule.json").write_bytes(canonical(rule))
 
     interval = plan.get("interactive_yield_ms")
-    inspect_requests = os.environ.get("Q1_REQUEST_SHAPES") == "1"
+    shapes = {} if os.environ.get("Q1_REQUEST_SHAPES") == "1" else None
     seen = set()
     returns = {}
     observer_errors = []
 
     def observe(ordinal, body):
         messages = body["messages"]
-        # Retain enough structure to explain extra requests without publishing prompts or responses.
-        if inspect_requests:
-            last = messages[-1]
+        if shapes is not None:
+            last = messages[-1] if messages else {}
             content = str(last.get("content", ""))
-            reason = next((label for prefix, label in (
-                ("Please deliver the declared file", "missing_ordinary_path"),
-                ("First call work.declare_delivery", "undeclared_delivery"),
-                ("The delivery calculation is missing the file", "missing_computed_file"),
-            ) if prefix in content), None)
-            with (root / "request-shapes.jsonl").open("a") as shape:
-                shape.write(json.dumps(dict(request=ordinal, message_count=len(messages), last_role=last.get("role"),
-                              last_content_sha256=hashlib.sha256(content.encode()).hexdigest(), delivery_reason=reason,
-                              roles=[m["role"] for m in messages[-4:]], tool_result=last.get("tool_call_id"),
-                              reassignment_cause=reassignment_cause(messages))) + "\n")
+            shapes[ordinal] = dict(request=ordinal, message_count=len(messages), last_role=last.get("role"),
+                                   last_content_sha256=hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest(),
+                                   roles=[m.get("role") for m in messages[-4:]], tool_result=last.get("tool_call_id"),
+                                   delivery_reason="unknown", reassignment_cause="unknown")
         with (root / "tool-results.jsonl").open("a") as log:
             for message in messages:
                 if message.get("role") == "tool":
@@ -539,6 +566,9 @@ def replay(args, pack, task):
         result["diagnostic_early_stop"] = any(row.get("fixed_divergence") for row in rows)
     if getattr(args, "recover_observer", True):
         result["observer_recovery_enabled"] = True
+    if shapes is not None:
+        if errors := write_request_shapes(root, shapes, rec.calls):
+            result["request_shape_errors"] = errors
     if observer_errors:
         result["observer_error"] = observer_errors[0]
     if gap := observation_gap(rows, result.get("observer_error")):

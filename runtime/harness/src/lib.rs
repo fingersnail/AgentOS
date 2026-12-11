@@ -14,7 +14,7 @@ mod tests;
 
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use iface_activity::{Activities, EndState, State, WaitCondition};
-use iface_context::{ContextView, Contexts, SegmentKind};
+use iface_context::{ContextView, Contexts, Part, SegmentKind};
 use iface_environment::{Environments, Implementor, Target, ToolExecution};
 use iface_harness::{Continuation, Harness, Input, Reply, Step};
 use iface_kernel::{CallContext, CallError, CallOutcome, Value};
@@ -83,6 +83,12 @@ pub enum Notice<'a> {
     Failed(&'a str),
 }
 pub trait Observer: Send + Sync {
+    /// Render an admitted wake for the transcript. Applications can include
+    /// typed references from the validated origin alongside its user-visible text.
+    fn wake_parts(&self, _source: &ObjectId, summary: String) -> Vec<Part> {
+        vec![Part::Text(summary)]
+    }
+
     /// The activity's turn changed during this step.
     fn dirty_step(&self, _activity: &ObjectId) {}
 
@@ -655,8 +661,9 @@ impl RunningTurn<'_> {
                     t.wakes = Arc::from([]);
                     t.next_wake = 0;
                 }
+                let parts = self.observer.wake_parts(&t.source, text);
                 self.request(input, t, || {
-                    context::wake_text(self.services.contexts.as_ref(), &input.context, text)
+                    context::wake_parts(self.services.contexts.as_ref(), &input.context, parts)
                 })
             }
             Phase::Model(id) => {
@@ -664,15 +671,17 @@ impl RunningTurn<'_> {
                     return Ok(step(Continuation::Wait(WaitCondition::Model(id.clone()))));
                 };
                 if matches!(&result, Err(iface_model::ModelError::OutputLimit))
-                    && self.config.offer_tools
+                    || matches!(&result, Ok(chunks) if matches!(chunks.last(),
+                        Some(Chunk::Finished(end)) if end.reason == iface_model::FinishReason::Length))
                 {
-                    // The provider dropped the unfinished call. Prior successful
-                    // writes are still in this working environment.
                     t.failures = t.failures.saturating_add(1);
                     if t.failures < self.config.max_consecutive_errors {
                         return self.request(input, t, || {
-                            context::wake_text(self.services.contexts.as_ref(), &input.context,
-                                "The previous output reached the length limit, and the incomplete tool call was not executed. The written files are still in the working environment. First read the file to check the end, then use file_edit in several steps to continue, or use shell_run to append small segments.".into())
+                            context::wake_text(
+                                self.services.contexts.as_ref(),
+                                &input.context,
+                                "The previous model response reached its output limit.".into(),
+                            )
                         });
                     }
                 }

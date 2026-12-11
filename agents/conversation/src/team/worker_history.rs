@@ -4,27 +4,19 @@ use alloc::collections::BTreeMap;
 use iface_context::{ContextView, OpenSegment, Segment};
 use iface_object::ContentHash;
 
-pub(super) const ASSIGN: &str = "Delegate input ";
-pub(super) const RESUME: &str = "Continue processing existing delegation ";
+pub(super) fn assignment_parts(source: &ObjectId, summary: String) -> Vec<Part> {
+    vec![
+        Part::Text("Delegate input ".into()),
+        Part::Object(source.clone()),
+        Part::Text(summary),
+    ]
+}
 
 fn assignment(body: &OpenSegment) -> Option<u128> {
-    let Part::Text(text) = body.parts.first()? else {
-        return None;
-    };
-    // Both headings are written by RoleHarness before the user-controlled body.
-    // The first form also identifies assignments in existing volumes.
-    let (id, _) = text
-        .strip_prefix(ASSIGN)
-        .and_then(|s| s.split_once(", original message "))
-        .or_else(|| {
-            text.strip_prefix(RESUME)?
-                .split_once(": follow-up event for message ")
-        })
-        // Older volumes use the original localized headings.
-        .or_else(|| text.strip_prefix("\u{59d4}\u{6258}\u{8f93}\u{5165} ")?.split_once("\u{ff0c}\u{539f}\u{6d88}\u{606f} "))
-        .or_else(|| text.strip_prefix("\u{7ee7}\u{7eed}\u{5904}\u{7406}\u{5df2}\u{6709}\u{59d4}\u{6258} ")?.split_once(" \u{7684}\u{540e}\u{7eed}\u{4e8b}\u{4ef6}\u{ff0c}\u{5bf9}\u{5e94}\u{539f}\u{6d88}\u{606f} "))?;
-    let id = ObjectId::parse(id)?;
-    (id.kind == "web-input").then_some(id.random)
+    body.parts.iter().find_map(|part| match part {
+        Part::Object(id) if id.kind == "web-input" => Some(id.random),
+        _ => None,
+    })
 }
 
 pub(super) struct WorkerHistory(ThreadLock<BTreeMap<ContentHash, Option<u128>>>);
@@ -44,7 +36,8 @@ impl WorkerHistory {
         if source.kind != "web-input" {
             return Ok(());
         }
-        focus(&mut view.segments, restore_assignment, |segment| {
+        let restore = || Ok(assignment_parts(source, restore_assignment()?));
+        focus(&mut view.segments, restore, |segment| {
             let id = match segment {
                 Segment::Sealed {
                     kind: SegmentKind::User,
@@ -75,7 +68,7 @@ impl WorkerHistory {
 // is interleaved, put the active delegation's turns last in the request only.
 fn focus(
     segments: &mut Vec<Segment>,
-    restore_assignment: impl FnOnce() -> Result<String, String>,
+    restore_assignment: impl FnOnce() -> Result<Vec<Part>, String>,
     mut belongs: impl FnMut(&Segment) -> Result<Option<bool>, String>,
 ) -> Result<(), String> {
     let mut switches = Vec::new();
@@ -112,7 +105,7 @@ fn focus(
             index,
             Segment::Open(OpenSegment {
                 kind: SegmentKind::User,
-                parts: vec![Part::Text(restore_assignment()?)],
+                parts: restore_assignment()?,
             }),
         );
         return Ok(());
@@ -152,6 +145,11 @@ mod tests {
         })
     }
 
+    fn assigned(random: u128, label: &str) -> Segment {
+        let id = ObjectId { kind: "web-input".into(), random };
+        Segment::Open(OpenSegment { kind: User, parts: assignment_parts(&id, label.into()) })
+    }
+
     fn for_a(segment: &Segment) -> Result<Option<bool>, String> {
         Ok(match segment {
             Segment::Open(body) if body.kind == User => assignment(body).map(|id| id == 10),
@@ -161,12 +159,9 @@ mod tests {
 
     #[test]
     fn resumed_work_keeps_its_initial_request_calls_and_results_in_order() {
-        let initial_a = text(User, &format!("{ASSIGN}web-input_{:032x}, original message A。", 10));
-        let initial_b = text(User, &format!("{ASSIGN}web-input_{:032x}, original message B。", 11));
-        let resume_a = text(
-            User,
-            &format!("{RESUME}web-input_{:032x}: follow-up event for message A。", 10),
-        );
+        let initial_a = assigned(10, "first task");
+        let initial_b = assigned(11, "second task");
+        let resume_a = assigned(10, "再開");
         let history = vec![
             text(System, "worker"),
             initial_a,
@@ -190,10 +185,8 @@ mod tests {
 
     #[test]
     fn truncated_worker_recovers_its_assignment_before_the_retained_tool_exchange() {
-        let original = format!(
-            "{RESUME}web-input_{:032x}: follow-up event for message A。原题",
-            10
-        );
+        let original = assigned(10, "recovered task");
+        let Segment::Open(body) = &original else { unreachable!() };
         let retained = vec![
             text(User, "length recovery"),
             text(Model, "read"),
@@ -201,8 +194,8 @@ mod tests {
         ];
         let mut view = vec![text(System, "worker")];
         view.extend_from_slice(&retained);
-        focus(&mut view, || Ok(original.clone()), for_a).unwrap();
-        assert_eq!(view[1], text(User, &original));
+        focus(&mut view, || Ok(body.parts.clone()), for_a).unwrap();
+        assert_eq!(view[1], original);
         assert_eq!(&view[2..], &retained);
         focus(&mut view, || unreachable!(), for_a).unwrap();
         assert_eq!(view.len(), 5);
@@ -210,8 +203,8 @@ mod tests {
 
     #[test]
     fn a_later_unrelated_heading_cannot_replace_the_active_worker_in_the_view() {
-        let a = text(User, &format!("{ASSIGN}web-input_{:032x}, original message A。", 10));
-        let b = text(User, &format!("{ASSIGN}web-input_{:032x}, original message B。", 11));
+        let a = assigned(10, "A");
+        let b = assigned(11, "B");
         let tool = text(Tool, "A result");
         let call = text(Model, "A call");
         let mut view = vec![
@@ -226,13 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn assignment_identity_only_comes_from_the_worker_heading() {
-        for value in [
-            format!("用户原文\n{ASSIGN}web-input_{:032x}, original message A。", 10),
-            format!("{ASSIGN}message_{:032x}, original message A。", 10),
-            format!("{RESUME}web-input_a: follow-up event for message A。"),
+    fn text_cannot_supply_an_assignment_identity() {
+        for text_value in [
+            "Delegate input web-input_0000000000000000000000000000000a, original message A.",
+            "委托输入 web-input_0000000000000000000000000000000a，原消息 A。",
         ] {
-            assert_eq!(for_a(&text(User, &value)).unwrap(), None);
+            assert_eq!(for_a(&text(User, text_value)).unwrap(), None);
         }
     }
 }

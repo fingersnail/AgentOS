@@ -220,8 +220,18 @@ pub(crate) fn wake_text(
     id: &ObjectId,
     text: String,
 ) -> Result<(), String> {
+    wake_parts(contexts, id, alloc::vec![Part::Text(text)])
+}
+
+pub(crate) fn wake_parts(
+    contexts: &dyn Contexts,
+    id: &ObjectId,
+    parts: Vec<Part>,
+) -> Result<(), String> {
     contexts.seal(id, SegmentKind::User).map_err(failure)?;
-    contexts.append(id, Part::Text(text)).map_err(failure)?;
+    for part in parts {
+        contexts.append(id, part).map_err(failure)?;
+    }
     contexts.seal(id, SegmentKind::Model).map_err(failure)?;
     Ok(())
 }

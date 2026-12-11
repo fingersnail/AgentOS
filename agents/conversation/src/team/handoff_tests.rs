@@ -13,6 +13,8 @@ use iface_serial::SerialError;
 
 #[path = "service_lifecycle_tests.rs"]
 mod service_lifecycle_tests;
+#[path = "delegation_tests.rs"]
+mod delegation_tests;
 
 #[derive(Default)]
 struct Platform(AtomicU64);
