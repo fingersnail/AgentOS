@@ -30,11 +30,15 @@ function previewReceipt(bytes, expected, now) {
 function deliveryFeedback(item) {
   if (item?.role !== 'user' || typeof item.content !== 'string') return;
   const text = item.content;
-  if (/^请先在委托环境中交付声明的文件 \/[\s\S]*。$/u.test(text)) return 'missing_ordinary_path';
-  if (/^计算交付尚缺少文件 \[.*\]。调用 work\.run_file，以 r8 返回 work_result 中写出的字节数。$/u.test(text))
+  if (/^请先在委托环境中交付声明的文件 \/[\s\S]*。$/u.test(text)
+      || /^Please deliver the declared file \/[\s\S]* first in the entrusted environment\.$/u.test(text)) return 'missing_ordinary_path';
+  if (/^计算交付尚缺少文件 \[.*\]。调用 work\.run_file，以 r8 返回 work_result 中写出的字节数。$/u.test(text)
+      || /^The delivery calculation is missing the file \[.*\]\. Call work\.run_file to return the number of bytes written in work_result as r8\.$/u.test(text))
     return 'missing_computed_file';
-  if (text === '先调用 work.declare_delivery 判定是否需要在输入数据上计算结果。') return 'undeclared_delivery';
-  if (text === '请先调用计算接口。数值用 work.compute 返回，文件用 work.run_file 从本次运行的 work_result 区域导出。')
+  if (text === '先调用 work.declare_delivery 判定是否需要在输入数据上计算结果。'
+      || text === 'First call work.declare_delivery to determine whether to compute the result on the input data.') return 'undeclared_delivery';
+  if (text === '请先调用计算接口。数值用 work.compute 返回，文件用 work.run_file 从本次运行的 work_result 区域导出。'
+      || text === 'Please call the compute interface first. The numerical value is returned by work.compute, and the file is exported from the work_result area using work.run_file.')
     return 'missing_computation';
 }
 
@@ -46,7 +50,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
   delete body.top_k;
   assert.equal(body.stream,true);
   const messages = body.messages;
-  const marker = /委托输入 (web-input_[a-f0-9]{32})，原消息 (message_[a-f0-9]{32})/;
+  const marker = /(?:委托输入 |Delegate input )(web-input_[a-f0-9]{32})(?:，原消息 |, original message )(message_[a-f0-9]{32})/;
   const start = messages.findLastIndex(m => m.role === 'user' && marker.test(m.content) && /任务 \d+（[a-z0-9-]+）/.test(m.content));
   assert(start >= 0, 'v2 expected a named worker assignment');
   const assignment = messages[start].content;
@@ -63,7 +67,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
   const screenProbe = task === 'zork-first-screen' && plan.probe === 'Q544-post-deadline-read';
   let screenActivity;
   if (task === 'log-summary' && plan.inputs) {
-    const line = assignment.match(/附件的可写区域（与文件共享字节）：([^\n]+)/);
+    const line = assignment.match(/(?:附件的可写区域（与文件共享字节）：|Writable area of the attachment \(with file shared bytes\): )([^\n]+)/);
     assert(line, 'no mapped log regions');
     assert.deepEqual(JSON.parse(line[1]),plan.inputs);
   }

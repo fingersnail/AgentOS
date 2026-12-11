@@ -1,6 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {fixedDecision} from '../tests/guest-probes/workloads/terminal/serve.mjs';
+import {fileDecision} from './q1/file-decision.mjs';
+
+test('file replay identifies the worker and delivery feedback in both assignment formats', () => {
+  const input = 'web-input_' + 'a'.repeat(32);
+  const message = 'message_' + 'b'.repeat(32);
+  const inputs = {log:'attachment_0'};
+  const plans = {'log-summary': {version:'file-interface-v2', inputs, guest:[[]], rounds:[[{tool:'complete'}]],
+    sha256:'1'.repeat(64), round_sha256:['2'.repeat(64)], logical_bytes:[12]}};
+  for (const [header, attachments, rejection] of [
+    [`委托输入 ${input}，原消息 ${message}。`, '附件的可写区域（与文件共享字节）：', '请先在委托环境中交付声明的文件 /report。'],
+    [`Delegate input ${input}, original message ${message}.`, 'Writable area of the attachment (with file shared bytes): ',
+      'Please deliver the declared file /report first in the entrusted environment.'],
+  ]) {
+    const messages = [{role:'user', content:[header, '任务 2（log-summary）', attachments+JSON.stringify(inputs)].join('\n')}];
+    const decide = () => fileDecision(plans, JSON.stringify({stream:true, tools:[], messages}), 'fixture', 0);
+    const result = decide().observation;
+    assert.deepEqual([result.input, result.message, result.index, result.tool], [input, message, 2, null]);
+    messages.push({role:'user', content:rejection});
+    assert.throws(decide, error => error.fixedDivergence?.delivery_reason === 'missing_ordinary_path');
+  }
+});
 
 test('a repeated tool schema still validates this request and its actual tool list', () => {
   const id = 'a'.repeat(32);
