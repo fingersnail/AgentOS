@@ -44,11 +44,11 @@ When AI agents, rather than static human-written programs, become the primary wo
 
 ![AgentOS web interface](assets/ui-demo.png)
 
-### A future interface for a single task
+### A vision for task-based interfaces
 
-Imagine reviewing weekly sales. An agent could combine a mail digest with live spreadsheet totals in one temporary view, called an *Instant*. If you then asked for a trend chart, the agent could add it to the running program stream and update the same view. The view would close when you finished the review.
+We envision an interface that takes shape around the task at hand. An agent could combine operations from different applications with its own code and kernel services in a live program stream. The resulting interface, called an *Instant*, could evolve in place as the agent revises the stream to meet the user's changing needs.
 
-![Mail and spreadsheet operations feed a live program stream that adds a trend chart to the same view.](assets/task-views.png)
+![Agents combine application code and kernel services into live streams that share components and drive task-specific interfaces.](assets/task-views.png)
 
 ---
 
