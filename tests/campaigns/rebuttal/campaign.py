@@ -18,8 +18,8 @@ from freeze import cell_identity, identify
 from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
 from benchmarks.core import measurement_gap
-from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule
-from model_pair import comparison
+from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs
+from model_pair import comparison, native_comparison
 from slots import HELPERS, capture_lease, pinned, timing_cpus
 from phases import collection, grading_queue, seal
 from progress import monitored
@@ -50,9 +50,11 @@ def main(a):
     a.deployment = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     points = qualified_points(a)
     jobs = [(e,k,[(s,list(map(str,cmd))) for s,cmd in arms]) for e,k,arms in schedule(a, points)]
+    jobs, aliases = distinct_jobs(jobs)
     out.mkdir(mode=0o700, exist_ok=False)
     shutil.copyfile(manifest, out / "kernel-build.json")
     reg = dict(**identity, phase_protocol=1, clock_protocol=1, elf_sha256=build["stock_elf_sha256"], deployment=a.deployment,
+               measurement_aliases=aliases,
                image_roles={f"{e}/{k}": cell_identity(build, e, k)["image_role"] for e,k,_ in jobs},
                host=socket.gethostname(), slot=a.slot, timing_reservation={"slot": "exclusive", "vm": "shared"},
                cpus=list(timing_cpus(a.slot)), helper_cpus=list(HELPERS), smoke=a.smoke,
@@ -83,11 +85,13 @@ def main(a):
             for exp, key, arms in jobs:
                 group = work / exp / key
                 group.mkdir(parents=True)
+                if any("{trace-plan}" in command for _, command in arms):
+                    prepare_trace_plan(group, dict(arms)["guest"])
                 dest = out / exp / key
                 plan = dict(kind="campaign", experiment=exp, key=key, arms=arms, sides=[s for s,_ in arms],
                             assets=assets, identity=identity, slot=a.slot, smoke=a.smoke, timeout=a.timeout,
                             idle_timeout=a.idle_timeout, registration_sha256=digest_file(out / "registration.json"))
-                phased = bool(arms) and (exp in ("E1", "E2") or exp == "E6" and key.startswith("model-io-"))
+                phased = bool(arms) and (exp in ("E1", "E2") or exp == "E6" and key.startswith(("model-io-","native-")))
                 with (collection(dest, a.slot) if phased else capture_lease(a.slot)) as lease_env:
                     started = time.monotonic_ns()
                     passed = execute_cell(a, group, plan, home, work, "capture" if phased else "all", lease_env)
@@ -126,6 +130,19 @@ def prepare_home(work, cache):
     return home
 
 
+def prepare_trace_plan(group, command):
+    from q1.dependencies import compress_arrivals
+    from q1.trace import convert, scale
+    from q1_trace import write
+    def option(name):
+        return command[command.index(name)+1]
+    size, rate = int(option("--size")), float(option("--arrival-scale"))
+    template = convert(Path(option("--source")), min(100,size), int(option("--seed")), 100, 17,
+                       window_min=int(option("--window-min")))
+    trace = scale(template, size)
+    write(group/"paired-trace.json", compress_arrivals(trace, rate) if rate != 1 else trace)
+
+
 def execute_cell(a, group, plan, home, work, phase, lease_env):
     identity = plan["identity"]
     build = {k: identity[k] for k in ("kernel_commit","stock_elf_sha256","probe_elf_sha256")}
@@ -140,6 +157,15 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
         folder.mkdir(exist_ok=phase == "grade")
         data = folder / "data"
         argv = [str(data) if arg=="{output}" else arg for arg in cmd]
+        trace_plan = group/"paired-trace.json"
+        if exp == "E3" and trace_plan.is_file():
+            if side == "guest":
+                source = argv.index("--source")
+                argv[source:source+2] = ["--trace", str(trace_plan)]
+                rate = argv.index("--arrival-scale")
+                del argv[rate:rate+2]
+            else:
+                argv[argv.index("{trace-plan}")] = str(trace_plan)
         if "{output}" not in cmd:
             argv += ["--out", str(data)]
         env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(ROOT / "tests"), TMPDIR=str(work),
@@ -185,6 +211,10 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                 reason = measurement_gap(report.get("points"), int(argv[argv.index("--repeat") + 1]))
                 if report.get("kernel_sha256") != cell["elf_sha256"]:
                     reason = "benchmark report ELF differs from registration"
+        if exp == "E3" and trace_plan.is_file() and side == "guest" and code == 0:
+            trials = [t for file in data.glob("*/run.json") for t in read(file).get("trials",[]) if not t.get("warmup")]
+            if not trials or {t.get("workload_sha256") for t in trials} != {digest_file(trace_plan)}:
+                code, reason = 1, "guest observations differ from the registered trace input"
         receipt = dict(experiment=exp, key=key, side=side, **identity, command=argv,
             image_role=cell["image_role"], elf_sha256=cell["elf_sha256"], collector_error=reason,
             elapsed_ns=time.monotonic_ns()-start, exit_code=code, evidence=files,
@@ -198,6 +228,8 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             guest = read(folder / "guest-tree.json") if (folder / "guest-tree.json").is_file() else {}
             receipt["guest_tree"] = {k:guest.get(k) for k in ("peak_tree_rss_bytes", "peak_tree_pss_bytes", "tree_cpu_ns", "cpu_stat")}
             receipt["qemu_window"] = read(folder / "load.json")
+        if exp == "E3" and trace_plan.is_file():
+            receipt["trace_plan_sha256"] = digest_file(trace_plan)
         if phase == "capture":
             receipt["capture_exit_code"] = code
             if receipt["status"] == "complete":
@@ -231,6 +263,12 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
         pair = comparison(group, arms, cell["elf_sha256"], timing_cpus(a.slot), task)
         if pair["off_over_on"] is None:
             status = "failed"
+    if exp == "E6" and key.startswith("native-") and status == "complete":
+        try:
+            pair.update(native_comparison(group, arms, cell["elf_sha256"], timing_cpus(a.slot)))
+        except (ValueError, KeyError, OSError) as exc:
+            status = "failed"
+            pair["reason"] = str(exc)
     if exp == "E6" and key in ("context", "original-trace-ablation") and status == "complete":
         trials = []
         for table in group.glob("*/data/*/trials.csv"):

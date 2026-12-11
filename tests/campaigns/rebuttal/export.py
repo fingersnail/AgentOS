@@ -1,0 +1,345 @@
+"""Export one rebuttal reproduction archive without starting any guests."""
+from collections import Counter
+import argparse
+import csv
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from repro import diagnostics, digest_file, read
+from freeze import IDENTITY, cell_identity, verify
+from campaigns.rebuttal import waiting_memory
+from campaigns.rebuttal.quality_check import pair_evidence
+from campaigns.rebuttal.phases import inventory, state
+from q1.clock_fields import compare_gateway_deliveries
+
+PHASE_FIELDS = ["capture_status", "grading_status", "grading_attempt", "grading_reason"]
+CLOCK_COLUMNS = ["experiment", "key", "task", "configuration", "lane", "side", "rule",
+                 "value", "raw_sha256", "file_sha256", "masked_file_sha256", "masked_sha256"]
+
+
+def snapshot(cell, snapshots, registered=False):
+    phase = state(cell)
+    if not phase and registered and not cell.exists():
+        phase = dict(capture="pending", grading="not-run")
+    if not phase:
+        return cell, {}
+    fields = dict(capture_status=phase["capture"], grading_status=phase["grading"],
+                  grading_attempt=phase.get("attempt"), grading_reason=phase.get("reason"))
+    if "seal_sha256" not in phase:
+        snapshots[cell] = (cell, phase)
+        return cell, fields
+    raw = cell / "raw"
+    seal = cell / "capture-seal.json"
+    if digest_file(seal) != phase["seal_sha256"] or inventory(raw) != read(seal)["files"]:
+        raise ValueError(f"{cell}: capture differs from seal")
+    # Pin the view by attempt number. Another worker may atomically advance
+    # current while the exporter is reading a long measurement table.
+    view = raw
+    if phase["grading"] in ("complete", "failed"):
+        attempt = cell / "score-attempts" / str(phase["attempt"])
+        if (attempt / "cell/result.json").is_file():
+            result = read(attempt / "cell/result.json")
+            if result.get("stage", result.get("status")) != "awaiting-grade":
+                view = attempt / "cell"
+        elif phase["grading"] == "complete":
+            raise ValueError(f"{cell}: completed grading has no result")
+    snapshots[cell] = (view, phase)
+    return view, fields
+
+
+def outcome(status, phases):
+    if not phases or phases["grading_status"] == "complete":
+        return status
+    if phases["capture_status"] != "sealed":
+        return "capture-" + phases["capture_status"]
+    return "grading-" + phases["grading_status"]
+
+
+def table(path, fields, rows):
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def clock_rows(exp, key, task, configuration, proofs, sides):
+    for proof in proofs:
+        for side in sides:
+            yield dict(experiment=exp, key=key, task=task, configuration=configuration,
+                       lane=proof["lane"], side=side, rule=json.dumps(proof["rule"], sort_keys=True), **proof[side])
+
+
+def e1_clocks(source, key, protocol):
+    from q1.bundle_compare import compare
+    pair = read(source)
+    saved = pair["metrics"]
+    if not any(r.get("clock_fields") or protocol and r.get("clock_only") for r in saved):
+        return
+    first = saved[0]
+    observed = compare(source.parent / "gateway", source.parent / "linux", first["width"],
+                       first["round"], save_reports=False)
+    def clock_view(metrics):
+        return {(r["cli"], r["scheduler"], r["interpreter"]): (r["byte_equal"], r["clock_only"], r.get("clock_fields", []))
+                for r in metrics}
+    verified = clock_view(observed)
+    if len(verified) != len(saved) or verified != clock_view(saved):
+        raise ValueError(f"E1/{key}: archived clock-field evidence differs from the original deliveries")
+    for config, (_, _, proofs) in verified.items():
+        yield from clock_rows("E1", key, pair["task"], "/".join(config), proofs, ("linux", "gateway"))
+
+
+def campaign_tables(root, reg, stage, snapshots=None):
+    coverage, trials, measurements, clocks, windows = [], [], [], [], []
+    if snapshots is None:
+        snapshots = {}
+    build = None
+    manifest = root / "kernel-build.json"
+    if manifest.exists() or any(k in reg for k in (*IDENTITY, "kernel_build_sha256", "image_roles")):
+        build = verify(read(manifest))
+        if (verify(reg) != build or digest_file(manifest) != reg.get("kernel_build_sha256")
+                or reg.get("elf_sha256") != build["stock_elf_sha256"]):
+            raise ValueError("campaign and frozen build identities differ")
+    fields = [*IDENTITY, "image_role", "elf_sha256"]
+    waiting = reg.get("waiting_memory", {})
+    if waiting != waiting_memory.registration(reg["jobs"]):
+        raise ValueError("E5 waiting-memory contract differs from registered arms")
+    waiting_rows = []
+    for exp, key, arms in reg["jobs"]:
+        measured = arms and (exp in ("E1", "E2") or exp == "E6" and key.startswith(("model-io-","native-")))
+        path, phases = snapshot(root / exp / key, snapshots, reg.get("phase_protocol") and measured)
+        published = not phases or phases["capture_status"] in ("sealed", "failed") and (path / "result.json").is_file()
+        result = read(path / "result.json") if published and (path / "result.json").is_file() else {}
+        status = outcome(result.get("status", "missing"), phases)
+        cell = cell_identity(build, exp, key) if build else dict(elf_sha256=reg["elf_sha256"])
+        if build:
+            if reg["image_roles"].get(f"{exp}/{key}") != cell["image_role"] or (
+                    result and any(result.get(k) != v or k not in result for k,v in cell.items())):
+                raise ValueError(f"{exp}/{key}: result differs from frozen build or registered image role")
+            if exp == "E2" and status == "complete":
+                actual = pair_evidence(path, key, arms, reg["checker_image_sha256"], reg["smoke"])
+                if actual != result.get("quality"):
+                    raise ValueError(f"{exp}/{key}: paired quality verdicts differ")
+        coverage.append(dict(**cell, **phases, experiment=exp, key=key, status=status, expected_arms=len(arms),
+                             off_over_on=result.get("off_over_on") if status == "complete" else None,
+                             a_over_b=result.get("a_over_b") if status == "complete" else None))
+        if not published:
+            continue
+        if exp == "E6" and key.startswith("native-") and status == "complete":
+            from model_pair import native_comparison
+            actual = native_comparison(path, arms, cell["elf_sha256"], reg["cpus"])
+            if any(result.get(k) != value for k,value in actual.items()):
+                raise ValueError(f"E6/{key}: native delivery or timing comparison differs")
+            clocks.extend(clock_rows(exp, key, key[7:].rsplit("-",1)[0], "", actual["delivery"].get("clock_fields", []), ("B","A")))
+        shared_trace = exp == "E3" and any("{trace-plan}" in command for _, command in arms)
+        trace_sha = digest_file(path/"paired-trace.json") if shared_trace and status == "complete" else None
+        if exp == "E6" and key.startswith("model-io-") and status == "complete" and (
+                result.get("clock_fields") or reg.get("clock_protocol")):
+            from model_pair import comparison
+            task = key.removeprefix("model-io-").rsplit("-", 2)[0]
+            verified = comparison(path, arms, cell["elf_sha256"], reg["cpus"], task)
+            if verified["off_over_on"] != result["off_over_on"] or verified.get("clock_fields") != result.get("clock_fields"):
+                raise ValueError(f"E6/{key}: archived comparison differs from the deliveries or timing")
+            clocks.extend(clock_rows(exp, key, task, "", verified.get("clock_fields", []), ("on", "off")))
+        for side, _ in arms:
+            waiting_peer = exp == "E5" and key in waiting.get("cells", {}) and side == "linux-clis"
+            folder = path / side
+            file = folder / "receipt.json"
+            if not file.is_file():
+                if build and status == "complete":
+                    raise ValueError(f"{exp}/{key}/{side}: complete cell has no receipt")
+                if waiting_peer:
+                    waiting_rows.extend(waiting_memory.rows(key, waiting, folder, {}))
+                continue
+            row = read(file)
+            if trace_sha and row.get("trace_plan_sha256") != trace_sha:
+                raise ValueError(f"{key}/{side}: trace plan differs from its receipt")
+            if (row["elf_sha256"],row["adapter_commit"],row["experiment"],row["side"],row["key"]) != (
+                    cell["elf_sha256"],reg["adapter_commit"],exp,side,key) or any(
+                        k not in row or row[k] != v for k,v in cell.items()):
+                raise ValueError(f"{exp}/{key}/{side}: receipt identity differs")
+            if build and status == "complete" and row["status"] != "complete":
+                raise ValueError(f"{exp}/{key}/{side}: complete cell has a failed arm")
+            guest = row.get("guest_tree", {})
+            outer = row.get("qemu_window", {})
+            trials.append(dict(row, **guest, **phases, qemu_cpu_ns=outer.get("qemu_cpu_ns"),
+                               d71_causes=json.dumps(outer["causes"]) if outer else None,
+                               receipt_sha256=digest_file(file)))
+            for name, checksum in row["evidence"].items():
+                source = (folder / name).resolve(strict=True)
+                if not source.is_relative_to(folder) or digest_file(source) != checksum:
+                    raise ValueError(f"{exp}/{key}/{side}: evidence differs at {name}")
+                base = dict(**cell, **phases, experiment=exp, key=key, side=side, file=source.relative_to(root), sha256=checksum)
+                if exp == "E1" and status == "complete" and name == "data/pair.json":
+                    clocks.extend(e1_clocks(source, key, reg.get("clock_protocol")))
+                    if reg.get("profile_suite") == "C+":
+                        for metric in read(source)["metrics"]:
+                            phases_ns = metric["gateway_phases_ns"]
+                            if sum(phases_ns[k] for k in ("entry", "first_to_last_model", "tail")) != metric["gateway_W_ns"]:
+                                raise ValueError(f"{key}: gateway phases do not sum to the measured workload window")
+                            config = "/".join(metric[k] for k in ("cli", "scheduler", "interpreter"))
+                            windows.extend(dict(base, configuration=config, metric=k, unit="ns", value=v)
+                                           for k, v in phases_ns.items())
+                if exp == "E3" and status == "complete" and source.name == "cpu-profile.json":
+                    profile = read(source)
+                    guest = dict(arms)["guest"]
+                    if profile["profile"] != "cpu" or profile["agents"] != int(guest[guest.index("--size")+1]):
+                        raise ValueError(f"{key}: CPU profile differs from the registered guest trace")
+                    for service, counters in profile["counters"].items():
+                        windows.extend(dict(base, configuration="guest", metric=service, unit=unit, value=value)
+                                       for unit, value in counters.items())
+                if source.suffix == ".csv":
+                    with source.open(newline="") as stream:
+                        for number, record in enumerate(csv.DictReader(stream), start=1):
+                            measurements.append(dict(base, row=number, values=json.dumps(record, ensure_ascii=False)))
+                else:
+                    measurements.append(base)
+            if waiting_peer:
+                waiting_rows.extend(waiting_memory.rows(key, waiting, folder, row))
+    if waiting_rows:
+        table(stage / "sleep-memory.csv", waiting_memory.FIELDS, waiting_rows)
+    fields += PHASE_FIELDS
+    table(stage / "coverage.csv", ["experiment","key",*fields,"status","expected_arms","off_over_on","a_over_b"], coverage)
+    table(stage / "trials.csv", ["experiment","key","side",*fields,"adapter_commit","status",
+                                "exit_code","capture_exit_code","elapsed_ns","grading_ns","deployment_type","peak_tree_rss_bytes","peak_tree_pss_bytes",
+                                "tree_cpu_ns","cpu_stat","qemu_cpu_ns","d71_causes","receipt_sha256"], trials)
+    table(stage / "measurements.csv", ["experiment","key","side",*fields,"file","sha256","row","values"], measurements)
+    if clocks:
+        table(stage / "clock-fields.csv", CLOCK_COLUMNS, clocks)
+    if windows:
+        table(stage / "profile-windows.csv", ["experiment","key","side","configuration","metric","unit","value",
+                                             "elf_sha256","file","sha256"], windows)
+    lines = ["# Campaign coverage", "", "| Experiment | Outcome | Cells |", "|---|---|---:|"]
+    for exp in sorted({r["experiment"] for r in coverage}):
+        counts = Counter(r["status"] for r in coverage if r["experiment"] == exp)
+        lines.extend(f"| {exp} | {status} | {count} |" for status, count in sorted(counts.items()))
+    (stage / "TABLES.md").write_text("\n".join(lines) + "\n")
+
+
+def export(root, out, page_samples=(), input_review=None):
+    snapshots = {}
+    reg = read(root / "registration.json")
+    if input_review and ("jobs" not in reg or not reg.get("inventory_sha256")):
+        raise ValueError("input coverage requires a campaign registered with a terminal inventory")
+    if "jobs" in reg:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=out.parent) as tmp:
+            stage = Path(tmp) / "tables"
+            stage.mkdir()
+            campaign_tables(root, reg, stage, snapshots)
+            if input_review:
+                from campaigns.rebuttal.review_inputs import write_tables
+                write_tables(stage, read(input_review), reg, input_review.parent)
+            seal(root, stage, out, snapshots, page_samples)
+        return
+    coverage, trials, pairs, clocks = [], [], [], []
+    for task in reg["tasks"]:
+        view, phases = snapshot(root / task, snapshots, reg.get("phase_protocol"))
+        result = view / "result.json"
+        published = not phases or phases["capture_status"] in ("sealed", "failed") and result.is_file()
+        item = read(result) if published and result.is_file() else {}
+        base = dict(task=task, width=reg["width"], elf_sha256=reg["elf_sha256"],
+                    adapter_commit=reg["adapter_commit"], slot=reg["slot"], delay=reg["delay"], **phases)
+        status = outcome("passed" if item.get("passed") else item.get("stage", "failed" if item else "missing"), phases)
+        coverage.append(dict(base, status=status))
+        if not published:
+            continue
+        if phases and not item.get("arms"):
+            for file in sorted(view.glob("*/capture-stage.json")):
+                raw = diagnostics(file.parent, reg["width"])
+                trials.append(dict(base, side=file.parent.name, capture_rc=read(file)["capture"].get("rc"),
+                                   delivered=raw["delivered"], wall_ns=raw["wall_ns"], missing_stage="checker"))
+        for side, arm in item.get("arms", {}).items():
+            folder = view / side
+            actual = diagnostics(folder, reg["width"])
+            if any(arm.get(k) != v for k,v in actual.items() if k != "session_ns"):
+                raise ValueError(f"{task}/{side}: raw diagnostic differs")
+            load = read(folder / "load.json") if (folder / "load.json").exists() else {}
+            trials.append(dict(base, side=side, delivered=actual["delivered"], valid=actual["valid"],
+                               wall_ns=actual["wall_ns"], reason=actual["reason"],
+                               d71=json.dumps(load.get("causes")), missing_stage=arm["missing_stage"],
+                               capture_rc=arm["stages"].get("capture", {}).get("rc"),
+                               checker_rc=arm["stages"].get("checker", {}).get("rc")))
+        if "answers_matched" in item:
+            ratio = item["off_over_on"]
+            if item["answers_matched"] and (reg.get("clock_protocol") or item.get("clock_fields")):
+                on, off = (item["arms"][side] for side in ("on", "off"))
+                proofs = compare_gateway_deliveries(view, task, on["script_sha256"],
+                                                    on["answers_sha256"], off["answers_sha256"])
+                if proofs != item.get("clock_fields", []):
+                    raise ValueError(f"{task}: clock-field evidence differs from the original deliveries")
+                clocks.extend(clock_rows("repro", task, task, "", proofs, ("on", "off")))
+            if phases and not (item["answers_matched"] and all(item.get("arms", {}).get(side, {}).get("valid_trial")
+                                                               for side in ("on", "off"))):
+                ratio = None
+            for side in ("on", "off"):
+                folder = view / side
+                load = read(folder / "load.json") if (folder / "load.json").is_file() else {}
+                placement = read(folder / "placement.json") if (folder / "placement.json").is_file() else {}
+                if (placement.get("assigned") != reg.get("timing_cpus")
+                        or load.get("external_busy_fraction") is None or load.get("causes") != []):
+                    ratio = None
+            pairs.append(dict(base, matched=item["answers_matched"], off_over_on=ratio))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as tmp:
+        stage = Path(tmp) / "tables"
+        stage.mkdir()
+        common = ["task","width","delay","slot","elf_sha256","adapter_commit",*PHASE_FIELDS]
+        table(stage / "coverage.csv", [*common,"status"], coverage)
+        table(stage / "trials.csv", [*common,"side","capture_rc","checker_rc","delivered","valid",
+                                     "wall_ns","d71","missing_stage","reason"], trials)
+        table(stage / "pairs.csv", [*common,"matched","off_over_on"], pairs)
+        if clocks:
+            table(stage / "clock-fields.csv", CLOCK_COLUMNS, clocks)
+        lines = ["# Reproduction results", "", "| Task | Width | Outcome |", "|---|---:|---|",
+                 *(f"| {r['task']} | {r['width']} | {r['status']} |" for r in coverage)]
+        (stage / "TABLES.md").write_text("\n".join(lines) + "\n")
+        seal(root, stage, out, snapshots, page_samples)
+
+
+def seal(root, stage, out, snapshots, page_samples=()):
+    if page_samples:
+        from campaigns.rebuttal.page_metrics import write_pages
+        write_pages(stage, page_samples, table)
+    hashes = {}
+    def collect(folder):
+        for p in sorted(folder.iterdir()):
+            if p == out or p == stage.parent or p.name == ".capture-state" or p.name.startswith(".sealing-"):
+                continue
+            if p in snapshots:
+                view, status = snapshots[p]
+                if "seal_sha256" not in status:
+                    continue
+                for name in ("raw", "capture-seal.json"):
+                    source = p / name
+                    if source.is_dir():
+                        collect(source)
+                    else:
+                        hashes[str(source.relative_to(root))] = digest_file(source)
+                if view != p / "raw":
+                    collect(view)
+                resource = p / "capture-resource.json"
+                if resource.is_file():
+                    hashes[str(resource.relative_to(root))] = digest_file(resource)
+            elif p.is_dir() and not p.is_symlink():
+                if not (p / "capture-seal.json").exists():
+                    collect(p)
+            elif p.is_file():
+                hashes[str(p.relative_to(root))] = digest_file(p)
+    collect(root)
+    if snapshots:
+        (stage / "phases.json").write_text(json.dumps({str(p.relative_to(root)): status
+            for p, (_, status) in snapshots.items()}, indent=2) + "\n")
+    (stage / "integrity.json").write_text(json.dumps(dict(raw=hashes, tables={
+        p.name:digest_file(p) for p in sorted(stage.iterdir())}), indent=2) + "\n")
+    stage.rename(out)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--input-review", type=Path, help="add the reviewed task denominator for this inventory and build")
+    parser.add_argument("--page-sample", nargs=2, action="append", default=[], metavar=("LABEL", "RECEIPT"),
+                        help="include an original Linux process-batch JSON or tool-volume serial sample (repeatable)")
+    args = parser.parse_args()
+    export(args.archive.resolve(), args.out.resolve(), args.page_sample, args.input_review)

@@ -1,0 +1,141 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import campaign
+from freeze import digest, image_role
+from q1.quality_campaign import QualityBudget
+from q1.stage_terminal import qualified_tasks
+from schedule import distinct_jobs, required_inputs, schedule
+
+
+class SelectionTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        stock, probe = self.root / "stock", self.root / "probe"
+        stock.write_bytes(b"release fixture")
+        probe.write_bytes(b"probe fixture")
+        (self.root / "kernel-build.json").write_text(json.dumps(dict(
+            kernel_commit="f" * 40, stock_elf_sha256=digest(stock), probe_elf_sha256=digest(probe))))
+        self.common = ["--run-id", "targeted", "--kernel", str(stock), "--probe-kernel", str(probe)]
+
+    def args(self, *extra):
+        return campaign.parse_args(self.common + list(extra))
+
+    def test_plan_registers_only_the_requested_cell(self):
+        with patch.object(campaign, "RESULTS", self.root), \
+             patch("campaign.socket.gethostname", return_value="gpusrv62"), \
+             patch("campaign.os.sched_setaffinity"), \
+             patch("campaign.subprocess.check_output", side_effect=["a" * 40, b""]):
+            args = self.args("--plan", "--experiment", "E4", "--cell", "subscription-order")
+            self.assertEqual(campaign.main(args), 0)
+        reg = json.loads((self.root / "targeted/registration.json").read_bytes())
+        self.assertEqual(reg["selected_cell"], "E4/subscription-order")
+        self.assertEqual(reg["image_roles"], {"E4/subscription-order": "probe"})
+        self.assertIsNone(reg["inventory_sha256"])
+        (experiment, key, arms), = reg["jobs"]
+        self.assertEqual((experiment, key), ("E4", "subscription-order"))
+        self.assertIn("--require-complete", arms[0][1])
+        home = campaign.prepare_home(self.root, None)
+        self.assertTrue((home / ".cache").is_dir())
+        self.assertFalse((home / ".cache/agent-os/terminal-bench").exists())
+
+    def test_nonterminal_plans_skip_bundle_loading(self):
+        for experiment, cell in (("E0", "recovery"), ("E5", "wake-1000-1"), ("E6", "index")):
+            with self.subTest(experiment=experiment):
+                args = self.args("--experiment", experiment, "--cell", cell)
+                self.assertEqual(required_inputs(args), set())
+                self.assertEqual([(e, k) for e, k, _ in schedule(args)], [(experiment, cell)])
+        self.assertEqual({e for e, _, _ in schedule(self.args("--experiment", "E4", "--experiment", "E5"))},
+                         {"E4", "E5"})
+
+    def test_required_assets_follow_selected_work(self):
+        terminal = {"checker_image", "inventory", "cache"}
+        full = terminal | {"publication", "toolbox", "model_config"}
+        for options, expected in (
+            ([], full), (["--smoke"], terminal | {"toolbox"}),
+            (["--experiment", "E0", "--cell", "waiting"], {"checker_image"}),
+            (["--experiment", "E3"], {"checker_image", "publication"}),
+            (["--experiment", "E1"], terminal), (["--experiment", "E2"], terminal | {"toolbox", "model_config"}),
+            (["--experiment", "E6"], terminal | {"publication"}),
+            (["--experiment", "E6", "--cell", "context"], {"publication"}),
+            (["--experiment", "E6", "--cell", "model-io-example-128-1"], terminal),
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(required_inputs(self.args(*options)), expected)
+        with patch("schedule.registered_points", return_value=([], [])):
+            with self.assertRaisesRegex(ValueError, "expected 37 qualified tasks"):
+                list(schedule(self.args("--experiment", "E6")))
+
+    def test_model_cells_use_the_timeout_from_the_qualified_bundle(self):
+        args = self.args("--experiment", "E6", "--smoke")
+        (self.root / "bundle.json").write_text(json.dumps({"replay_budget": {"total_s": 120}}))
+        point = ("hello-world", "reference_solution", "A", self.root, "abc", None)
+        cells = {key: arms for _, key, arms in schedule(args, [point])}
+        arms = cells["model-io-hello-world-1-1"]
+        self.assertEqual({side for side, _ in arms}, {"on", "off"})
+        for _, command in arms:
+            self.assertEqual(command[command.index("--timeout") + 1], "120")
+
+    def test_trace_registrations_preserve_workload_and_arm_order(self):
+        args = self.args("--experiment", "E3", "--publication", str(self.root), "--checker-image", str(self.root))
+        cells = {key: arms for _, key, arms in schedule(args, [])}
+        self.assertEqual(len(cells), 30)
+        self.assertIn("1000-codex", cells)
+        self.assertNotIn("n1000-x1-codex-1", cells)
+        self.assertEqual([s for s,_ in cells["n1000-x1-claude-1"]], ["claude","guest"])
+        arms = dict(cells["n1000-x16-codex-2"])
+        self.assertIn("{trace-plan}", arms["codex"])
+        guest = arms["guest"]
+        self.assertEqual([str(guest[guest.index(f)+1]) for f in ("--size","--arrival-scale","--seed","--kernel")],
+                         ["1000","16","18",str(self.root/"probe")])
+
+    def test_environment_alias_requires_identical_order_and_arguments(self):
+        args = self.args("--experiment","E5","--experiment","E6","--publication",str(self.root))
+        jobs, aliases = distinct_jobs(list(schedule(args, [])))
+        self.assertEqual(aliases, {f"E6/environment-{n}": f"E5/missing-{n}" for n in range(1,5)})
+        self.assertFalse(any(k.startswith("environment-") for _,k,_ in jobs))
+        left = [("guest",["--seed","17"]),("linux-restart",["--seed","17"])]
+        independent, aliases = distinct_jobs([("E5","missing-1",left),("E6","environment-1",left[::-1])])
+        self.assertEqual((len(independent), aliases), (2,{}))
+        selected = self.args("--experiment","E6","--cell","native-example-1")
+        self.assertEqual(required_inputs(selected), {"inventory","cache","checker_image"})
+        self.assertEqual(image_role("E6","native-example-1"), "stock")
+
+    def test_typo_or_ambiguous_selection_rejected(self):
+        for options, message in ((["--cell", "index"], "one --experiment"),
+                                 (["--experiment", "E4", "--experiment", "E5", "--cell", "index"], "one --experiment"),
+                                 (["--experiment", "E4", "--cell", "missing"], "no registered cell")):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                list(schedule(self.args(*options)))
+
+    def test_one_quality_cell_preserves_the_frozen_ledger_task_set(self):
+        tasks = sorted(qualified_tasks())
+        selected = tasks[7]
+        points = [(selected, "recorded", "A", self.root / selected, "abc", None)]
+        inventory = self.root / "inventory.json"
+        inventory.write_text("[]")
+        args = self.args("--experiment", "E2", "--cell", selected, "--inventory", str(inventory),
+                         "--checker-image", "checker", "--cache", "cache", "--toolbox", "tools",
+                         "--model-config", "config")
+        with patch.object(campaign, "RESULTS", self.root), \
+             patch("campaign.socket.gethostname", return_value="gpusrv62"), \
+             patch("campaign.os.sched_setaffinity"), \
+             patch("campaign.subprocess.check_output", side_effect=["a" * 40, b""]), \
+             patch("campaign.image_identity", return_value="b" * 64), \
+             patch("schedule.registered_points", return_value=(points, [])), \
+             patch("campaign.grading_queue", side_effect=RuntimeError("grading unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "grading unavailable"):
+                campaign.main(args)
+        for task in tasks:
+            QualityBudget(args.budget_ledger, task, "linux", args.deployment)
+        with self.assertRaisesRegex(ValueError, "outside the frozen E2 deployment"):
+            QualityBudget(args.budget_ledger, "unregistered-task", "linux", args.deployment)
+        reg = json.loads((self.root / "targeted/registration.json").read_bytes())
+        (experiment, key, arms), = reg["jobs"]
+        self.assertEqual((experiment, key), ("E2", selected))
+        self.assertEqual([side for side, _ in arms], ["gateway", "linux"])
