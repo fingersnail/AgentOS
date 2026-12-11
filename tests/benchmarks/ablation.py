@@ -29,10 +29,19 @@ def variants(catalog):
                     switches={switch: 0}) for name, (switch, cases) in MATRIX.items() for case in cases]
 
 
+def switches_match(observed, requested):
+    """Every requested setting must be reported. Extra inactive switches do not change a run."""
+    return (isinstance(observed, dict)
+            and all(observed.get(key) == value for key, value in requested.items())
+            and all(value == 0 for key, value in observed.items() if key not in requested))
+
+
 def evidence(spec, records, p, seed):
     state = one(records, "mechanisms")
     expected = {key: spec.switches.get(key, 1) for key, _ in MATRIX.values()}
-    require(state["effective"] == expected, f"mechanism state differs: expected {expected}, observed {state['effective']}")
+    expected.update(spec.switches)
+    require(switches_match(state["effective"], expected),
+            f"mechanism state differs: expected {expected}, observed {state['effective']}")
     costs = state["costs"]
     storage = "swap_bytes" if "swap_bytes" in costs else "volume_bytes"
     measured = {k: integer(costs[k], k) for k in ("copied_bytes", "ram_bytes", storage, "connections",

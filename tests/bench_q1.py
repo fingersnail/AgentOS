@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from benchmarks.ablation import MATRIX
+from benchmarks.ablation import MATRIX, switches_match
 from benchmarks.core import Pending, ROOT, metadata
 from benchmarks.guest import build_probe
 from benchmarks.host_state import LIMITS, assess, snapshot
@@ -33,6 +33,7 @@ from q1_portal import portal_args, portal_trial
 from q1_trace import write
 from terminal_bench import run_guest
 from q1.model_limit import account_limit, fixed_model_policy, trace_limit
+from q1.proxy import guest_switches
 
 
 def arguments(argv):
@@ -605,11 +606,12 @@ def main(argv):
                         else:
                             raise Pending("supply the D31 checkout or a converted trace")
                         if side=="guest" and (a.ablate or a.model_io_pair or a.context_pair or a.trace_full_detail) and row["status"]=="MEASURED":
-                            row["switch_verified"] = row.get("effective")==switches(variant)
+                            verified = switches_match(row.get("effective"), guest_switches(switches(variant)))
+                            row["switch_verified"] = verified
                             if row["switch_verified"] and a.load == "trace" and variant != "full":
                                 if not row["trace_paths"].get(variant.removeprefix("no-")):
                                     row.update(switch_verified=False, reason="trace counters did not demonstrate the disabled path")
-                            if row.get("effective") != switches(variant):
+                            if not verified:
                                 row.update(status="INVALID" if row.get("effective") else "PENDING",
                                            reason="guest did not report the requested effective mechanisms")
                     except (TimeoutError, subprocess.TimeoutExpired) as err:

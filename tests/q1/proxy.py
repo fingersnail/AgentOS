@@ -329,15 +329,20 @@ class Recorder:
 
     def guest_config(self, directory, switches=None, lane=None, port=None):
         target = Path(directory) / "guest.conf"
-        switches = dict(switches or {})
-        if os.environ.get("AGENT_OS_TRACE_OBJECT_GROUPS") == "1":
-            switches["agentos.trace.object_groups"] = 1
+        switches = guest_switches(switches)
         with target.open("w", encoding="utf-8") as f:
             prefix = "/" + lane if lane else ""
             print(f"MODEL_BASE_URL=http://10.0.2.2:{port or self.port}{prefix}/v1\nMODEL_NAME={self.model}", file=f)
             for key, value in switches.items():
                 print(f"{key}={value}", file=f)
         return target
+
+
+def guest_switches(switches):
+    settings = dict(switches or {})
+    if os.environ.get("AGENT_OS_TRACE_OBJECT_GROUPS") == "1":
+        settings["agentos.trace.object_groups"] = 1
+    return settings
 
 
 class RecorderServer(ThreadingHTTPServer):
