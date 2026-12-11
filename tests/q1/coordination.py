@@ -1,9 +1,11 @@
 """D39 publication counts, simultaneous waiting CLI process trees, and Linux wake measurements."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+import resource
 from pathlib import Path
 import shlex
 import shutil
@@ -77,6 +79,21 @@ def population(source, plan):
                 events_per_s=events/seconds if seconds else None)
 
 
+@contextmanager
+def collector_file_limits():
+    # One collector multiplexes the pipes and relay sockets of every lane.
+    # Each measured CLI still starts with the original per-process soft limit.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        yield soft
+        return
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    try:
+        yield soft
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
 def waiting_cli(cli, count, dest, timeout):
     dest.mkdir()
     gate, release, lanes = Condition(), Event(), set()
@@ -97,11 +114,13 @@ def waiting_cli(cli, count, dest, timeout):
     proxy.on_request = hold
     started = time.monotonic()
     folders = [dest/str(i) for i in range(count)]
-    with fixture_service({}) as port, serving(proxy), ThreadPoolExecutor(max_workers=count) as pool:
+    with (collector_file_limits() as cli_nofile, fixture_service({}) as port,
+          serving(proxy), ThreadPoolExecutor(max_workers=count) as pool):
         futures = []
         try:
             for i, folder in enumerate(folders):
-                future = pool.submit(execute,cli,task,i,port,proxy,folder,timeout=timeout,sample_wait=True)
+                future = pool.submit(execute,cli,task,i,port,proxy,folder,timeout=timeout,
+                                     sample_wait=True,cli_nofile=cli_nofile)
                 future.add_done_callback(finished)
                 futures.append(future)
             expected = {f"task-{i}" for i in range(count)}

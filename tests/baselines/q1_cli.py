@@ -85,7 +85,7 @@ def namespace(work, sockets, directory, mounts):
             "--ro-bind", str(here.parents[1]/"tools/linux-ext/process_account.py"), "/ext/process_account.py", *mounts]
 
 
-def execute(cli, task, index, fixture_port, proxy, directory, timeout=None, delivery="message", trace_steps=False, sample_wait=False, fixed=False):
+def execute(cli, task, index, fixture_port, proxy, directory, timeout=None, delivery="message", trace_steps=False, sample_wait=False, fixed=False, cli_nofile=None):
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     mounts, argv, env = command(cli, proxy.model, f"http://127.0.0.1:{proxy.port}/task-{index}/v1")
@@ -112,7 +112,10 @@ def execute(cli, task, index, fixture_port, proxy, directory, timeout=None, deli
         if trace_steps:
             measured = ["strace", "-ff", "-qq", "-ttt", "-T", "-s", "0", "-e", "trace=execve,openat,read,close",
                         "-o", "/measure/step", *measured]
-        args += ["python3", "-B", "/driver/relay.py", ",".join(map(str, ports)), *measured]
+        args += ["python3", "-B", "/driver/relay.py"]
+        if cli_nofile is not None:
+            args += ["--nofile", str(cli_nofile)]
+        args += [",".join(map(str, ports)), *measured]
         prompt = request(task, index, fixture_port, False)["prompt"]
         if delivery == "files":
             task.materialize(work)
