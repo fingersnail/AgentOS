@@ -30,7 +30,7 @@ class SelectionTest(unittest.TestCase):
         with patch.object(campaign, "RESULTS", self.root), \
              patch("campaign.socket.gethostname", return_value="gpusrv62"), \
              patch("campaign.os.sched_setaffinity"), \
-             patch("campaign.subprocess.check_output", side_effect=["a" * 40, b""]):
+             patch("campaign.source_revision", return_value="a" * 40):
             args = self.args("--plan", "--experiment", "E4", "--cell", "subscription-order")
             self.assertEqual(campaign.main(args), 0)
         reg = json.loads((self.root / "targeted/registration.json").read_bytes())
@@ -72,14 +72,28 @@ class SelectionTest(unittest.TestCase):
                 list(schedule(self.args("--experiment", "E6")))
 
     def test_model_cells_use_the_timeout_from_the_qualified_bundle(self):
-        args = self.args("--experiment", "E6", "--smoke")
+        args = self.args("--experiment", "E6", "--smoke", "--checker-image", "checker", "--timeout", "600")
         (self.root / "bundle.json").write_text(json.dumps({"replay_budget": {"total_s": 120}}))
         point = ("hello-world", "reference_solution", "A", self.root, "abc", None)
         cells = {key: arms for _, key, arms in schedule(args, [point])}
         arms = cells["model-io-hello-world-1-1"]
         self.assertEqual({side for side, _ in arms}, {"on", "off"})
         for _, command in arms:
-            self.assertEqual(command[command.index("--timeout") + 1], "120")
+            wrapper, replay = command[:command.index("--")], command[command.index("--") + 1:]
+            self.assertEqual(wrapper[wrapper.index("--checker-timeout") + 1], "600")
+            self.assertEqual(replay[replay.index("--timeout") + 1], "120")
+
+    def test_linux_peer_selection_keeps_its_guest_and_cli_limits(self):
+        for key, side in (("waiting-round", "waiting"), ("recovery-guest", "recovery")):
+            with self.subTest(key=key):
+                args = self.args("--experiment", "E0", "--cell", key, "--checker-image", "checker",
+                                 "--timeout", "80", "--waiting-cli-timeout", "7")
+                self.assertEqual(required_inputs(args), {"checker_image"})
+                (experiment, cell, arms), = schedule(args)
+                (arm, command), = arms
+                self.assertEqual((experiment, cell, arm), ("E0", key, "linux"))
+                self.assertEqual(command[command.index("--side") + 1], side)
+                self.assertEqual(command[command.index("--timeout") + 1], "7" if side == "waiting" else "80")
 
     def test_trace_registrations_preserve_workload_and_arm_order(self):
         args = self.args("--experiment", "E3", "--publication", str(self.root), "--checker-image", str(self.root))
@@ -125,7 +139,7 @@ class SelectionTest(unittest.TestCase):
         with patch.object(campaign, "RESULTS", self.root), \
              patch("campaign.socket.gethostname", return_value="gpusrv62"), \
              patch("campaign.os.sched_setaffinity"), \
-             patch("campaign.subprocess.check_output", side_effect=["a" * 40, b""]), \
+             patch("campaign.source_revision", return_value="a" * 40), \
              patch("campaign.image_identity", return_value="b" * 64), \
              patch("schedule.registered_points", return_value=(points, [])), \
              patch("campaign.grading_queue", side_effect=RuntimeError("grading unavailable")):

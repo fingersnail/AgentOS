@@ -279,6 +279,79 @@ class PhaseTests(unittest.TestCase):
             self.assertEqual(read_json(cell / side / "receipt.json")["elapsed_ns"],
                              read_json(cell / "raw" / side / "receipt.json")["elapsed_ns"])
 
+    def test_e6_checkers_share_one_cell_deadline(self):
+        import campaign
+
+        kernel = self.tmp / "kernel"
+        kernel.write_bytes(b"stock")
+        identity = dict(kernel_commit="kernel", stock_elf_sha256=digest_file(kernel),
+                        probe_elf_sha256="probe", adapter_commit="adapter", checker_image_sha256="image")
+        options = SimpleNamespace(kernel=kernel, probe_kernel=kernel, checker_image=self.tmp / "image",
+                                  slot="0", timeout=10, idle_timeout=1, toolbox=None)
+        command = ["model_pair.py", "--", "replay", "--timeout", "2"]
+        plan = dict(experiment="E6", key="native-example-1", arms=[(s, command) for s in ("A", "B")],
+                    identity=identity)
+        for duration, limits in ((4, [10, 6]), (11, [10])):
+            with self.subTest(first_duration=duration):
+                group = self.tmp / str(duration)
+                for side, _ in plan["arms"]:
+                    save_json(group / side / "data/capture.json", {})
+                    save_json(group / side / "receipt.json", dict(status="captured", elapsed_ns=1, command=command, exit_code=0))
+                now = [100]
+                observed = []
+
+                def child(argv, folder, stage, env, cwd, idle, limit):
+                    wrapper, replay = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+                    self.assertEqual(wrapper[wrapper.index("--checker-timeout") + 1], "10")
+                    self.assertEqual(replay[replay.index("--timeout") + 1], "2")
+                    self.assertEqual(idle, limit)
+                    observed.append(limit)
+                    now[0] += duration
+                    return 7 if folder.name == "B" else 0
+
+                with patch.object(campaign.time, "monotonic", side_effect=lambda: now[0]), patch.object(campaign, "monitored", child):
+                    self.assertFalse(campaign.execute_cell(options, group, plan, self.tmp, self.tmp, "grade", {}))
+                self.assertEqual(observed, limits)
+                self.assertEqual(read_json(group / "B/receipt.json")["exit_code"], 7 if duration == 4 else 124)
+
+    def test_native_guest_grades_a_single_delivered_file(self):
+        import base64
+        from contextlib import nullcontext
+        from hashlib import sha256
+
+        import checker_vm
+        from q1 import bundle_task
+        from q1.tasks import Task
+
+        task = Task(name="sum", family="data", instruction="Add 1 and 2.", files={}, output="answer.json",
+                    expected={"sum": 3})
+        for answer, code in ((b'{"sum":3}', 0), (b'{"sum":4}', 1)):
+            with self.subTest(answer=answer):
+                root = self.tmp / str(code)
+                data = root / "out/data"
+                data.mkdir(parents=True)
+                (data / "delay.jsonl").touch()
+                spec = dict(elf_sha256="elf", bundle_sha256="bundle", width=1)
+                save_json(root / "m7/input.json", spec)
+                digest = sha256(answer).hexdigest()
+                delivered = dict(path="app/answer.json", sha256=digest, bytes=len(answer),
+                                 base64=base64.b64encode(answer).decode())
+                save_json(data / "gateway-outputs.json", [dict(id=0, file=delivered)])
+                save_json(data / "logical-plans.json", {task.name: dict(rounds=[], sha256="script")})
+                row = dict(id=0, task=task.name, answer_sha256=digest, file=delivered,
+                           start_ns=1, end_ns=2, message="one")
+                save_json(data / "capture.json", dict(**spec, delay_sha256=digest_file(data / "delay.jsonl"),
+                          outputs_sha256=digest_file(data / "gateway-outputs.json"), script_sha256="script",
+                          bundle_adapter_sha256={}, rows=[row], actual_http=0, expected_http=0))
+                mounts = {p: root / p.lstrip("/") for p in
+                          ("/out/data", "/m7/input.json", "/m7/bundle", "/m7/volume.img", "/tmp/offline/cache")}
+                with (patch.object(checker_vm, "Path", side_effect=lambda p: mounts.get(str(p), Path(p))),
+                      patch.object(bundle_task, "checked_task", return_value=nullcontext((task, {})))):
+                    self.assertEqual(checker_vm.guest(), code)
+                result = read_json(data / "trial.json")
+                record = read_json(data / result["rows"][0]["check_record"])
+                self.assertEqual(record["first"]["passed"], code == 0)
+
     def test_checker_launch_inherits_only_grade_lease_and_original_exit(self):
         from checker_vm import run
         from textwrap import dedent

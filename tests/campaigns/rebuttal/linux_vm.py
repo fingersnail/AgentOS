@@ -1,4 +1,4 @@
-"""Run a Q680 Linux peer with the paired slot, guest process tree and outer D71 window."""
+"""Run a Linux peer with its registered CPU slot and measure the guest process tree."""
 import argparse
 import json
 import os
@@ -50,13 +50,16 @@ def run(a):
         shutil.copyfile(a.image / "grade-job/system.tar", job / "system.tar")
         # The initrd mounts only these job files and the result directory.
         shutil.copyfile(a.image / "grade-job/check.sh", job / "check.sh")
+        collectors = ("tests/campaigns/rebuttal/linux_guest.py", "tests/q1_motivation.py")
         with (job / "adapter.tar").open("wb") as stream:
-            subprocess.run(["git", "archive", "--prefix=src/", "HEAD", "tests", "tools", "components"], cwd=ROOT,
-                           stdout=stream, check=True)
+            subprocess.run(["git", "archive", "--prefix=src/", "HEAD", "tests", "tools", "components",
+                            *[f":(exclude){path}" for path in collectors]], cwd=ROOT, stdout=stream, check=True)
+        subprocess.run(["tar", "rf", str(job / "adapter.tar"), "--transform", "s,^,src/,", *collectors],
+                       cwd=Path(__file__).resolve().parents[3], check=True)
         (job / "cache/verifier").mkdir(parents=True)
         subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", tmp, "cache"], check=True)
         binaries = {}
-        for name in (("codex", "claude") if a.experiment in ("E0", "E5") else (a.side,)):
+        for name in (("codex", "claude") if a.side == "waiting" else (a.side,)):
             if name in ("codex", "claude"):
                 binary = Path(shutil.which(name) or name).resolve(strict=True)
                 shutil.copy2(binary, job / name)
@@ -67,7 +70,7 @@ def run(a):
                 raise ValueError("install the locked t0387 dsh toolchain in the remote checkout")
             subprocess.run(["tar", "rf", str(job / "adapter.tar"), "--transform", "s,^,src/,",
                             str(modules.relative_to(ROOT))], cwd=ROOT, check=True)
-        entry = ROOT / "tests/campaigns/rebuttal/linux_guest.py"
+        entry = Path(__file__).with_name("linux_guest.py")
         shutil.copyfile(entry, job / "grade-in-guest.py")
         # The shared bootstrap installs the readonly runtime and adapter.
         script = (job / "check.sh").read_text()

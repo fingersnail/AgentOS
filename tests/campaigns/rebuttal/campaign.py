@@ -13,18 +13,26 @@ import sys
 from tempfile import mkdtemp
 import time
 
-from repro import ROOT, digest_file, read, save
+from repro import ROOT as SUITE_ROOT, digest_file, read, save
 from freeze import cell_identity, identify
 from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
 from benchmarks.core import measurement_gap
 from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs
-from model_pair import comparison, native_comparison
+from model_pair import DEFAULT_CELL_TIMEOUT, comparison, native_comparison
 from slots import HELPERS, capture_lease, pinned, timing_cpus
 from phases import collection, grading_queue, seal
 from progress import monitored
 
 RESULTS = Path("/data/agent-os-results")
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def source_revision(root):
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=root):
+        raise ValueError(f"adapter checkout must be clean: {root}")
+    return revision
 
 
 def main(a):
@@ -38,15 +46,15 @@ def main(a):
     os.sched_setaffinity(0, HELPERS)
     manifest = a.kernel_build or a.kernel.with_name("kernel-build.json")
     build = identify(a.kernel, a.probe_kernel, manifest)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    if subprocess.check_output(["git","status","--porcelain"], cwd=ROOT):
-        raise ValueError("adapter checkout must be clean")
+    revision = source_revision(ROOT)
     out = RESULTS / a.run_id
     a.budget_ledger = a.budget_ledger or out / "e2-budget.sqlite"
     identity = dict(**build, kernel_build_sha256=digest_file(manifest), adapter_commit=revision,
                     checker_image_sha256=image_identity(a.checker_image) if a.checker_image else None,
                     inventory_sha256=digest_file(a.inventory) if a.inventory else None,
                     publication_sha256=digest_file(a.publication / "manifest.json") if a.publication else None)
+    if SUITE_ROOT != ROOT:
+        identity["suite_commit"] = source_revision(SUITE_ROOT)
     a.deployment = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     points = qualified_points(a)
     jobs = [(e,k,[(s,list(map(str,cmd))) for s,cmd in arms]) for e,k,arms in schedule(a, points)]
@@ -147,6 +155,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
     identity = plan["identity"]
     build = {k: identity[k] for k in ("kernel_commit","stock_elf_sha256","probe_elf_sha256")}
     exp, key, arms = plan["experiment"], plan["key"], plan["arms"]
+    grade_deadline = time.monotonic() + a.timeout if exp == "E6" and phase == "grade" else None
+    python_paths = dict.fromkeys([ROOT / "tests", SUITE_ROOT / "tests", SUITE_ROOT / "tests/campaigns/rebuttal"])
+    launcher = Path(__file__).with_name("launch.py")
+    if not launcher.is_file():
+        launcher = SUITE_ROOT / "tests/campaigns/rebuttal/launch.py"
     receipts = []
     cell = cell_identity(build, exp, key)
     selected = a.probe_kernel if cell["image_role"] == "probe" else a.kernel
@@ -168,10 +181,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                 argv[argv.index("{trace-plan}")] = str(trace_plan)
         if "{output}" not in cmd:
             argv += ["--out", str(data)]
-        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(ROOT / "tests"), TMPDIR=str(work),
+        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPATH=os.pathsep.join(map(str, python_paths)), TMPDIR=str(work),
                    AGENT_OS_KERNEL=str(selected), REBUTTAL_SLOT=a.slot, REBUTTAL_ARM=str(folder),
                    REBUTTAL_CPUS=",".join(map(str,timing_cpus(a.slot))),
-                   AGENT_OS_TEST_QEMU_RUNNER=str(Path(__file__).with_name("launch.py").resolve()))
+                   AGENT_OS_TEST_QEMU_RUNNER=str(launcher.resolve()))
         if a.checker_image:
             env["REBUTTAL_CHECKER_IMAGE"] = str(a.checker_image)
             env["REBUTTAL_CHECKER_SHA256"] = identity["checker_image_sha256"]
@@ -179,12 +193,18 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             env["AGENT_OS_LINUX_TOOLS"] = str(a.toolbox)
         previous = read(folder / "receipt.json") if phase == "grade" else {}
         if phase in ("capture", "grade") and exp == "E6":
-            argv[argv.index("--"):argv.index("--")] = ["--phase", phase]
+            separator = argv.index("--")
+            options = ["--phase", phase]
+            if grade_deadline is not None and a.checker_image and not any(
+                    arg.partition("=")[0] == "--checker-timeout" for arg in argv[:separator]):
+                options.extend(["--checker-timeout", str(a.timeout)])
+            argv[separator:separator] = options
         if phase in ("capture", "grade") and exp == "E1":
             argv += ["--phase", phase]
         env.update(lease_env)
         env["REBUTTAL_PHASE"] = phase
         start = time.monotonic_ns()
+        reason = None
         with (nullcontext() if phase == "grade" or exp in ("E1","E2") else pinned(timing_cpus(a.slot))):
             if phase == "grade" and exp == "E2":
                 from campaigns.rebuttal.quality_check import score_submission
@@ -197,10 +217,16 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                         timeout=a.timeout)
                 code = int(not score_submission(data, options, a.smoke))
             else:
-                code = monitored(argv, folder, "grade" if phase == "grade" else "run", env, ROOT, a.idle_timeout, a.timeout + 180)
+                idle, limit = a.idle_timeout, a.timeout + 180
+                if grade_deadline is not None:
+                    # A checker can run silently until it publishes the guest's exit status.
+                    idle = limit = grade_deadline - time.monotonic()
+                if limit > 0:
+                    code = monitored(argv, folder, "grade" if phase == "grade" else "run", env, ROOT, idle, limit)
+                else:
+                    code, reason = 124, "cell grading deadline elapsed before checker launch"
         files = {str(p.relative_to(folder)):digest_file(p) for p in data.rglob("*")
                  if p.is_file() and p.suffix in (".json",".csv")}
-        reason = None
         if "--cpu-profile" in argv and code == 0 and not list(data.rglob("cpu-profile.json")):
             code, reason = 1, "guest trace produced no kernel CPU profile"
         if "--require-complete" in argv:
@@ -288,7 +314,9 @@ def parse_args(argv=None):
     for name in ("kernel","probe-kernel","kernel-build","inventory","publication","cache","toolbox","model-config","budget-ledger","checker-image"):
         p.add_argument("--" + name, type=Path, required=name in ("kernel","probe-kernel"))
     p.add_argument("--slot", choices=("0","1","physical"), default="0")
-    p.add_argument("--timeout", type=int, default=7200)
+    p.add_argument("--timeout", type=int, default=DEFAULT_CELL_TIMEOUT,
+                   help="registered time budget in seconds, shared by both E6 scoring arms")
+    p.add_argument("--waiting-cli-timeout", type=int, help="per-CLI waiting limit in the Linux guest")
     p.add_argument("--idle-timeout", type=int, default=1800)
     p.add_argument("--experiment", choices=EXPERIMENTS, action="append")
     p.add_argument("--cell", help="run one registered key in the selected experiment")
@@ -297,7 +325,7 @@ def parse_args(argv=None):
     p.add_argument("--capture-only", action="store_true", help="seal grading inputs for score.py")
     p.add_argument("--plan", action="store_true")
     args = p.parse_args(argv)
-    if min(args.timeout,args.idle_timeout) <= 0:
+    if min(args.timeout, args.idle_timeout) <= 0 or (args.waiting_cli_timeout is not None and args.waiting_cli_timeout <= 0):
         p.error("timeouts must be positive")
     for key, value in vars(args).items():
         if isinstance(value,Path):

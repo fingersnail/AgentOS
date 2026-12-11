@@ -1,4 +1,5 @@
 """Run one Linux peer in its own guest cgroup, measuring the whole workload tree."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,14 +10,18 @@ import time
 from types import SimpleNamespace
 
 
-def workload(spec):
-    data = Path("/tmp/peer-data")
+def workload(spec, data=Path("/tmp/peer-data")):
     data.mkdir(exist_ok=True)
     if spec["experiment"] in ("E0", "E5"):
         driver = Path(__file__).resolve().parents[2] / "q1_motivation.py"
-        return subprocess.call([sys.executable, "-B", driver, "waiting", "--out", data,
-                                "--cli-counts", ",".join(map(str, spec["counts"])),
-                                "--cli-timeout", str(spec["timeout"]), "--repeat", str(spec["repeat"])])
+        command = [sys.executable, "-B", driver, spec["side"], "--out", data, "--repeat", str(spec["repeat"])]
+        if spec["side"] == "recovery":
+            return subprocess.call(command)
+        command.extend(["--cli-counts", ",".join(map(str, spec["counts"])), "--cli-timeout", str(spec["timeout"])])
+        if spec["experiment"] == "E0":
+            fd = int(os.environ["WAITING_ROUND_FD"])
+            return subprocess.call([*command, "--round-fd", str(fd)], pass_fds=(fd,))
+        return subprocess.call(command)
     from bench_q1 import trace_trial
     from q1.metrics import csv_rows
     path = Path("/tmp/plan.json")
@@ -54,7 +59,17 @@ def supervise():
     started = time.monotonic_ns()
     peak_rss = peak_pss = None
     samples = 0
-    with subprocess.Popen([sys.executable, "-B", "/tmp/offline/src/tests/campaigns/rebuttal/linux_guest.py", "workload"], preexec_fn=join) as proc:
+    record_rounds = spec["experiment"] == "E0" and spec["side"] == "waiting"
+    with ExitStack() as stack:
+        fds = ()
+        env = os.environ.copy()
+        if record_rounds:
+            stream = stack.enter_context(Path("/out/waiting-rounds.jsonl").open("xb"))
+            fds = (stream.fileno(),)
+            env["WAITING_ROUND_FD"] = str(stream.fileno())
+        proc = stack.enter_context(subprocess.Popen(
+            [sys.executable, "-B", "/tmp/offline/src/tests/campaigns/rebuttal/linux_guest.py", "workload"],
+            preexec_fn=join, env=env, pass_fds=fds))
         while proc.poll() is None:
             processes = []
             rss = resident_bytes(proc.pid, processes)

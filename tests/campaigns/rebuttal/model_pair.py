@@ -5,28 +5,45 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from benchmarks.artifacts import digest_file
 from checker_vm import run as grade_vm
-from repro import diagnostics, digest_file, read
-from q1.clock_fields import compare_gateway_deliveries
 from slots import grade_lease
 
+DEFAULT_CELL_TIMEOUT = 7200
 
-def run(command, image, phase="all"):
-    def option(flag):
-        return command[command.index(flag) + 1]
 
-    data = Path(option("--out"))
+def positive_seconds(value):
+    seconds = int(value)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be positive")
+    return seconds
+
+
+def run(command, image, phase="all", checker_timeout=None):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--out", required=True, type=Path)
+    argv = [str(arg) for arg in command]
+    location, _ = parser.parse_known_args(argv)
+    data = location.out
     rc = 0 if phase == "grade" else subprocess.call([*command, "--collect-only"])
     if not (data / "capture.json").is_file():
         return rc or 1
     if phase == "capture":
         return rc
     if image:
-        args = SimpleNamespace(image=image, arm=data.parent, cache=Path(option("--cache")),
-            bundle=Path(option("--bundle")), bundle_sha=option("--sha256"),
-            kernel_sha=digest_file(Path(option("--kernel"))), width=int(option("--width")),
-            timeout=int(option("--timeout")),
-            volume=Path(option("--tool-volume")) if "--tool-volume" in command else None)
+        for name in ("bundle", "cache", "kernel"):
+            parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--sha256", required=True)
+        parser.add_argument("--width", type=int, required=True)
+        parser.add_argument("--tool-volume", type=Path)
+        parser.add_argument("--timeout", type=positive_seconds)
+        replay, _ = parser.parse_known_args(argv)
+        if checker_timeout is None:
+            checker_timeout = replay.timeout if replay.timeout is not None else DEFAULT_CELL_TIMEOUT
+        args = SimpleNamespace(image=image, arm=data.parent, cache=replay.cache,
+            bundle=replay.bundle, bundle_sha=replay.sha256, kernel_sha=digest_file(replay.kernel),
+            width=replay.width, timeout=checker_timeout, volume=replay.tool_volume)
         checked = grade_vm(args)
     else:
         with grade_lease():
@@ -35,6 +52,9 @@ def run(command, image, phase="all"):
 
 
 def comparison(group, arms, kernel_sha, cpus, task=None):
+    from q1.clock_fields import compare_gateway_deliveries
+    from repro import diagnostics, read
+
     observed = {}
     for side, cmd in arms:
         width = int(cmd[cmd.index("--width") + 1])
@@ -62,6 +82,7 @@ def comparison(group, arms, kernel_sha, cpus, task=None):
 
 def native_comparison(group, arms, kernel_sha, cpus):
     from experiments.terminal import compare_switch
+    from repro import diagnostics, read
     elapsed = {}
     for side, cmd in arms:
         folder = group/side
@@ -79,10 +100,19 @@ def native_comparison(group, arms, kernel_sha, cpus):
     return dict(a_over_b=elapsed["A"]/elapsed["B"], delivery=delivery)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--phase", choices=("all", "capture", "grade"), default="all")
+    parser.add_argument("--checker-timeout", type=positive_seconds,
+                        help=f"checker VM limit in seconds (default: explicit replay --timeout, otherwise {DEFAULT_CELL_TIMEOUT})")
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
-    sys.exit(run(args.command[1:], args.image, args.phase))
+    args = parser.parse_args(argv)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("a replay command is required")
+    return run(command, args.image, args.phase, args.checker_timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

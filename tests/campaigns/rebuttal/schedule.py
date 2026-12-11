@@ -31,7 +31,7 @@ def required_inputs(a):
     required = set()
     if experiments & {"E1", "E2"} or "E6" in experiments and (cell is None or cell.startswith(("model-io-","native-"))):
         required.update(("inventory", "cache", "checker_image"))
-    if "E3" in experiments or "E0" in experiments and cell in (None, "waiting"):
+    if "E3" in experiments or "E0" in experiments and cell in (None, "waiting", "waiting-round", "recovery-guest"):
         required.add("checker_image")
     if "E5" in experiments and not a.smoke and (cell is None or cell.startswith("sleep-memory-")):
         required.add("checker_image")
@@ -96,8 +96,9 @@ def schedule(a, points=None):
 
 
 def waiting_vm(a, experiment, counts, repeat):
+    cli_timeout = getattr(a, "waiting_cli_timeout", None) or a.timeout
     return [*PY, Path(__file__).with_name("linux_vm.py"), "--experiment", experiment,
-            "--image", a.checker_image, "--side", "waiting", "--timeout", str(a.timeout),
+            "--image", a.checker_image, "--side", "waiting", "--timeout", str(cli_timeout),
             "--repeat", str(repeat), "--counts", *map(str, counts)]
 
 
@@ -129,6 +130,16 @@ def registered_jobs(a, points):
                                  cpu_group="0-7" if a.slot=="0" else "8-15")
         if experiment in ("E0","E4","E5"):
             for key, arms in jobs(params, spec(experiment)):
+                target = getattr(a, "cell", None)
+                if experiment == "E0" and key == "recovery" and target == "recovery-guest":
+                    repeat = 1 if a.smoke else spec("E0")["points"]["repeats"]
+                    yield experiment, target, [("linux", [*PY, Path(__file__).with_name("linux_vm.py"),
+                        "--experiment", experiment, "--image", a.checker_image, "--side", "recovery",
+                        "--timeout", str(a.timeout), "--repeat", str(repeat)])]
+                    continue
+                if experiment == "E0" and key == "waiting" and target == "waiting-round":
+                    yield experiment, target, [("linux", waiting_vm(a, experiment, spec("E0")["points"]["waiting_cli"], 1))]
+                    continue
                 if a.smoke and key != {"E0":"waiting","E4":"subscription-order","E5":"missing-1"}[experiment]:
                     continue
                 if experiment == "E0" and key == "waiting":
@@ -225,7 +236,7 @@ def registered_jobs(a, points):
                     if key.startswith(("model-io-","native-")):
                         driver = [*PY, Path(__file__).with_name("model_pair.py")]
                         if a.checker_image:
-                            driver += ["--image", a.checker_image]
+                            driver += ["--image", a.checker_image, "--checker-timeout", str(a.timeout)]
                         arms = [(side, [*driver, "--", *cmd, "--separate-shell-deadlines",
                                         "--record-session-times", "--guest-memory-mib", "32768",
                                         "--cache", a.cache]) for side, cmd in arms]

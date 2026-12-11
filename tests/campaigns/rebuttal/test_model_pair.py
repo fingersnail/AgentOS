@@ -1,0 +1,94 @@
+import contextlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import checker_vm
+import model_pair
+from campaigns.rebuttal import slots
+
+
+class ReplayEntryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.data = self.root / "arm/data"
+        self.image = self.root / "image"
+        bundle = self.root / "bundle"
+        cache = self.root / "cache"
+        for directory in (self.data, self.image / "grade-job", bundle, cache / "verifier"):
+            directory.mkdir(parents=True)
+        for name in ("system.tar", "check.sh"):
+            (self.image / "grade-job" / name).touch()
+        (self.data / "capture.json").write_text("{}")
+        (self.root / "kernel").write_bytes(b"kernel")
+        (bundle / "check.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "sys.exit(0 if Path(sys.argv[1]).read_text() == 'accepted' else 23)\n")
+        self.command = ["replay", "--out", str(self.data), "--cache", str(cache),
+                        "--bundle", str(bundle), "--sha256", "bundle-sha", "--width", "1",
+                        "--kernel", str(self.root / "kernel")]
+
+    def test_original_checker_launch_and_exit(self):
+        original_popen = subprocess.Popen
+
+        def launch(command, **kwargs):
+            if Path(command[0]).name != "qemu-system-x86_64":
+                return original_popen(command, **kwargs)
+            shares = {}
+            for arg in command:
+                if isinstance(arg, str) and arg.startswith("local,path="):
+                    options = dict(item.split("=", 1) for item in arg.split(",")[1:])
+                    shares[options["mount_tag"]] = Path(options["path"])
+            job, arm = shares["job"], shares["results"]
+            self.assertEqual((job / "grade-in-guest.py").read_bytes(), Path(checker_vm.__file__).read_bytes())
+            self.assertEqual(json.loads((job / "input.json").read_bytes())["width"], 1)
+            # The transport runs the one-file checker and forwards its process status through the guest exit file.
+            return original_popen(["sh", "-c", '"$1" -B "$2/bundle/check.py" "$3/data/answer"; echo "$?" > "$3/guest-exit"',
+                                   "transport", sys.executable, job, arm], **kwargs)
+
+        cases = [
+            ([], [], model_pair.DEFAULT_CELL_TIMEOUT, "accepted", 0),
+            ([], ["--timeout", "180"], 180, "rejected", 23),
+            (["--checker-timeout", "27"], [], 27, "rejected", 23),
+            (["--checker-timeout", "42"], ["--timeout=9"], 42, "accepted", 0),
+        ]
+        with (tempfile.TemporaryFile() as lease,
+              patch.object(slots, "kit", return_value=self.root),
+              patch.object(slots, "grade_lease", side_effect=lambda _: contextlib.nullcontext((lease, {"vm_mib": 1}))),
+              patch.dict(os.environ, {"TMPDIR": str(self.root)}),
+              patch.object(subprocess, "check_output", return_value=b"tests/campaigns/rebuttal/checker_vm.py\0"),
+              patch.object(subprocess, "Popen", side_effect=launch),
+              patch.object(model_pair, "grade_vm", wraps=checker_vm.run) as checker):
+            for outer, inner, timeout, answer, status in cases:
+                with self.subTest(outer=outer, inner=inner):
+                    (self.data / "answer").write_text(answer)
+                    (self.data.parent / "guest-exit").unlink(missing_ok=True)
+                    rc = model_pair.main(["--phase", "grade", "--image", str(self.image), *outer,
+                                          "--", *self.command, *inner])
+                    self.assertEqual(rc, status)
+                    self.assertEqual(int((self.data.parent / "guest-exit").read_text()), status)
+                    checker.assert_called_once()
+                    self.assertEqual(checker.call_args.args[0].timeout, timeout)
+                    checker.reset_mock()
+
+    def test_capture_arguments_and_failure_are_preserved(self):
+        for options in ([], ["--timeout", "9"]):
+            inner = [*self.command, *options]
+            with (self.subTest(options=options), patch.object(subprocess, "call", return_value=13) as capture,
+                  patch.object(model_pair, "grade_vm") as checker):
+                rc = model_pair.main(["--phase", "capture", "--checker-timeout", "42",
+                                      "--image", str(self.image), "--", *inner])
+                self.assertEqual(rc, 13)
+                capture.assert_called_once_with([*inner, "--collect-only"])
+                checker.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
