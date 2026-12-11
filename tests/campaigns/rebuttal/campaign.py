@@ -1,0 +1,271 @@
+"""Register and run single-release measurements on gpusrv62."""
+import argparse
+import csv
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+from tempfile import mkdtemp
+import time
+
+from repro import ROOT, digest_file, read, save
+from freeze import cell_identity, identify
+from campaigns.rebuttal.quality_check import image_identity, pair_evidence
+from campaigns.rebuttal import waiting_memory
+from benchmarks.core import measurement_gap
+from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule
+from model_pair import comparison
+from slots import HELPERS, capture_lease, pinned, timing_cpus
+from phases import collection, grading_queue, seal
+from progress import monitored
+
+RESULTS = Path("/data/agent-os-results")
+
+
+def main(a):
+    if socket.gethostname().split(".")[0] != "gpusrv62":
+        raise ValueError("deploy the campaign on gpusrv62")
+    if a.run_id in ("", ".", "..") or Path(a.run_id).name != a.run_id:
+        raise ValueError("run-id must be one directory name")
+    missing = sorted("--" + name.replace("_", "-") for name in required_inputs(a) if not getattr(a, name))
+    if missing:
+        raise ValueError("the selected measurements require " + ", ".join(missing))
+    os.sched_setaffinity(0, HELPERS)
+    manifest = a.kernel_build or a.kernel.with_name("kernel-build.json")
+    build = identify(a.kernel, a.probe_kernel, manifest)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(["git","status","--porcelain"], cwd=ROOT):
+        raise ValueError("adapter checkout must be clean")
+    out = RESULTS / a.run_id
+    a.budget_ledger = a.budget_ledger or out / "e2-budget.sqlite"
+    identity = dict(**build, kernel_build_sha256=digest_file(manifest), adapter_commit=revision,
+                    checker_image_sha256=image_identity(a.checker_image) if a.checker_image else None,
+                    inventory_sha256=digest_file(a.inventory) if a.inventory else None,
+                    publication_sha256=digest_file(a.publication / "manifest.json") if a.publication else None)
+    a.deployment = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    points = qualified_points(a)
+    jobs = [(e,k,[(s,list(map(str,cmd))) for s,cmd in arms]) for e,k,arms in schedule(a, points)]
+    out.mkdir(mode=0o700, exist_ok=False)
+    shutil.copyfile(manifest, out / "kernel-build.json")
+    reg = dict(**identity, phase_protocol=1, clock_protocol=1, elf_sha256=build["stock_elf_sha256"], deployment=a.deployment,
+               image_roles={f"{e}/{k}": cell_identity(build, e, k)["image_role"] for e,k,_ in jobs},
+               host=socket.gethostname(), slot=a.slot, timing_reservation={"slot": "exclusive", "vm": "shared"},
+               cpus=list(timing_cpus(a.slot)), helper_cpus=list(HELPERS), smoke=a.smoke,
+               jobs=jobs, timeout_s=a.timeout, no_progress_s=a.idle_timeout)
+    waiting = waiting_memory.registration(jobs)
+    if waiting:
+        reg['waiting_memory'] = waiting
+    if a.cell is not None:
+        reg["selected_cell"] = f"{a.experiment[0]}/{a.cell}"
+    if getattr(a, "profile_suite", False):
+        reg["profile_suite"] = "C+"
+    save(out / "registration.json", reg)
+    if a.plan:
+        return 0
+    if not a.smoke and any(e == "E2" for e,_,_ in jobs):
+        from q1.record_budget import RecordingBudget
+        from q1.quality_campaign import register
+        tasks = quality_roster({point[0] for point in points}, a.smoke)
+        RecordingBudget(a.budget_ledger, tasks[0])
+        register(a.budget_ledger,a.deployment,tasks)
+    work = Path(mkdtemp(prefix="agent-os-campaign-", dir="/tmp"))
+    home = prepare_home(work, a.cache)
+    ok = True
+    assets = {name: str(getattr(a, name)) if getattr(a, name) else None for name in
+              ("kernel", "probe_kernel", "cache", "checker_image", "toolbox", "budget_ledger")}
+    try:
+        with grading_queue(a.capture_only) as (submit, scores):
+            for exp, key, arms in jobs:
+                group = work / exp / key
+                group.mkdir(parents=True)
+                dest = out / exp / key
+                plan = dict(kind="campaign", experiment=exp, key=key, arms=arms, sides=[s for s,_ in arms],
+                            assets=assets, identity=identity, slot=a.slot, smoke=a.smoke, timeout=a.timeout,
+                            idle_timeout=a.idle_timeout, registration_sha256=digest_file(out / "registration.json"))
+                phased = bool(arms) and (exp in ("E1", "E2") or exp == "E6" and key.startswith("model-io-"))
+                with (collection(dest, a.slot) if phased else capture_lease(a.slot)) as lease_env:
+                    started = time.monotonic_ns()
+                    passed = execute_cell(a, group, plan, home, work, "capture" if phased else "all", lease_env)
+                    finished = time.monotonic_ns()
+                    save(group / "timing-window.json", dict(started_ns=started, finished_ns=finished,
+                         boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                         slot=a.slot, cpus=list(timing_cpus(a.slot)), pid=os.getpid()))
+                    if phased:
+                        seal(dest, group, plan, passed)
+                if phased:
+                    if passed:
+                        submit(dest)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(group, dest)
+                print(exp, key, read(group / "result.json")["status"], flush=True)
+                shutil.rmtree(group)
+                ok &= passed
+            ok &= all(future.result() for future in scores)
+    finally:
+        shutil.rmtree(work)
+    return int(not ok)
+
+
+def prepare_home(work, cache):
+    from q1.terminalbench import COMMIT
+    home = work / "home"
+    (home / ".cache").mkdir(parents=True)
+    if cache:
+        pinned_cache = home / ".cache/agent-os/terminal-bench" / COMMIT
+        pinned_cache.parent.mkdir(parents=True)
+        pinned_cache.symlink_to(cache, target_is_directory=True)
+    linux_cache = Path(os.environ.get("AGENT_OS_LINUX_CACHE", Path.home() / ".cache/agent-os-linux-ext"))
+    if linux_cache.is_dir():
+        (home / ".cache/agent-os-linux-ext").symlink_to(linux_cache.resolve(), target_is_directory=True)
+    return home
+
+
+def execute_cell(a, group, plan, home, work, phase, lease_env):
+    identity = plan["identity"]
+    build = {k: identity[k] for k in ("kernel_commit","stock_elf_sha256","probe_elf_sha256")}
+    exp, key, arms = plan["experiment"], plan["key"], plan["arms"]
+    receipts = []
+    cell = cell_identity(build, exp, key)
+    selected = a.probe_kernel if cell["image_role"] == "probe" else a.kernel
+    for side,cmd in arms:
+        if cell["elf_sha256"] and digest_file(selected) != cell["elf_sha256"]:
+            raise ValueError(f"{exp}/{key}: registered ELF changed")
+        folder = group / side
+        folder.mkdir(exist_ok=phase == "grade")
+        data = folder / "data"
+        argv = [str(data) if arg=="{output}" else arg for arg in cmd]
+        if "{output}" not in cmd:
+            argv += ["--out", str(data)]
+        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(ROOT / "tests"), TMPDIR=str(work),
+                   AGENT_OS_KERNEL=str(selected), REBUTTAL_SLOT=a.slot, REBUTTAL_ARM=str(folder),
+                   REBUTTAL_CPUS=",".join(map(str,timing_cpus(a.slot))),
+                   AGENT_OS_TEST_QEMU_RUNNER=str(Path(__file__).with_name("launch.py").resolve()))
+        if a.checker_image:
+            env["REBUTTAL_CHECKER_IMAGE"] = str(a.checker_image)
+            env["REBUTTAL_CHECKER_SHA256"] = identity["checker_image_sha256"]
+        if a.toolbox:
+            env["AGENT_OS_LINUX_TOOLS"] = str(a.toolbox)
+        previous = read(folder / "receipt.json") if phase == "grade" else {}
+        if phase in ("capture", "grade") and exp == "E6":
+            argv[argv.index("--"):argv.index("--")] = ["--phase", phase]
+        if phase in ("capture", "grade") and exp == "E1":
+            argv += ["--phase", phase]
+        env.update(lease_env)
+        env["REBUTTAL_PHASE"] = phase
+        start = time.monotonic_ns()
+        with (nullcontext() if phase == "grade" or exp in ("E1","E2") else pinned(timing_cpus(a.slot))):
+            if phase == "grade" and exp == "E2":
+                from campaigns.rebuttal.quality_check import score_submission
+                from types import SimpleNamespace
+                def option(name):
+                    return cmd[cmd.index(name) + 1]
+                options = SimpleNamespace(checker_image=a.checker_image, kernel=selected,
+                        bundle=Path(option("--bundle")), sha256=option("--sha256"), cache=a.cache,
+                        tool_volume=Path(option("--tool-volume")) if "--tool-volume" in cmd else None,
+                        timeout=a.timeout)
+                code = int(not score_submission(data, options, a.smoke))
+            else:
+                code = monitored(argv, folder, "grade" if phase == "grade" else "run", env, ROOT, a.idle_timeout, a.timeout + 180)
+        files = {str(p.relative_to(folder)):digest_file(p) for p in data.rglob("*")
+                 if p.is_file() and p.suffix in (".json",".csv")}
+        reason = None
+        if "--cpu-profile" in argv and code == 0 and not list(data.rglob("cpu-profile.json")):
+            code, reason = 1, "guest trace produced no kernel CPU profile"
+        if "--require-complete" in argv:
+            reports = list(data.glob("*/run.json"))
+            reason = "expected one benchmark report"
+            if len(reports) == 1:
+                report = read(reports[0])
+                reason = measurement_gap(report.get("points"), int(argv[argv.index("--repeat") + 1]))
+                if report.get("kernel_sha256") != cell["elf_sha256"]:
+                    reason = "benchmark report ELF differs from registration"
+        receipt = dict(experiment=exp, key=key, side=side, **identity, command=argv,
+            image_role=cell["image_role"], elf_sha256=cell["elf_sha256"], collector_error=reason,
+            elapsed_ns=time.monotonic_ns()-start, exit_code=code, evidence=files,
+            status="complete" if code==0 and files and not reason else "failed")
+        if (folder / "deployment.json").is_file():
+            receipt["deployment_type"] = read(folder / "deployment.json")["deployment"]
+            for name in ("deployment.json", "guest-tree.json", "placement.json", "load.json", "host-span.json"):
+                source = folder / name
+                if source.is_file():
+                    files[name] = digest_file(source)
+            guest = read(folder / "guest-tree.json") if (folder / "guest-tree.json").is_file() else {}
+            receipt["guest_tree"] = {k:guest.get(k) for k in ("peak_tree_rss_bytes", "peak_tree_pss_bytes", "tree_cpu_ns", "cpu_stat")}
+            receipt["qemu_window"] = read(folder / "load.json")
+        if phase == "capture":
+            receipt["capture_exit_code"] = code
+            if receipt["status"] == "complete":
+                receipt["status"] = "captured"
+        if phase == "grade":
+            receipt.update(capture_exit_code=previous["exit_code"], capture_command=previous["command"],
+                           grading_ns=receipt["elapsed_ns"], elapsed_ns=previous["elapsed_ns"])
+            if previous["status"] != "captured":
+                receipt["status"] = "failed"
+        if (folder / "grading-resource.json").is_file():
+            files["grading-resource.json"] = digest_file(folder / "grading-resource.json")
+        save(folder / "receipt.json", receipt)
+        receipts.append(receipt)
+    if phase == "capture":
+        captured = bool(receipts) and all(r["status"] == "captured" for r in receipts)
+        save(group / "result.json", dict(status="awaiting-grade" if captured else "capture-failed",
+                                         key=key, experiment=exp, **cell))
+        return captured
+    status = "complete" if receipts and all(r["status"]=="complete" for r in receipts) else (
+             "missing-mode-input" if not receipts else "failed")
+    pair = {}
+    if exp == "E2" and status == "complete":
+        try:
+            pair["quality"] = pair_evidence(group, key, arms, identity["checker_image_sha256"],
+                                            a.smoke, a.budget_ledger)
+        except (KeyError, ValueError, OSError) as exc:
+            status = "failed"
+            pair["reason"] = str(exc)
+    if exp == "E6" and key.startswith("model-io-") and status == "complete":
+        task = key.removeprefix("model-io-").rsplit("-", 2)[0]
+        pair = comparison(group, arms, cell["elf_sha256"], timing_cpus(a.slot), task)
+        if pair["off_over_on"] is None:
+            status = "failed"
+    if exp == "E6" and key in ("context", "original-trace-ablation") and status == "complete":
+        trials = []
+        for table in group.glob("*/data/*/trials.csv"):
+            with table.open(newline="") as stream:
+                trials.extend(csv.DictReader(stream))
+        if not trials or any(row.get("switch_verified", "").lower() == "false"
+                             or row.get("reason") == "trace counters did not demonstrate the disabled path"
+                             for row in trials):
+            status = "switch-unverified"
+    save(group / "result.json",dict(status=status, key=key, experiment=exp, **cell, **pair))
+    return status == "complete"
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run-id", required=True)
+    for name in ("kernel","probe-kernel","kernel-build","inventory","publication","cache","toolbox","model-config","budget-ledger","checker-image"):
+        p.add_argument("--" + name, type=Path, required=name in ("kernel","probe-kernel"))
+    p.add_argument("--slot", choices=("0","1","physical"), default="0")
+    p.add_argument("--timeout", type=int, default=7200)
+    p.add_argument("--idle-timeout", type=int, default=1800)
+    p.add_argument("--experiment", choices=EXPERIMENTS, action="append")
+    p.add_argument("--cell", help="run one registered key in the selected experiment")
+    p.add_argument("--profile-suite", action="store_true", help="run the registered C+ E1/E3/E5/E6 profiling cells")
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--capture-only", action="store_true", help="seal grading inputs for score.py")
+    p.add_argument("--plan", action="store_true")
+    args = p.parse_args(argv)
+    if min(args.timeout,args.idle_timeout) <= 0:
+        p.error("timeouts must be positive")
+    for key, value in vars(args).items():
+        if isinstance(value,Path):
+            setattr(args,key,value.resolve())
+    return args
+
+
+if __name__ == "__main__":
+    sys.exit(main(parse_args()))
