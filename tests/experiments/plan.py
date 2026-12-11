@@ -89,6 +89,8 @@ def jobs(a, spec, *, terminal_points=None):
                "--seed",str(seed),"--iterations","10000","--mode","smoke" if smoke else "formal"]
         if not smoke:
             cmd.extend(["--cpu-group", a.cpu_group])
+            if a.publication:
+                cmd.extend(["--publication", str(a.publication)])
         yield "idle-and-crowded", [("graph-pair",cmd)]
     elif name == "E5":
         for n in range(repeat):

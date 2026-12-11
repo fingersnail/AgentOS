@@ -30,8 +30,10 @@ def _flock(handle, flag, group, latest_start):
 
 
 @contextmanager
-def reserve_group(group, *, latest_start=None):
-    cpus = TERMINAL_GROUPS[group]
+def reserve_group(group, *, latest_start=None, cpus=None):
+    members = set(TERMINAL_GROUPS[group] if cpus is None else cpus)
+    if not members:
+        raise ValueError("a timing reservation needs at least one CPU")
     HOST_LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     with ExitStack() as locks:
         def acquire(label, flag):
@@ -42,11 +44,17 @@ def reserve_group(group, *, latest_start=None):
                 handle = path.open("rb")
             _flock(locks.enter_context(handle), flag, group, latest_start)
 
-        if group in GROUPS:
-            acquire(group, fcntl.LOCK_EX)
-        else:
-            parent = next(name for name, members in GROUPS.items() if set(cpus).issubset(members))
-            acquire(parent, fcntl.LOCK_SH)
-            for cpu in cpus:
-                acquire(f"cpu-{cpu}", fcntl.LOCK_EX)
+        # Keep the whole-group locks compatible with existing collectors. A
+        # slot can cross their boundaries, so lock each partial overlap's CPUs.
+        remaining = members.copy()
+        for label, group_cpus in GROUPS.items():
+            if members.isdisjoint(group_cpus):
+                continue
+            if members.issuperset(group_cpus):
+                acquire(label, fcntl.LOCK_EX)
+                remaining.difference_update(group_cpus)
+            else:
+                acquire(label, fcntl.LOCK_SH)
+        for cpu in sorted(remaining):
+            acquire(f"cpu-{cpu}", fcntl.LOCK_EX)
         yield

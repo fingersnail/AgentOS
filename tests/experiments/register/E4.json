@@ -13,9 +13,9 @@
   ],
   "input_sha256": {
     "tests/benchmarks/subscription_order.py": "ba0dcaa7d49763c402714cd2ca1d266be91c342ea1c49bfa3fbe9f6e3a63d535",
-    "tests/d68/run.py": "083e1bc4f9d4376eb7aba3bc4747fa186f4590e8b664ed7785b7a55d7198a94d",
+    "tests/d68/run.py": "6a666f35912e6b3ebb340928a61c0ffb90dff6d69161d60587b88d4ec8719ce2",
     "tests/joint/cpu_groups.py": "562742818157ded2cf6c1141edc0b3eb3cf42753e34580fc913ab4123d362857",
-    "tests/joint/timing_locks.py": "0a6967b1f258f25e441412796ea09b50e6ae0e021847f39516fd490ec59edd28"
+    "tests/joint/timing_locks.py": "221cdd34c0d6b3d97c314c8e7697c68fa5ad0f2ab0061caf403e012f8e22c0b5"
   },
   "systems": [
     "same guest-probes ELF with MECH_WAIT_SCHED on/off"

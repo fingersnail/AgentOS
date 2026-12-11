@@ -53,6 +53,34 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual({e for e, _, _ in schedule(self.args("--experiment", "E4", "--experiment", "E5"))},
                          {"E4", "E5"})
 
+    def test_graph_pair_uses_the_registered_slot_and_trace_source(self):
+        from d68.run import TIMING
+        from slots import timing_cpus
+
+        for slot in ("0", "1"):
+            args = self.args("--experiment", "E4", "--cell", "idle-and-crowded",
+                             "--slot", slot, "--publication", str(self.root))
+            (_, _, [(_, command)]), = schedule(args)
+            group = command[command.index("--cpu-group") + 1]
+            self.assertEqual(TIMING[group], list(timing_cpus(slot)))
+            self.assertEqual(Path(command[command.index("--publication") + 1]), self.root)
+
+    def test_overlapping_timing_layouts_exclude_only_shared_cpus(self):
+        import time
+        from joint import timing_locks
+
+        with patch.object(timing_locks, "HOST_LOCK_DIR", self.root):
+            with timing_locks.reserve_group("8-15", cpus=range(8, 16)):
+                for group in ("10-17", "12-13"):
+                    with self.assertRaises(timing_locks.TimingWindowExpired):
+                        with timing_locks.reserve_group(group, latest_start=time.time()+.03):
+                            self.fail("overlapping reservations both acquired")
+                for group in ("0-7", "16-17"):
+                    with timing_locks.reserve_group(group, latest_start=time.time()+.5):
+                        pass
+            with timing_locks.reserve_group("10-17", latest_start=time.time()+.5):
+                pass
+
     def test_required_assets_follow_selected_work(self):
         terminal = {"checker_image", "inventory", "cache"}
         full = terminal | {"publication", "toolbox", "model_config"}

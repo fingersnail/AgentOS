@@ -8,15 +8,16 @@ from pathlib import Path
 import subprocess
 import sys
 
-from joint.cpu_groups import GROUPS as TIMING
+from joint.cpu_groups import GROUPS
 from joint.timing_locks import reserve_group as reserved
 
 from d68 import guest
 from d68.metrics import RULES, measure, summarize
-from d68.topology import FIXTURE, sha, synthetic, workload
+from d68.topology import FIXTURE, project, sha, synthetic, workload
 
 ROOT = guest.ROOT
 FUNCTIONAL = [8, 9, *range(18, 24)]
+TIMING = {**GROUPS, "8-15": list(range(8, 16))}
 
 
 def save(path, obj):
@@ -24,7 +25,7 @@ def save(path, obj):
 
 
 def binaries(out, kernel):
-    prefix = ["taskset", "-c", "8,9,18-23", "nice", "-n", "19", "ionice", "-c", "3"]
+    prefix = ["taskset", "-c", "18-23", "nice", "-n", "19", "ionice", "-c", "3"]
     if kernel is None:
         cmd = [*prefix, sys.executable, "-B", "tests/guest-probes/build.py"]
         with (out / "build.log").open("w") as log:
@@ -40,9 +41,10 @@ def host_inventory():
     # each running guest's actual vCPU mapping and scheduler wait deltas.
     rows = subprocess.check_output(["ps", "-eLo", "pid=,tid=,psr=,stat=,comm="], text=True)
     result = []
+    timing_cpus = set().union(*TIMING.values())
     for line in rows.splitlines():
         pid, tid, cpu, state, name = line.split(None, 4)
-        if int(cpu) in TIMING["0-7"] + TIMING["10-17"] and (state.startswith("R") or "/KVM" in name):
+        if int(cpu) in timing_cpus and (state.startswith("R") or "/KVM" in name):
             result.append(dict(pid=int(pid), tid=int(tid), cpu=int(cpu), state=state, name=name))
     return result
 
@@ -52,6 +54,7 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="new directory for the registration and all receipts")
     parser.add_argument("--kernel", type=Path, help="prebuilt guest-probes kernel")
     parser.add_argument("--topology", choices=("trace", "synthetic"), default="trace")
+    parser.add_argument("--publication", type=Path, help="project the trace topology from the pinned D31 publication")
     parser.add_argument("--fanout", type=int, default=4, help="synthetic direct subscribers")
     parser.add_argument("--depth", type=int, default=4, help="synthetic hub-to-tail edges")
     parser.add_argument("--engine", choices=("both", "stream", "linux"), default="both")
@@ -79,7 +82,12 @@ def main(argv=None):
     if not (pairs >= 1 and args.waves >= 1 and args.wave_us >= 0 and args.timeout > 0
             and 1 <= args.iterations <= 100_000_000 and args.fanout >= 1 and args.depth >= 1):
         parser.error("invalid work, topology or scheduling parameter")
-    topo = json.loads(FIXTURE.read_bytes()) if args.topology == "trace" else synthetic(args.fanout, args.depth)
+    if args.topology == "trace":
+        if args.publication is None and not FIXTURE.is_file():
+            parser.error("trace topology requires --publication or the registered trace-topology.json")
+        topo = project(args.publication) if args.publication else json.loads(FIXTURE.read_bytes())
+    else:
+        topo = synthetic(args.fanout, args.depth)
     engines = ["stream", "linux"] if args.engine == "both" else [args.engine]
     cpus = FUNCTIONAL if smoke else TIMING[args.cpu_group]
     out = args.out.resolve()
@@ -104,7 +112,7 @@ def main(argv=None):
                         fixed_config={"SCHEDULER_POLICY": "dependency"}, switch="agentos.wait_sched", schedule=schedule)
     save(out / "registration.json", registration)
     results = []
-    with (nullcontext() if smoke else reserved(args.cpu_group)):
+    with (nullcontext() if smoke else reserved(args.cpu_group, cpus=cpus)):
         os.sched_setaffinity(0, cpus)
         if not smoke:
             inventory = host_inventory()
