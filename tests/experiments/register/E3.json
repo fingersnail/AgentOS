@@ -1,0 +1,53 @@
+{
+  "experiment": "E3",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553",
+    "D72",
+    "D73"
+  ],
+  "input_sha256": {
+    "tests/fixtures/m9-stage2.json": "4e6bc4ef43469c2ea418804c6ed6f18bd1bea529738af5e96b413e3f4d92abc6",
+    "tests/q1/trace.py": "e381448900d60aa97ce9150f1dd03dcb738fc8a5c640364528e70bb70c8c3d0d"
+  },
+  "systems": [
+    "same release ELF",
+    "Portal with Codex",
+    "Portal with Claude Code"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "agents": [
+      100,
+      1000,
+      10000
+    ],
+    "compressed_agents": 1000,
+    "arrival_scale": [
+      1,
+      4,
+      16
+    ],
+    "window_minutes": 15,
+    "pairs": 2,
+    "linux_limit_gib": 64,
+    "host_reserve_gib": 16
+  },
+  "statistics": [
+    "missing/extra/wrong wakes and model calls",
+    "wake p50/p99",
+    "system-time fraction",
+    "guest memory, tree RSS and CPU",
+    "largest measured Linux cohort and failure"
+  ],
+  "expectation": "Zero missing/duplicate/misdirected wakes; system time of a few percent. Keep capacity failures with the observed limit.",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs."
+}

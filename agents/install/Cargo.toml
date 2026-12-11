@@ -1,0 +1,14 @@
+[package]
+name = "web-agent-assembly"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-display.workspace = true
+iface-object.workspace = true
+webgw = { path = "../../components/webgw" }
+agent-model = { path = "../../components/model" }
+agent-assembly.workspace = true
+conversation-agents = { path = "../conversation" }
+web-agent-services = { path = "../web-services" }

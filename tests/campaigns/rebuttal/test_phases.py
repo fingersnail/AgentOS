@@ -32,6 +32,12 @@ class PhaseTests(unittest.TestCase):
         self.stack.enter_context(patch.object(slots, "kit", return_value=self.tmp))
         self.stack.enter_context(patch.object(slots, "GRADE_LOCK", self.tmp / "grade.lock"))
         self.stack.enter_context(patch.object(slots, "available_mib", return_value=slots.MIN_AVAILABLE_MIB))
+        self.grade_group = sorted(os.sched_getaffinity(0))[-2:]
+        self.stack.enter_context(patch.object(slots.socket, "gethostname", return_value="gpusrv62"))
+        real_grade_cpus = slots.grade_cpus
+        def grade_cpus(topology=None):
+            return set(self.grade_group) if topology is None else real_grade_cpus(topology)
+        self.stack.enter_context(patch.object(slots, "grade_cpus", grade_cpus))
         self.ctx = multiprocessing.get_context("fork")
         self.plan = dict(sides=["on", "off"], task="hello", width=1, bundle_sha256="bundle",
                          kernel_sha256="kernel")
@@ -84,7 +90,7 @@ class PhaseTests(unittest.TestCase):
                     if slot is not None:
                         # A child can reuse its parent's lease across exec with all child FDs closed.
                         check = ("import os, sys; from pathlib import Path; from campaigns.rebuttal import slots; "
-                                 "slots.SLOT_DIR=Path(sys.argv[1]); assert slots.owns_capture(sys.argv[2]); "
+                                 "slots.socket.gethostname=lambda: 'gpusrv62'; slots.SLOT_DIR=Path(sys.argv[1]); assert slots.owns_capture(sys.argv[2]); "
                                  "from vm_lease import inherited; assert inherited(slots.kit()/'vm/vm.lock'); "
                                  "del os.environ['AGENT_OS_VM_LEASE_MODE']; "
                                  "assert not inherited(slots.kit()/'vm/vm.lock')")
@@ -250,6 +256,7 @@ class PhaseTests(unittest.TestCase):
         group.mkdir()
         options = SimpleNamespace(kernel=kernel, probe_kernel=kernel, slot="0", timeout=30,
                                   idle_timeout=10, toolbox=None, checker_image=None)
+        timing_group = sorted(os.sched_getaffinity(0))
         commands = []
         def child(argv, folder, stage, env, cwd, idle, limit):
             phase = argv[argv.index("--phase") + 1]
@@ -259,14 +266,15 @@ class PhaseTests(unittest.TestCase):
                 save_json(data / "capture.json", dict(status="collected", elf_sha256=sha, script_sha256="script",
                           bundle_sha256="bundle", model_io=int(folder.name == "on"),
                           rows=[dict(id=0, answer_sha256="answer", start_ns=1, end_ns=11)]))
-                save_json(folder / "placement.json", dict(assigned=list(range(8))))
+                save_json(folder / "placement.json", dict(assigned=timing_group))
                 save_json(folder / "load.json", dict(causes=[], external_busy_fraction=0.01))
             else:
                 raw = read_json(data / "capture.json")
                 raw["rows"][0]["passed"] = True
                 save_json(data / "trial.json", dict(raw, status="complete"))
             return 0
-        with patch.object(campaign, "monitored", child), patch.object(score, "checkout"), patch.dict(os.environ):
+        with (patch.object(campaign, "timing_cpus", return_value=timing_group),
+              patch.object(campaign, "monitored", child), patch.object(score, "checkout"), patch.dict(os.environ)):
             with phases.collection(cell, "0") as env:
                 ok = campaign.execute_cell(options, group, plan, self.tmp, self.tmp, "capture", env)
                 phases.seal(cell, group, plan, ok)
@@ -373,7 +381,7 @@ class PhaseTests(unittest.TestCase):
             import os, sys
             from pathlib import Path
             assert "AGENT_OS_VM_RESERVED" not in os.environ
-            assert set(os.sched_getaffinity(0)) == {16, 17}
+            assert sorted(os.sched_getaffinity(0)) == list(map(int, os.environ["EXPECTED_GRADE_CPUS"].split(",")))
             fd = sys.argv[sys.argv.index("-add-fd")+1].split(",")[0].split("=")[1]
             held = [p.name for p in Path("/proc/self/fdinfo").iterdir()
                     if p.exists() and "FLOCK" in p.read_text()]
@@ -386,10 +394,10 @@ class PhaseTests(unittest.TestCase):
         args = SimpleNamespace(arm=self.work, image=image, cache=self.tmp / "cache",
                                bundle=self.tmp / "bundle", volume=None, kernel_sha="k",
                                bundle_sha="b", width=1, timeout=5)
-        with patch.dict(os.environ, TMPDIR=str(self.tmp)), patch("checker_vm.__file__", str(source)):
+        with patch.dict(os.environ, TMPDIR=str(self.tmp), EXPECTED_GRADE_CPUS=",".join(map(str, self.grade_group))), patch("checker_vm.__file__", str(source)):
             self.assertEqual(run(args), 7)
         evidence = read_json(self.work / "grading-resource.json")
-        self.assertEqual(evidence["qemu_cpus"], [16, 17])
+        self.assertEqual(evidence["qemu_cpus"], self.grade_group)
         self.assertLessEqual(evidence["qemu_started_ns"], evidence["qemu_ended_ns"])
 
     def test_topology_must_isolate_siblings(self):

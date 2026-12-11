@@ -1,0 +1,19 @@
+.entry step
+step:
+mov r9,[values+128]
+mov r11,1
+add r9,r11
+mov [values+128],r9
+mov r10,0
+mov r8,0
+next:
+mov r11,[values+r10]
+add r11,r9
+mov [values+r10],r11
+add r8,r11
+mov r11,8
+add r10,r11
+mov r11,128
+cmp r10,r11
+jb next
+ret

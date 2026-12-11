@@ -1,0 +1,28 @@
+[package]
+name = "base-scenarios"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+diagnostics = ["agent-base/diagnostics", "dep:sha2", "dep:base-native-fixtures"]
+
+[dependencies]
+probe-sample-frame = { path = "../sample-frame" }
+iface-domain = { path = "../../../iface/domain" }
+iface-measure = { path = "../../../iface/measure" }
+iface-serial = { path = "../../../iface/serial" }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"], optional = true }
+agent-assembly = { path = "../../../base/assembly" }
+agent-base = { path = "../../../base" }
+iface-block = { path = "../../../iface/block" }
+iface-platform = { path = "../../../iface/platform" }
+iface-tcp = { path = "../../../iface/tcp" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+base-native-fixtures = { path = "../native-fixtures", optional = true }
+iface-stream = { path = "../../../iface/stream" }
+stream = { path = "../../../components/stream" }
+
+[dev-dependencies]
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }

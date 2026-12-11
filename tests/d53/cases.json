@@ -1,0 +1,451 @@
+{
+  "linux-map-64m": {
+    "metrics": {}
+  },
+  "linux-map-1g": {
+    "metrics": {}
+  },
+  "linux-stack-4m": {
+    "metrics": {}
+  },
+  "linux-dontneed": {
+    "metrics": {}
+  },
+  "linux-yield": {
+    "metrics": {}
+  },
+  "linux-file-read": {
+    "metrics": {}
+  },
+  "linux-file-write": {
+    "metrics": {}
+  },
+  "linux-pipe-writev": {
+    "metrics": {}
+  },
+  "linux-mixed": {
+    "metrics": {}
+  },
+  "linux-tlb-visible": {
+    "metrics": {}
+  },
+  "linux-fork-cow": {
+    "metrics": {
+      "repeat_write_minor_faults": "base/src/domain/pages.rs::cow_fault",
+      "cow_local_pcid_flush": "base/src/domain/controls.rs::invalidate_tagged"
+    }
+  },
+  "linux-unmap-1g": {
+    "metrics": {
+      "unmap_ns": "tests/fixtures/linux/d53_compat.c::main",
+      "invpcid_instructions": "base/src/domain/controls.rs::invalidate_tagged",
+      "full_invalidations": "base/src/domain/controls.rs::invalidate_tagged"
+    }
+  },
+  "linux-map-changes": {
+    "metrics": {
+      "mmap_stops": "components/linux/src/gate/counts.rs::pause_end",
+      "mmap_stop_ns": "components/linux/src/gate/counts.rs::pause_end",
+      "munmap_stops": "components/linux/src/gate/counts.rs::pause_end",
+      "munmap_stop_ns": "components/linux/src/gate/counts.rs::pause_end",
+      "mprotect_stops": "components/linux/src/gate/counts.rs::pause_end",
+      "mprotect_stop_ns": "components/linux/src/gate/counts.rs::pause_end"
+    }
+  },
+  "linux-thread-exit": {
+    "metrics": {
+      "exit_persistent_objects": "components/linux/src/gate/counts.rs::thread_result"
+    }
+  },
+  "linux-syscalls-1": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-syscalls-2": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-syscalls-4": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-syscalls-8": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-faults-1": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-faults-2": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-faults-4": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "linux-faults-8": {
+    "metrics": {
+      "operations": "tests/fixtures/linux/d53_compat.c::threads",
+      "elapsed_ns": "tests/fixtures/linux/d53_compat.c::threads",
+      "operations_per_s": "tests/fixtures/linux/d53_compat.c::threads"
+    }
+  },
+  "gateway-idle": {
+    "metrics": {
+      "serial_port_reads": "base/src/machine.rs::try_read",
+      "unrelated_wakes": "agents/install/src/demo/mod.rs::run"
+    },
+    "source": "d52-gateway-idle"
+  },
+  "gateway-files": {
+    "metrics": {
+      "serial_port_reads": "base/src/machine.rs::try_read",
+      "unrelated_wakes": "agents/install/src/demo/mod.rs::run",
+      "artifact_verify_block_ns": "agents/install/src/demo/files.rs::artifacts",
+      "other_session_advances": "agents/install/src/demo/files.rs::artifacts"
+    },
+    "source": "d52-file-tools"
+  },
+  "lock-release": {
+    "metrics": {
+      "release_enter_ns": "tests/guest-probes/src/d53.rs::locked",
+      "release_enter_adjusted_ns": "tests/guest-probes/src/d53.rs::locked",
+      "waited_for_tick": "base/src/cpu_measure.rs::finish_timing",
+      "ipi_observers": "base/src/cpu_measure.rs::finish_timing",
+      "irq_allocations": "base/src/cpu_measure.rs::finish_timing",
+      "wake_ipis": "base/src/apic.rs::service"
+    },
+    "samples": {
+      "release_enter_ns": 32,
+      "release_enter_adjusted_ns": 32
+    },
+    "positive": [
+      "wake_ipis"
+    ]
+  },
+  "busy-dispatch": {
+    "metrics": {
+      "submit_enter_ns": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_0": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_1": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_2": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_3": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_4": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_5": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_6": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_7": "tests/guest-probes/src/d53.rs::dispatch"
+    },
+    "samples": {
+      "submit_enter_ns": 32
+    }
+  },
+  "wake-10": {
+    "metrics": {
+      "send_taken_ns": "tests/guest-probes/src/d53.rs::burst",
+      "lanes_in_flight": "runtime/agent/src/receive.rs::enable_wake_receiver",
+      "evicted_to_lane": "runtime/agent/src/receive.rs::enable_wake_receiver"
+    },
+    "samples": {
+      "send_taken_ns": 10
+    }
+  },
+  "wake-100": {
+    "metrics": {
+      "send_taken_ns": "tests/guest-probes/src/d53.rs::burst",
+      "lanes_in_flight": "runtime/agent/src/receive.rs::enable_wake_receiver",
+      "evicted_to_lane": "runtime/agent/src/receive.rs::enable_wake_receiver"
+    },
+    "samples": {
+      "send_taken_ns": 100
+    }
+  },
+  "stream-const-read": {
+    "metrics": {
+      "instructions_per_memory_op": "components/stream/src/x86.rs::paged_memory",
+      "memory_op_ns": "components/stream/src/x86.rs::paged_memory",
+      "drive_ns": "tests/guest-probes/src/d53_stream.rs::access",
+      "operations": "tests/guest-probes/src/d53_stream.rs::access"
+    }
+  },
+  "stream-const-write": {
+    "metrics": {
+      "instructions_per_memory_op": "components/stream/src/x86.rs::paged_memory",
+      "memory_op_ns": "components/stream/src/x86.rs::paged_memory",
+      "drive_ns": "tests/guest-probes/src/d53_stream.rs::access",
+      "operations": "tests/guest-probes/src/d53_stream.rs::access"
+    }
+  },
+  "stream-indexed": {
+    "metrics": {
+      "instructions_per_memory_op": "components/stream/src/x86.rs::paged_memory",
+      "memory_op_ns": "components/stream/src/x86.rs::paged_memory",
+      "drive_ns": "tests/guest-probes/src/d53_stream.rs::access",
+      "operations": "tests/guest-probes/src/d53_stream.rs::access"
+    }
+  },
+  "stream-region-edge": {
+    "metrics": {
+      "linked_edge_drive_ns": "tests/guest-probes/src/d53_stream.rs::edge",
+      "late_edge_drive_ns": "tests/guest-probes/src/d53_stream.rs::edge",
+      "returns_per_boundary": "components/stream/src/runtime.rs::advance_boundary",
+      "boundary_ns": "components/stream/src/runtime.rs::advance_boundary",
+      "environment_locks": "components/env/src/component.rs::with_live_table",
+      "plan_entries": "components/stream/src/runtime/direct.rs::direct_plan",
+      "plan_hits": "components/stream/src/runtime/direct.rs::direct_plan",
+      "code_publish_nmis": "base/src/native.rs::seal"
+    }
+  },
+  "stream-region-call": {
+    "metrics": {
+      "call_drive_ns": "tests/guest-probes/src/d53_stream.rs::interface",
+      "region_interface_ns": "components/stream/src/runtime/direct.rs::enter_direct",
+      "binding_frame_entries": "components/stream/src/runtime/cache.rs::record_frames",
+      "binding_frame_hits": "components/stream/src/runtime/cache.rs::record_frames"
+    }
+  },
+  "wal-trace": {
+    "offline": "groups",
+    "metrics": {
+      "same_cpu_overlaps": "runtime/install/src/lib.rs::end_group",
+      "migrations": "runtime/install/src/lib.rs::end_group",
+      "ok_returns": "runtime/install/src/lib.rs::commit_changes",
+      "notifications": "runtime/install/src/lib.rs::changed_with_related"
+    }
+  },
+  "trace-memory": {
+    "offline": "memory",
+    "metrics": {
+      "stack_pool_bytes": "base/src/memory/carrier_stack.rs::take",
+      "largest_free_bytes": "base/src/frames.rs::find_run",
+      "heap_peak_bytes": "base/src/memory/allocator.rs::snapshot"
+    }
+  },
+  "publish-1024": {
+    "metrics": {
+      "logical_pages": "tests/guest-probes/src/d53_storage.rs::publish",
+      "publish_one_ns": "tests/guest-probes/src/d53_storage.rs::publish",
+      "visited_pages": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics",
+      "copied_page_bytes": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics"
+    },
+    "timeoutSeconds": 180
+  },
+  "publish-16384": {
+    "metrics": {
+      "logical_pages": "tests/guest-probes/src/d53_storage.rs::publish",
+      "publish_one_ns": "tests/guest-probes/src/d53_storage.rs::publish",
+      "visited_pages": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics",
+      "copied_page_bytes": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics"
+    },
+    "timeoutSeconds": 180
+  },
+  "publish-262144": {
+    "memoryMiB": 4096,
+    "metrics": {
+      "logical_pages": "tests/guest-probes/src/d53_storage.rs::publish",
+      "publish_one_ns": "tests/guest-probes/src/d53_storage.rs::publish",
+      "visited_pages": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics",
+      "copied_page_bytes": "iface/object/src/pages.rs::RegionPages::replacing_with_metrics"
+    },
+    "timeoutSeconds": 180
+  },
+  "manifest-1000": {
+    "timeoutSeconds": 600,
+    "metrics": {
+      "manifest_commits": "tests/guest-probes/src/d53_storage.rs::manifest",
+      "version_read_ns": "tests/guest-probes/src/d53_storage.rs::manifest"
+    }
+  },
+  "manifest-10000": {
+    "timeoutSeconds": 600,
+    "metrics": {
+      "manifest_commits": "tests/guest-probes/src/d53_storage.rs::manifest",
+      "version_read_ns": "tests/guest-probes/src/d53_storage.rs::manifest"
+    }
+  },
+  "model-delta": {
+    "model": true,
+    "metrics": {}
+  },
+  "observe-events": {
+    "metrics": {
+      "background_transitions": "tests/guest-probes/src/d53_events.rs::run",
+      "unrelated_events": "tests/guest-probes/src/d53_events.rs::run",
+      "unobserved_publications": "components/activity/src/notification.rs::header",
+      "unobserved_allocations": "components/activity/src/notification.rs::detail",
+      "unrelated_event_updates": "components/activity/src/lib.rs::signal_subscriptions"
+    }
+  },
+  "net-block": {
+    "echo": true,
+    "metrics": {
+      "block_pairs": "tests/guest-probes/src/d53_io.rs::run",
+      "read_ready_calls": "components/netstack/src/buffers.rs::register",
+      "echo_bytes": "tests/guest-probes/src/d53_io.rs::run",
+      "completion_wakes": "components/drivers/src/block.rs::transfer",
+      "data_segments": "components/netstack/src/sockets.rs::poll",
+      "acks": "components/netstack/src/sockets.rs::poll",
+      "read_waiters": "components/netstack/src/buffers.rs::register",
+      "retransmissions": "components/netstack/src/link/ack.rs::AckDelay::sent",
+      "rtt_ns": "tests/guest-probes/src/d53_io.rs::run",
+      "delayed_acks": "components/netstack/src/sockets.rs::poll"
+    },
+    "samples": {
+      "rtt_ns": 16
+    },
+    "positive": [
+      "data_segments",
+      "delayed_acks",
+      "read_ready_calls"
+    ]
+  },
+  "net-block-loss": {
+    "echo": true,
+    "dropEvery": 50,
+    "metrics": {
+      "block_pairs": "tests/guest-probes/src/d53_io.rs::run",
+      "echo_bytes": "tests/guest-probes/src/d53_io.rs::run",
+      "retransmissions": "components/netstack/src/link/ack.rs::AckDelay::sent",
+      "net_dropped": "components/netstack/src/link/loss.rs::Pattern::drop_frame"
+    }
+  },
+  "timeline-10": {
+    "metrics": {
+      "history_rows": "tests/guest-probes/src/incremental.rs::gateway_rows",
+      "projection_copy_bytes": "components/webgw/src/records/timelines.rs::apply"
+    }
+  },
+  "timeline-100": {
+    "metrics": {
+      "history_rows": "tests/guest-probes/src/incremental.rs::gateway_rows",
+      "projection_copy_bytes": "components/webgw/src/records/timelines.rs::apply"
+    }
+  },
+  "timeline-1000": {
+    "metrics": {
+      "history_rows": "tests/guest-probes/src/incremental.rs::gateway_rows",
+      "projection_copy_bytes": "components/webgw/src/records/timelines.rs::apply"
+    }
+  },
+  "stream-clean-edge": {
+    "metrics": {
+      "linked_edge_drive_ns": "tests/guest-probes/src/d53_stream.rs::edge",
+      "late_edge_drive_ns": "tests/guest-probes/src/d53_stream.rs::edge",
+      "returns_per_boundary": "components/stream/src/runtime.rs::advance_boundary",
+      "boundary_ns": "components/stream/src/runtime.rs::advance_boundary",
+      "environment_locks": "components/env/src/component.rs::with_live_table"
+    }
+  },
+  "transfer-bytes": {
+    "metrics": {
+      "rdtsc_instructions": "base/stream-entry/src/direct.S::stream_direct_transfer"
+    }
+  },
+  "websocket-waiters": {
+    "offline": "websocket",
+    "metrics": {
+      "read_waiters": "components/net/src/server/ws.rs::notify_ready"
+    }
+  },
+  "gateway-delivery": {
+    "delivery": true,
+    "metrics": {
+      "peer_replies": "tests/d53/gateway.mjs::deliveries",
+      "artifact_verify_block_ns": "agents/install/src/demo/files.rs::pin_reply_files",
+      "other_session_advances": "components/webgw/src/gateway.rs::poll"
+    },
+    "positive": [
+      "other_session_advances"
+    ]
+  },
+  "gateway-delivery-peer": {
+    "delivery": "peer",
+    "metrics": {
+      "peer_file_reads": "tests/d53/delivery-peer.mjs::readDuringDelivery",
+      "other_session_advances": "agents/install/src/demo/measurement.rs::delivery_counts",
+      "artifact_verify_block_ns": "agents/install/src/demo/measurement.rs::delivery_counts",
+      "final_reports": "agents/install/src/demo/measurement.rs::delivery_counts"
+    },
+    "positive": ["other_session_advances"]
+  },
+  "busy-tool": {
+    "metrics": {
+      "submit_enter_ns": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_0": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_1": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_2": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_3": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_4": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_5": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_6": "tests/guest-probes/src/d53.rs::dispatch",
+      "dispatch_cpu_7": "tests/guest-probes/src/d53.rs::dispatch"
+    },
+    "samples": {
+      "submit_enter_ns": 32
+    }
+  },
+  "busy-cli": {
+    "metrics": {
+      "cli_samples": "runtime/harness/src/cli.rs::enqueue",
+      "cli_submit_enter_ns": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_0": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_1": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_2": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_3": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_4": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_5": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_6": "runtime/harness/src/cli.rs::enqueue",
+      "cli_dispatch_cpu_7": "runtime/harness/src/cli.rs::enqueue"
+    },
+    "samples": {
+      "cli_submit_enter_ns": 8
+    },
+    "positive": [
+      "cli_samples"
+    ]
+  },
+  "stream-builtin": {
+    "metrics": {
+      "builtin_calls": "tests/guest-probes/src/d53_stream.rs::builtin",
+      "builtin_drive_ns": "tests/guest-probes/src/d53_stream.rs::builtin",
+      "builtin_allocations": "components/stream/src/execution.rs::BindingFrame::call_builtin"
+    },
+    "heapTrace": true,
+    "exactSamples": {
+      "builtin_allocations": 16
+    }
+  },
+  "stream-builtin-word": {
+    "metrics": {
+      "builtin_calls": "tests/guest-probes/src/d53_stream.rs::builtin",
+      "builtin_drive_ns": "tests/guest-probes/src/d53_stream.rs::builtin",
+      "builtin_allocations": "components/stream/src/execution.rs::BindingFrame::call_builtin"
+    },
+    "heapTrace": true,
+    "exactSamples": {
+      "builtin_allocations": 16
+    }
+  }
+}

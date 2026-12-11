@@ -1,0 +1,15 @@
+[package]
+name = "iface-system-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-environment.workspace = true
+iface-event.workspace = true
+iface-activity.workspace = true
+iface-harness.workspace = true
+iface-kernel.workspace = true
+iface-model.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true

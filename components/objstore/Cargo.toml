@@ -1,0 +1,19 @@
+[package]
+name = "objstore"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-base.workspace = true
+once_cell = { version = "1", default-features = false, features = ["alloc", "race"] }
+iface-block.workspace = true
+iface-measure.workspace = true
+iface-object = { workspace = true, features = ["content-hash"] }
+iface-platform.workspace = true
+
+[dev-dependencies]
+objects = { path = "../objects" }
+context = { path = "../context" }
+iface-context.workspace = true
+iface-program.workspace = true

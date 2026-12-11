@@ -1,0 +1,42 @@
+[package]
+name = "runtime-scenarios"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+scenarios = ["m8"]
+acceptance = ["scenarios"]
+m8 = ["dep:runtime-metrics"]
+turn-profile = []
+
+[dependencies]
+probe-trace-stream = { path = "../trace-stream" }
+runtime-metrics = { path = "../runtime-metrics", optional = true }
+agent-services = { path = "../../../runtime/install", features = ["instrumentation"] }
+agent-runtime = { path = "../../../runtime/agent" }
+agent-os-activity = { path = "../../../components/activity" }
+agent-os-event = { path = "../../../components/event" }
+objects = { path = "../../../components/objects" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+agent-base = { path = "../../../base" }
+agent-assembly = { path = "../../../base/assembly" }
+iface-system-agent = { path = "../../../runtime/system-api" }
+iface-activity = { path = "../../../iface/activity" }
+iface-block = { path = "../../../iface/block" }
+iface-context = { path = "../../../iface/context" }
+iface-environment = { path = "../../../iface/environment" }
+iface-event = { path = "../../../iface/event" }
+iface-harness = { path = "../../../iface/harness" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-model = { path = "../../../iface/model" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+iface-stream = { path = "../../../iface/stream" }
+
+[[bench]]
+name = "subscriptions"
+harness = false

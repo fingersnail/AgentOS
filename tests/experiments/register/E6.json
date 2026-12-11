@@ -1,0 +1,53 @@
+{
+  "experiment": "E6",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553",
+    "D72",
+    "D73"
+  ],
+  "input_sha256": {
+    "tests/benchmarks/ablation.py": "06b50f3b5210164a7513db5d23fc231ab12ce1bb341f743f29da3f977ebf8875",
+    "tests/fixtures/terminal-bench-solutions.json": "cdc1fc6e23d81b13707bb83f5c0a12319bee394a851c0b648b14dbd5b5b74465"
+  },
+  "systems": [
+    "same guest ELF per mechanism",
+    "Linux restart/recompute in q4-linux-retry"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "pairs": 4,
+    "index_agents": 10000,
+    "fanout": 64,
+    "shared_context_trace_agents": 10000,
+    "model_io_width": 128,
+    "native_modes": [
+      "A",
+      "B"
+    ],
+    "environment": [
+      "q4-missing",
+      "q4-linux-retry"
+    ],
+    "terminal_pairs": 2
+  },
+  "statistics": [
+    "index lookups/linear tests",
+    "shared references/copied bytes",
+    "model I/O/direct requests",
+    "native/ordinary execution time",
+    "missing/repair/resume time and kept/recomputed blocks",
+    "E4 ordering"
+  ],
+  "expectation": "Compare only an exercised mechanism. Exclude Q551 algorithm replacements from B/A, report ineffective mechanisms and Q552 environment evidence.",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs.",
+  "linux_task_profile": "Q553: original task UID/GID in an offline task VM; isolated workspace and per-lane package installation; full CLI access. Record effective IDs, argv and network policy."
+}

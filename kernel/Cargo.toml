@@ -1,0 +1,32 @@
+[package]
+name = "agent-kernel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+profiling = ["agent-base/profiling"]
+
+[dependencies]
+agent-base.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+# Select the scalar backend in the final image's feature graph. The generic
+# x86 SHA backend cannot be code-generated for the soft-float kernel ABI.
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+agent-assembly.workspace = true
+install-native = { package = "stream-entry", path = "../base/stream-entry" }
+install-drivers = { package = "agent-drivers", path = "../components/drivers" }
+install-netstack = { package = "agent-netstack", path = "../components/netstack" }
+install-measure = { package = "agent-measure", path = "../components/measure" }
+install-tls = { package = "agent-tls", path = "../components/tls" }
+install-agent = { package = "agent-services", path = "../runtime/install" }
+install-environment = { package = "agent-env", path = "../components/env" }
+install-http = { package = "agent-net", path = "../components/net" }
+install-web-agents = { package = "web-agent-assembly", path = "../agents/install" }
+install-stream = { package = "agent-stream-assembly", path = "../components/stream/assembly" }
+install-linux = { package = "agent-linux", path = "../components/linux" }
+install-organizer = { package = "agent-organizer", path = "../agents/organizer" }
+install-matcher = { package = "agent-matcher", path = "../agents/matcher" }
+install-scheduler = { package = "agent-scheduler", path = "../agents/scheduler" }

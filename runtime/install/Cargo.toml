@@ -1,0 +1,40 @@
+[package]
+name = "agent-services"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+instrumentation = ["agent-runtime/instrumentation"]
+
+[dependencies]
+operation-order.workspace = true
+iface-system-agent = { path = "../system-api", default-features = false }
+agent-assembly.workspace = true
+agent-base.workspace = true
+agent-runtime = { path = "../agent" }
+agent-env = { path = "../../components/env" }
+agent-os-activity = { path = "../../components/activity" }
+agent-os-event = { path = "../../components/event" }
+objects = { path = "../../components/objects" }
+context = { path = "../../components/context" }
+objstore = { path = "../../components/objstore" }
+iface-activity.workspace = true
+iface-block.workspace = true
+iface-context.workspace = true
+iface-environment.workspace = true
+iface-event.workspace = true
+iface-harness.workspace = true
+iface-kernel.workspace = true
+iface-measure.workspace = true
+iface-model.workspace = true
+iface-object = { workspace = true, features = ["content-hash", "domain-page-allocator"] }
+iface-platform.workspace = true
+iface-program.workspace = true
+iface-serial.workspace = true
+iface-stream.workspace = true
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+
+[dev-dependencies]
+agent-organizer = { path = "../../agents/organizer" }

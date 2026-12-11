@@ -1,0 +1,12 @@
+[package]
+name = "context"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-base.workspace = true
+iface-context.workspace = true
+iface-object.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

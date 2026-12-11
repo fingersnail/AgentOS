@@ -1,0 +1,12 @@
+[package]
+name = "iface-display"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-http.workspace = true
+iface-object.workspace = true
+iface-kernel.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

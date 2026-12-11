@@ -1,0 +1,12 @@
+[package]
+name = "iface-activity"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-event.workspace = true
+iface-kernel.workspace = true
+iface-program.workspace = true
+iface-object.workspace = true
+iface-stream.workspace = true

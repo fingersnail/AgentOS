@@ -1,0 +1,34 @@
+[package]
+name = "stream-scenarios"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+scenarios = []
+
+[dependencies]
+probe-trace-stream = { path = "../trace-stream" }
+probe-sample-frame = { path = "../sample-frame" }
+agent-stream-assembly = { path = "../../../components/stream/assembly" }
+agent-assembly = { path = "../../../base/assembly" }
+agent-base = { path = "../../../base" }
+agent-runtime = { path = "../../../runtime/agent" }
+iface-activity = { path = "../../../iface/activity" }
+iface-block = { path = "../../../iface/block" }
+iface-context = { path = "../../../iface/context" }
+iface-display = { path = "../../../iface/display" }
+iface-environment = { path = "../../../iface/environment" }
+iface-event = { path = "../../../iface/event" }
+iface-harness = { path = "../../../iface/harness" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-model = { path = "../../../iface/model" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+iface-stream = { path = "../../../iface/stream" }
+stream = { path = "../../../components/stream" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }

@@ -1,0 +1,26 @@
+[package]
+name = "web-agent-services"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+agent-assembly.workspace = true
+agent-base.workspace = true
+model-harness = { path = "../../runtime/harness" }
+iface-activity.workspace = true
+iface-context.workspace = true
+iface-display.workspace = true
+iface-environment.workspace = true
+iface-event.workspace = true
+iface-kernel.workspace = true
+iface-harness.workspace = true
+iface-http.workspace = true
+iface-model.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+iface-program.workspace = true
+iface-serial.workspace = true
+iface-stream.workspace = true
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

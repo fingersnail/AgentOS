@@ -1,0 +1,53 @@
+{
+  "experiment": "E5",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553"
+  ],
+  "input_sha256": {
+    "tests/joint/catalog.py": "29fa08f5b9a0da8985d643cdbebf6752b5c1375f529879f5b2ab1c3ed3762a2b",
+    "tests/baselines/e5.py": "451ce86322c25b40d472faadab09c6feeb7dfe4447fd8934cc6f99a15e6bb8bc"
+  },
+  "systems": [
+    "same guest-probes ELF",
+    "waiting Linux CLIs",
+    "Linux eventfd/processes",
+    "Unix socketpair round trip",
+    "resident Linux Python"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "sleeping": [
+      100,
+      1000,
+      10000
+    ],
+    "vcpus": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "pairs": 5,
+    "steps": 16,
+    "calls": 128
+  },
+  "statistics": [
+    "sleeping memory per agent",
+    "wake p50/p99",
+    "local and cross call p50/p99",
+    "stream step and local edit",
+    "bind/rebind and missing-to-finish",
+    "wakes/s at each vCPU count"
+  ],
+  "expectation": "Use joint Q284/Q332 mechanism gates, 1 us local calls, 5 us cross-environment calls, 150 us complete missing recovery.",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs."
+}

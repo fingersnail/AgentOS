@@ -1,0 +1,82 @@
+[package]
+name = "agent-test-probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["linux", "model-interop", "base-scenarios", "native-fixtures", "registers", "runtime-metrics", "runtime-scenarios", "sample-frame", "stream-scenarios", "trace-stream", "web", "web-m8"]
+
+[dependencies]
+runtime-scenarios = { path = "runtime-scenarios", optional = true }
+agent-organizer = { path = "../../agents/organizer" }
+agent-scheduler = { path = "../../agents/scheduler" }
+iface-system-agent = { path = "../../runtime/system-api", default-features = false }
+agent-runtime = { path = "../../runtime/agent" }
+d52-registers = { path = "registers" }
+iface-measure = { path = "../../iface/measure" }
+iface-http = { path = "../../iface/http" }
+iface-tcp = { path = "../../iface/tcp" }
+iface-block = { path = "../../iface/block" }
+model-harness = { path = "../../runtime/harness" }
+agent-base = { path = "../../base" }
+agent-assembly = { path = "../../base/assembly" }
+agent-services = { path = "../../runtime/install" }
+iface-platform = { path = "../../iface/platform" }
+iface-serial = { path = "../../iface/serial" }
+iface-object = { path = "../../iface/object" }
+iface-event = { path = "../../iface/event" }
+iface-environment = { path = "../../iface/environment" }
+iface-activity = { path = "../../iface/activity" }
+iface-kernel = { path = "../../iface/kernel" }
+iface-harness = { path = "../../iface/harness" }
+iface-context = { path = "../../iface/context" }
+iface-display = { path = "../../iface/display" }
+iface-model = { path = "../../iface/model" }
+webgw = { path = "../../components/webgw" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+iface-stream = { path = "../../iface/stream" }
+stream = { path = "../../components/stream" }
+
+[features]
+turn-profile = ["runtime-scenarios/turn-profile", "agent-base/profiling"]
+default = ["base-diagnostics"]
+base-diagnostics = ["agent-base/diagnostics"]
+acceptance = ["base-diagnostics", "agent-web-probes/acceptance", "runtime-scenarios/acceptance", "stream-scenarios/scenarios"]
+m8 = ["runtime-scenarios/m8", "dep:stream-scenarios", "agent-web-probes/m8"]
+diagnostics = [
+    "agent-web-probes/scenarios",
+    "base-diagnostics", "base-scenarios/diagnostics", "runtime-scenarios/scenarios",
+    "stream-entry/diagnostics", "agent-netstack/diagnostics",
+    "agent-drivers/diagnostics",
+    "stream-scenarios/scenarios",
+]
+linux-scenarios = ["dep:linux-guest-probes", "agent-linux/observations", "base-diagnostics"]
+paging-trace = ["agent-base/workload-trace"]
+retention = ["diagnostics", "linux-scenarios", "dep:web-agent-assembly", "webgw/observations", "model-harness/observations"]
+
+[target.'cfg(target_os = "none")'.dependencies]
+agent-web-probes = { path = "web" }
+linux-guest-probes = { path = "linux", optional = true }
+probe-trace-stream = { path = "trace-stream" }
+agent-measure = { path = "../../components/measure" }
+base-scenarios = { path = "base-scenarios" }
+stream-scenarios = { path = "stream-scenarios", optional = true }
+stream-entry = { path = "../../base/stream-entry" }
+agent-drivers = { path = "../../components/drivers" }
+agent-netstack = { path = "../../components/netstack" }
+iface-tls = { path = "../../iface/tls" }
+iface-net = { path = "../../iface/net" }
+agent-organizer = { path = "../../agents/organizer" }
+agent-matcher = { path = "../../agents/matcher" }
+agent-scheduler = { path = "../../agents/scheduler" }
+agent-kernel = { path = "../../kernel" }
+agent-linux = { path = "../../components/linux" }
+web-agent-assembly = { path = "../../agents/install", optional = true }
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+
+[[bin]]
+name = "agent-probe-kernel"
+path = "src/main.rs"

@@ -1,0 +1,48 @@
+{
+  "experiment": "E0",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553"
+  ],
+  "input_sha256": {
+    "tests/q1_motivation.py": "1a54dc446308ac50c5884d86e2c344fc6adc92de3e12a4dfe5f8f065d8febc74",
+    "tests/q1/trace.py": "e381448900d60aa97ce9150f1dd03dcb738fc8a5c640364528e70bb70c8c3d0d"
+  },
+  "systems": [
+    "Codex",
+    "Claude Code",
+    "Linux Python",
+    "D31 publication"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "waiting_cli": [
+      1,
+      16,
+      128
+    ],
+    "recovery": [
+      "command",
+      "dependency",
+      "interface"
+    ],
+    "repeats": 15,
+    "population_days": 1
+  },
+  "statistics": [
+    "RSS of waiting CLI trees",
+    "missing-to-finish and repair (ns)",
+    "registered and active by minute",
+    "idle before wake and turn runtime p50/p99"
+  ],
+  "expectation": "Compare the measured scale with paper figure 2.",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs."
+}

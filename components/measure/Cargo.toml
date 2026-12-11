@@ -1,0 +1,18 @@
+[package]
+name = "agent-measure"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+queue-trace = ["agent-base/workload-trace"]
+
+[dependencies]
+crossbeam-queue = { version = "0.3.12", default-features = false, features = ["alloc"] }
+spin = { version = "0.9", default-features = false, features = ["once"] }
+agent-base.workspace = true
+agent-assembly.workspace = true
+iface-measure.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+iface-serial.workspace = true

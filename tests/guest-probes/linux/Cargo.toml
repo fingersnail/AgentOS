@@ -1,0 +1,22 @@
+[package]
+name = "linux-guest-probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+agent-base = { path = "../../../base" }
+agent-assembly = { path = "../../../base/assembly" }
+iface-activity = { path = "../../../iface/activity" }
+iface-context = { path = "../../../iface/context" }
+iface-environment = { path = "../../../iface/environment" }
+iface-event = { path = "../../../iface/event" }
+iface-harness = { path = "../../../iface/harness" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

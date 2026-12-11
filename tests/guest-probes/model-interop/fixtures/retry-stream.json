@@ -1,0 +1,5 @@
+[
+  {"retry_after": 1},
+  {"text": ["中断内容", "未发送"], "delay_ms": 25, "disconnect_after": 1},
+  {"text": ["回复", "完成"], "delay_ms": 20, "usage": {"prompt_tokens": 12, "completion_tokens": 2}}
+]

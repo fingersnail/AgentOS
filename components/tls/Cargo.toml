@@ -1,0 +1,23 @@
+[package]
+name = "agent-tls"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-base.workspace = true
+iface-platform.workspace = true
+iface-tcp.workspace = true
+iface-tls.workspace = true
+iface-measure.workspace = true
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["custom-provider"] }
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["alloc", "zeroize"] }
+webpki-roots = "1"
+getrandom = { version = "0.2", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+zeroize = { version = "1", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+agent-assembly.workspace = true
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }

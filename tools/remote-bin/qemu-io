@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -eu
+vm=${AGENT_OS_TOOLCHAIN_DIR:?}/vm
+export LD_LIBRARY_PATH="$vm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" QEMU_MODULE_DIR="$vm/modules"
+exec "$vm/bin/${0##*/}" "$@"

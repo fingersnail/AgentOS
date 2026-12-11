@@ -1,0 +1,29 @@
+[package]
+name = "model-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "model_io"
+path = "model_io.rs"
+
+[dev-dependencies]
+agent-assembly = { path = "../../../base/assembly" }
+agent-model = { path = "../../../components/model" }
+agent-net = { path = "../../../components/net", features = ["host"] }
+agent-services = { path = "../../../runtime/install" }
+agent-tls = { path = "../../../components/tls" }
+iface-activity = { path = "../../../iface/activity" }
+iface-context = { path = "../../../iface/context" }
+iface-environment = { path = "../../../iface/environment" }
+iface-event = { path = "../../../iface/event" }
+iface-http = { path = "../../../iface/http" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-model = { path = "../../../iface/model" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-serial = { path = "../../../iface/serial" }
+iface-tcp = { path = "../../../iface/tcp" }
+serde_json = { version = "1", features = ["raw_value"] }

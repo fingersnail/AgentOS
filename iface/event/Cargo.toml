@@ -1,0 +1,10 @@
+[package]
+name = "iface-event"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-kernel.workspace = true
+iface-object.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

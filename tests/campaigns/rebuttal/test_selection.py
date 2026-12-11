@@ -129,6 +129,12 @@ class SelectionTest(unittest.TestCase):
 
     def test_one_quality_cell_preserves_the_frozen_ledger_task_set(self):
         tasks = sorted(qualified_tasks())
+        cohort = dict(tasks=[dict(task=t) for t in tasks], max_calls_per_trial=4,
+                      call_limits=dict(total=100, recording=60, quality=40))
+        for module in ("q1.quality_campaign", "q1.record_budget"):
+            lookup = patch(module + ".task_cohort", return_value=cohort)
+            lookup.start()
+            self.addCleanup(lookup.stop)
         selected = tasks[7]
         points = [(selected, "recorded", "A", self.root / selected, "abc", None)]
         inventory = self.root / "inventory.json"

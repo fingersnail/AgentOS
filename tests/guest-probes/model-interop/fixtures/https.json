@@ -1,0 +1,5 @@
+[
+  {"text":["第一","次完成"],"delay_ms":30,"usage":{"prompt_tokens":8,"completion_tokens":2}},
+  {"retry_after":1},
+  {"text":["重试","成功"],"delay_ms":30,"usage":{"prompt_tokens":9,"completion_tokens":2}}
+]

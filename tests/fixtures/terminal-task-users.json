@@ -1,0 +1,305 @@
+{
+  "commit": "d28711d0da2675d0bb1d56de45ae5df6082438a3",
+  "tasks": {
+    "aimo-airline-departures": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "4ca8fcfa78d2229d2f186cc222be6910f03c958f247b44ab79e5c584ca9af959"
+    },
+    "audio-synth-stft-peaks": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "c49ece24fc57b842ef5cc69d56cdf50caa14345b534c1639679971e6d4f0b25d"
+    },
+    "cancel-async-tasks": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "chem-property-targeting": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "f737910adc82a133bac9800ae5b754bbcc3b10aa5390f1cc29f31eba229a7cef"
+    },
+    "classifier-debug": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "constraints-scheduling": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "count-dataset-tokens": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "a678ece7805bff5b99cc424448db6c099ed937a01fcc3b8a06acee3b3fa18cbb"
+    },
+    "countdown-game": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "csv-to-parquet": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "95b35fb16b4d0d8a094f814f8c617b5aef17788bf4010d74529dd08ac31c07e5"
+    },
+    "distribution-search": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "4e8d5be8b673a26bff2905c39e091138f9e76838b19c6fa65ed8732a90e2edb6"
+    },
+    "fix-permissions": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "4b2d30e9a8332d066b840ad171f24f93dc742e680b1acbfde4bec0625c59bed7"
+    },
+    "flood-monitoring-basic": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "a68bb83f3aa2bb85fa5ab2224649b33135545bf5185a123095c7f002af2d17bc"
+    },
+    "form-filling": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "40d22d20a762d078b788b7e5964c3649d8c912cbd122ad8007713495f05df2dd"
+    },
+    "gomoku-planner": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "39680a42cb8c06d64385a5de183e89b992d8a71fd6bad9cd3a4188d0ea9bcff1"
+    },
+    "grid-pattern-transform": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "c57cf10bced1d80b674544832e22fa3994c573138e7029e898284a681c99eb5c"
+    },
+    "hello-world": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "heterogeneous-dates": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "html-finance-verify": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "55cb2771cd364f20f1ba09d1b10a3b72ac696b1672df7843db6d8c807b73b6fe"
+    },
+    "huarong-dao-solver": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "e152302da706ea4775c2e0735a5da1834f400a05dd320200d8e017e6882911e2"
+    },
+    "ilp-solver": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "cdda315b7fc2d18d9eae98eb24da008adba948070a59c3594a9e8a97a7b2df34"
+    },
+    "jq-data-processing": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "e65d404f460b011540f682e4fff90d228eb34753163dd9f5cc8f333ce0ea84dd"
+    },
+    "largest-eigenval": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "583ad257b7d12e637ac8ae7d392149b511f960508584e891b6588df1f76a4a14"
+    },
+    "log-summary": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "log-summary-date-ranges": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "24ebae868fbf1dd21f2e65f570f82698e5dc7b524d4dd3cb9b665e92ae3fe0c1"
+    },
+    "modernize-fortran-build": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "30fc64fa24c8398e89d104d29caf3f0b11a367432c27116f93fecb5f871634bc"
+    },
+    "movie-helper": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "0081f36cf7cdbc32ff56ed2cf64f3723be531aec569af75e8c3e6bc540e7d8ff"
+    },
+    "multi-source-data-merger": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "c95a40d3d35b473dc15ae1e8784ba7fb1725805c0583fc574dd2764325d75e4f"
+    },
+    "multistep-definite-integral": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "584df684020868da5d7455e89affddc7d8ca97b35d9dbc963db25c28b1719ae1"
+    },
+    "ode-solver-rk4": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "cd78f49949029e40cef04e5a770a854cfda903119ff6c7b9fc4428fa77c6a2e1"
+    },
+    "openssl-selfsigned-cert": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "49021073dc66069191d2c5d47acb51636b27357bb9a4774550148ed9bce28d9b"
+    },
+    "organization-json-generator": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "pandas-etl": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "d9bb56b2ba4055cf9ebf3dc783f4f325372d545dc7afd7dcd7f8b158020ae0d1"
+    },
+    "pandas-sql-query": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "32d7e0c2d419c3fc3d0819c706e59e9388fac834dec3b996c49351f0161d4ea0"
+    },
+    "parallelize-compute-squares": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "42f210b9dbcf87276c0870a5e25fe01bad92928d039bfa15fc9f0c3d07bb62e6"
+    },
+    "play-zork-easy": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "processing-pipeline": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "74995512bd2b71a3c94aede64756063469a01b2645a82eb70fb0a5f9087840ed"
+    },
+    "prove-plus-comm": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "7bd89da201547b294657bfeac1874e0f34e007626a11660fff8876bd2c6f4bd5"
+    },
+    "puzzle-solver": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "24a616da05c1e37242256f3657f7850b41c871c8a19bf3a86dc17afa6b96e5f5"
+    },
+    "query-optimize": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "a3b8ae634de359e7758f0417ad7db4d4ff66e0ed9d8c28aa37c65dcc93e95285"
+    },
+    "rare-mineral-allocation": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "2b038435f25d969991bbc6eb9574b9d029ea2651f32c01017ee1ba57f374ae15"
+    },
+    "recover-accuracy-log": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "798b41f5c8169f033e62ce52c828f32ab4787d5f6e26f0d4a37c5335ece88082"
+    },
+    "regex-chess": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "008711411869b17415e397ac9e612a9ee32069e31503836d194d9007797e4e3c"
+    },
+    "regex-log": {
+      "uid": 0,
+      "gid": 0,
+      "source": "Q553 original base image user",
+      "dockerfile_sha256": null
+    },
+    "schemelike-metacircular-eval": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "088d59c809c6f2e7672272abd4cef8e46b91f98555a1dd2bd2e9764340773ce0"
+    },
+    "sparql-professors-universities": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "d3664f5645a6499cd5d513707fe6a059b9664d6b686992ed1aa87c5f4802583e"
+    },
+    "sqlite-db-truncate": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "08b47efb34a678822a130254224a3ce1fd23158417a6772fd9f71c0d876e0a8c"
+    },
+    "stable-parallel-kmeans": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "132abb6956e2cd92169ba0236354cd3a66cefee923092086561b82c44f1861c0"
+    },
+    "tree-directory-parser": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "917a3e2989704a7804c217de4e24112b2053ccba689a4942fddd4bfac523e705"
+    },
+    "vertex-solver": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "3f0bf16a6b7cf63eee6dc2da200a14ab4b160c4acda030f8e2da97273be71c81"
+    },
+    "vimscript-vim-quine": {
+      "uid": 0,
+      "gid": 0,
+      "source": "upstream Dockerfile and Q553 base user",
+      "dockerfile_sha256": "e78a2cfe55d9a76d66a6c8cae609cbf16147cae96f198af0158c61147540233a"
+    }
+  }
+}

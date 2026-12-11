@@ -1,0 +1,8 @@
+[package]
+name = "iface-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+spin = { version = "0.9", default-features = false, features = ["once"] }

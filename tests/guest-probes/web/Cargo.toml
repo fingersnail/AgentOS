@@ -1,0 +1,43 @@
+[package]
+name = "agent-web-probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+acceptance = []
+scenarios = ["m8", "dep:sha2"]
+m8 = ["dep:web-agent-m8"]
+
+[dependencies]
+operation-order = { path = "../../../runtime/operation-order" }
+agent-assembly = { path = "../../../base/assembly" }
+agent-base = { path = "../../../base" }
+agent-runtime = { path = "../../../runtime/agent" }
+agent-model = { path = "../../../components/model" }
+model-harness = { path = "../../../runtime/harness" }
+webgw = { path = "../../../components/webgw" }
+web-agent-assembly = { path = "../../../agents/install" }
+web-echo-agent = { path = "../../../agents/echo" }
+iface-activity = { path = "../../../iface/activity" }
+iface-context = { path = "../../../iface/context" }
+iface-display = { path = "../../../iface/display" }
+iface-environment = { path = "../../../iface/environment" }
+iface-event = { path = "../../../iface/event" }
+iface-harness = { path = "../../../iface/harness" }
+iface-http = { path = "../../../iface/http" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-model = { path = "../../../iface/model" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+iface-stream = { path = "../../../iface/stream" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+agent-env = { path = "../../../components/env" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+sha2 = { version = "0.10", default-features = false, optional = true, features = ["force-soft"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+web-agent-m8 = { path = "../web-m8", optional = true }

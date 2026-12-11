@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -eu
+vm=${AGENT_OS_TOOLCHAIN_DIR:?}/vm
+export LD_LIBRARY_PATH="$vm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" QEMU_MODULE_DIR="$vm/modules"
+exec "$(dirname "$0")/../remote-vm-run.sh" taskset -c "${AGENT_OS_QEMU_CHECK_CPUS:?}" "$vm/bin/qemu-system-x86_64" -L "$vm/firmware" "$@"

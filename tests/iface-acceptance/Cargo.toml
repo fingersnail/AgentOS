@@ -1,0 +1,26 @@
+[package]
+name = "iface-acceptance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# These host-side assertions run separately from the bare-metal workspace.
+[workspace]
+
+[dependencies]
+iface-activity = { path = "../../iface/activity" }
+iface-context = { path = "../../iface/context" }
+iface-environment = { path = "../../iface/environment" }
+iface-event = { path = "../../iface/event" }
+iface-kernel = { path = "../../iface/kernel" }
+iface-object = { path = "../../iface/object", features = ["content-hash"] }
+
+[dev-dependencies]
+agent-env = { path = "../../components/env" }
+agent-os-activity = { path = "../../components/activity" }
+agent-os-event = { path = "../../components/event" }
+context = { path = "../../components/context" }
+objects = { path = "../../components/objects" }
+iface-block = { path = "../../iface/block" }
+iface-measure = { path = "../../iface/measure" }
+iface-platform = { path = "../../iface/platform" }

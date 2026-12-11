@@ -1,0 +1,17 @@
+[package]
+name = "agent-netstack"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+diagnostics = []
+
+[dependencies]
+agent-base.workspace = true
+agent-assembly.workspace = true
+iface-net.workspace = true
+iface-tcp.workspace = true
+iface-tls.workspace = true
+iface-platform.workspace = true
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }

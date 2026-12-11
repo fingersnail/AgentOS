@@ -1,0 +1,10 @@
+[package]
+name = "iface-kernel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-platform.workspace = true
+iface-object.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

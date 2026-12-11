@@ -1,0 +1,27 @@
+[package]
+name = "runtime-metrics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+probe-sample-frame = { path = "../sample-frame" }
+iface-activity = { path = "../../../iface/activity" }
+agent-assembly = { path = "../../../base/assembly" }
+agent-matcher = { path = "../../../agents/matcher" }
+agent-organizer = { path = "../../../agents/organizer" }
+iface-block = { path = "../../../iface/block" }
+iface-context = { path = "../../../iface/context" }
+iface-event = { path = "../../../iface/event" }
+iface-environment = { path = "../../../iface/environment" }
+iface-domain = { path = "../../../iface/domain" }
+iface-harness = { path = "../../../iface/harness" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-measure = { path = "../../../iface/measure" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+iface-stream = { path = "../../../iface/stream" }
+iface-system-agent = { path = "../../../runtime/system-api" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

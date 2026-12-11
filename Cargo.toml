@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["agents/*", "components/*", "iface/*", "runtime/*", "base", "base/assembly", "base/stream-entry", "kernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+operation-order = { path = "runtime/operation-order" }
+agent-assembly = { path = "base/assembly" }
+iface-object = { path = "iface/object" }
+iface-kernel = { path = "iface/kernel" }
+iface-event = { path = "iface/event" }
+iface-stream = { path = "iface/stream" }
+iface-activity = { path = "iface/activity" }
+iface-program = { path = "iface/program" }
+iface-environment = { path = "iface/environment" }
+iface-context = { path = "iface/context" }
+iface-model = { path = "iface/model" }
+iface-harness = { path = "iface/harness" }
+iface-display = { path = "iface/display" }
+iface-measure = { path = "iface/measure" }
+iface-platform = { path = "iface/platform" }
+iface-domain = { path = "iface/domain" }
+iface-block = { path = "iface/block" }
+iface-net = { path = "iface/net" }
+iface-tcp = { path = "iface/tcp" }
+iface-tls = { path = "iface/tls" }
+iface-http = { path = "iface/http" }
+iface-serial = { path = "iface/serial" }
+agent-base = { path = "base" }

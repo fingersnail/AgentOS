@@ -1,0 +1,9 @@
+[package]
+name = "iface-program"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-object.workspace = true
+iface-kernel.workspace = true

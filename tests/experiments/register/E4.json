@@ -1,0 +1,45 @@
+{
+  "experiment": "E4",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553"
+  ],
+  "input_sha256": {
+    "tests/benchmarks/subscription_order.py": "ba0dcaa7d49763c402714cd2ca1d266be91c342ea1c49bfa3fbe9f6e3a63d535",
+    "tests/d68/run.py": "083e1bc4f9d4376eb7aba3bc4747fa186f4590e8b664ed7785b7a55d7198a94d",
+    "tests/joint/cpu_groups.py": "562742818157ded2cf6c1141edc0b3eb3cf42753e34580fc913ab4123d362857",
+    "tests/joint/timing_locks.py": "0a6967b1f258f25e441412796ea09b50e6ae0e021847f39516fd490ec59edd28"
+  },
+  "systems": [
+    "same guest-probes ELF with MECH_WAIT_SCHED on/off"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "agents": [
+      100,
+      1000
+    ],
+    "ready_to_cpus": [
+      1,
+      4
+    ],
+    "pairs": 4,
+    "seed": 327
+  },
+  "statistics": [
+    "subscriber wake p99",
+    "chain-tail completion",
+    "host process-tree CPU",
+    "changed dispatches"
+  ],
+  "expectation": "Crowded wake p99 or chain time improves >=20% with no worse CPU; no changed dispatches or overhead in idle control (Q387).",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs."
+}

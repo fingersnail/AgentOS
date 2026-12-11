@@ -1,0 +1,22 @@
+[package]
+name = "agent-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-base.workspace = true
+iface-tcp.workspace = true
+iface-http.workspace = true
+iface-platform.workspace = true
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+# The freestanding x86_64 target does not enable SIMD for kernel Rust code.
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "proto-ipv4", "proto-dns"] }
+iface-tls.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+agent-assembly.workspace = true
+
+[features]
+host = []

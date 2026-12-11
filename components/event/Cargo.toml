@@ -1,0 +1,16 @@
+[package]
+name = "agent-os-event"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+operation-order.workspace = true
+agent-base.workspace = true
+iface-event.workspace = true
+iface-measure.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+iface-kernel.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+smallvec = { version = "1", default-features = false }

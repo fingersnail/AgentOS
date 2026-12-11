@@ -1,0 +1,35 @@
+[package]
+name = "agent-linux"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+elf-fixtures = []
+observations = []
+
+[dependencies]
+spin = { version = "0.9", default-features = false, features = ["once"] }
+agent-assembly.workspace = true
+agent-base.workspace = true
+iface-activity.workspace = true
+iface-block.workspace = true
+iface-harness.workspace = true
+iface-domain.workspace = true
+iface-environment.workspace = true
+iface-event.workspace = true
+iface-kernel.workspace = true
+iface-measure.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+iface-program.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc","arbitrary_precision"] }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+agent-linux = { path = ".", features = ["elf-fixtures"] }
+agent-measure = { path = "../measure" }
+agent-services = { path = "../../runtime/install" }
+agent-env = { path = "../env" }
+iface-serial.workspace = true

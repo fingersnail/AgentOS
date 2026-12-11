@@ -1,0 +1,16 @@
+[package]
+name = "stream-entry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+diagnostics = ["agent-base/diagnostics", "stream/memory-profile"]
+
+[target.'cfg(target_os = "none")'.dependencies]
+smallvec = { version = "1", default-features = false }
+agent-assembly.workspace = true
+agent-base = { path = ".." }
+iface-platform.workspace = true
+iface-stream.workspace = true
+stream = { path = "../../components/stream" }

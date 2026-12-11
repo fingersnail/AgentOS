@@ -1,1 +1,16 @@
 /tests/results/
+
+/target
+**/target/
+__pycache__/
+*.pyc
+
+# Local credentials and generated virtual disks
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.qcow2
+*.img

@@ -1,0 +1,5 @@
+[package]
+name = "iface-tcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

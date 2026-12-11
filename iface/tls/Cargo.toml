@@ -1,0 +1,8 @@
+[package]
+name = "iface-tls"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iface-tcp.workspace = true

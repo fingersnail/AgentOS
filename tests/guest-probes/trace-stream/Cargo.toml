@@ -1,0 +1,19 @@
+[package]
+name = "probe-trace-stream"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+agent-base = { path = "../../../base" }
+iface-block = { path = "../../../iface/block" }
+iface-measure = { path = "../../../iface/measure" }
+iface-platform = { path = "../../../iface/platform" }
+iface-serial = { path = "../../../iface/serial" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+agent-assembly = { path = "../../../base/assembly" }
+
+[dev-dependencies]
+agent-measure = { path = "../../../components/measure" }

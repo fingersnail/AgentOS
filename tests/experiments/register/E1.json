@@ -1,0 +1,96 @@
+{
+  "experiment": "E1",
+  "design": "board/M9-EXPERIMENT-PLAN.md §§3–4",
+  "decisions": [
+    "D71",
+    "Q284",
+    "Q332",
+    "Q366",
+    "Q387",
+    "Q551",
+    "Q552",
+    "Q553",
+    "D72",
+    "D73"
+  ],
+  "input_sha256": {
+    "tests/fixtures/terminal-bench-solutions.json": "cdc1fc6e23d81b13707bb83f5c0a12319bee394a851c0b648b14dbd5b5b74465",
+    "tests/fixtures/terminal-task-users.json": "556e4fc3ec8bba0c0b836ec1612ff12b8fc94ae80fe3398b7b2b1193fe9b046b"
+  },
+  "systems": [
+    "same release ELF",
+    "Codex",
+    "Claude Code",
+    "sched_ext off/on",
+    "default/resident interpreter"
+  ],
+  "versions": "Freeze the release/probe ELF, Linux kernel, Codex, Claude Code, resident Python, scheduler, source revision and runtime inputs by SHA-256 before formal capture.",
+  "points": {
+    "width": [
+      1,
+      16,
+      128
+    ],
+    "mode": [
+      "A",
+      "B"
+    ],
+    "delay": [
+      "uniform",
+      "none"
+    ],
+    "first_token_ns": 40000000,
+    "per_token_ns": 5000000,
+    "pairs_by_width": {
+      "1": 3,
+      "16": 1,
+      "128": 1
+    }
+  },
+  "statistics": [
+    "batch wall time",
+    "process-tree user+system CPU",
+    "host peak RSS",
+    "per-task first original score and byte identity",
+    "width 1 F and (Wguest-F)/(Wlinux-F)"
+  ],
+  "expectation": "All outputs correct; fastest contemporary Linux cell: uniform >=2x, none >=3x wall and >=3x CPU, width-1 residual <=1/3 (Q366).",
+  "ordering": "Adjacent AB/BA by pair and seed; each Linux backend has its own guest observation. E0 uses Linux only.",
+  "disturbance": "D71 / Q555. Keep original and replacement receipts. After two attributed disturbances exclude the pair and decide from the remaining pairs.",
+  "linux_task_profile": "Q553: original task UID/GID in an offline task VM; isolated workspace and per-lane package installation; full CLI access. Record effective IDs, argv and network policy.",
+  "linux_comparison": {
+    "uniform": "all eight configurations",
+    "none": "winner for this task, mode and width from usable uniform pairs, ranked by median Linux wall time, then configuration tuple"
+  },
+  "priority": {
+    "width": [
+      128,
+      1,
+      16
+    ],
+    "delay": [
+      "uniform",
+      "none"
+    ],
+    "mode": [
+      "A",
+      "B"
+    ],
+    "within_group": "task name, ascending; retain whole cells"
+  },
+  "cpu_groups": {
+    "128": [
+      "10-17"
+    ],
+    "1": [
+      "10-11",
+      "12-13",
+      "14-15",
+      "16-17"
+    ],
+    "16": [
+      "10-13",
+      "14-17"
+    ]
+  }
+}

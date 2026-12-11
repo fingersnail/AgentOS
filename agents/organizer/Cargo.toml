@@ -1,0 +1,18 @@
+[package]
+name = "agent-organizer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+operation-order.workspace = true
+agent-assembly.workspace = true
+iface-system-agent = { path = "../../runtime/system-api", default-features = false }
+iface-activity.workspace = true
+iface-context.workspace = true
+iface-event.workspace = true
+iface-harness.workspace = true
+iface-kernel.workspace = true
+iface-object = { workspace = true, features = ["content-hash"] }
+iface-platform.workspace = true
+iface-serial.workspace = true

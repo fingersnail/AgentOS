@@ -1,0 +1,25 @@
+[package]
+name = "web-agent-m8"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+agent-assembly = { path = "../../../base/assembly" }
+agent-base = { path = "../../../base" }
+iface-activity = { path = "../../../iface/activity" }
+iface-block = { path = "../../../iface/block" }
+iface-context = { path = "../../../iface/context" }
+iface-environment = { path = "../../../iface/environment" }
+iface-harness = { path = "../../../iface/harness" }
+iface-kernel = { path = "../../../iface/kernel" }
+iface-object = { path = "../../../iface/object" }
+iface-platform = { path = "../../../iface/platform" }
+iface-program = { path = "../../../iface/program" }
+iface-serial = { path = "../../../iface/serial" }
+iface-tcp = { path = "../../../iface/tcp" }
+iface-model = { path = "../../../iface/model" }
+iface-measure = { path = "../../../iface/measure" }
+iface-event = { path = "../../../iface/event" }
+agent-model = { path = "../../../components/model" }
+probe-sample-frame = { path = "../sample-frame" }

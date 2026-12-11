@@ -1,0 +1,16 @@
+[package]
+name = "objects"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+operation-order.workspace = true
+iface-kernel.workspace = true
+iface-measure.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+iface-program.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+spin = { version = "0.9", default-features = false, features = ["rwlock", "spin_mutex"] }

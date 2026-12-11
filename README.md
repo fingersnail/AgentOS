@@ -4,8 +4,6 @@
 
 `AgentOS` moves the agent harness into the kernel. Instead of running AI agents as heavy user-space processes inside static sandboxes, `AgentOS` centers the OS on three native abstractions: **Agents & Activities**, **Live Program Streams**, and **On-Demand Environments**.
 
-> **Note:** This repository contains a source snapshot. The build and deployment commands below require the full development checkout.
-
 ---
 
 ## Why AgentOS?
@@ -88,6 +86,10 @@ cargo build --locked --release -p agent-kernel --target x86_64-unknown-none
 ```
 
 The resulting kernel ELF is `target/x86_64-unknown-none/release/agent-kernel`.
+
+### Run the functional tests
+
+Run `scripts/check.sh` on an x86-64 Linux host with KVM access, QEMU, OVMF (4 MiB firmware), Node.js, Python's `cryptography` package and the image-building tools listed above. The script builds the production kernel, runs host tests and boots disposable Multiboot and UEFI guests. Set `AGENT_OS_OVMF_DIR` for firmware installed outside `/usr/share/OVMF`.
 
 ### Deploy on Bare Metal (UEFI)
 

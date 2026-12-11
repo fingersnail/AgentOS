@@ -1,0 +1,19 @@
+[package]
+name = "agent-os-activity"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-base.workspace = true
+iface-program.workspace = true
+iface-activity.workspace = true
+iface-event.workspace = true
+iface-kernel.workspace = true
+iface-measure.workspace = true
+iface-object.workspace = true
+iface-platform.workspace = true
+spin = { version = "0.9", default-features = false, features = ["once"] }
+
+[dev-dependencies]
+iface-stream.workspace = true

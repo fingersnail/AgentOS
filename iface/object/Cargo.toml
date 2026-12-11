@@ -1,0 +1,20 @@
+[package]
+name = "iface-object"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+domain-page-allocator = []
+content-hash = ["dep:sha2"]
+
+[dependencies]
+iface-domain.workspace = true
+iface-platform.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+spin = { version = "0.9", default-features = false, features = ["once"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"], optional = true }
+
+[dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
