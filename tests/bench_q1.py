@@ -306,6 +306,11 @@ def trace_trial(a,path,data,side,variant,directory,mode):
         config["MODEL_IN_FLIGHT"] = getattr(a,"trace_limit",None) or trace_limit(data)
         if detail:
             config["TRACE_TURN_DETAIL"] = 1
+        if getattr(a, "ablate", False):
+            # The registered arrival bursts can fill the default 2048 slots
+            # between drains. All ablation arms need the same per-CPU buffer.
+            config["MEASURE_RING_CAPACITY"] = 4096
+            extension["measure_ring_capacity_per_cpu"] = config["MEASURE_RING_CAPACITY"]
         try:
             observed = guest_trace(path,directory,a.timeout,config,a.kernel)
         except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -314,7 +319,7 @@ def trace_trial(a,path,data,side,variant,directory,mode):
         turn_counts = guest_turn_counts(summary, data["route_plan_sha256"], count)
         if observed["status"] == "TIMEOUT":
             return dict(status="TIMEOUT", reason=observed.get("reason"), observations=observed,
-                        expected_turns=count, **turn_counts)
+                        expected_turns=count, **turn_counts, **extension)
         records = directory/"wakes.jsonl"
         rows = [json.loads(line) for line in records.read_text().splitlines()] if records.exists() else []
         first,last = (summary.get(k) for k in ("host_start_ns","host_end_ns"))

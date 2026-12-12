@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,6 +9,19 @@ from q1.proxy import guest_switches
 
 
 class SwitchEvidenceTest(unittest.TestCase):
+    def test_trace_ablation_uses_the_same_measurement_capacity_on_every_arm(self):
+        from bench_q1 import trace_trial
+
+        plan = dict(copies=[], groups={}, route_plan_sha256="registered")
+        with TemporaryDirectory() as tmp:
+            for variant in ("full", "no-wait", "no-context", "no-model"):
+                with self.subTest(variant=variant):
+                    args = SimpleNamespace(ablate=True, kernel=None, trace_limit=1, timeout=2)
+                    with patch("bench_q1.guest_trace", return_value={"status": "TIMEOUT"}) as guest:
+                        row = trace_trial(args, None, plan, "guest", variant, Path(tmp), None)
+                    self.assertEqual(guest.call_args.args[3]["MEASURE_RING_CAPACITY"], 4096)
+                    self.assertEqual(row["measure_ring_capacity_per_cpu"], 4096)
+
     def test_busy_pair_runs_once_and_preserves_a_failed_check(self):
         from bench import run_series
         from benchmarks.core import measurement_gap
