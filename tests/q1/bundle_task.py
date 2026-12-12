@@ -90,7 +90,7 @@ def logical_replies(script, replay_script_sha256, recorded):
     return logical, final_tool_reply
 
 
-def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, replay_script_sha256=None):
+def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, replay_script_sha256=None, session_launcher=()):
     protocol = declaration(pack["task"])
     script = json.loads((blobs / pack["script"]).read_bytes())
     rounds = script["rounds"]
@@ -116,7 +116,7 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
     recorded_tools = None
     if pack["provider_source"] == "recorded":
         recorded_tools = RecordedTools(script, protocol["workdir"], outputs, job_lifetime_ms,
-                                       terminal_images=terminal_images)
+                                       terminal_images=terminal_images, session_launcher=session_launcher)
     # Keep translated argument dictionaries separate from the bytes that
     # identify the fixed model's original logical response on both arms.
     from copy import deepcopy

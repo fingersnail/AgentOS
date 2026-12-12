@@ -26,12 +26,12 @@ def send_group(child, sig):
     return True
 
 
-def keep(job, command, deadline):
+def keep(job, argv, deadline):
     os.setsid()
     with open(os.devnull, "rb") as stdin, (job / "output").open("wb") as output:
         for number, stream in enumerate((stdin, output, output)):
             os.dup2(stream.fileno(), number)
-        with subprocess.Popen(["/bin/bash", "-c", command], stdin=stdin, stdout=output,
+        with subprocess.Popen(argv, stdin=stdin, stdout=output,
                               stderr=output, start_new_session=True) as child:
             publish(job / "started", time.monotonic_ns())
             request = job / "interrupt"
@@ -54,7 +54,7 @@ def keep(job, command, deadline):
                                         total_bytes=os.fstat(output.fileno()).st_size))
 
 
-def start_supervisor(job, command, registration):
+def start_supervisor(job, argv, registration):
     # The child inherits its parent's locked open description. Its last close
     # also releases the lock after an exit that cannot publish a result.
     with (job / "supervisor").open("xb") as holder:
@@ -64,7 +64,7 @@ def start_supervisor(job, command, registration):
         if pid:
             return pid
         try:
-            keep(job, command, registration["deadline_ns"])
+            keep(job, argv, registration["deadline_ns"])
         except BaseException as exc:
             try:
                 publish(job / "error", type(exc).__name__)
@@ -153,11 +153,11 @@ def main(action, script, session, ordinal, operation, wait, workdir, limit, read
     job = Path("/tmp") / ("e1-session-" + namespace)
     if action == "open":
         expected = "running"
-        command, = args
+        command, *launcher = args
         job.mkdir(mode=0o700)
         submitted = time.monotonic_ns()
         deadline = submitted + int(limit) * 1_000_000 if int(limit) else None
-        start_supervisor(job, command, dict(script=script, session=int(session),
+        start_supervisor(job, [*launcher, "/bin/bash", "-c", command], dict(script=script, session=int(session),
                                             submitted_ns=submitted, deadline_ns=deadline))
     elif action in ("poll", "interrupt") and len(args) <= 1 and job.is_dir():
         expected = args[0] if args else None

@@ -15,6 +15,12 @@ from q1.reference_volume import digest as volume_digest, linux_tree
 from q1.replay_bundle import validate
 
 
+# A recorded exec owns its PID view. The CLI and session supervisor stay outside,
+# while the command keeps the lane's filesystem, working directory and task UID.
+RECORDED_EXEC = ("/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent",
+                 "--bind", "/", "/", "--proc", "/proc", "--")
+
+
 def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None, check=False):
     """Give the command and its descendants one deadline, independent of CLI polling."""
     import os
@@ -125,7 +131,11 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None):
                            f'  export LD_LIBRARY_PATH="{shared}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
                            'fi\n' + cmd)
                 statements.append("import subprocess")
-                arguments = f"['/bin/bash','-s'],input={bash_stdin(cmd).encode()!r},cwd='/app'"
+                # Open/poll helpers must survive individual observations. Only the
+                # child they supervise enters its command namespace at open.
+                launcher = RECORDED_EXEC if ordinary_terminal_command(op) else ()
+                argv = [*launcher, "/bin/bash", "-s"]
+                arguments = f"{argv!r},input={bash_stdin(cmd).encode()!r},cwd='/app'"
                 if terminal_job_lifetime_ms is not None and ordinary_terminal_command(op):
                     if str(i) not in terminal_lifetimes:
                         statements.append(inspect.getsource(run_terminal_job))
@@ -224,7 +234,7 @@ def register(folder, requested, volumes, *, sync_shell=False, job_lifetime_ms=No
         if required is not None and required not in locations:
             raise ValueError("missing pinned tool volume for " + name)
         spec = participant(pack, source / "blobs", job_lifetime_ms=job_lifetime_ms,
-                           terminal_images=separate_shell_deadlines)
+                           terminal_images=separate_shell_deadlines, session_launcher=RECORDED_EXEC)
         plans[name] = linux_plan(spec, terminal_job_lifetime_ms=job_lifetime_ms if separate_shell_deadlines else None)
         target = folder / "bundles" / sha
         (target / "blobs").mkdir(parents=True)
@@ -269,7 +279,7 @@ def read_index(index, *, mirror_dir=None, volumes_dir=None):
                 linux_tree(volume, destination)
         # Earlier timed registrations used a single foreground wait for images.
         spec = participant(pack, source / "blobs", job_lifetime_ms=entry.get("job_lifetime_ms"),
-                           terminal_images=entry.get("terminal_images", False))
+                           terminal_images=entry.get("terminal_images", False), session_launcher=RECORDED_EXEC)
         spec["file_plan"] = linux_plan(spec, terminal_job_lifetime_ms=entry.get("terminal_job_lifetime_ms"))
         if "sync_shell_sha256" in entry:
             if entry["sync_shell_sha256"] != select_sync_shell(spec["file_plan"], name):

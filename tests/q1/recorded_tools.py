@@ -64,11 +64,12 @@ def shell_preview(result):
 
 
 class RecordedTools:
-    def __init__(self, script, workdir, deliveries=(), job_lifetime_ms=None, *, terminal_images=False):
+    def __init__(self, script, workdir, deliveries=(), job_lifetime_ms=None, *, terminal_images=False, session_launcher=()):
         if job_lifetime_ms is not None and (type(job_lifetime_ms) is not int or job_lifetime_ms < 1):
             raise ValueError("invalid recorded job lifetime")
         self.job_lifetime_ms = job_lifetime_ms
         self.terminal_images = terminal_images
+        self.session_launcher = session_launcher
         self.script = script
         self.workdir = workdir
         self.deliveries = deliveries
@@ -100,6 +101,8 @@ class RecordedTools:
     def session(self, action, session, ordinal, index, wait, *args):
         if type(wait) is not int or wait <= 0:
             raise ValueError("invalid recorded foreground wait")
+        if action == "open":
+            args = (*args, *self.session_launcher)
         values = [action, self.script["script_sha256"], str(session), str(ordinal), str(index), str(wait), self.workdir,
                   str(self.job_lifetime_ms or 0), str(int(self.readonly_tail(ordinal, index, session))), *args]
         program = "import sys\nsys.argv[1:] = " + repr(values) + "\n" + SESSION.read_text()
