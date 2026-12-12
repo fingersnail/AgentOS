@@ -163,6 +163,14 @@ def observation_gap(rows, error=None):
 
 
 def audit(root, rows, plan, requests, *, phase_profile=False):
+    for row in rows:
+        if not row.get("passed"):
+            raise ValueError(f"session {row['id']}: original checker or delivery failed")
+    return audit_capture(root, rows, plan, requests, phase_profile=phase_profile)
+
+
+def audit_capture(root, rows, plan, requests, *, phase_profile=False):
+    """Verify the recorded work and delivery without depending on offline grading."""
     expected = len(rows) * len(plan["rounds"])
     trace = defaultdict(list)
     for line in (root / "delay.jsonl").read_bytes().splitlines():
@@ -205,7 +213,7 @@ def audit(root, rows, plan, requests, *, phase_profile=False):
             if phase_profile:
                 intervals.append((call["start_ns"], call["end_ns"]))
         floors.append(floor)
-        if not row.get("passed") or row["file"]["sha256"] != row["answer_sha256"]:
+        if row["file"]["sha256"] != row["answer_sha256"]:
             raise ValueError(
                 f"session {row['id']}: original checker or delivery failed"
             )

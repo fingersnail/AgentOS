@@ -91,6 +91,24 @@ def native_logical_calls(row, calls, plan):
     return sorted(logical, key=lambda c: c["logical_round"])
 
 
+def native_delivery(cell, name, i, s, calls, registered, plan):
+    """Check the per-session transcript and exported bytes before judging the answer."""
+    turns = len(plan["rounds"])
+    require(s.get("task") == name and s.get("completed") and len(s.get("file_rounds", [])) == turns,
+            f"{cell} lane {i}: incomplete native session")
+    raw = native_logical_calls(s, calls, registered)
+    require(len(raw) == turns, f"{cell} lane {i}: logical HTTP count differs")
+    for j, (record, forwarded) in enumerate(zip(s["file_rounds"], raw)):
+        expected = dict(logical_round=j, logical_sha256=plan["round_sha256"][j],
+                        logical_tokens=max(1, (plan["logical_bytes"][j] + 3) // 4),
+                        script_sha256=plan["sha256"], task=name)
+        require(all(record.get(k) == v == forwarded.get(k) for k, v in expected.items())
+                and record["wire_sha256"] == forwarded["forwarded_sha256"] == forwarded["origin_sha256"],
+                f"{cell} lane {i} turn {j}: different reply")
+    floor = sum(c["target_ns"][-1] for c in raw)
+    return floor, answer(s["original_check"])
+
+
 def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, phase_profile=False):
     trial = read(gateway / "trial.json")
     plans = read(gateway / "logical-plans.json")
@@ -161,19 +179,8 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
         digests = []
         clock_proofs = {}
         for i, s in enumerate(sessions):
-            require(s.get("task") == name and s.get("completed") and len(s.get("file_rounds", [])) == turns,
-                    f"{cell} lane {i}: incomplete native session")
-            raw = native_logical_calls(s, trace.pop(i, []), registered)
-            require(len(raw) == turns, f"{cell} lane {i}: logical HTTP count differs")
-            for j, (record, forwarded) in enumerate(zip(s["file_rounds"], raw)):
-                expected = dict(logical_round=j, logical_sha256=plan["round_sha256"][j],
-                                logical_tokens=max(1, (plan["logical_bytes"][j] + 3) // 4),
-                                script_sha256=plan["sha256"], task=name)
-                require(all(record.get(k) == v == forwarded.get(k) for k, v in expected.items())
-                        and record["wire_sha256"] == forwarded["forwarded_sha256"] == forwarded["origin_sha256"],
-                        f"{cell} lane {i} turn {j}: different reply")
-            floors.append(sum(c["target_ns"][-1] for c in raw))
-            sha = answer(s["original_check"])
+            floor, sha = native_delivery(cell, name, i, s, trace.pop(i, []), registered, plan)
+            floors.append(floor)
             checked = checks[cfg][i]
             require(checked["answer_sha256"] == sha and checked["first_passed"] == "True",
                     f"{cell} lane {i}: original check differs")
