@@ -16,6 +16,26 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_vm_files_use_the_emulators_own_descriptor_budget(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            import guest_account
+
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limits[1] != resource.RLIM_INFINITY and limits[1] <= 64:
+            self.skipTest("requires a hard descriptor limit above 64")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, limits[1]))
+                guest_account.run([sys.executable, "-c",
+                                   "import json, resource; print(json.dumps(resource.getrlimit(resource.RLIMIT_NOFILE)))"],
+                                  out, 10)
+                self.assertEqual(json.loads((out / "console.log").read_bytes()), [limits[1], limits[1]])
+                self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (64, limits[1]))
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
     def test_fixed_resident_round_requires_a_successful_interpreter_result(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):

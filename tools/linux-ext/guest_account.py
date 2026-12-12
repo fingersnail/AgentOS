@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import resource
 import select
 from pathlib import Path
 import subprocess
@@ -62,8 +63,15 @@ def run(argv, out, timeout, *, vcpus=None, progress_clock=None, arm_timeout=None
     last_boundary = time.monotonic()
     deadline = last_boundary + arm_timeout if arm_timeout is not None else None
     progress = out / "host-events.jsonl"
+    # A single QEMU process serves the 9p opens of every guest session.
+    # Set its soft limit at exec so the launcher and native guest programs keep their own limits.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    launch = argv
+    if soft != hard:
+        ceiling = "unlimited" if hard == resource.RLIM_INFINITY else str(hard)
+        launch = ["prlimit", f"--nofile={ceiling}:", "--", *argv]
     with event_wait(progress) as (method, wait), (out / "console.log").open("wb") as log:
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(launch, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             while True:
                 pid, status, usage = os.wait4(child.pid, os.WNOHANG)
