@@ -11,6 +11,20 @@ from .clock_fields import ORGANIZATION_SCRIPT, RECORDED_UTC, unique_keys
 ORGANIZATION_FILE = "/app/organization.json"
 TREE_SCRIPT = "a035a66bcea93cb7a8fbb8c390324f6d8e4ec1eec272b7fb70463df79a1a624e"
 TREE_SNAPSHOT = "2b06ea98c318fdb3370c772a5187a03fcca081cedfe0a04372e1674fa806060a"
+TREE_FILE = "/app/tree_map.txt"
+
+
+def registered_tree_recording(pack, script):
+    if script["script_sha256"] != TREE_SCRIPT:
+        return False
+    if pack.get("snapshot_sha256") == TREE_SNAPSHOT:
+        return True
+    # Repacking can change layout metadata. This command reads only the tree file.
+    # Bind its bytes to the artifact in the original recording before reconstructing output.
+    source = pack.get("initial", {}).get(TREE_FILE)
+    recorded = script.get("artifacts", {}).get(TREE_FILE, {})
+    return (script.get("initial", {}).get("snapshot_sha256") == TREE_SNAPSHOT
+            and source is not None and source == recorded.get("sha256"))
 
 
 def tree_preview(pack, blobs, operation, result):
@@ -19,7 +33,7 @@ def tree_preview(pack, blobs, operation, result):
 
     if not isinstance(result, str) or not re.search(r"…\d+ chars truncated…", result):
         return None
-    path = "/app/tree_map.txt"
+    path = TREE_FILE
     if operation["tool"] != "exec_command" or operation["arguments"] != {"cmd": f"cat -A {path} | sed -n '1,230p'"}:
         raise ValueError("tree preview command differs from the registration")
     source = pack["initial"][path]

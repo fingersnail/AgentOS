@@ -150,9 +150,8 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
     if not any(op["tool"] == "declare_delivery" for op in adapter_rounds[0]):
         adapter_rounds[0].insert(0, dict(tool="declare_delivery", mode="ordinary", outputs=outputs))
     if recorded_tools and pack["task"] == "tree-directory-parser":
-        from .recorded_preview import TREE_SCRIPT, TREE_SNAPSHOT, tree_preview
-        if (script["script_sha256"] == TREE_SCRIPT and pack.get("snapshot_sha256") == TREE_SNAPSHOT
-                and "shell_preview" not in adapter_rounds[3][0]):
+        from .recorded_preview import registered_tree_recording, tree_preview
+        if registered_tree_recording(pack, script) and "shell_preview" not in adapter_rounds[3][0]:
             call = script["rounds"][3]["operations"][0]
             preview = tree_preview(pack, blobs, call, recorded_tools.results.get(call["call_id"]))
             if preview:
