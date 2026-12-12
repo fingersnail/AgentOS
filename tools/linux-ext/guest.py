@@ -68,6 +68,8 @@ def system_runtime(usr, timed=False, clients=("claude", "codex")):
     for name, binary in sources.items():
         copy_file(binary, usr / "bin" / name)
         libraries(binary, usr)
+    # The recording and reference guests both expose Python 3 under this name.
+    (usr / "bin/python").symlink_to("python3")
     # glibc opens the unwinder on demand for pthread_exit and cancellation.
     # It need not appear in the CLI's startup dependencies reported by ldd.
     for name in ("libbpf.so.1", "libgcc_s.so.1"):

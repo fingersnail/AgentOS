@@ -224,7 +224,6 @@ def linux(work, job, out, timeout, argv, volume=None, roots=("/app", "/data"), *
     from guest import RELEASE, ramdisk, system_runtime
     system = work / "system"
     system_runtime(system)
-    (system / "bin/python").symlink_to("python3")
     kernel = Path(os.environ.get("AGENT_OS_LINUX_CACHE", Path.home() / ".cache/agent-os-linux-ext")) / "boot" / ("vmlinuz-" + RELEASE)
     env = ENV
     if volume:
