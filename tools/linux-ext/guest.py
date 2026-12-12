@@ -68,9 +68,12 @@ def system_runtime(usr, timed=False, clients=("claude", "codex")):
     for name, binary in sources.items():
         copy_file(binary, usr / "bin" / name)
         libraries(binary, usr)
-    lib = Path("/usr/lib/x86_64-linux-gnu/libbpf.so.1")
-    copy_file(lib, usr / "lib/x86_64-linux-gnu" / lib.name)
-    libraries(lib, usr)
+    # glibc opens the unwinder on demand for pthread_exit and cancellation.
+    # It need not appear in the CLI's startup dependencies reported by ldd.
+    for name in ("libbpf.so.1", "libgcc_s.so.1"):
+        lib = Path("/usr/lib/x86_64-linux-gnu") / name
+        copy_file(lib, usr / lib.relative_to("/usr"))
+        libraries(lib, usr)
     std = Path(
         subprocess.check_output(
             ["/usr/bin/python3", "-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"], text=True
