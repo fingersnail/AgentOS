@@ -1,7 +1,6 @@
 """Run original checkers on the functional CPUs, with one checker per CPU."""
-from collections import deque
 from itertools import islice
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import os
 from pathlib import Path
@@ -36,10 +35,15 @@ def checked_map(check, entries):
 
     with ThreadPoolExecutor(max_workers=requested, initializer=bind) as pool:
         entries = iter(entries)
-        pending = deque(pool.submit(run, entry) for entry in islice(entries, requested))
+        pending = {}
         results = []
-        while pending:
-            results.append(pending.popleft().result())
-            for entry in islice(entries, 1):
-                pending.append(pool.submit(run, entry))
-        return results
+        while True:
+            for entry in islice(entries, requested - len(pending)):
+                pending[pool.submit(run, entry)] = len(results)
+                results.append(None)
+            if not pending:
+                return results
+            # Refill a free checker even when an earlier submission is still running.
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
