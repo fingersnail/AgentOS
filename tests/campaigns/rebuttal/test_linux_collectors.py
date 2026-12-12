@@ -16,6 +16,33 @@ from progress import progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_idle_watch_sees_original_verdicts_in_its_private_checker_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "score"
+            data = workspace / "cell/pair/data"
+            data.mkdir(parents=True)
+            export = workspace / "checker-capture-one/data"
+            gateway = export / "answers/0000-task/check.json"
+            linux = export / "round-1/checks/16-codex-on-resident/0/check.json"
+            telemetry = export / "process/usage.json"
+            other = Path(tmp) / "other/checker-capture-two/data/answers/0000-task/check.json"
+            for path in (telemetry, other, gateway, linux):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            telemetry.write_text("{}")
+            other.write_text('{"first": {"passed": true}}')
+            self.assertEqual(progress(data, workspace), {})
+            for verdict in (gateway, linux):
+                verdict.write_text('{"first": {"passed": false}}')
+            observed = progress(data, workspace)
+            self.assertEqual(set(observed), {
+                "checker-workspace/" + str(verdict.relative_to(workspace)) for verdict in (gateway, linux)
+            })
+            self.assertEqual(progress(data), {})
+            telemetry.write_text('{"cpu": 1}')
+            self.assertEqual(progress(data, workspace), observed)
+            linux.write_text('{"first": {"passed": false}, "recheck": {"passed": false}}')
+            self.assertNotEqual(progress(data, workspace), observed)
+
     def test_vm_files_use_the_emulators_own_descriptor_budget(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):

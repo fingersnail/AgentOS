@@ -11,21 +11,27 @@ import psutil
 EVENTS = ("session-clock.log", "delay.jsonl", "gateway-outputs.json", "capture.json", "trial.json")
 
 
-def progress(data):
+def progress(data, checker_workspace=None):
     # Paired and multi-round drivers nest the same boundaries below each arm.
     # Periodic process/load samples carry no evidence of workload progress.
     events = {*EVENTS, "steps.json", "series.json", "finished.jsonl", "wakes.jsonl",
               "guest-exit", "verification.json", "result.json"}
-    files = (path for path in data.rglob("*")
+    files = {str(path.relative_to(data)): path for path in data.rglob("*")
              if path.name in events or path.name == "check.json" or
-             (path.parent.name == "fixed-divergences" and path.suffix == ".json"))
+             (path.parent.name == "fixed-divergences" and path.suffix == ".json")}
+    if checker_workspace is not None:
+        # checker_vm copies finished grades back after the VM exits. While it
+        # runs, individual verdicts are visible in this attempt's private export.
+        for verdicts in ("answers/*/check.json", "round-*/checks/*/*/check.json"):
+            for path in checker_workspace.glob("checker-capture-*/data/" + verdicts):
+                files["checker-workspace/" + str(path.relative_to(checker_workspace))] = path
     observed = {}
-    for path in files:
+    for name, path in files.items():
         try:
             stat = path.stat()
         except FileNotFoundError:
             continue
-        observed[str(path.relative_to(data))] = (stat.st_size, stat.st_mtime_ns)
+        observed[name] = (stat.st_size, stat.st_mtime_ns)
     try:
         rounds = (data.parent/"waiting-rounds.jsonl").stat()
     except FileNotFoundError:
@@ -51,7 +57,8 @@ def monitored(argv, folder, stage, env, cwd, idle, limit):
     from campaigns.rebuttal.slots import capture_fds, grade_fds
     began = last = time.monotonic()
     data = folder / "data"
-    previous = progress(data)
+    checker_workspace = Path(env["TMPDIR"]) if stage in ("grade", "checker") and env.get("TMPDIR") else None
+    previous = progress(data, checker_workspace)
     with (folder / (stage + ".log")).open("wb") as log, subprocess.Popen(
             argv, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             close_fds=True, pass_fds=capture_fds(env) + grade_fds(env)) as proc:
@@ -64,7 +71,7 @@ def monitored(argv, folder, stage, env, cwd, idle, limit):
                 except subprocess.TimeoutExpired:
                     pass
             now = time.monotonic()
-            observed = progress(data)
+            observed = progress(data, checker_workspace)
             if observed != previous:
                 previous, last = observed, now
             if now - began < limit and now - last < idle:
