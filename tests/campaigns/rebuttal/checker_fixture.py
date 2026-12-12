@@ -4,7 +4,7 @@ from q1.recorded_plan import round_identity, script_digest
 from q1.terminalbench import COMMIT
 
 
-def write_checker_bundle(directory, source, *, outputs=(), reference=None, checker=None):
+def write_checker_bundle(directory, source, *, outputs=(), reference=None, checker=None, command=None):
     blobs = directory / "blobs"
     blobs.mkdir(parents=True)
 
@@ -14,8 +14,10 @@ def write_checker_bundle(directory, source, *, outputs=(), reference=None, check
         return checksum
 
     rounds = []
-    if outputs:
-        ops = [dict(tool="declare_delivery", outputs=list(outputs))]
+    if outputs or command is not None:
+        ops = [dict(tool="declare_delivery", outputs=list(outputs))] if outputs else []
+        if command is not None:
+            ops.append(dict(tool="exec_command", arguments={"cmd": command}))
         rounds.append(dict(ordinal=0, status="complete", http_status=200,
                            operations=ops, **round_identity(canonical(ops))))
     rounds.append(dict(ordinal=len(rounds), status="complete", http_status=200,

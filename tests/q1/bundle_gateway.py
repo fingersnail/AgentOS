@@ -72,7 +72,9 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
             elif op["tool"] == "exec_command":
                 if "recorded_session" in op:
                     recorded_sessions[f"{i}/{len(calls)}"] = op["recorded_session"]
-                if op.get("terminal_observation"):
+                # Reference Bash proceeds after this foreground invocation returns. If the
+                # tool yields early, read the same activity through its existing deadline.
+                if op.get("terminal_observation") or (separate_shell_deadlines and pack["provider_source"] == "reference_solution"):
                     terminal_observations.append(f"{i}/{len(calls)}")
                 command = op["arguments"]["cmd"]
                 if "recorded_exit" in op:

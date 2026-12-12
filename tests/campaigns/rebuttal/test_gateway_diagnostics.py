@@ -38,6 +38,21 @@ class GatewayDiagnostics(unittest.TestCase):
         self.pack = gateway.validate(self.bundle, self.digest)
         self.blobs = self.bundle / "blobs"
 
+    def test_reference_foreground_yield_keeps_the_command_and_its_deadline(self):
+        directory = self.root / "foreground"
+        digest = write_checker_bundle(directory, "reference_solution", outputs=["/app/answer"],
+                                      command="sleep 0.1 && printf 3 > /app/answer")
+        pack = gateway.validate(directory, digest)
+        blobs = directory / "blobs"
+        task = BundleTask(participant(pack, blobs), None, None, None)
+        legacy = gateway.encode(task, pack, blobs, 25, 90_000)
+        separate = gateway.encode(task, pack, blobs, 25, 90_000, separate_shell_deadlines=True)
+        self.assertNotIn("terminal_observations", legacy)
+        self.assertEqual(separate.get("terminal_observations"), ["0/1"])
+        self.assertEqual(separate["guest"], legacy["guest"])
+        self.assertEqual(separate["guest"][0][1][1][1:], [25, 60_000, True])
+        self.assertEqual(separate["round_sha256"], legacy["round_sha256"])
+
     def replay(self, name, inspect, *, answer=b"3", translated=False, broken_sidecar=False):
         root = self.root / name
         task = BundleTask(participant(self.pack, self.blobs), None, None, None)
