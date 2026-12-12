@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from contextlib import ExitStack
@@ -9,10 +10,11 @@ import tarfile
 import tempfile
 from textwrap import dedent
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from linux_guest import remaining_processes, workload
-from progress import progress
+from progress import monitored, preserve_checker_verdicts, progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
@@ -42,6 +44,52 @@ class LinuxCollectorTest(unittest.TestCase):
             self.assertEqual(progress(data, workspace), observed)
             linux.write_text('{"first": {"passed": false}, "recheck": {"passed": false}}')
             self.assertNotEqual(progress(data, workspace), observed)
+
+    def test_grade_timeout_preserves_exact_original_verdicts_after_export_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "pair"
+            (out / "data").mkdir(parents=True)
+            expected = {}
+            with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+                export = Path(scratch) / "checker-capture-one/data"
+                for relative, verdict in {
+                    "answers/0000-task/check.json": b'{ "first": {"passed": true} }',
+                    "round-1/checks/cli/1/check.json": b'{"first":{"passed":false},"recheck":{"passed":false}}',
+                    "round-1/checks/cli/2/check.json": b'{"first":null}',
+                    "round-1/checks/cli/3/check.json": b'{"first":',
+                }.items():
+                    path = export / relative
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(verdict)
+                    if relative.startswith("answers/") or "/cli/1/" in relative:
+                        expected[str(path.relative_to(scratch))] = verdict
+                rc = monitored([sys.executable, "-c", "import time; time.sleep(30)"],
+                               out, "grade", {"TMPDIR": scratch}, out, idle=10, limit=0.1)
+            self.assertEqual(rc, 124)
+            self.assertEqual(json.loads((out / "grade-stall.json").read_text())["cause"], "maximum elapsed")
+            with zipfile.ZipFile(out / "grade-partial-checks.zip") as archive:
+                self.assertEqual(set(archive.namelist()), {*expected, "manifest.json"})
+                manifest = json.loads(archive.read("manifest.json"))
+                self.assertEqual(manifest["checks"], {k: hashlib.sha256(v).hexdigest() for k, v in expected.items()})
+                for name, raw in expected.items():
+                    self.assertEqual(archive.read(name), raw)
+
+    def test_partial_archive_excludes_verdicts_written_after_the_timeout_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data").mkdir()
+            checks = root / "checker-capture-one/data/answers"
+            before = checks / "0000-task/check.json"
+            before.parent.mkdir(parents=True)
+            before.write_text('{"first":{"passed":false}}')
+            boundary = progress(root / "data", root)
+            before.write_text('{"first":{"passed":false},"recheck":{"passed":true}}')
+            after = checks / "0001-task/check.json"
+            after.parent.mkdir()
+            after.write_text('{"first":{"passed":true}}')
+            archive = root / "partial.zip"
+            preserve_checker_verdicts(root, boundary, archive)
+            self.assertFalse(archive.exists())
 
     def test_vm_files_use_the_emulators_own_descriptor_budget(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"

@@ -1,14 +1,24 @@
 """Track observed lane and provider progress and retain the process tree on a stall."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import time
+from uuid import uuid4
+import zipfile
 
 import psutil
 
 EVENTS = ("session-clock.log", "delay.jsonl", "gateway-outputs.json", "capture.json", "trial.json")
+CHECKER_PREFIX = "checker-workspace/"
+
+
+def private_verdicts(workspace):
+    for pattern in ("answers/*/check.json", "round-*/checks/*/*/check.json"):
+        yield from workspace.glob("checker-capture-*/data/" + pattern)
 
 
 def progress(data, checker_workspace=None):
@@ -22,9 +32,8 @@ def progress(data, checker_workspace=None):
     if checker_workspace is not None:
         # checker_vm copies finished grades back after the VM exits. While it
         # runs, individual verdicts are visible in this attempt's private export.
-        for verdicts in ("answers/*/check.json", "round-*/checks/*/*/check.json"):
-            for path in checker_workspace.glob("checker-capture-*/data/" + verdicts):
-                files["checker-workspace/" + str(path.relative_to(checker_workspace))] = path
+        for path in private_verdicts(checker_workspace):
+            files[CHECKER_PREFIX + str(path.relative_to(checker_workspace))] = path
     observed = {}
     for name, path in files.items():
         try:
@@ -51,6 +60,48 @@ def tree(proc):
         except psutil.NoSuchProcess:
             continue
     return result
+
+
+def preserve_checker_verdicts(workspace, observed, archive):
+    """Archive original checks that had finished when the watchdog sampled the private export."""
+    root = workspace.resolve()
+    verdicts = {}
+    for path in private_verdicts(root):
+        relative = str(path.relative_to(root))
+        boundary = observed.get(CHECKER_PREFIX + relative)
+        if boundary is None:
+            continue
+        try:
+            current = path.lstat()
+            if not stat.S_ISREG(current.st_mode) or path.resolve(strict=True) != path:
+                continue
+            if (current.st_size, current.st_mtime_ns) != boundary:
+                continue
+            with path.open("rb") as stream:
+                raw = stream.read(current.st_size + 1)
+                after = os.fstat(stream.fileno())
+            if len(raw) != current.st_size or (after.st_size, after.st_mtime_ns) != boundary:
+                continue
+            record = json.loads(raw)
+        except (OSError, RuntimeError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        first = record.get("first") if isinstance(record, dict) else None
+        if isinstance(first, dict) and isinstance(first.get("passed"), bool):
+            verdicts[relative] = raw
+    if not verdicts:
+        return
+
+    pending = archive.with_name(f".{archive.name}.{uuid4().hex}.tmp")
+    try:
+        with zipfile.ZipFile(pending, "x") as out:
+            checksums = {}
+            for relative, raw in sorted(verdicts.items()):
+                out.writestr(relative, raw)
+                checksums[relative] = hashlib.sha256(raw).hexdigest()
+            out.writestr("manifest.json", json.dumps({"checks": checksums}, indent=2) + "\n")
+        pending.replace(archive)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def monitored(argv, folder, stage, env, cwd, idle, limit):
@@ -98,5 +149,12 @@ def monitored(argv, folder, stage, env, cwd, idle, limit):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            if checker_workspace is not None:
+                # The launcher removes the private export when this function returns.
+                # Reap the timed workload before archiving its last observed verdicts.
+                try:
+                    preserve_checker_verdicts(checker_workspace, observed, folder / (stage + "-partial-checks.zip"))
+                except OSError as exc:
+                    log.write(f"Could not archive partial checker receipts: {exc}\n".encode())
             return 124
         return proc.returncode
