@@ -74,7 +74,10 @@ export async function runScenario(name, scenario, options) {
   let active;
   let onAbort;
   let imageDirectory;
+  let gatewayDirectory;
   try {
+    // The QMP listener needs a short AF_UNIX path even when TMPDIR holds a nested run archive.
+    if (automaticGateway) gatewayDirectory = await mkdtemp('/tmp/agent-os-qmp-');
     const storageTool = fileURLToPath(new URL('./benchmarks/storage.py', import.meta.url));
     const location = await promisify(execFile)('python3', [storageTool, options.medium ?? 'disk'], { signal });
     const storage = JSON.parse(location.stdout);
@@ -115,7 +118,7 @@ export async function runScenario(name, scenario, options) {
         config = join(directory, 'model.cfg');
         await writeFile(config, `MODEL_BASE_URL=http://10.0.2.2:${port}/v1\nMODEL_NAME=mock\n`, { mode: 0o600 });
       }
-      const gatewaySocket = automaticGateway && join(directory, 'gateway.qmp');
+      const gatewaySocket = gatewayDirectory && join(gatewayDirectory, 'gateway.qmp');
       const limit = process.env.AGENT_OS_TEST_MODEL_IN_FLIGHT;
       if (limit !== undefined && !scenario.singleBootSetting) {
         if (!/^[1-9][0-9]*$/.test(limit)) throw new Error('invalid AGENT_OS_TEST_MODEL_IN_FLIGHT');
@@ -170,6 +173,7 @@ export async function runScenario(name, scenario, options) {
     if (onAbort) signal.removeEventListener('abort', onAbort);
     lifetime.abort();
     if (active) await Promise.allSettled([active]);
+    if (gatewayDirectory) await rm(gatewayDirectory, { recursive: true, force: true });
     if (imageDirectory) await rm(imageDirectory, { recursive: true, force: true });
     await rm(directory, { recursive: true, force: true });
   }

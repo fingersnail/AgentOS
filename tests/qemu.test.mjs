@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { open, access, stat } from 'node:fs/promises';
+import { open, access, mkdtemp, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -23,6 +25,22 @@ async function availablePort(port = 0) {
   await new Promise(resolve => server.close(resolve));
   return actual;
 }
+
+test('automatic gateway binds its monitor with a long TMPDIR', async t => {
+  const scratch = await mkdtemp(join(tmpdir(), 'agent-os-' + 'x'.repeat(105)));
+  const previous = process.env.TMPDIR;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    await rm(scratch, { recursive: true, force: true });
+  });
+  process.env.TMPDIR = scratch;
+  const result = await runScenario('gateway-socket', { network: true, async run(guest) {
+    return JSON.parse(await guest.expectLine(/^\{/));
+  } }, options);
+  assert.equal(result.bound, true);
+  await assert.rejects(access(dirname(result.path)), { code: 'ENOENT' });
+});
 
 test('resolving a forwarded port works before a service is listening', async () => {
   const hostPort = await availablePort();

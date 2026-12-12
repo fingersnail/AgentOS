@@ -3,7 +3,8 @@
 // WebSocket peer in the forwarding test without any npm dependencies.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { readFile, stat } from 'node:fs/promises';
 import * as inspector from 'node:inspector';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
@@ -18,6 +19,17 @@ const { values } = parseArgs({ options: {
 if (values.help) { console.log('--disk FILE --scratch-disk FILE --file NAME=PATH'); process.exit(0); }
 const port = Number(values['host-port']);
 switch (values.scenario) {
+  case 'gateway-socket': {
+    const path = process.env.SCENARIO_GATEWAY_QMP;
+    const monitor = createServer().listen(path);
+    await once(monitor, 'listening');
+    try {
+      console.log(JSON.stringify({ path, bound: (await stat(path)).isSocket() }));
+    } finally {
+      monitor.close();
+    }
+    break;
+  }
   case 'linux-hello': {
     const [file] = values.file;
     if (!file.startsWith('program=') || await readFile(values.config, 'utf8') !== 'PROGRAM_ARGV=linux-hello\n') {
