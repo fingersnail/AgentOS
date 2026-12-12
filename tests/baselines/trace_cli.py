@@ -11,6 +11,7 @@ import tempfile
 
 from .q1_cli import command, final_text, namespace
 from .q1_relay import outside
+from .trace_entry import build_entry
 from q1.proxy import Recorder, serving
 from q1.trace import check_wakes
 from q1.trace_model import TraceModel, model_slots, native_tool_timeout_ms
@@ -102,7 +103,11 @@ def run(cli, plan, directory, timeout):
         write(config, dict(cli=cli, argv=argv, arrivals=arrivals, boundaries=boundaries,
                            effects=[model.effects[key] for key in keys]))
         args = namespace(work, sockets, directory, mounts, trace_lanes=True)
+        entry = here/"trace-entry"
+        if not entry.is_file():
+            entry = build_entry(tmp/"trace-entry")
         args.extend(["--ro-bind", str(config), "/driver/plan.json",
+                     "--ro-bind", str(entry), "/driver/trace-entry",
                      "--ro-bind", str(here/"trace_cli_worker.py"), "/driver/trace.py",
                      "--ro-bind", str(here/"trace_cli_effect.py"), "/opt/q1/q1_effect.py"])
         for k, v in env.items():

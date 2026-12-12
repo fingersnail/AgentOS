@@ -274,7 +274,8 @@ class LinuxCollectorTest(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_trace_dispatcher_keeps_the_original_limit_for_each_leaf(self):
-        from baselines import q1_cli, q1_relay, trace_cli_effect, trace_cli_worker
+        from baselines import q1_cli, q1_relay, trace_cli_effect
+        from baselines.trace_entry import build_entry
         from campaigns.t0382.worker import sandbox_args
 
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -313,13 +314,16 @@ class LinuxCollectorTest(unittest.TestCase):
                         for argv in (outer, nested):
                             at = argv.index("Q1_LANE_NOFILE")
                             self.assertEqual(argv[at-1:at+2], ["--setenv", "Q1_LANE_NOFILE", setting])
-                    for entry in ([trace_cli_worker.__file__, "entry", sys.executable, "-c", probe],
-                                  ["-c", effect_probe, trace_cli_effect.__file__]):
-                        output = subprocess.check_output([
-                            sys.executable, "-B", q1_relay.__file__, "--trace-lanes", "0",
-                            sys.executable, "-c", dispatcher, sys.executable, "-B", *entry],
-                            cwd=root, env=env, text=True)
-                        self.assertEqual(json.loads(output.splitlines()[-1]), [*expected, None])
+                    dispatch = [sys.executable, "-B", q1_relay.__file__, "--trace-lanes", "0",
+                                sys.executable, "-c", dispatcher]
+                    output = root / "stdout"
+                    stamp = subprocess.check_output([*dispatch, build_entry(root / "trace-entry"), output,
+                                                     sys.executable, "-c", probe], cwd=root, env=env)
+                    self.assertGreater(int(stamp), 0)
+                    self.assertEqual(json.loads(output.read_text()), [*expected, None])
+                    effect = subprocess.check_output([*dispatch, sys.executable, "-B", "-c", effect_probe,
+                                                      trace_cli_effect.__file__], cwd=root, env=env)
+                    self.assertEqual(json.loads(effect.splitlines()[-1]), [*expected, None])
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 

@@ -1,0 +1,114 @@
+"""Functional checks for the CLI entry timestamp and client lifetime."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import resource
+import select
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from baselines.trace_cli_worker import replay
+from baselines.trace_entry import build_entry
+
+
+class TraceEntryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.entry = build_entry(Path(temp.name) / "trace-entry")
+
+    def test_handshake_closes_before_client_exits(self):
+        script = """
+import json, os, resource, sys
+print(json.dumps([os.getpid(), resource.getrlimit(resource.RLIMIT_NOFILE),
+                  os.getenv("Q1_LANE_NOFILE"), sys.stdin.readline().strip()]))
+sys.stdout.write("x" * 300000)
+"""
+        limit = min(64, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "stdout"
+            start = time.monotonic_ns()
+            with subprocess.Popen([self.entry, output, sys.executable, "-c", script],
+                                  env=dict(os.environ, Q1_LANE_NOFILE=f"{limit}:{limit}"),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+                try:
+                    stamp = int(proc.stdout.readline())
+                    self.assertLessEqual(start, stamp)
+                    self.assertLessEqual(stamp, time.monotonic_ns())
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                    self.assertEqual(proc.stdout.read(1), b"")
+                    self.assertIsNone(proc.poll())
+                    proc.communicate(b"prompt\n", timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                self.assertEqual(proc.returncode, 0)
+            header, body = output.read_bytes().split(b"\n", 1)
+            self.assertEqual(json.loads(header), [proc.pid, [limit, limit], None, "prompt"])
+            self.assertEqual(body, b"x" * 300000)
+
+    def test_invalid_lane_limit_fails_before_handshake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run([self.entry, Path(tmp)/"out", "true"], capture_output=True,
+                                  env=dict(os.environ, Q1_LANE_NOFILE="4:bogus"))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertIn(b"Q1_LANE_NOFILE", proc.stderr)
+
+    def test_dependency_session_resume_and_client_reaping(self):
+        stub = """
+import json, os, sys
+print(json.dumps([sys.stdin.readline().strip(), sys.argv[1:], os.getcwd(), os.getpid()]))
+print("client stderr", file=sys.stderr)
+"""
+        arrivals = [[0, "copy", "first", "a", None, None, None],
+                    [0, "copy", "next", "a", None, None, "first"],
+                    [0, "copy", "peer", "b", None, None, "first"]]
+        plan = dict(cli="codex", argv=[sys.executable, "-c", stub, "-"], arrivals=arrivals,
+                    effects=[[[]]] * 3, boundaries=[[None]] * 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary = asyncio.run(replay(plan, root, root/"work", self.entry))
+            self.assertEqual(summary["completed_turns"], 3)
+            def rows(name):
+                return [json.loads(line) for line in (root/name).read_text().splitlines()]
+            wakes = {r["turn_id"]: r for r in rows("wakes.jsonl")}
+            finishes = {r["turn_id"]: r for r in rows("finished.jsonl")}
+            clients = rows("client-lifecycle.jsonl")
+            self.assertEqual(len(clients), 6)
+            for i, (_, _, turn, *_) in enumerate(arrivals):
+                dest = root/f"turn-{i}"
+                prompt, args, cwd, pid = json.loads((dest/"stdout").read_text())
+                self.assertEqual((dest/"stderr").read_text(), "client stderr\n")
+                self.assertEqual(prompt, f"Q1_TURN copy {turn}")
+                self.assertEqual(args, ["resume", "--last", "-"] if i == 1 else ["-"])
+                self.assertEqual(Path(cwd), root/"work"/str(int(i == 2))/"cwd")
+                span = [r for r in clients if r["turn_id"] == turn]
+                self.assertEqual([(r["event"], r["pid"]) for r in span], [("spawn", pid), ("reap", pid)])
+                self.assertEqual(span[1]["returncode"], 0)
+                self.assertLessEqual(span[1]["at_ns"], finishes[turn]["finished"])
+                if i:
+                    self.assertLessEqual(wakes["first"]["step_ns"], wakes[turn]["published_ns"])
+            self.assertLessEqual(finishes["first"]["finished"], wakes["next"]["step_ns"])
+
+    def test_failed_client_is_reaped_and_its_output_is_kept(self):
+        plan = dict(cli="claude", argv=["sh", "-c", "echo partial; exit 19"],
+                    arrivals=[[0, "s", "t", "owner", None, None, None]], effects=[[[]]], boundaries=[[None]])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ExceptionGroup):
+                asyncio.run(replay(plan, root, root/"work", self.entry))
+            self.assertEqual((root/"turn-0/stdout").read_text(), "partial\n")
+            spawned, reaped = map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines())
+            self.assertEqual((spawned["pid"], reaped["event"], reaped["returncode"]),
+                             (reaped["pid"], "reap", 19))
+            self.assertEqual((root/"finished.jsonl").read_text(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

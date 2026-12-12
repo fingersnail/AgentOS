@@ -2,28 +2,28 @@
 import asyncio
 import json
 import os
-import resource
 import shutil
 from pathlib import Path
-import sys
 import time
 
 
-async def replay(plan, out):
+async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry")):
     arrivals = plan["arrivals"]
     entered = {(r[1], r[2]): asyncio.Event() for r in arrivals}
     owners = {(r[1], r[3]) for r in arrivals}
     locks = {key: asyncio.Lock() for key in owners}
     directories = {}
     for i, key in enumerate(sorted(owners)):
-        root = Path("/work")/str(i)
+        root = work/str(i)
         (root/"home").mkdir(parents=True)
         (root/"cwd").mkdir()
         directories[key] = root
     previous = {}
     sessions = {}
     start = time.monotonic_ns()
-    with (out/"wakes.jsonl").open("x", buffering=1) as wakes, (out/"finished.jsonl").open("x", buffering=1) as finishes:
+    with ((out/"wakes.jsonl").open("x", buffering=1) as wakes,
+          (out/"finished.jsonl").open("x", buffering=1) as finishes,
+          (out/"client-lifecycle.jsonl").open("x", buffering=1) as clients):
         async def deliver(index, release):
             due_ms, scope, turn, agent, message, step, source = release
             await asyncio.sleep(max(0, (start + due_ms * 1_000_000 - time.monotonic_ns()) / 1e9))
@@ -60,27 +60,31 @@ async def replay(plan, out):
                 (root/"home"/".codex").mkdir(exist_ok=True)
                 with (dest/"stderr").open("w") as err:
                     proc = await asyncio.create_subprocess_exec(
-                        sys.executable, "-B", __file__, "entry", *argv, env=env, cwd=cwd,
+                        entry, dest/"stdout", *argv, env=env, cwd=cwd,
                         stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=err)
-                    try:
-                        if proc.stdin is not None:
-                            proc.stdin.write((prompt + "\n").encode())
-                            proc.stdin.close()
-                        first = int(await proc.stdout.readline())
-                        entered[scope, turn].set()
-                        row = dict(kind="wake", instance=scope, turn_id=turn, agent_id=agent,
-                                   trigger_message_id=message, trigger_step_id=step,
-                                   published_ns=published, previous_end_ns=prior if prior and prior > published else None,
-                                   step_ns=first, elapsed_ns=first-published)
-                        wakes.write(json.dumps(row)+"\n")
-                        with (dest/"stdout").open("wb") as stream:
-                            while chunk := await proc.stdout.read(65536):
-                                stream.write(chunk)
-                        code = await proc.wait()
-                    finally:
-                        if proc.returncode is None:
+                client = dict(instance=scope, turn_id=turn, pid=proc.pid)
+                try:
+                    clients.write(json.dumps(dict(client, event="spawn", at_ns=time.monotonic_ns()))+"\n")
+                    if proc.stdin is not None:
+                        proc.stdin.write((prompt + "\n").encode())
+                        proc.stdin.close()
+                    first = int(await proc.stdout.readline())
+                    entered[scope, turn].set()
+                    row = dict(kind="wake", instance=scope, turn_id=turn, agent_id=agent,
+                               trigger_message_id=message, trigger_step_id=step,
+                               published_ns=published, previous_end_ns=prior if prior and prior > published else None,
+                               step_ns=first, elapsed_ns=first-published)
+                    wakes.write(json.dumps(row)+"\n")
+                    code = await proc.wait()
+                finally:
+                    if proc.returncode is None:
+                        try:
                             proc.kill()
-                            await proc.wait()
+                        except ProcessLookupError:
+                            pass
+                        await proc.wait()
+                    clients.write(json.dumps(dict(client, event="reap", at_ns=time.monotonic_ns(),
+                                                  returncode=proc.returncode))+"\n")
                 end = time.monotonic_ns()
                 if code:
                     raise RuntimeError(f"{plan['cli']} exited {code} in {dest}; see stdout and stderr")
@@ -123,14 +127,6 @@ async def replay(plan, out):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["entry"]:
-        lane_limit = os.environ.pop("Q1_LANE_NOFILE", None)
-        if lane_limit is not None:
-            soft, _, hard = lane_limit.partition(":")
-            hard_limit = int(hard) if hard else resource.getrlimit(resource.RLIMIT_NOFILE)[1]
-            resource.setrlimit(resource.RLIMIT_NOFILE, (int(soft), hard_limit))
-        print(time.monotonic_ns(), flush=True)
-        os.execvp(sys.argv[2], sys.argv[2:])
     folder = Path("/measure")
     data = asyncio.run(replay(json.loads(Path("/driver/plan.json").read_bytes()), folder))
     (folder/"linux-summary.json").write_text(json.dumps(data)+"\n")

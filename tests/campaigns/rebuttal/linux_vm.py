@@ -84,6 +84,12 @@ def run(a):
         (job / "cache/verifier").mkdir(parents=True)
         subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", tmp, "cache"], check=True)
         binaries = {}
+        if a.experiment == "E3" and a.side in ("claude", "codex", "dsh"):
+            from baselines.trace_entry import build_entry
+            launcher = build_entry(job / "trace-entry")
+            with tarfile.open(job / "adapter.tar", "a") as archive:
+                archive.add(launcher, arcname="src/tests/baselines/trace-entry")
+            binaries["trace-entry"] = digest_file(launcher)
         executables = []
         for name in (("codex", "claude") if a.side == "waiting" else (a.side,)):
             if name in ("codex", "claude"):
