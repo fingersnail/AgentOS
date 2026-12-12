@@ -5,6 +5,9 @@ import re
 import time
 
 
+PAGE_TOKENS = 8192
+
+
 class NativeShellError(ValueError):
     def __init__(self, call_id, logical, pending, content, exit_code=None):
         raw = content.encode("utf-8")
@@ -166,7 +169,7 @@ def observe(route, req, tools, logical, ordinal, pending, catalog):
             args = (dict(session_id=int(activity), chars="", yield_time_ms=5000) if route == "responses"
                     else dict(task_id=activity, block=True, timeout=30000))
             if route == "responses" and "max_output_tokens" in (schema.get("properties") or {}):
-                args["max_output_tokens"] = 8192
+                args["max_output_tokens"] = PAGE_TOKENS
             receipt.update(kind=name,id="call_"+str(ordinal),arguments=args)
             state = dict(activity=activity,offset=receipt["next_offset"],sent_ns=time.monotonic_ns())
             if route == "messages":

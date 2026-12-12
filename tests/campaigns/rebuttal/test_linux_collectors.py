@@ -269,7 +269,9 @@ class LinuxCollectorTest(unittest.TestCase):
                     reply, _ = replay.response("responses", dict(tools=tools))
                     first, = reply["output"]
                     self.assertEqual(first["name"], "exec_command")
-                    self.assertEqual(json.loads(first["arguments"])["yield_time_ms"], 30_000)
+                    arguments = json.loads(first["arguments"])
+                    self.assertEqual(arguments["yield_time_ms"], 30_000)
+                    self.assertEqual(arguments["max_output_tokens"], 8192)
                     reply, _ = replay.response("responses", observation(first["call_id"],
                                                "Process running with session ID 28\nOutput:\nfirst"))
                     poll, = reply["output"]
@@ -292,6 +294,16 @@ class LinuxCollectorTest(unittest.TestCase):
             replay.response("responses", dict(tools=tools))
             with self.assertRaisesRegex(ValueError, "missing native shell result for call_0"):
                 replay.response("responses", observation("unrelated", "Process exited with code 0"))
+
+            replay = Replay(["pass"], False, None, plan=plan, cli="codex")
+            replay.response("responses", dict(tools=tools))
+            with self.assertRaisesRegex(ValueError, "truncated the observed shell page"):
+                replay.response("responses", observation("call_0", "Process running with session ID 28\nOutput:\n… 10 tokens truncated"))
+            self.assertEqual(replay.polls, 0)
+
+            replay = Replay(["pass"], False, None, plan=dict(plan, terminal_observations=[]), cli="codex")
+            reply, _ = replay.response("responses", dict(tools=tools))
+            self.assertEqual(json.loads(reply["output"][0]["arguments"])["max_output_tokens"], 100)
 
     def test_failed_linux_peer_reports_only_confirmed_global_oom_victims(self):
         from campaigns.rebuttal import waiting_memory

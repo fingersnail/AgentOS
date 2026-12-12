@@ -21,7 +21,8 @@ def catalog(tools, namespace=None):
 
 
 def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=None, sync_shell=False,
-               adapter_wait_ms=0, job_lifetime_ms=None, terminal_job_lifetime_ms=None, replay=None):
+               adapter_wait_ms=0, job_lifetime_ms=None, terminal_job_lifetime_ms=None, replay=None,
+               observe_shell=False):
     lifetime = job_lifetime_ms or terminal_job_lifetime_ms
     if foreground_wait_ms is not None and (type(foreground_wait_ms) is not int or foreground_wait_ms <= 0):
         raise ValueError("foreground_wait_ms must be a positive integer")
@@ -59,7 +60,9 @@ def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=
             command = "exec /step-clock python3 -c " + shlex.quote(code)
             properties = schema.get("properties", {})
             if "cmd" in properties:
-                args = {"cmd": command, "max_output_tokens": 8192 if job_lifetime_ms else 100}
+                from shell_continuation import PAGE_TOKENS
+                # The first live page is part of the same byte stream as later write_stdin results.
+                args = {"cmd": command, "max_output_tokens": PAGE_TOKENS if job_lifetime_ms or observe_shell else 100}
             elif properties.get("command", {}).get("type") == "array":
                 args = {"command": ["/bin/bash", "-c", command]}
             else:
@@ -411,7 +414,7 @@ class Replay:
                     replay = dict(lane=self.lane, round=i, sessions=sessions)
                 tool = invocation(tools, self.codes[i], self.persistent, fixed_file=bool(self.plan),
                                   foreground_wait_ms=wait, adapter_wait_ms=adapter_wait, sync_shell=sync_shell,
-                                  replay=replay,
+                                  replay=replay, observe_shell=bool(self.plan and i in self.plan.get("terminal_observations", ())),
                                   job_lifetime_ms=self.plan.get("job_lifetime_ms", {}).get(str(i)) if self.plan else None,
                                   terminal_job_lifetime_ms=self.plan.get("terminal_job_lifetime_ms", {}).get(str(i)) if self.plan else None)
             self.tools.append([tool[0],tool[1]])
