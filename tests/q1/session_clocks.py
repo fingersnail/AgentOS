@@ -93,3 +93,7 @@ def session_durations(path, rows, limit=None):
         row.update(session_sent_ns=start, session_reply_ns=reply, session_observed_until_ns=end if start is not None else None,
                    session_elapsed_ns=elapsed, session_status=status,
                    session_end_event=boundary_event if start is not None else None)
+        if start is None and row.get("gateway_error") and not (row.get("file") or row.get("answer_sha256")):
+            # The collector classified the missing delivery before this clock was read.
+            from .grading import delivery_failure
+            row["reason"] = delivery_failure(row)

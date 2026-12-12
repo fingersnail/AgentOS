@@ -24,6 +24,8 @@ def delivery_failure(row):
     if row.get("gateway_error"):
         if row.get("reply") is not None:
             return row.get("delivery_error") or "delivery unfinished after final reply: " + row["gateway_error"]
+        if row.get("session_status") == "not_submitted":
+            return "no recorded session submission: " + row["gateway_error"]
         return "no final reply: " + row["gateway_error"]
     return row.get("delivery_error")
 

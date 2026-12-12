@@ -58,6 +58,20 @@ class GatewayDiagnostics(unittest.TestCase):
         row["delivery_error"] = "gateway rejected export"
         self.assertEqual(delivery_failure(row), "gateway rejected export")
 
+    def test_stopped_batch_distinguishes_sent_and_unsubmitted_sessions(self):
+        from q1.session_clocks import session_durations
+        clock = self.root / "session-clock.log"
+        clock.write_text("0 sent 10\n-1 stopped 30\n")
+        timeout = "timeout after 2000 ms in q1-cli"
+        rows = [dict(id=i, reply=None, gateway_error=timeout) for i in range(2)]
+        for row in rows:
+            row["reason"] = delivery_failure(row)
+        session_durations(clock, rows)
+        self.assertEqual([row["session_status"] for row in rows], ["incomplete", "not_submitted"])
+        self.assertEqual([row["reason"] for row in rows],
+                         ["no final reply: " + timeout, "no recorded session submission: " + timeout])
+        self.assertEqual(rows[1]["reason"], delivery_failure(rows[1]))
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
