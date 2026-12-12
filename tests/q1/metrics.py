@@ -117,7 +117,7 @@ def adjusted_window(window, first, last, completed):
     if adjusted <= 0:
         return {}
     return dict(steal_core_ns=stolen, adjusted_wall_ns=adjusted,
-                adjusted_throughput_per_s=completed*1e9/adjusted)
+                adjusted_throughput_per_s=completed*1e9/adjusted if completed is not None else None)
 
 
 def trace_clocks(summary, calls, first, last):

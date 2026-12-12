@@ -281,9 +281,21 @@ def task_metrics(directory, rows, calls, model, size, side, proc, extension, eff
                 task_order=task_order,upstream_commit=COMMIT,replay=replay)
 
 
+def guest_turn_counts(summary, route, expected):
+    """Only a summary for this workload can identify successful and failed turns."""
+    done = summary.get("completed_turns")
+    failed = summary.get("failed_turns")
+    if (not route or summary.get("route_plan_sha256") != route
+            or type(done) is not int or not 0 <= done <= expected
+            or (failed is not None and (type(failed) is not int or not 0 <= failed <= expected - done))):
+        return dict(completed=None, failed_turns=None)
+    return dict(completed=done, failed_turns=failed)
+
+
 def trace_trial(a,path,data,side,variant,directory,mode):
     extension = {}
     detail = any(getattr(a, flag, False) for flag in ("ablate", "model_io_pair", "context_pair", "trace_full_detail"))
+    count = sum(len(data["groups"][c["template"]]["turns"]) for c in data["copies"])
     if a.timeout is None:
         a = copy(a)
         a.timeout = trace_timeout(data)
@@ -294,10 +306,15 @@ def trace_trial(a,path,data,side,variant,directory,mode):
         config["MODEL_IN_FLIGHT"] = getattr(a,"trace_limit",None) or trace_limit(data)
         if detail:
             config["TRACE_TURN_DETAIL"] = 1
-        observed = guest_trace(path,directory,a.timeout,config,a.kernel)
-        if observed["status"] == "TIMEOUT":
-            return dict(status="TIMEOUT", reason=observed.get("reason"), observations=observed)
+        try:
+            observed = guest_trace(path,directory,a.timeout,config,a.kernel)
+        except (TimeoutError, subprocess.TimeoutExpired) as error:
+            observed = dict(status="TIMEOUT", reason=str(error))
         summary = read(directory/"guest-summary.json",{})
+        turn_counts = guest_turn_counts(summary, data["route_plan_sha256"], count)
+        if observed["status"] == "TIMEOUT":
+            return dict(status="TIMEOUT", reason=observed.get("reason"), observations=observed,
+                        expected_turns=count, **turn_counts)
         records = directory/"wakes.jsonl"
         rows = [json.loads(line) for line in records.read_text().splitlines()] if records.exists() else []
         first,last = (summary.get(k) for k in ("host_start_ns","host_end_ns"))
@@ -355,14 +372,16 @@ def trace_trial(a,path,data,side,variant,directory,mode):
     eligible_complete = seen==permitted.keys() and len(eligible)==len(seen) and calls is not None
     shifted = {(r.get("instance"),r.get("turn_id"),r.get("planned_segment")) for r in exclusions}
     retained = seen==permitted.keys()-shifted and len(eligible)==len(seen)
-    count = sum(len(data["groups"][c["template"]]["turns"]) for c in data["copies"])
     complete = observed["status"]=="PASS"
     measured = metrics(metric_rows,calls,first,last,coverage=complete and eligible_complete and eligible==calls,quality=False,requested=count)
+    if side == "guest":
+        # Wake events include turns that later fail. The guest counts terminal outcomes.
+        measured.update(turn_counts, throughput_per_s=None)
     if "verified_input_tokens" in model_check:
         measured.update(input_tokens=model_check["verified_input_tokens"],output_tokens=model_check["verified_output_tokens"])
         if complete and measured["wall_ns"] and measured["output_tokens"] is not None:
             measured["recorded_output_tokens_per_s"] = measured["output_tokens"]*1e9/measured["wall_ns"]
-    if complete and side=="guest" and summary.get("completed_turns")==count and measured["wall_ns"]:
+    if complete and side=="guest" and turn_counts["completed"]==count and measured["wall_ns"]:
         measured.update(completed=count,throughput_per_s=count*1e9/measured["wall_ns"],
                         latency_p99_ns=summary.get("turn_ns",{}).get("p99"),latency_samples=count)
     if side in ("codex", "claude", "dsh", "asyncio"):
@@ -393,14 +412,15 @@ def trace_trial(a,path,data,side,variant,directory,mode):
                             first_token_samples=summary["first_token_samples"], first_token_source="guest")
         if counts.get("request_connections") is not None:
             measured.update(connections=counts["request_connections"],connections_source="guest")
-    measured.update(adjusted_window(read(directory/"vcpu-window.json"),first,last,measured["completed"]))
+    rate_count = measured["completed"] if complete or side != "guest" else None
+    measured.update(adjusted_window(read(directory/"vcpu-window.json"),first,last,rate_count))
     if complete and not model_check.get("retries"):
         measured.update(trace_clocks(summary,calls,first,last))
     if side != "guest" and extension.get("linux_effective", {}).get("interpreter") == "on":
         measured["replay_tool_backend"] = "interpreter"
     if side == "guest":
         measured.update(guest_timing(summary, measured["wall_ns"], count, directory/"finished.jsonl"))
-        if measured["wall_ns"] and complete:
+        if measured["wall_ns"] and complete and measured["completed"] == count:
             measured["throughput_per_s"] = measured["completed"] * 1e9 / measured["wall_ns"]
             if measured.get("output_tokens") is not None:
                 measured["recorded_output_tokens_per_s"] = measured["output_tokens"] * 1e9 / measured["wall_ns"]
