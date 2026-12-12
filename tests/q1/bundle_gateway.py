@@ -587,12 +587,30 @@ def replay(args, pack, task):
             (root / "switch-mismatch.json").write_bytes(canonical(result))
             raise ValueError("gateway did not report the requested agentos.model_io state")
     if args.collect_only:
-        result["status"] = "collected"
-        result["outputs_sha256"] = digest_file(root / "gateway-outputs.json")
-        result["delay_sha256"] = digest_file(root / "delay.jsonl")
-        (root / "capture.json").write_bytes(canonical(result))
-        return int(bool(observer_errors) or len(rows) != args.width or result["actual_http"] != expected + len(physical))
+        return write_capture(root, result, args.width)
     return finish(root, result, plan, args.width)
+
+
+def write_capture(root, result, width):
+    errors = []
+    if "observer_error" in result:
+        errors.append(f"gateway observation interrupted ({result['observer_error']})")
+    if len(result["rows"]) != width:
+        errors.append(f"received {len(result['rows'])} session rows for width {width}")
+    expected = result["expected_http"]
+    controls = result["control_requests"]
+    if result["actual_http"] != expected + controls:
+        errors.append(f"received {result['actual_http']} HTTP requests for {expected} registered replies "
+                      f"and {controls} shell control requests")
+    result["status"] = "failed" if errors else "collected"
+    if errors:
+        result["reason"] = ". ".join(errors)
+    result["outputs_sha256"] = digest_file(root / "gateway-outputs.json")
+    result["delay_sha256"] = digest_file(root / "delay.jsonl")
+    (root / "capture.json").write_bytes(canonical(result))
+    if errors:
+        print(result["reason"], flush=True)
+    return int(bool(errors))
 
 
 def grade_capture(args, task):

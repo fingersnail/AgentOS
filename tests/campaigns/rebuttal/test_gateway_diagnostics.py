@@ -102,7 +102,7 @@ class GatewayDiagnostics(unittest.TestCase):
         self.assertEqual(separate["guest"][0][1][1][1:], [25, 60_000, True])
         self.assertEqual(separate["round_sha256"], legacy["round_sha256"])
 
-    def replay(self, name, inspect, *, answer=b"3", translated=False, broken_sidecar=False):
+    def replay(self, name, inspect, *, answer=b"3", translated=False, broken_sidecar=False, repeat_reply=False):
         root = self.root / name
         task = BundleTask(participant(self.pack, self.blobs), None, None, None)
         proof = dict(message="m", input="new", round=1, state="missing_delivery",
@@ -136,8 +136,10 @@ class GatewayDiagnostics(unittest.TestCase):
                      script_sha256=plan["sha256"], logical_sha256=plan["round_sha256"][i],
                      logical_tokens=max(1, (plan["logical_bytes"][i]+3)//4),
                      status="upstream_error" if answer is None and i == 1 else "complete")
-                for i in (0, 1)])
+                for i in ((0, 1, 1) if repeat_reply else (0, 1))])
             fixed_gateway.collect(rec, scratch, on_request, mode)
+            if repeat_reply:
+                rec.calls.append(dict(rec.calls[-1], ordinal=len(rec.calls)))
 
         def guest(tasks, seed, config, *, env, public_outputs, **options):
             self.assertEqual(tasks, [task])
@@ -182,16 +184,26 @@ class GatewayDiagnostics(unittest.TestCase):
               patch.object(gateway, "gateway_material", return_value=({}, None)),
               patch.object(gateway, "fixed_endpoint", recorded_peer), patch.object(gateway, "guest_batch", guest),
               patch.object(BundleTask, "check_workspace", autospec=True, side_effect=local_checker) as checker):
-            self.assertEqual(gateway.replay(args, self.pack, task), 0)
-            status = gateway.grade_capture(args, task)
-        trial = json.loads((root / "trial.json").read_bytes())
-        self.assertEqual((trial["actual_http"], trial["expected_http"]), (2, 2))
+            capture_rc = gateway.replay(args, self.pack, task)
+            self.assertEqual(capture_rc, int(repeat_reply))
+            status = capture_rc or gateway.grade_capture(args, task)
+        trial = json.loads((root / ("capture.json" if capture_rc else "trial.json")).read_bytes())
+        self.assertEqual((trial["actual_http"], trial["expected_http"]), (3 if repeat_reply else 2, 2))
         shape = root / "request-shapes.jsonl"
         self.assertEqual(shape.exists(), inspect)
         shapes = [json.loads(line) for line in shape.read_text().splitlines()] if inspect else []
         if inspect:
             self.assertEqual([s["request"] for s in shapes], [0, 1])
         return status, checker.call_count, trial, shapes
+
+    def test_collect_only_records_rejected_wire_count(self):
+        rc, checks, capture, _ = self.replay("repeat-reply", False, repeat_reply=True)
+        self.assertEqual((rc, checks), (1, 0))
+        self.assertEqual(capture["status"], "failed")
+        self.assertIn("3 HTTP requests", capture["reason"])
+        self.assertIn("2 registered replies", capture["reason"])
+        self.assertEqual(capture["control_requests"], 0)
+        self.assertEqual(len(capture["rows"]), 1)
 
     def test_diagnostics_preserve_replay_checker_work_and_failures(self):
         for name, answer, expected_status, checks in [("pass", b"3", 0, 1), ("reject", b"4", 1, 2), ("missing", None, 1, 0)]:
