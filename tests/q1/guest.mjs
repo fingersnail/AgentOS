@@ -805,7 +805,7 @@ async function main(archive) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const dir = await mkdtemp(resolve(process.env.Q1_ARCHIVE_TMPDIR || tmpdir(), 'q1-deliveries-'));
   try {
-    const archive = new RowArchive(dir);
+    const archive = new RowArchive(dir, process.env.Q1_CHECKPOINT_PACK);
     await archive.stdout(await main(archive));
   }
   catch (err) { console.error(err.message); process.exitCode = 1; }

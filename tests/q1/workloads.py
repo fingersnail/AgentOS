@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 
-from .row_archive import read_rows
+from .row_archive import checkpoint_pack, read_rows
 from .boot_snapshot import boot_mechanisms
 from .tasks import check
 from .grading import assess, delivery_failure
@@ -120,20 +120,22 @@ def guest_batch(tasks, port, config, env=None, timeout_s=None, account_dir=None,
                                         public_outputs=str(progress.resolve()))), encoding="utf-8")
         final = directory / "final.json"
         errors = directory / "stderr.log"
-        try:
-            with final.open("wb") as stdout, errors.open("w+b") as stderr:
-                result = subprocess.run(["node", str(Path(__file__).with_name("guest.mjs")), str(spec)],
-                                        stdout=stdout, stderr=stderr, timeout=timeout+15,
-                                        env={**os.environ, "Q1_ARCHIVE_TMPDIR": str(directory)})
-                failure = ""
-                if result.returncode:
-                    stderr.seek(max(0, stderr.tell() - 2048))
-                    failure = stderr.read().decode(errors="replace").strip()[-500:] or f"gateway exited {result.returncode}"
-        except subprocess.TimeoutExpired:
-            failure = "gateway timed out"
-        finally:
-            if on_guest_exit is not None:
-                on_guest_exit()
+        with checkpoint_pack(progress) as pack:
+            try:
+                with final.open("wb") as stdout, errors.open("w+b") as stderr:
+                    result = subprocess.run(["node", str(Path(__file__).with_name("guest.mjs")), str(spec)],
+                                            stdout=stdout, stderr=stderr, timeout=timeout+15,
+                                            env={**os.environ, "Q1_ARCHIVE_TMPDIR": str(directory),
+                                                 "Q1_CHECKPOINT_PACK": str(pack.resolve())})
+                    failure = ""
+                    if result.returncode:
+                        stderr.seek(max(0, stderr.tell() - 2048))
+                        failure = stderr.read().decode(errors="replace").strip()[-500:] or f"gateway exited {result.returncode}"
+            except subprocess.TimeoutExpired:
+                failure = "gateway timed out"
+            finally:
+                if on_guest_exit is not None:
+                    on_guest_exit()
         if failure and env.get("Q1_SESSION_CLOCK"):
             # Node normally records the VM stop. A killed observer only has its host exit boundary.
             clock = Path(env["Q1_SESSION_CLOCK"])

@@ -17,6 +17,7 @@ from campaigns.rebuttal.checker_fixture import write_checker_bundle
 from q1 import bundle_gateway as gateway, fixed_gateway, workspace_archive
 from q1.bundle_task import BundleTask, participant
 from q1.grading import delivery_failure
+from q1.row_archive import checkpoint_pack, read_rows
 
 
 def lines(path, rows):
@@ -24,6 +25,31 @@ def lines(path, rows):
 
 
 class GatewayDiagnostics(unittest.TestCase):
+    def test_killed_gateway_keeps_previous_deliveries_and_latest_clocks(self):
+        path = self.root / "gateway-outputs.json"
+        module = Path(gateway.__file__).with_name("row-archive.mjs").as_uri()
+        writer = """
+            const {RowArchive} = await import(process.argv[1]);
+            const [directory, pack, path] = process.argv.slice(2);
+            const archive = new RowArchive(directory, pack);
+            const rows = [{id: 0, file: {path: 'app/猫', base64: 'AQI='}}, {id: 1, reply: null}];
+            await archive.checkpoint(path, rows);
+            rows[0].end_ns = 17;
+            rows[1].reply = 'complete';
+            await archive.checkpoint(path, rows);
+            await archive.store({base64: 'Aw=='});
+            process.kill(process.pid, 'SIGKILL');
+        """
+        expected = [{"id": 0, "file": {"path": "app/猫", "base64": "AQI="}, "end_ns": 17},
+                    {"id": 1, "reply": "complete"}]
+        with checkpoint_pack(path) as pack:
+            result = subprocess.run(["node", "--input-type=module", "-e", writer, module, self.root, pack, path])
+            self.assertEqual(result.returncode, -9)
+            self.assertEqual(json.loads(path.read_bytes())["pack"], pack.name)
+            self.assertEqual(list(read_rows(path)), expected)
+        self.assertFalse(pack.exists())
+        self.assertEqual(path.read_bytes(), json.dumps(expected, ensure_ascii=False, separators=(",", ":")).encode())
+
     def test_gateway_timeout_distinguishes_reply_from_delivery(self):
         timeout = "timeout after 180000 ms in q1-cli"
         self.assertEqual(delivery_failure(dict(reply=None, gateway_error=timeout)), "no final reply: " + timeout)
