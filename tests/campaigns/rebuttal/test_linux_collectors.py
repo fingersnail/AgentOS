@@ -148,6 +148,31 @@ class LinuxCollectorTest(unittest.TestCase):
             save(arm / "guest-tree.json", dict(exit_code=0))
             self.assertEqual(linux_guest_oom(arm, receipt), [])
 
+    def test_e3_memory_uses_one_task_table_at_the_first_confirmed_global_kill(self):
+        from campaigns.rebuttal.waiting_memory import DEPLOYMENT
+        from e3_memory import kernel_memory
+
+        header = ("[ 1.0] Tasks state (memory values in pages):\n"
+                  "[ 1.0] [  pid  ] uid tgid rss_anon name\n")
+        def dump(pid, scope, pages, name):
+            return (header + f"[ 1.0] [ {pid}] 1000 {pid} {pages} {name}\n"
+                    f"[ 1.1] oom-kill:constraint=CONSTRAINT_NONE,{scope},task={name},pid={pid},uid=1000\n"
+                    f"[ 1.2] Out of memory: Killed process {pid} ({name}) total-vm:200kB, "
+                    "anon-rss:144kB, file-rss:4kB, shmem-rss:16kB, UID:1000 pgtables:4kB oom_score_adj:0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            arm = Path(tmp)
+            tree = dict(deployment=DEPLOYMENT, exit_code=1)
+            (arm/"guest-tree.json").write_text(json.dumps(tree))
+            (arm/"deployment.json").write_text(json.dumps(dict(memory_mib=32768)))
+            (arm/"serial.log").write_text(dump(3, "oom_memcg=/a", 7, "other")
+                                         + dump(4, "global_oom", 22, "stock client")
+                                         + dump(5, "global_oom", 41, "later"))
+            result = kernel_memory(arm, tree)
+            self.assertEqual(result["confirmed_global_kills"], 2)
+            self.assertEqual(result["first"]["victim"]["pid"], 4)
+            self.assertEqual(result["first"]["by_comm"], {
+                "stock client": dict(processes=1, anon_pages=22, max_anon_pages=22, workload_uid_processes=1)})
+
     def test_linux_runtime_keeps_base_libraries_and_adds_missing_dependencies_once(self):
         from benchmarks.artifacts import digest_file
         from linux_vm import add_runtime_libraries

@@ -29,7 +29,8 @@ print(json.dumps([os.getpid(), resource.getrlimit(resource.RLIMIT_NOFILE),
                   os.getenv("Q1_LANE_NOFILE"), sys.stdin.readline().strip()]))
 sys.stdout.write("x" * 300000)
 """
-        limit = min(64, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        limit = 64 if soft == resource.RLIM_INFINITY else min(64, soft)
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "stdout"
             start = time.monotonic_ns()
@@ -108,6 +109,33 @@ print("client stderr", file=sys.stderr)
             self.assertEqual((spawned["pid"], reaped["event"], reaped["returncode"]),
                              (reaped["pid"], "reap", 19))
             self.assertEqual((root/"finished.jsonl").read_text(), "")
+
+    def test_failure_reaps_a_concurrent_client(self):
+        stub = """
+import os, signal, sys, time
+from pathlib import Path
+ready = Path(sys.argv[1])
+if sys.argv[2].endswith("waiting"):
+    ready.write_text(str(os.getpid()))
+    signal.pause()
+deadline = time.monotonic() + 5
+while not ready.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+sys.exit(19)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(cli="claude", argv=[sys.executable, "-c", stub, str(root/"ready")],
+                        arrivals=[[0, "s", t, t, None, None, None] for t in ("waiting", "failed")],
+                        effects=[[[]]] * 2, boundaries=[[None]] * 2)
+            with self.assertRaises(ExceptionGroup):
+                asyncio.run(replay(plan, root, root/"work", self.entry))
+            journal = list(map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines()))
+            self.assertEqual(len(journal), 4)
+            reaped = {r["turn_id"]: r for r in journal if r["event"] == "reap"}
+            self.assertEqual(reaped["failed"]["returncode"], 19)
+            self.assertEqual(reaped["waiting"]["returncode"], -9)
+            self.assertEqual(reaped["waiting"]["pid"], int((root/"ready").read_text()))
 
 
 if __name__ == "__main__":
