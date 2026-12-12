@@ -16,6 +16,7 @@ from unittest.mock import patch
 from campaigns.rebuttal.checker_fixture import write_checker_bundle
 from q1 import bundle_gateway as gateway, fixed_gateway, workspace_archive
 from q1.bundle_task import BundleTask, participant
+from q1.grading import delivery_failure
 
 
 def lines(path, rows):
@@ -23,6 +24,14 @@ def lines(path, rows):
 
 
 class GatewayDiagnostics(unittest.TestCase):
+    def test_gateway_timeout_distinguishes_reply_from_delivery(self):
+        timeout = "timeout after 180000 ms in q1-cli"
+        self.assertEqual(delivery_failure(dict(reply=None, gateway_error=timeout)), "no final reply: " + timeout)
+        row = dict(reply="complete", gateway_error=timeout)
+        self.assertEqual(delivery_failure(row), "delivery unfinished after final reply: " + timeout)
+        row["delivery_error"] = "gateway rejected export"
+        self.assertEqual(delivery_failure(row), "gateway rejected export")
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
