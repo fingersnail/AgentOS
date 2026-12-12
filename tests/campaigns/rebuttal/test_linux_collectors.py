@@ -4,6 +4,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 import resource
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,26 @@ from progress import monitored, preserve_checker_verdicts, progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_failed_wire_audits_preserve_other_configurations(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            audit = runpy.run_path(str(ext / "terminal-series.py"))["audit_capture"]
+            with tempfile.TemporaryDirectory() as tmp:
+                round_dir = Path(tmp) / "round-1"
+                raw = round_dir / "guest/raw"
+                raw.mkdir(parents=True)
+                (raw / "a-malformed.json").write_text("{")
+                (raw / "b-timeout.json").write_text(json.dumps({"sessions": [{"model_calls": 1}]}))
+                (raw / "c-complete.json").write_text(json.dumps({"sessions": [{"model_calls": 2}]}))
+                with patch("q1.model_delay.timed_calls", side_effect=[ValueError("interpreter timeout"), [1, 2]]) as calls:
+                    result = audit(round_dir, "none", 0, ["codex"])
+        self.assertEqual([c.args[0].name for c in calls.call_args_list], ["b-timeout", "c-complete"])
+        self.assertEqual(set(result["wire_errors"]), {"a-malformed", "b-timeout"})
+        self.assertEqual(result["wire_error"], result["wire_errors"]["a-malformed"][0])
+        self.assertEqual(result["wire_errors"]["b-timeout"], ["interpreter timeout"])
+        self.assertEqual(result["calls"], 2)
+        self.assertFalse(result["wire_verified"])
+
     def test_idle_watch_sees_original_verdicts_in_its_private_checker_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp) / "score"

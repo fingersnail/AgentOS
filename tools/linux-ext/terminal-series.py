@@ -43,16 +43,24 @@ def capture(args, folder, name, mode):
         cmd += ["--timing", str(args.timing)]
     with (folder / (name + ".log")).open("w") as log:
         rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
-    result = dict(directory=name, collect_rc=rc, calls=0, wire_verified=False)
+    return audit_capture(destination, mode, rc, args.cli)
+
+
+def audit_capture(destination, mode, rc, cli):
     from q1.model_delay import timed_calls
+    result = dict(directory=destination.name, collect_rc=rc, calls=0, wire_verified=False)
     try:
-        paths = list((destination / "guest/raw").glob("*.json"))
-        for path in paths:
+        paths = sorted((destination / "guest/raw").glob("*.json"))
+    except OSError as error:
+        paths = []
+        result["wire_error"] = str(error)
+    for path in paths:
+        try:
             data = json.loads(path.read_bytes())
             cell = destination / "guest/cells" / path.stem
             if data.get("cli") == "dsh":
                 from dsh_audit import audit_cell
-                plans = json.loads((folder / "logical-plans.json").read_bytes())
+                plans = json.loads((destination.parent / "logical-plans.json").read_bytes())
                 audit = audit_cell(cell, data, plans, mode, save_reports=True)
                 result["calls"] += audit["calls"]
                 controls = audit["client_control_requests"]
@@ -69,15 +77,16 @@ def capture(args, folder, name, mode):
             else:
                 expected = sum(s.get("model_calls", 0) for s in data["sessions"])
                 result["calls"] += len(timed_calls(cell, expected))
-        result["wire_verified"] = bool(paths) and rc == 0 and not result.get("wire_errors")
-    except (KeyError, TypeError, ValueError, OSError) as error:
-        result.update(wire_error=str(error))
-    if "dsh" in args.cli:
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            result.setdefault("wire_error", str(error))
+            result.setdefault("wire_errors", {})[path.stem] = [str(error)]
+    result["wire_verified"] = bool(paths) and rc == 0 and not result.get("wire_errors")
+    if "dsh" in cli:
         cells = result.get("dsh_cells", {}).values()
         result["execution_complete"] = bool(cells) and all(
             c["guest_completed"] == c["sessions"] and not c["missing_observations"] for c in cells)
     from terminal_bundles import captured
-    result["captured_sha256"] = captured(destination, providers="dsh" in args.cli)
+    result["captured_sha256"] = captured(destination, providers="dsh" in cli)
     return result
 
 
