@@ -44,14 +44,22 @@ def task_systems(root, count, uid, gid, port):
             subprocess.run(["/busybox", "umount", str(view)], check=True)
 
 
-def apply_profile(args, client, cli, root, lane):
+def apply_profile(args, client, cli, root, lane, *, isolated_shells=False):
     view = root / str(lane) / "usr"
     if not os.path.ismount(view) or not (root / "network.json").is_file():
         raise ValueError("missing the lane's private guest filesystem")
     mount = args.index("--ro-bind")
     if args[mount:mount+3] != ["--ro-bind", "/usr", "/usr"]:
         raise ValueError("unexpected task filesystem layout")
-    args[mount:mount+3] = ["--uid", "0", "--gid", "0", "--bind", str(view), "/usr"]
+    probe = []
+    if isolated_shells:
+        from recorded_lane import TASK, TASK_USR
+        # The launcher uses the guest's read-only system. The native CLI and
+        # each of its sibling shells share the registered writable task system.
+        args += ["--bind", str(view), TASK_USR]
+        probe = [*TASK, "--"]
+    else:
+        args[mount:mount+3] = ["--uid", "0", "--gid", "0", "--bind", str(view), "/usr"]
     args.extend(["--setenv", "USER", "root", "--tmpfs", "/etc", "--ro-bind", "/etc/passwd", "/etc/passwd",
                  "--ro-bind", "/etc/group", "/etc/group", "--tmpfs", "/var",
                  "--dir", "/var/lib/dpkg", "--dir", "/var/cache/apt/archives/partial",
@@ -64,7 +72,7 @@ def apply_profile(args, client, cli, root, lane):
         client.extend(["--settings", '{"sandbox":{"enabled":false}}'])
     policy = json.loads((root / "network.json").read_bytes())
     # Observe the IDs in the same namespace and mounts used for the CLI.
-    ids = subprocess.check_output([*args, "/usr/bin/python3", "-c",
+    ids = subprocess.check_output([*args, *probe, "/usr/bin/python3", "-c",
                                    "import os; print(os.geteuid(), os.getegid())"], text=True)
     uid, gid = map(int, ids.split())
     if (uid, gid) != (0, 0):

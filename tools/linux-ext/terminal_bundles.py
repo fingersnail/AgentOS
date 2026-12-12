@@ -17,8 +17,7 @@ from q1.replay_bundle import validate
 
 # A recorded exec owns its PID view. The CLI and session supervisor stay outside,
 # while the command keeps the lane's filesystem, working directory and task UID.
-RECORDED_EXEC = ("/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent",
-                 "--bind", "/", "/", "--proc", "/proc", "--")
+RECORDED_EXEC = ("/ext/bin/recorded-exec",)
 
 
 def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None, check=False):
@@ -134,6 +133,8 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None):
                 # Open/poll helpers must survive individual observations. Only the
                 # child they supervise enters its command namespace at open.
                 launcher = RECORDED_EXEC if ordinary_terminal_command(op) else ()
+                if launcher or "recorded_session" in op:
+                    plan["isolated_terminal_exec"] = True
                 argv = [*launcher, "/bin/bash", "-s"]
                 arguments = f"{argv!r},input={bash_stdin(cmd).encode()!r},cwd='/app'"
                 if terminal_job_lifetime_ms is not None and ordinary_terminal_command(op):

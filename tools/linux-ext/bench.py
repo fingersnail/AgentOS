@@ -256,11 +256,15 @@ def trial(cli, mode, task, steps, out, timeout, clock, scheduler, repeat, slot=N
             for k, v in env.items():
                 args.extend(["--setenv", k, v])
             environment = None
+            isolated_shells = False
             if os.environ.get("M7_TASK_VIEWS"):
                 from task_environment import apply_profile
                 if not bundle or not host_port:
                     raise ValueError("original task permissions require a fixed-provider guest bundle")
-                environment = apply_profile(args, client, cli, Path(os.environ["M7_TASK_VIEWS"]), lane)
+                # Preloaded slots provide their own unprivileged shell launcher.
+                isolated_shells = bool(plan and plan.get("isolated_terminal_exec") and not slot)
+                environment = apply_profile(args, client, cli, Path(os.environ["M7_TASK_VIEWS"]), lane,
+                                            isolated_shells=isolated_shells)
             if cli == "codex":
                 if plan and plan.get("codex_sync_shell") and not persistent:
                     client[-1:-1] = ["-c", "features.unified_exec=false"]
@@ -298,6 +302,8 @@ def trial(cli, mode, task, steps, out, timeout, clock, scheduler, repeat, slot=N
                 listener.bind(str(endpoint))
                 listener.listen(1)
                 args += ["--ro-bind", str(endpoint), "/session.sock", "--setenv", "M7_SESSION_SOCKET", "/session.sock"]
+            if isolated_shells:
+                client = ["/usr/bin/python3", "-IB", "/ext/recorded_lane.py", "lane", *client]
             if environment is not None:
                 environment["launch_argv"] = list(client)
                 (out / "task-environment.json").write_text(json.dumps(environment))

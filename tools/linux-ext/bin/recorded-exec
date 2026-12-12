@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ -S /run/m7-recorded-exec.sock ]; then
+    exec /usr/bin/python3 -IB /ext/recorded_lane.py shell "$@"
+fi
+exec /usr/bin/bwrap --unshare-user --unshare-pid --die-with-parent --bind / / --dev-bind /dev /dev --proc /proc -- "$@"

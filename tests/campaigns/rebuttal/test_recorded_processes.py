@@ -1,5 +1,6 @@
 """Process visibility and lifetime at the fixed Linux terminal entry point."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,9 +21,15 @@ class RecordedProcessTest(unittest.TestCase):
 
         query = "ps -ef | grep -E 'sigint_test|python3' | grep -v grep"
         start = ("readlink /proc/self/ns/pid > /app/session-ns\n"
+                 "id -u > /tmp/session-uid\n"
+                 "if [ \"$EXPECTED_UID\" = 0 ]; then echo registered > /usr/local/shared; fi\n"
                  "exec python3 -c 'import time; time.sleep(30)'")
         own_process = ("test -s /app/session-ns && test \"$(readlink /proc/self/ns/pid)\" != "
                        "\"$(cat /app/session-ns)\" || exit 3\n"
+                       "cat /dev/null && test \"$(cat /tmp/session-uid)\" = \"$EXPECTED_UID\" && "
+                       "test \"$(id -u)\" = \"$EXPECTED_UID\" || exit 4\n"
+                       "if (echo data > /fixture/probe) 2>/dev/null; then exit 6; fi\n"
+                       "if [ \"$EXPECTED_UID\" = 0 ]; then test \"$(cat /usr/local/shared)\" = registered || exit 5; fi\n"
                        "python3 -c 'import time; time.sleep(30)' & child=$!\n"
                        + query + "\nrc=$?\nkill \"$child\"\nwait \"$child\"\nexit \"$rc\"")
         running = "Process running with session ID 42\nOutput:\n"
@@ -43,15 +50,26 @@ class RecordedProcessTest(unittest.TestCase):
         operations = [[tools.translate(i, 0, turn["operations"][0])] for i, turn in enumerate(rounds)]
         plan = linux_plan(dict(file_plan=dict(rounds=operations, final_tool_reply=True)), terminal_job_lifetime_ms=8000)
 
-        with tempfile.TemporaryDirectory() as work:
-            command = ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-                       "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc",
-                       "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/measure", "--bind", work, "/app",
-                       "/usr/bin/python3", "-B", "-c", "import json,sys\nfor step in json.load(sys.stdin): exec(step)"]
-            result = subprocess.run(command, input=json.dumps(plan["linux"]), text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-1800:])
-        self.assertIn("Q593 exit=1", result.stdout)
-        receipts = [json.loads(line[5:]) for line in result.stdout.splitlines() if line.startswith("Q593 {")]
-        self.assertEqual([r["state"] for r in receipts], ["running", "running", "exited"])
-        self.assertTrue(receipts[-1]["interrupted"])
-        self.assertEqual(receipts[-1]["exit_code"], 130)
+        for mapped in (False, True):
+            with self.subTest(mapped=mapped), tempfile.TemporaryDirectory() as work:
+                locked = Path(work) / "fixture"
+                locked.mkdir()
+                command = ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                           "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc",
+                           "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/measure", "--ro-bind", str(ext), "/ext",
+                           "--bind", work, "/app", "--ro-bind", str(locked), "/fixture",
+                           "--setenv", "EXPECTED_UID", str(0 if mapped else os.getuid())]
+                if mapped:
+                    system = Path(work) / "local"
+                    system.mkdir()
+                    command += ["--ro-bind", "/usr", "/run/m7-task-usr", "--bind", str(system),
+                                "/run/m7-task-usr/local", "/usr/bin/python3", "-IB", "/ext/recorded_lane.py", "lane"]
+                command += ["/usr/bin/python3", "-B", "-c", "import json,sys\nfor step in json.load(sys.stdin): exec(step)"]
+                result = subprocess.run(command, input=json.dumps(plan["linux"]), text=True,
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-1800:])
+                self.assertIn("Q593 exit=1", result.stdout)
+                receipts = [json.loads(line[5:]) for line in result.stdout.splitlines() if line.startswith("Q593 {")]
+                self.assertEqual([r["state"] for r in receipts], ["running", "running", "exited"])
+                self.assertTrue(receipts[-1]["interrupted"])
+                self.assertEqual(receipts[-1]["exit_code"], 130)
