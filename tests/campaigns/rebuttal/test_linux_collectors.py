@@ -222,6 +222,77 @@ class LinuxCollectorTest(unittest.TestCase):
             self.assertEqual([row["exit_code"] for row in replay.shell_terminals], [0])
             self.assertEqual(len(replay.sent), 2)
 
+    def test_reference_shell_registration_survives_guest_reopen(self):
+        from campaigns.rebuttal.checker_fixture import write_checker_bundle
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]), tempfile.TemporaryDirectory() as tmp:
+            from terminal_bundles import linux_plan, read_index, register
+
+            root = Path(tmp)
+            source = root / "source"
+            digest = write_checker_bundle(source, "reference_solution", outputs=["/app/answer"],
+                                          command="printf 3 > /app/answer")
+            plans = []
+            for separate in (False, True):
+                registration = root / str(separate)
+                _, entries = register(registration, [(source, digest)], [], separate_shell_deadlines=separate,
+                                      job_lifetime_ms=90_000)
+                spec = read_index(registration / "bundle-index.json")["sum"]
+                self.assertEqual(entries["sum"], spec["file_plan"])
+                plans.append(dict(spec["file_plan"]))
+            self.assertEqual(plans[1].pop("terminal_observations"), [0])
+            self.assertEqual(plans[0], plans[1])
+
+            # The same signed exec can instead map to native compute in mode B.
+            spec["file_plan"] = plans[0]
+            spec["native_steps"] = {"0": dict(kind="compute", output="/app/answer", linux_python="pass")}
+            self.assertNotIn("terminal_observations", linux_plan(spec, observe_reference_shells=True))
+
+    def test_reference_codex_yield_precedes_final_closeout(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        script = "1" * 64
+        with patch.object(sys, "path", [str(ext), *sys.path]), patch.dict(os.environ, AGENT_OS_D77_SCRIPT_SHA256=script):
+            from replay import Replay
+            from q1.linux_wire import verify_controls
+
+            tools = [dict(name="exec_command", parameters={"properties": {"cmd": {}, "yield_time_ms": {}}}),
+                     dict(name="write_stdin", parameters={"properties": {"max_output_tokens": {}}})]
+            plan = dict(rounds=[[dict(tool="declare_delivery"), dict(tool="exec_command")]],
+                        sha256=script, final_tool_reply=True, terminal_observations=[0])
+
+            def observation(call, page):
+                return dict(tools=tools, input=[dict(type="function_call_output", call_id=call, output=page)])
+
+            for exit_code in (0, 7):
+                with self.subTest(exit_code=exit_code):
+                    replay = Replay(["pass"], False, None, plan=plan, cli="codex")
+                    reply, _ = replay.response("responses", dict(tools=tools))
+                    first, = reply["output"]
+                    self.assertEqual(first["name"], "exec_command")
+                    self.assertEqual(json.loads(first["arguments"])["yield_time_ms"], 30_000)
+                    reply, _ = replay.response("responses", observation(first["call_id"],
+                                               "Process running with session ID 28\nOutput:\nfirst"))
+                    poll, = reply["output"]
+                    self.assertEqual(poll["name"], "write_stdin")
+                    self.assertEqual(json.loads(poll["arguments"]),
+                                     dict(session_id=28, chars="", yield_time_ms=5000, max_output_tokens=8192))
+                    request = observation(poll["call_id"], f"Process exited with code {exit_code}\nOutput:\nlast")
+                    if exit_code:
+                        with self.assertRaisesRegex(ValueError, "exited 7"):
+                            replay.response("responses", request)
+                    else:
+                        replay.response("responses", request)
+                        self.assertEqual(replay.response_control, dict(kind="replay_end", after_round=0))
+                        verify_controls(dict(shell_controls=replay.shell_controls, shell_terminals=replay.shell_terminals,
+                                             pending_tool_polls=replay.polls), plan)
+                    self.assertEqual([r["exit_code"] for r in replay.shell_terminals], [exit_code])
+                    self.assertEqual(len(replay.sent), 1)
+
+            replay = Replay(["pass"], False, None, plan=plan, cli="codex")
+            replay.response("responses", dict(tools=tools))
+            with self.assertRaisesRegex(ValueError, "missing native shell result for call_0"):
+                replay.response("responses", observation("unrelated", "Process exited with code 0"))
+
     def test_failed_linux_peer_reports_only_confirmed_global_oom_victims(self):
         from campaigns.rebuttal import waiting_memory
         from export import linux_guest_oom

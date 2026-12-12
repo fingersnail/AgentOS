@@ -290,16 +290,6 @@ class Replay:
                     and turn - 1 not in self.plan.get("terminal_observations", ())):
                 from shell_continuation import require_foreground_bash_result
                 require_foreground_bash_result(req, f"call_{ordinal - 1}", turn - 1)
-            if turn == len(self.plan["rounds"]):
-                script = self.plan.get("sha256")
-                if (self.plan.get("final_tool_reply") is True and 0 < turn == len(self.codes) and script
-                        and script == os.environ.get("AGENT_OS_D77_SCRIPT_SHA256")):
-                    # Mirror the gateway's single transport closeout. Only shell polls
-                    # are subtracted from the wire ordinal, so a later request fails.
-                    self.response_control = {"kind": "replay_end", "after_round": turn - 1}
-                    self.logical_index = None
-                    return events(route, ordinal, None, "complete", control=True)
-                raise ValueError("request outside the fixed sequence")
         if turn == 0 and self.ready_clients:
             self.rendezvous = self.ready_clients.arrive()
         session = self.plan.get("terminal_session") if self.plan else None
@@ -307,7 +297,8 @@ class Replay:
                                     or len(session["writes"]) + 1 != len(self.codes)):
             raise ValueError("interactive replay requires one Codex PTY turn per command")
         registered = self.plan and turn-1 in self.plan.get("terminal_observations", ())
-        if registered and self.cli != "dsh" and session is None and not self.persistent and ordinal:
+        if (registered and session is None and not self.persistent and 0 < turn <= len(self.tools)
+                and self.tools[turn - 1][1] in ("exec_command", "Bash")):
             from shell_continuation import observe
             seen = observe(route,req,tools,turn-1,ordinal,self.pending_shell,catalog)
             if seen:
@@ -320,6 +311,15 @@ class Replay:
                 self.shell_terminals.append(receipt)
                 if receipt["exit_code"] != 0:
                     raise ValueError(f"native adapter process exited {receipt['exit_code']}")
+        if self.plan and turn == len(self.plan["rounds"]):
+            script = self.plan.get("sha256")
+            if (self.plan.get("final_tool_reply") is True and 0 < turn == len(self.codes) and script
+                    and script == os.environ.get("AGENT_OS_D77_SCRIPT_SHA256")):
+                # A yielded final command still has to finish before the single transport closeout.
+                self.response_control = {"kind": "replay_end", "after_round": turn - 1}
+                self.logical_index = None
+                return events(route, ordinal, None, "complete", control=True)
+            raise ValueError("request outside the fixed sequence")
         running = None
         previous_output = None
         if codex and not self.persistent and turn:

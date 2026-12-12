@@ -92,7 +92,7 @@ def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None,
     return result
 
 
-def linux_plan(spec, *, terminal_job_lifetime_ms=None):
+def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=False):
     if terminal_job_lifetime_ms is not None and (
             type(terminal_job_lifetime_ms) is not int or terminal_job_lifetime_ms <= 0):
         raise ValueError("terminal job lifetime must be a positive integer")
@@ -112,7 +112,8 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None):
     for i, ops in enumerate(adapter_rounds):
         native = spec.get("native_steps", {}).get(str(i), {})
         shells = [op for op in ops if op["tool"] == "exec_command"]
-        if shells and all(op.get("terminal_observation") for op in shells):
+        if shells and (all(op.get("terminal_observation") for op in shells)
+                       or (observe_reference_shells and native.get("kind") != "compute")):
             terminal_rounds.append(i)
         previews = [op["shell_preview"] for op in shells if op.get("shell_preview") and native.get("kind") != "compute"]
         if previews:
@@ -284,7 +285,9 @@ def register(folder, requested, volumes, *, sync_shell=False, job_lifetime_ms=No
             raise ValueError("missing pinned tool volume for " + name)
         spec = participant(pack, source / "blobs", job_lifetime_ms=job_lifetime_ms,
                            terminal_images=separate_shell_deadlines, session_launcher=RECORDED_EXEC)
-        plans[name] = linux_plan(spec, terminal_job_lifetime_ms=job_lifetime_ms if separate_shell_deadlines else None)
+        observe_reference_shells = separate_shell_deadlines and pack["provider_source"] == "reference_solution"
+        plans[name] = linux_plan(spec, terminal_job_lifetime_ms=job_lifetime_ms if separate_shell_deadlines else None,
+                                 observe_reference_shells=observe_reference_shells)
         target = folder / "bundles" / sha
         (target / "blobs").mkdir(parents=True)
         for checksum in pack["blobs"]:
@@ -295,6 +298,9 @@ def register(folder, requested, volumes, *, sync_shell=False, job_lifetime_ms=No
         validate(target, sha)
         entries[name] = dict(sha256=sha, volume=locations.get(required), source=pack["provider_source"],
                              workspace_metadata=spec["workspace_metadata"])
+        if observe_reference_shells and plans[name].get("terminal_observations"):
+            # The guest reopens this index. Older registrations retain their original foreground behavior.
+            entries[name]["observe_reference_shells"] = True
         if plans[name].get("job_lifetime_ms"):
             entries[name]["job_lifetime_ms"] = job_lifetime_ms
         if plans[name].get("terminal_job_lifetime_ms"):
@@ -329,7 +335,11 @@ def read_index(index, *, mirror_dir=None, volumes_dir=None):
         # Earlier timed registrations used a single foreground wait for images.
         spec = participant(pack, source / "blobs", job_lifetime_ms=entry.get("job_lifetime_ms"),
                            terminal_images=entry.get("terminal_images", False), session_launcher=RECORDED_EXEC)
-        spec["file_plan"] = linux_plan(spec, terminal_job_lifetime_ms=entry.get("terminal_job_lifetime_ms"))
+        observe_reference_shells = entry.get("observe_reference_shells", False)
+        if type(observe_reference_shells) is not bool or (observe_reference_shells and entry["source"] != "reference_solution"):
+            raise ValueError("reference shell observations require a reference solution")
+        spec["file_plan"] = linux_plan(spec, terminal_job_lifetime_ms=entry.get("terminal_job_lifetime_ms"),
+                                       observe_reference_shells=observe_reference_shells)
         if "sync_shell_sha256" in entry:
             if entry["sync_shell_sha256"] != select_sync_shell(spec["file_plan"], name):
                 raise ValueError(f"{name}: synchronous shell registration changed")

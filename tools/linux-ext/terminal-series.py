@@ -283,7 +283,7 @@ def main():
     p.add_argument("--task-vm", action="store_true", help="use the original task user in each isolated Q553 guest lane")
     p.add_argument("--codex-sync-shell", action="store_true", help="use the Q566 synchronous shell for registered task bundles")
     p.add_argument("--separate-shell-deadlines", action=argparse.BooleanOptionalAction, default=None,
-                   help="give recorded terminal commands the registered job lifetime across foreground reads")
+                   help="follow live reference shells and apply registered job lifetimes to recorded terminal commands")
     p.add_argument("--timing", type=Path)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--warmup", type=int, default=1)

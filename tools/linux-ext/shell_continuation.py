@@ -134,7 +134,7 @@ def observe(route, req, tools, logical, ordinal, pending, catalog):
     if not isinstance(text, str):
         if pending:
             raise ValueError("missing native result for the outstanding shell control")
-        return None
+        raise ValueError(f"missing native shell result for {source} at round {logical}")
     page = codex_page(text) if route == "responses" else claude_page(text,pending)
     if page is None:
         if pending:
