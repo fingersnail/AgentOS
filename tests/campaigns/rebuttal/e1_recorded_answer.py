@@ -24,6 +24,24 @@ def read(path, digest=None):
     return json.loads(body)
 
 
+def linux_arms(captured, sealed, directory, width, variants):
+    # Multi-lane runs name their file "terminal-mix". The sealed record owns
+    # the configuration identity and the per-lane task names.
+    seen = set()
+    raw_dir = Path("pair/data") / directory / "guest/raw"
+    for key in captured:
+        path = Path(key)
+        if path.parent != raw_dir or path.suffix != ".json":
+            continue
+        arm = sealed(str(path.relative_to("pair/data")))
+        identity = arm["cli"], arm["scheduler"], arm["interpreter"]
+        require(arm["requested"] == width and identity in variants and identity not in seen,
+                "Unexpected or duplicated Linux arm")
+        seen.add(identity)
+        yield path.stem, arm["sessions"]
+    require(seen == variants, "Incomplete Linux configuration set")
+
+
 def verify(root, bundle):
     bundle_sha = sha256((bundle / "bundle.json").read_bytes()).hexdigest()
     pack = validate(bundle, bundle_sha)
@@ -92,17 +110,18 @@ def verify(root, bundle):
     require(series["bundles"][task]["sha256"] == bundle_sha and series["sessions"] == [width]
             and series["repeat"] == 1 and series["warmup"] == 0, "Linux series registration differs")
     trial, = series["rounds"]
-    variants = list(product(("claude", "codex"), ("off", "on"), ("default", "resident")))
+    variants = set(product(("claude", "codex"), ("off", "on"), ("default", "resident")))
     require(trial["wire_verified"] and trial["collect_rc"] == 0 and trial["missing_submissions"] == 0
             and trial["file_rounds_verified"] == width * len(variants) * len(plan["rounds"]), "Incomplete Linux work")
     directory = "linux/" + trial["directory"]
-    for cli, policy, mode in variants:
-        name = f"{width}-{cli}-{policy}-{mode}-{task}"
-        rows = sealed(f"{directory}/guest/raw/{name}.json")["sessions"]
+    logical_rounds = list(range(len(plan["rounds"])))
+    for name, rows in linux_arms(captured, sealed, directory, width, variants):
         require(sorted(r["session"] for r in rows) == list(range(width)), "Missing Linux lanes")
         for row in rows:
             lane = row["session"]
-            require(row["completed"] and len(row["file_rounds"]) == len(plan["rounds"]), "Incomplete Linux lane")
+            require(row["task"] == task and row.get("completed") is True
+                    and [turn["logical_round"] for turn in row["file_rounds"]] == logical_rounds,
+                    "Incomplete Linux lane")
             require(submission(row["original_check"], f"{directory}/checks/{name}/{lane}/check.json") == gateway_files[lane],
                     "Linux and gateway workspace envelopes differ")
     common = sorted(set.intersection(*failure_sets))
