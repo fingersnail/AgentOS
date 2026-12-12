@@ -123,6 +123,8 @@ class RecordedTools:
                 raw = payload[1].encode()
                 receipt.update(original_bytes=len(raw), original_sha256=hashlib.sha256(raw).hexdigest())
             op["recorded_session"] = receipt
+            if self.session_launcher:
+                op["session_observer_argv"] = values
         return op
 
     def translate(self, ordinal, index, op):

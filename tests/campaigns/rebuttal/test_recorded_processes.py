@@ -1,7 +1,10 @@
 """Process visibility and lifetime at the fixed Linux terminal entry point."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -10,6 +13,50 @@ import unittest
 from unittest.mock import patch
 
 from q1.recorded_tools import RecordedTools
+
+
+class RecordedObserverTest(unittest.TestCase):
+    def test_observer_keeps_worker_descriptors_private_and_reports_the_real_exit(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from terminal_bundles import linux_plan
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            journal = work / "observations"
+            script_sha = hashlib.sha256(os.fsencode(directory)).hexdigest()
+            script = dict(script_sha256=script_sha, rounds=[dict(operations=[dict(tool="message")])] * 3)
+            stat = work.stat()
+            job = Path("/tmp") / f"e1-session-{os.getuid()}-{stat.st_dev}-{stat.st_ino}-{script_sha}-777"
+            self.addCleanup(shutil.rmtree, job, True)
+            tools = RecordedTools(script, directory, job_lifetime_ms=8000, session_launcher=("/usr/bin/env",))
+            events = [
+                tools.session("open", 777, 0, 0, 50, "exec /bin/sleep 30"),
+                tools.session("interrupt", 777, 1, 0, 50, "130"),
+                tools.session("poll", 777, 2, 0, 50, "0"),
+            ]
+            plan = linux_plan(dict(file_plan=dict(rounds=[[op] for op in events], final_tool_reply=True)))
+            self.assertEqual(plan["adapter_wait_ms"], {"0": 5050, "1": 5050, "2": 5050})
+            self.assertEqual(set(plan["job_lifetime_ms"].values()), {8000})
+            context = {}
+            original_cwd = os.getcwd()
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as probe, patch.dict(os.environ, Q593_OBSERVATIONS=str(journal)):
+                with os.fdopen(writer, "wb"):
+                    exec(plan["linux"][0], context)
+                self.assertTrue(select.select([probe], [], [], .5)[0], "job inherited the worker's descriptor")
+                self.assertEqual(probe.read(1), b"")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(os.getpid).result()
+                    with patch.object(os, "fork", side_effect=AssertionError("forked a threaded interpreter")):
+                        exec(plan["linux"][1], context)
+                with self.assertRaisesRegex(RuntimeError, "poll exited 1"):
+                    exec(plan["linux"][2], context)
+            receipts = [json.loads((journal / f"777-{i}-0.json").read_bytes()) for i in range(3)]
+            self.assertEqual([r["state"] for r in receipts], ["running", "exited", "exited"])
+            self.assertTrue(receipts[1]["interrupted"])
+            self.assertEqual([r["exit_code"] for r in receipts], [None, 130, 130])
+            self.assertEqual(os.getcwd(), original_cwd)
 
 
 @unittest.skipUnless(shutil.which("bwrap"), "requires Linux bubblewrap")

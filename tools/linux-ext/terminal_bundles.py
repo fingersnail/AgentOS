@@ -9,7 +9,7 @@ from q1.bundle_task import participant
 from q1.file_plan import canonical
 from q1.recorded_listing import check_listing, compact_preview, registered_listing
 from q1.recorded_preview import check_linux_preview, registered_clock
-from q1.recorded_tools import ordinary_terminal_command
+from q1.recorded_tools import SESSION, ordinary_terminal_command
 from q1.reference_shell import bash_stdin
 from q1.reference_volume import digest as volume_digest, linux_tree
 from q1.replay_bundle import validate
@@ -18,6 +18,44 @@ from q1.replay_bundle import validate
 # A recorded exec owns its PID view. The CLI and session supervisor stay outside,
 # while the command keeps the lane's filesystem, working directory and task UID.
 RECORDED_EXEC = ("/ext/bin/recorded-exec",)
+
+
+def run_session_observer(source, argv):
+    """Run the registered observer in a private child of the active Python interpreter."""
+    import os
+    import subprocess
+    import sys
+    import traceback
+
+    archive = os.environ.get("Q593_OBSERVATIONS") or "/measure/recorded-sessions"
+    if len(os.listdir("/proc/self/task")) > 1:
+        # A library in this worker can own native threads and locks across turns.
+        program = "import sys\nsys.argv[1:] = " + repr(argv) + "\n" + source
+        subprocess.run(["/usr/bin/python3", "-B", "-"], input=program.encode(),
+                       env=dict(os.environ, Q593_OBSERVATIONS=archive), check=True)
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # A detached job supervisor can outlive this call. It must never
+            # retain the CLI control stream or a descriptor from a previous turn.
+            os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+            os.environ["Q593_OBSERVATIONS"] = archive
+            module = {"__name__": "recorded_session"}
+            exec(compile(source, "<recorded_session>", "exec"), module)
+            module["main"](*argv)
+            code = 0
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    if code:
+        raise RuntimeError(f"recorded session {argv[0]} exited {code}")
 
 
 def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None, check=False):
@@ -119,6 +157,13 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None):
                     cmd = op["recorded_exit"]["command"]
                 if "recorded_session" in op:
                     recorded_sessions[f"{i}/{index}"] = op["recorded_session"]
+                    # Standalone observers use only the standard library. Volume-backed
+                    # commands use the shell's package and linker environment below.
+                    if "session_observer_argv" in op and not volume_root and not preview:
+                        plan["isolated_terminal_exec"] = True
+                        statements.append(inspect.getsource(run_session_observer))
+                        statements.append(f"run_session_observer({SESSION.read_text()!r}, {op['session_observer_argv']!r})")
+                        continue
                 if "job_lifetime_ms" in op:
                     cmd = 'export Q593_OBSERVATIONS="${Q593_OBSERVATIONS:-/measure/recorded-sessions}"\n' + cmd
                 if volume_root:
