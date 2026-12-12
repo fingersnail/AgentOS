@@ -28,11 +28,12 @@ def run_session_observer(source, argv):
     import traceback
 
     archive = os.environ.get("Q593_OBSERVATIONS") or "/measure/recorded-sessions"
+    child_env = dict(Q593_OBSERVATIONS=archive, PYTHONDONTWRITEBYTECODE="1")
     if len(os.listdir("/proc/self/task")) > 1:
         # A library in this worker can own native threads and locks across turns.
         program = "import sys\nsys.argv[1:] = " + repr(argv) + "\n" + source
         subprocess.run(["/usr/bin/python3", "-B", "-"], input=program.encode(),
-                       env=dict(os.environ, Q593_OBSERVATIONS=archive), check=True)
+                       env=dict(os.environ, **child_env), check=True)
         return
     sys.stdout.flush()
     sys.stderr.flush()
@@ -43,7 +44,7 @@ def run_session_observer(source, argv):
             # A detached job supervisor can outlive this call. It must never
             # retain the CLI control stream or a descriptor from a previous turn.
             os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-            os.environ["Q593_OBSERVATIONS"] = archive
+            os.environ.update(child_env)
             module = {"__name__": "recorded_session"}
             exec(compile(source, "<recorded_session>", "exec"), module)
             module["main"](*argv)
@@ -174,6 +175,8 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None):
                            f'if [[ -d "{shared}" && ( -d "{lib}/numpy" || -f "{shared}/libgfortran.so.5" ) ]]; then\n'
                            f'  export LD_LIBRARY_PATH="{shared}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
                            'fi\n' + cmd)
+                # The gateway suppresses bytecode writes when a recorded shell imports from the workspace.
+                cmd = "export PYTHONDONTWRITEBYTECODE=1\n" + cmd
                 statements.append("import subprocess")
                 # Open/poll helpers must survive individual observations. Only the
                 # child they supervise enters its command namespace at open.

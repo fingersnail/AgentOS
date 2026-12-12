@@ -16,6 +16,29 @@ from q1.recorded_tools import RecordedTools
 
 
 class RecordedObserverTest(unittest.TestCase):
+    def test_import_in_recorded_shell_preserves_workspace(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from terminal_bundles import linux_plan
+
+        cmd = """python3 -c 'from sample import answer; print(answer)' > result"""
+        op = dict(tool="exec_command", arguments=dict(cmd=cmd))
+        plan = linux_plan(dict(file_plan=dict(rounds=[[op]], final_tool_reply=True)))
+        run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+            work = Path(directory)
+            (work / "sample.py").write_text("answer = 42\n")
+
+            def run_in_workspace(command, *, cwd, **kwargs):
+                self.assertEqual(cwd, "/app")
+                return run(command, cwd=work, **kwargs)
+
+            with patch.object(subprocess, "run", side_effect=run_in_workspace):
+                exec(plan["linux"][0], {})
+            self.assertEqual((work / "result").read_text(), "42\n")
+            self.assertEqual({p.name for p in work.iterdir()}, {"sample.py", "result"})
+
     def test_observer_keeps_worker_descriptors_private_and_reports_the_real_exit(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):
