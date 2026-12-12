@@ -3,6 +3,7 @@ from functools import lru_cache
 import hashlib
 from inspect import getattr_static
 import json
+import os
 from pathlib import Path
 
 from q1.tasks import check
@@ -71,6 +72,8 @@ def check_once(task, data, directory):
             stdout.write((("PASS" if passed else "FAIL")+" "+reason+"\n").encode())
             failures = set() if passed else {task.name}
     verdict = dict(passed=passed, reason=reason, failed_checks=sorted(failures))
+    if hasattr(os, "sched_getaffinity"):
+        verdict["checker_cpus"] = sorted(os.sched_getaffinity(0))
     timeout = getattr(task, "checker_timeout_s", None)
     if isinstance(timeout, (float, int)):
         verdict["checker_timeout_s"] = timeout

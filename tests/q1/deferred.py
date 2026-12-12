@@ -38,7 +38,8 @@ def grade_files(directory, tasks, rows, outputs_sha256, checker_window=None):
             save(directory / "answers" / f"{i:04d}-{task.name}" / "checker-window.json", checker_window)
         return row | graded
 
-    return checked_map(grade, enumerate(zip(tasks, captured, rows, strict=True)))
+    entries = enumerate(zip(tasks, captured, rows, strict=True))
+    return checked_map(grade, entries, task_name=lambda entry: entry[1][0].name)
 
 
 def grade_fixed_series(root, cache, *, timing_hashes=(), checker_window=None):

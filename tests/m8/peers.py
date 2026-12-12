@@ -261,7 +261,7 @@ def grade_gateway(folder, assigned, *, deferred=False):
     entries = enumerate(zip(assigned, rows, strict=True))
     if deferred:
         from q1.grade_pool import checked_map
-        results = checked_map(grade, entries)
+        results = checked_map(grade, entries, task_name=lambda entry: entry[1][0].name)
     else:
         results = map(grade, entries)
     return gateway_quality(results) | {"http409": conflicts}

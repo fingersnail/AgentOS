@@ -71,7 +71,7 @@ def grade_batches(batches, directory, supplied=None):
     # The async checker waits for subprocesses. Share the same worker budget
     # across widths so single-session checks do not serialize an entire round.
     entries = ((data, row) for data in batches for row in data["sessions"])
-    checked_map(grade, entries)
+    checked_map(grade, entries, task_name=lambda entry: entry[1].get("task", entry[0]["task"]))
 
 
 def grade_batch(data, directory):
