@@ -64,12 +64,14 @@ class ReplayEntryTest(unittest.TestCase):
         with (tempfile.TemporaryFile() as lease,
               patch.object(slots, "kit", return_value=self.root),
               patch.object(slots, "grade_lease", side_effect=lambda _: contextlib.nullcontext((lease, {"vm_mib": 1}))),
-              patch.dict(os.environ, {"TMPDIR": str(self.root)}),
               patch.object(subprocess, "check_output", return_value=b"tests/campaigns/rebuttal/checker_vm.py\0"),
               patch.object(subprocess, "Popen", side_effect=launch),
               patch.object(model_pair, "grade_vm", wraps=checker_vm.run) as checker):
             for outer, inner, timeout, answer, status in cases:
-                with self.subTest(outer=outer, inner=inner):
+                with self.subTest(outer=outer, inner=inner), patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+                    checker.reset_mock()
+                    if not outer and not inner:
+                        os.environ.pop("TMPDIR")
                     (self.data / "answer").write_text(answer)
                     (self.data.parent / "guest-exit").unlink(missing_ok=True)
                     rc = model_pair.main(["--phase", "grade", "--image", str(self.image), *outer,
@@ -78,7 +80,6 @@ class ReplayEntryTest(unittest.TestCase):
                     self.assertEqual(int((self.data.parent / "guest-exit").read_text()), status)
                     checker.assert_called_once()
                     self.assertEqual(checker.call_args.args[0].timeout, timeout)
-                    checker.reset_mock()
 
     def test_capture_arguments_and_failure_are_preserved(self):
         for options in ([], ["--timeout", "9"]):

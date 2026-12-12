@@ -100,7 +100,7 @@ def run_reserved(a, quality, vm, lease, info):
             if (Path(package) / "bundle_task.py").is_file():
                 root = Path(package).resolve().parents[1]
                 break
-    with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"], prefix="grading-") as tmp:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix="grading-") as tmp:
         job = Path(tmp)
         shutil.copytree(a.bundle, job / "bundle")
         if a.volume:
@@ -174,7 +174,7 @@ if __name__ == "__main__":
         raise SystemExit(run(args))
     # Isolate this guest's writable export from its sibling Linux arm.
     capture = args.capture_dir
-    with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"], prefix="checker-capture-") as tmp:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"), prefix="checker-capture-") as tmp:
         args.arm = Path(tmp)
         shutil.copytree(capture, args.arm / "data")
         try:
