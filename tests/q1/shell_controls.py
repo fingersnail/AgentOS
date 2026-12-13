@@ -3,6 +3,18 @@ import hashlib
 import json
 
 
+class MissingTerminal(ValueError):
+    """An observed command still has pending reads when its trace ends or advances."""
+
+    def __init__(self, reason, pending, issued):
+        super().__init__(reason)
+        self.turn = min(page["round"] for page in pending.values())
+        self.count = len(pending)
+        # Each pending entry is the tail of a contiguous zero-based chain.
+        self.open_reads = sum(page["number"] + 1 for page in pending.values())
+        self.linked = issued - self.open_reads
+
+
 def page_matches(claim, records):
     record = records[claim["source"]]
     job = json.loads(record["result"])
@@ -17,21 +29,28 @@ def page_matches(claim, records):
         raise ValueError("shell control page differs from its captured bytes")
 
 
-def observations(root, trace):
+def page_ids(trace):
     wanted = set()
     for calls in trace.values():
         for call in calls:
             if control := call.get("shell_control"):
                 wanted.update((control["source"], control["id"]))
+    return wanted
+
+
+def remember_page(item, wanted, records):
+    name = item.get("call")
+    if name in wanted and records.setdefault(name, item)["result"] != item["result"]:
+        raise ValueError("conflicting shell tool result for " + name)
+
+
+def observations(root, trace):
+    wanted = page_ids(trace)
     records = {}
     if wanted:
         with (root / "tool-results.jsonl").open() as stream:
             for line in stream:
-                item = json.loads(line)
-                name = item.get("call")
-                if name in wanted:
-                    if records.setdefault(name, item)["result"] != item["result"]:
-                        raise ValueError("conflicting shell tool result for " + name)
+                remember_page(json.loads(line), wanted, records)
     return records
 
 
@@ -66,7 +85,7 @@ def logical_calls(calls, message, plan, records):
         control = call.get("shell_control")
         if not control:
             if pending:
-                raise ValueError("logical turn advanced before a real shell terminal")
+                raise MissingTerminal("logical turn advanced before a real shell terminal", pending, len(ids))
             logical.append(call)
             continue
         turn, index, number = control["round"], control["index"], control["number"]
@@ -95,5 +114,5 @@ def logical_calls(calls, message, plan, records):
         pending[control["id"]] = control
         ids.add(control["id"])
     if pending:
-        raise ValueError("missing terminal return for issued shell control")
-    return logical, dict(count=len(ids), output_bytes=control_bytes, wait_ns=wait_ns)
+        raise MissingTerminal("missing terminal return for issued shell control", pending, len(ids))
+    return logical, {"count": len(ids), "output_bytes": control_bytes, "wait_ns": wait_ns}

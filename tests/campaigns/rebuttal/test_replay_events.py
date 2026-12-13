@@ -11,12 +11,14 @@ from pathlib import Path
 from campaigns.rebuttal.replay_events import (
     audit,
     compare_output,
+    guest_controls,
     native_actions,
     observations,
     streams,
     trace,
 )
 from campaigns.rebuttal.replay_work import digest
+from q1 import shell_controls
 
 
 def response(i, start):
@@ -36,6 +38,93 @@ def response(i, start):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_gateway_pages_require_the_same_process_and_terminal_bytes(self):
+        plan = {"sha256": "script", "terminal_observations": ["0/0", "1/0"]}
+        records = {}
+
+        def page(turn, final):
+            stem = f"m_{turn}_0"
+            text = "b" if final else "a"
+            item = {
+                "activity": turn,
+                "output": "stdout",
+                "stream": "stdout+stderr",
+                "version": int(final),
+                "text": text,
+                "state": "completed" if final else "running",
+                "exit_code": 0 if final else None,
+                "offset": int(final),
+                "next_offset": int(final) + 1,
+                "total_bytes": int(final) + 1,
+                "truncated": False,
+            }
+            name = f"wait_{stem}_0" if final else f"file_{stem}"
+            records[name] = {"call": name, "result": json.dumps(item)}
+            return dict(
+                item,
+                source=name,
+                round=turn,
+                index=0,
+                number=int(final),
+                page_sha256=hashlib.sha256(text.encode()).hexdigest(),
+            )
+
+        def control(turn):
+            read = dict(page(turn, False), kind="shell_output", id=f"wait_m_{turn}_0_0", wait=True)
+            return {
+                "status": "complete",
+                "script_sha256": "script",
+                "start_ns": turn * 4 + 2,
+                "end_ns": turn * 4 + 3,
+                "target_ns": [0],
+                "shell_control": read,
+                "origin_sha256": "same",
+                "forwarded_sha256": "same",
+            }
+
+        wire = [
+            response(0, 1),
+            control(0),
+            dict(response(1, 5), shell_terminals=[page(0, True)]),
+            control(1),
+        ]
+
+        def check():
+            pages = {}
+            wanted = shell_controls.page_ids({"message_m": wire})
+            for item in records.values():
+                shell_controls.remember_page(item, wanted, pages)
+            providers = [dict(e, sequence=e["logical_round"]) for e in wire if "logical_round" in e]
+            row = observations(
+                {"script": "script", "rounds": ["r0", "r1", "r2"]},
+                0,
+                wire,
+                providers,
+                False,
+            )
+            guest_controls(row, wire, "message_m", plan, pages)
+            return row["counters"], row["first"]
+
+        counts, first = check()
+        self.assertEqual(first, (1, "missing terminal return for issued shell control"))
+        self.assertEqual(
+            (
+                counts["linked_controls"],
+                counts["open_controls"],
+                counts["missing_terminals"],
+            ),
+            (1, 1, 1),
+        )
+        wire.append(dict(response(2, 9), shell_terminals=[page(1, True)]))
+        counts, first = check()
+        self.assertIsNone(first)
+        self.assertEqual((counts["responses"], counts["linked_controls"]), (3, 2))
+        wire[-1]["shell_terminals"][0]["page_sha256"] = "changed"
+        counts, first = check()
+        self.assertEqual((counts["control_conflicts"], first[0]), (1, 1))
+        wire[1]["script_sha256"] = "wrong"
+        self.assertEqual(check()[1], (0, "shell control belongs to another script"))
+
     def test_projected_tool_identity_and_turns(self):
         plan = {"linux": ["first", "second"]}
         row = observations({"script": "s", "rounds": []}, 0, [], [], True)

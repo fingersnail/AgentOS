@@ -16,6 +16,7 @@ import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from q1 import shell_controls
 from q1.bundle_task import logical_replies
 from q1.linux_wire import verify_controls
 from q1.recorded_plan import script_digest
@@ -171,8 +172,8 @@ def observations(src, lane, wire, provider, native):
     return {"lane": lane, "counters": c, "first": first, "delay": modes, "seeds": seeds}
 
 
-def issue(row, turn, field, description):
-    row["counters"][field] += 1
+def issue(row, turn, field, description, count=1):
+    row["counters"][field] += count
     if row["first"] is None or turn < row["first"][0]:
         row["first"] = (turn, description)
 
@@ -224,7 +225,7 @@ def streams(row, plan, src):
 CALL = re.compile(r"file_([0-9a-f]{32})_(\d+)_(\d+)")
 
 
-def feedback(seal, folder, messages):
+def feedback(seal, folder, messages, *, pages=None):
     """Associate tool results with physical requests even when histories repeat."""
     path = folder / "tool-results.jsonl"
     results = defaultdict(dict)
@@ -238,7 +239,10 @@ def feedback(seal, folder, messages):
                 by_request[e["session"], e["request_sha256"]].append(
                     (e["start_ns"], message, e.get("logical_round"))
                 )
+    wanted = shell_controls.page_ids(messages) if pages is not None else set()
     for record in lines(seal, path):
+        if wanted:
+            shell_controls.remember_page(record, wanted, pages)
         match = CALL.fullmatch(record.get("call") or "")
         if not match:
             continue
@@ -254,6 +258,36 @@ def feedback(seal, folder, messages):
         if parent and parent[1] == message and parent[2] is not None:
             value["turns"].add(parent[2])
     return results
+
+
+def guest_controls(row, wire, message, plan, records):
+    """Reconcile physical reads with activity pages, including incomplete captures."""
+    counts = row["counters"]
+    if not counts["controls"]:
+        return
+    turn = 0
+
+    def ordered():
+        nonlocal turn
+        for call in sorted(wire, key=lambda event: event["start_ns"]):
+            if call.get("shell_control") and call.get("script_sha256") != plan["sha256"]:
+                raise ValueError("shell control belongs to another script")
+            yield call
+            if type(call.get("logical_round")) is int:
+                turn = call["logical_round"]
+
+    try:
+        _, proof = shell_controls.logical_calls(ordered(), message, plan, records)
+    except shell_controls.MissingTerminal as exc:
+        counts["linked_controls"] += exc.linked
+        counts["open_controls"] += exc.open_reads
+        issue(row, exc.turn, "missing_terminals", str(exc), exc.count)
+    except KeyError:
+        issue(row, turn, "control_conflicts", "missing shell control receipt or field")
+    except ValueError as exc:
+        issue(row, turn, "control_conflicts", str(exc))
+    else:
+        counts["linked_controls"] += proof["count"]
 
 
 def guest(seal, folder, src, width):
@@ -275,7 +309,9 @@ def guest(seal, folder, src, width):
         if message and event.get("session") in lanes:
             require(message == lanes[event["session"]], "Different provider and transport lanes")
         events[message].append(event)
-    returns = feedback(seal, folder, events)
+    # Read physical wait_* pages and logical results from the same sealed file.
+    records = {}
+    returns = feedback(seal, folder, events, pages=records)
     commands = [[action[0] for action in turn] for turn in plan["guest"]]
     expected = {(i, j) for i, turn in enumerate(commands) for j in range(len(turn))}
     rows = []
@@ -286,6 +322,7 @@ def guest(seal, folder, src, width):
         sent = provider.pop(message, []) if message else []
         wire = events.pop(message, []) if message else []
         row = observations(src, lane, wire, sent, False)
+        guest_controls(row, wire, message, plan, records)
         c = row["counters"]
         c["delivered"] = int(bool(delivery.get("file")))
         c["planned_tools"] = len(expected)
