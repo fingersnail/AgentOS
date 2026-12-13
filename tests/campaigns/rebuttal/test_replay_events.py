@@ -1,0 +1,151 @@
+"""Source comparison must not infer completeness from equal counts or between-arm parity."""
+
+import base64
+import hashlib
+import json
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+from campaigns.rebuttal.replay_events import (
+    audit,
+    compare_output,
+    observations,
+    streams,
+    trace,
+)
+from campaigns.rebuttal.replay_work import digest
+
+
+def response(i, start):
+    return {
+        "status": "complete",
+        "start_ns": start,
+        "logical_round": i,
+        "logical_sha256": f"r{i}",
+        "script_sha256": "script",
+        "session": 0,
+        "request_sha256": f"q{i}",
+        "mode": "uniform",
+        "seed": 5,
+        "origin_sha256": f"w{i}",
+        "forwarded_sha256": f"w{i}",
+    }
+
+
+class EventComparisonTest(unittest.TestCase):
+    def test_equal_length_replacement_and_reordering(self):
+        calls = [response(0, 3), response(0, 1), response(2, 5)]
+        calls[-1]["logical_sha256"] = "another"
+        counts, first, *_ = trace(["r0", "r1", "r2"], calls, "script")
+        self.assertEqual(first, (0, "duplicate"))
+        self.assertEqual((counts["duplicates"], counts["wrong"], counts["missing"]), (1, 1, 1))
+        counts, first, *_ = trace(["r0", "r1"], [response(0, 2), response(1, 1)], "script")
+        self.assertEqual(first, (1, "out of order"))
+        self.assertEqual(counts["out_of_order"], 2)
+
+    def test_controls_and_failed_requests_are_not_logical_turns(self):
+        calls = [
+            response(0, 1),
+            {"start_ns": 2, "status": "complete", "shell_control": {"id": "read"}},
+            {"start_ns": 3, "status": "error", "native_interpreter_error": {"logical_round": 0, "exit_code": 124}},
+            response(9, 4),
+        ]
+        c, first, _, delay, seed = trace(["r0", "r1"], calls, "script")
+        self.assertEqual(first, (0, "request error (exit 124)"))
+        self.assertEqual(
+            (c["requests"], c["responses"], c["controls"], c["extra"], c["request_errors"]), (4, 1, 1, 1, 1)
+        )
+        self.assertEqual((delay, seed), (["uniform"], ["5"]))
+
+    def test_native_provider_bytes_and_session_payload_are_separate_observations(self):
+        src = {"rounds": ["r0"], "script": "script", "outputs": {(0, 0): b"hello"}}
+        event = response(0, 1)
+        row = observations(src, 0, [event], [dict(event, wire_sha256="changed")], True)
+        self.assertEqual(row["counters"]["provider_disagreements"], 1)
+        step = {"ordinal": 0, "operation": 0, "session": 88, "wait_ms": 30}
+        plan = {"recorded_sessions": {"0/0": step}}
+        receipt = dict(
+            step,
+            script="script",
+            output_bytes=5,
+            output_sha256=hashlib.sha256(b"hello").hexdigest(),
+            output_zlib_base64=base64.b64encode(zlib.compress(b"hello")).decode(),
+        )
+        compare_output(row, "0/0", receipt, plan, src)
+        self.assertEqual((row["counters"]["output_checks"], row["counters"]["output_differences"]), (1, 0))
+        with self.assertRaisesRegex(ValueError, "Invalid output"):
+            compare_output(row, "0/0", dict(receipt, output_bytes=1), plan, src)
+
+    def test_output_shift_is_distinct_from_changed_or_partial_streams(self):
+        plan = {"recorded_sessions": {f"{i}/0": {"session": 1, "ordinal": i, "operation": 0} for i in range(2)}}
+        src = {"outputs": {(0, 0): b"", (1, 0): b"ok"}}
+        for output, result in (
+            ([b"ok", b""], "shifted_streams"),
+            ([b"bad", b""], "different_streams"),
+            ([b"ok"], "partial_streams"),
+        ):
+            row = observations({"rounds": [], "script": "script"}, 0, [], [], False)
+            row["session_bytes"] = {(i, 0): b for i, b in enumerate(output)}
+            streams(row, plan, src)
+            self.assertEqual(row["counters"][result], 1)
+            self.assertNotIn("session_bytes", row)
+
+    def test_sealed_partial_lane_maps_by_provider_and_deduplicates_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cell = Path(tmp) / "E6/model-io-demo-1-1"
+            root = cell / "raw"
+            src = {
+                "task": "demo",
+                "script": "script",
+                "rounds": ["r0", "r1"],
+                "actions": [[{}], []],
+                "bundle": "bundle",
+            }
+            suffix = "a" * 32
+            message = "message_" + suffix
+            for side in ("off", "on"):
+                folder = root / side / "data"
+                (folder / "model").mkdir(parents=True)
+                plan = {
+                    "sha256": "script",
+                    "round_sha256": src["rounds"],
+                    "rounds": src["actions"],
+                    "guest": [[["file_write", []]], []],
+                }
+                (folder / "logical-plans.json").write_text(json.dumps({"demo": plan}))
+                cap = {"bundle_sha256": "bundle", "rows": [{"id": 0, "message": None, "file": None}]}
+                (folder / "capture.json").write_text(json.dumps(cap))
+                wire = [dict(response(i, i), message=message) for i in range(2)]
+                provider = [
+                    dict(e, index=0, sequence=i, tools=["file_write"] if not i else []) for i, e in enumerate(wire)
+                ]
+                record = {"call": "file_" + suffix + "_0_0", "request": 0, "result": "ok"}
+                for name, rows in (("delay", wire), ("provider", provider), ("tool-results", [record, record])):
+                    (folder / (name + ".jsonl")).write_text("".join(json.dumps(x) + "\n" for x in rows))
+                (folder / "model/calls.json").write_text(
+                    json.dumps({"calls": [{"session": 0, "wire_request_sha256": "q1", "start_ns": 2}]})
+                )
+            seal = cell / "capture-seal.json"
+            seal.write_text(
+                json.dumps(
+                    {
+                        "files": {
+                            str(p.relative_to(root)): [p.stat().st_mode, digest(p)]
+                            for p in root.rglob("*")
+                            if p.is_file()
+                        }
+                    }
+                )
+            )
+            sides = list(audit(cell, digest(seal), {("demo", "A"): src}))
+            self.assertEqual(len(sides), 2)
+            for _, _, (rows, *unknown) in sides:
+                self.assertEqual(unknown, [0, 0, 0])
+                c = rows[0]["counters"]
+                self.assertEqual((c["responses"], c["result_ids"], c["delivered"]), (2, 1, 0))
+                self.assertIsNone(rows[0]["first"])
+            (folder / "provider.jsonl").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "sealed receipt"):
+                list(audit(cell, digest(seal), {("demo", "A"): src}))

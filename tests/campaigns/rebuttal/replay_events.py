@@ -1,0 +1,441 @@
+"""Per-lane evidence against the enrolled source, independent of grading and ratios.
+
+Run with PYTHONPATH=tests python3 -m campaigns.rebuttal.replay_events CELL
+--inputs trace-inputs.csv --roster ROSTER --seal-sha256 SHA. Each line describes
+one observable arm. Missing arms and unassigned events are explicit. An empty
+list of differences only covers the observed bytes and events.
+"""
+
+import argparse
+import base64
+import csv
+import hashlib
+import json
+import re
+import zlib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from q1.bundle_task import logical_replies
+from q1.recorded_plan import script_digest
+from q1.recorded_tools import OUTPUT
+from q1.replay_bundle import validate
+
+from .replay_work import Seal
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def source(roster, row):
+    folder = Path(roster) / row["bundle"]
+    pack = validate(folder, row["bundle_sha256"])
+    script = json.loads((folder / "blobs" / pack["script"]).read_bytes())
+    require(
+        pack["task"] == row["task"] == script["task"] and pack["provider_source"] == row["source"],
+        "Different recorded task",
+    )
+    require(
+        script_digest(script["rounds"]) == script["script_sha256"] == row["script_sha256"],
+        "Different recorded script",
+    )
+    actions, _ = logical_replies(script, row["script_sha256"], row["source"] == "recorded")
+    # A recording may include the entire conversation in each successive request.
+    # Repeated result history is a single observation of a tool call.
+    results = {}
+    for turn in script["rounds"]:
+        for item in turn.get("tool_results", []):
+            if "call_id" in item:
+                require(
+                    results.setdefault(item["call_id"], item.get("output")) == item.get("output"),
+                    "Conflicting results for a recorded call",
+                )
+    outputs = {}
+    for i, turn in enumerate(script["rounds"]):
+        for j, op in enumerate(turn["operations"]):
+            value = results.get(op.get("call_id"))
+            parts = OUTPUT.split(value, maxsplit=1) if isinstance(value, str) else []
+            if len(parts) == 2:
+                outputs[i, j] = parts[1].encode()
+    return {
+        "task": row["task"],
+        "mode": row["mode"],
+        "source": row["source"],
+        "bundle": row["bundle_sha256"],
+        "script": row["script_sha256"],
+        "blob": pack["script"],
+        "actions": actions,
+        "outputs": outputs,
+        "rounds": [r["logical_sha256"] for r in script["rounds"]],
+        "result_count": len(results),
+    }
+
+
+def trace(expected, events, script):
+    """Keep transport errors, controls and logical responses on separate axes."""
+    counts = Counter()
+    present = set()
+    logical = []
+    first = None
+    modes = set()
+    seeds = set()
+    for event in sorted(events, key=lambda row: row["start_ns"]):
+        counts["requests"] += 1
+        modes.add(str(event.get("mode", "")))
+        if "seed" in event:
+            seeds.add(str(event["seed"]))
+        number = event.get("logical_round")
+        issue = None
+        if event.get("status") != "complete":
+            counts["request_errors"] += 1
+            error = event.get("native_interpreter_error") or {}
+            issue = "request error"
+            if error:
+                issue += f" (exit {error.get('exit_code')})"
+                number = error.get("logical_round")
+        elif event.get("shell_control") and number is None:
+            counts["controls"] += 1
+            continue
+        elif type(number) is not int or not 0 <= number < len(expected):
+            counts["extra"] += 1
+            issue = "extra response"
+        else:
+            if number in present:
+                counts["duplicates"] += 1
+                issue = "duplicate"
+            if number != len(logical):
+                counts["out_of_order"] += 1
+                issue = issue or "out of order"
+            if (
+                event.get("script_sha256") != script
+                or event.get("logical_sha256") != expected[number]
+                or event.get("origin_sha256") != event.get("forwarded_sha256")
+            ):
+                counts["wrong"] += 1
+                issue = issue or "different response"
+            present.add(number)
+            logical.append(event)
+        if issue and not first:
+            first = (number if number is not None else len(logical), issue)
+    missing = sorted(set(range(len(expected))) - present)
+    counts["missing"] = len(missing)
+    counts["responses"] = len(logical)
+    if missing and (not first or first[0] > missing[0]):
+        first = (missing[0], "missing response")
+    return counts, first, logical, sorted(modes - {""}), sorted(seeds)
+
+
+def plan_for(seal, folder, src):
+    plan = seal.read(folder / "logical-plans.json")[src["task"]]
+    require(
+        plan["sha256"] == src["script"]
+        and plan["round_sha256"] == src["rounds"]
+        and plan["rounds"] == src["actions"],
+        "Adapter plan differs from the enrolled source",
+    )
+    for step in plan.get("recorded_sessions", {}).values():
+        pos = step["ordinal"], step["operation"]
+        if "original_sha256" in step:
+            require(
+                pos in src["outputs"]
+                and step["original_sha256"] == hashlib.sha256(src["outputs"][pos]).hexdigest(),
+                "Original output not in source",
+            )
+    return plan
+
+
+def lines(seal, path):
+    seal.verify(path)
+    with path.open("rb") as stream:
+        yield from map(json.loads, stream)
+
+
+def observations(src, lane, wire, provider, native):
+    c, first, steps, modes, seeds = trace(src["rounds"], wire, src["script"])
+    if len(steps) != len(provider):
+        c["provider_count_difference"] += abs(len(steps) - len(provider))
+        first = first or (min(len(steps), len(provider)), "provider count")
+    for i, (event, peer) in enumerate(zip(steps, provider)):
+        if (
+            event["logical_round"] != peer.get("logical_round" if native else "sequence")
+            or event.get("logical_sha256") != peer.get("logical_sha256")
+            or event.get("script_sha256") != peer.get("script_sha256")
+            or native
+            and event.get("forwarded_sha256") != peer.get("wire_sha256")
+        ):
+            c["provider_disagreements"] += 1
+            first = first or (i, "provider response")
+    return {"lane": lane, "counters": c, "first": first, "delay": modes, "seeds": seeds}
+
+
+def issue(row, turn, field, description):
+    row["counters"][field] += 1
+    if row["first"] is None or turn < row["first"][0]:
+        row["first"] = (turn, description)
+
+
+def compare_output(row, key, item, plan, src):
+    step = plan.get("recorded_sessions", {}).get(key)
+    if not step:
+        return
+    pos = step["ordinal"], step["operation"]
+    if (
+        item["ordinal"] != pos[0]
+        or item["operation"] != pos[1]
+        or item["script"] != src["script"]
+        or item["session"] != step["session"]
+        or item["wait_ms"] != step["wait_ms"]
+    ):
+        issue(row, pos[0], "conflicts", "session identity or wait")
+        return
+    # The outer shell returns a structured receipt, not the subprocess bytes.
+    payload = zlib.decompress(base64.b64decode(item["output_zlib_base64"], validate=True))
+    digest = hashlib.sha256(payload).hexdigest()
+    require(digest == item["output_sha256"] and len(payload) == item["output_bytes"], "Invalid output receipt")
+    row["counters"]["early_exit"] += int(bool(item.get("early_exit")))
+    if pos in src["outputs"]:
+        row["counters"]["output_checks"] += 1
+        if src["outputs"][pos] != payload:
+            issue(row, pos[0], "output_differences", "observed output bytes differ")
+        row.setdefault("session_bytes", {})[pos] = payload
+
+
+def streams(row, plan, src):
+    """Distinguish process output crossing a poll boundary from changed bytes."""
+    parts = defaultdict(list)
+    for step in plan.get("recorded_sessions", {}).values():
+        parts[step["session"]].append((step["ordinal"], step["operation"]))
+    actual = row.pop("session_bytes", {})
+    for keys in parts.values():
+        if not all(k in actual and k in src["outputs"] for k in keys):
+            row["counters"]["partial_streams"] += 1
+            continue
+        row["counters"]["checked_streams"] += 1
+        ordered = sorted(keys)
+        if b"".join(actual[k] for k in ordered) != b"".join(src["outputs"][k] for k in ordered):
+            row["counters"]["different_streams"] += 1
+        elif any(actual[k] != src["outputs"][k] for k in ordered):
+            row["counters"]["shifted_streams"] += 1
+
+
+CALL = re.compile(r"file_([0-9a-f]{32})_(\d+)_(\d+)")
+
+
+def feedback(seal, folder, messages):
+    """Associate tool results with physical requests even when histories repeat."""
+    path = folder / "tool-results.jsonl"
+    results = defaultdict(dict)
+    if not path.exists():
+        return results
+    calls = seal.read(folder / "model/calls.json")["calls"]
+    by_request = defaultdict(list)
+    for message, events in messages.items():
+        for e in events:
+            if e.get("request_sha256"):
+                by_request[e["session"], e["request_sha256"]].append(
+                    (e["start_ns"], message, e.get("logical_round"))
+                )
+    for record in lines(seal, path):
+        match = CALL.fullmatch(record.get("call") or "")
+        if not match:
+            continue
+        message = "message_" + match[1]
+        key = int(match[2]), int(match[3])
+        data = record["result"]
+        request = calls[record["request"]]
+        candidates = by_request[request["session"], request["wire_request_sha256"]]
+        parent = max((v for v in candidates if v[0] <= request["start_ns"]), key=lambda v: v[0], default=None)
+        value = results[message].setdefault(key, {"content": data, "turns": set(), "conflict": False})
+        if value["content"] != data:
+            value["conflict"] = True
+        if parent and parent[1] == message and parent[2] is not None:
+            value["turns"].add(parent[2])
+    return results
+
+
+def guest(seal, folder, src, width):
+    plan = plan_for(seal, folder, src)
+    capture = seal.read(folder / "capture.json")
+    require(capture["bundle_sha256"] == src["bundle"], "Wrong guest input bundle")
+    ids = {r["id"]: r for r in capture["rows"]}
+    require(len(ids) == len(capture["rows"]) and set(ids) <= set(range(width)), "Invalid guest lane index")
+    events, provider = defaultdict(list), defaultdict(list)
+    # An expired session can lack a final message in the export. Only bind a
+    # partial transcript when provider and transport agree on its lane.
+    lanes = {}
+    for item in lines(seal, folder / "provider.jsonl"):
+        if item.get("logical_sha256"):
+            require(lanes.setdefault(item["index"], item["message"]) == item["message"], "Ambiguous provider lane")
+            provider[item.get("message")].append(item)
+    for event in lines(seal, folder / "delay.jsonl"):
+        message = event.get("message") or lanes.get(event.get("session"))
+        if message and event.get("session") in lanes:
+            require(message == lanes[event["session"]], "Different provider and transport lanes")
+        events[message].append(event)
+    returns = feedback(seal, folder, events)
+    commands = [[action[0] for action in turn] for turn in plan["guest"]]
+    expected = {(i, j) for i, turn in enumerate(commands) for j in range(len(turn))}
+    rows = []
+    for lane in range(width):
+        delivery = ids.get(lane, {})
+        message = delivery.get("message") or lanes.get(lane)
+        require(not message or lanes.get(lane, message) == message, "Different delivery and provider lanes")
+        sent = provider.pop(message, []) if message else []
+        wire = events.pop(message, []) if message else []
+        row = observations(src, lane, wire, sent, False)
+        c = row["counters"]
+        c["delivered"] = int(bool(delivery.get("file")))
+        c["planned_tools"] = len(expected)
+        for i, event in enumerate(sent):
+            tools = event.get("tools", [])
+            c["observed_tools"] += len(tools)
+            if i >= len(commands) or tools != commands[i]:
+                issue(row, i, "wrong_action_rounds", "adapter action order")
+        actual = returns.pop(message, {})
+        c["result_ids"] = len(actual)
+        for i, j in sorted(expected - actual.keys()):
+            issue(row, i, "no_result_receipt", "tool result not observed")
+        for (i, j), receipt in sorted(actual.items()):
+            if (i, j) not in expected:
+                issue(row, i, "extra_results", "unplanned tool result")
+            if receipt["conflict"]:
+                issue(row, i, "conflicts", "conflicting tool history")
+            if not receipt["turns"]:
+                c["unlinked_results"] += 1
+            elif min(receipt["turns"]) != i + 1:
+                issue(row, i, "result_order", "result not in following logical request")
+            key = f"{i}/{j}"
+            if key in plan.get("recorded_sessions", {}):
+                try:
+                    text = json.loads(receipt["content"]).get("text")
+                except (ValueError, AttributeError):
+                    text = None
+                try:
+                    observer = json.loads(text[5:]) if isinstance(text, str) and text.startswith("Q593 ") else None
+                except ValueError:
+                    observer = None
+                if observer is not None:
+                    compare_output(row, key, observer, plan, src)
+                else:
+                    c["output_unavailable"] += 1
+        streams(row, plan, src)
+        rows.append(row)
+    return rows, sum(map(len, events.values())), sum(map(len, provider.values())), sum(map(len, returns.values()))
+
+
+def linux(seal, folder, src, width):
+    plan = plan_for(seal, folder, src)
+    for cell in sorted((folder / "round-1/guest/cells").glob("*")):
+        if not (cell / "delay.jsonl").is_file():
+            continue
+        events = defaultdict(list)
+        for event in lines(seal, cell / "delay.jsonl"):
+            events[event.get("session")].append(event)
+        provider = seal.read(cell / "provider.json")
+        batch = seal.read(cell / "raw" / (cell.name + ".json"))
+        by_lane = {r["session"]: r for r in batch["sessions"]}
+        require(
+            len(provider) <= width
+            and len(batch["sessions"]) == len(by_lane)
+            and set(by_lane) <= set(range(width)),
+            "Invalid native lane index",
+        )
+        rows = []
+        for lane in range(width):
+            actual = by_lane.get(lane, {})
+            peer = provider[lane] if lane < len(provider) else {}
+            row = observations(src, lane, events.pop(lane, []), peer.get("file_rounds", []), True)
+            c = row["counters"]
+            c["delivered"] = int(bool((actual.get("original_check") or {}).get("sha256")))
+            c["planned_tools"] = len(plan["linux"])
+            c["observed_tools"] = len(peer.get("tools", []))
+            c["native_tool_errors"] = len(peer.get("errors", []))
+            # Per-turn CLI tools wrap sequential commands. Only observations with
+            # a signed session coordinate expose an independent output digest.
+            found = set()
+            for raw in actual.get("recorded_session_files", {}).values():
+                item = json.loads(raw)
+                i = item["ordinal"]
+                key = f"{i}/{item['operation']}"
+                step = plan.get("recorded_sessions", {}).get(key)
+                if key in found or not step:
+                    issue(row, i, "conflicts", "session identity or wait")
+                    continue
+                found.add(key)
+                compare_output(row, key, item, plan, src)
+            c["result_ids"] = len(found)
+            for key in sorted(plan.get("recorded_sessions", {}).keys() - found):
+                issue(row, int(key.split("/")[0]), "no_result_receipt", "session observation missing")
+            streams(row, plan, src)
+            rows.append(row)
+        yield cell.name, (rows, sum(map(len, events.values())), 0, 0)
+
+
+def audit(cell, seal_sha256, sources):
+    """Yield arm, enrolled source, lane counts and any unattributed physical evidence."""
+    cell = Path(cell)
+    seal = Seal(cell, seal_sha256)
+    if cell.parent.name == "E1":
+        task, mode, width, _, _ = cell.name.rsplit("-", 4)
+        src = sources[task, mode]
+        folder = seal.root / "pair/data"
+        if "pair/data/gateway/capture.json" in seal.files:
+            yield "gateway", src, guest(seal, folder / "gateway", src, int(width))
+        if "pair/data/linux/logical-plans.json" in seal.files:
+            for arm, results in linux(seal, folder / "linux", src, int(width)):
+                yield arm, src, results
+    elif cell.parent.name == "E6" and cell.name.startswith("native-"):
+        task = cell.name.removeprefix("native-").rsplit("-", 1)[0]
+        for side in ("A", "B"):
+            src = sources[task, side]
+            yield side, src, guest(seal, seal.root / side / "data", src, 128)
+    elif cell.parent.name == "E6" and cell.name.startswith("model-io-"):
+        task, width, _ = cell.name.removeprefix("model-io-").rsplit("-", 2)
+        src = sources[task, "A"]
+        for side in ("off", "on"):
+            yield side, src, guest(seal, seal.root / side / "data", src, int(width))
+    else:
+        raise ValueError("Expected a paired terminal replay")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cell", type=Path)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--roster", type=Path, required=True)
+    parser.add_argument("--seal-sha256", required=True)
+    args = parser.parse_args()
+    with args.inputs.open(newline="") as table:
+        inputs = {(r["task"], r["mode"]): r for r in csv.DictReader(table)}
+
+    class Sources(dict):
+        def __missing__(self, key):
+            value = self[key] = source(args.roster, inputs[key])
+            return value
+
+    seen = []
+    for arm, src, (lanes, wire, replies, results) in audit(args.cell, args.seal_sha256, Sources()):
+        seen.append(arm)
+        print(
+            json.dumps(
+                {
+                    "arm": arm,
+                    "source": src["source"],
+                    "bundle": src["bundle"],
+                    "script": src["script"],
+                    "window": [0, len(src["rounds"])],
+                    "concurrency": len(lanes),
+                    "unassigned": {"requests": wire, "replies": replies, "results": results},
+                    "lanes": lanes,
+                }
+            )
+        )
+    expected = 9 if args.cell.parent.name == "E1" else 2
+    if len(seen) != expected:
+        raise SystemExit(f"Only {len(seen)} of {expected} registered arms have receipts")
+
+
+if __name__ == "__main__":
+    main()
