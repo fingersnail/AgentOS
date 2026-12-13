@@ -432,6 +432,40 @@ class LinuxCollectorTest(unittest.TestCase):
             save(arm / "guest-tree.json", dict(exit_code=0))
             self.assertEqual(linux_guest_oom(arm, receipt), [])
 
+    def test_export_replay_guest_kill_even_when_its_supervisor_exited_zero(self):
+        import csv
+
+        from export import campaign_tables
+        from repro import digest_file, save
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair = root / "E1" / "case" / "pair"
+            cells = pair / "data/linux/round-1/guest/cells"
+            stage = root / "tables"
+            stage.mkdir()
+            context = "[ 4.0] oom-kill:constraint=CONSTRAINT_NONE,global_oom,task=worker,pid=41,uid=1000\n"
+            killed = ("[ 4.1] Out of memory: Killed process 41 (worker) total-vm:1024kB, "
+                      "anon-rss:768kB, file-rss:4kB, shmem-rss:0kB, UID:1000 pgtables:4kB\n")
+            # A guest reports its collector's status. An earlier command may
+            # have lost a child even if the final shell command succeeded.
+            for arm, lines in (("one", context + killed), ("two", context), ("three", killed)):
+                folder = cells / arm
+                folder.mkdir(parents=True)
+                (folder / "guest-exit").write_text("0\n")
+                (folder / "console.log").write_text(lines)
+            save(pair / "data/steps.json", [{"side": "linux", "command": ["tool", "--memory-mib", "4096"]}])
+            save(pair / "receipt.json", {"experiment": "E1", "key": "case", "side": "pair", "status": "failed",
+                                         "elf_sha256": "elf", "adapter_commit": "client", "evidence": {}})
+            reg = {"jobs": [("E1", "case", [("pair", [])])], "elf_sha256": "elf", "adapter_commit": "client"}
+            campaign_tables(root, reg, stage)
+            with (stage / "linux-guest-oom.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["pid"], row["guest_exit_code"], row["memory_mib"]), ("41", "0", "4096"))
+            self.assertEqual(root / row["serial"], cells / "one/console.log")
+            self.assertEqual(row["serial_sha256"], digest_file(cells / "one/console.log"))
+            self.assertEqual(row["receipt_sha256"], digest_file(pair / "receipt.json"))
+
     def test_e3_memory_uses_one_task_table_at_the_first_confirmed_global_kill(self):
         from campaigns.rebuttal.waiting_memory import DEPLOYMENT
         from e3_memory import kernel_memory

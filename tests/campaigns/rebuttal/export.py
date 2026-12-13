@@ -24,13 +24,8 @@ OOM_VICTIM = re.compile(rb"^\[\s*[\d.]+\]\s+Out of memory: Killed process (\d+) 
                         rb"total-vm:\d+kB, anon-rss:(\d+)kB, file-rss:\d+kB, shmem-rss:\d+kB, UID:(\d+)\b")
 
 
-def linux_guest_oom(folder, receipt):
-    if receipt.get("deployment_type") != waiting_memory.DEPLOYMENT or receipt["status"] != "failed":
-        return []
-    serial = folder / "serial.log"
-    tree = folder / "guest-tree.json"
-    if not tree.is_file() or not serial.is_file() or not (guest_exit := read(tree).get("exit_code")):
-        return []
+def global_oom_victims(serial):
+    """Pair a kernel selection with its victim only within one guest boot."""
     if serial.is_symlink():
         raise ValueError(f"unexpected serial log link at {serial}")
     contexts = {}
@@ -51,10 +46,53 @@ def linux_guest_oom(folder, receipt):
                                         oom_line=oom, victim_line=number))
     if victims:
         checksum = digest_file(serial)
+        for row in victims:
+            row.update(serial_sha256=checksum)
+    return victims
+
+
+def linux_guest_oom(folder, receipt):
+    if receipt.get("deployment_type") != waiting_memory.DEPLOYMENT or receipt["status"] != "failed":
+        return []
+    serial = folder / "serial.log"
+    tree = folder / "guest-tree.json"
+    if not tree.is_file() or not serial.is_file() or not (guest_exit := read(tree).get("exit_code")):
+        return []
+    victims = global_oom_victims(serial)
+    if victims:
         memory = read(folder / "deployment.json").get("memory_mib")
         for row in victims:
-            row.update(serial_sha256=checksum, memory_mib=memory, guest_exit_code=guest_exit)
+            row.update(memory_mib=memory, guest_exit_code=guest_exit)
     return victims
+
+
+def replay_guest_oom(pair):
+    """The E1 collector can report success after a workload child was killed."""
+    data = pair / "data"
+    receipt_sha = None
+    for serial in sorted(data.glob("linux/round-*/guest/cells/*/console.log")):
+        if serial.resolve() != pair.resolve() / serial.relative_to(pair):
+            raise ValueError(f"unexpected replay console link at {serial}")
+        victims = global_oom_victims(serial)
+        if not victims:
+            continue
+        exit_file = serial.parent / "guest-exit"
+        if exit_file.is_symlink():
+            raise ValueError(f"unexpected replay metadata link at {serial}")
+        guest_exit = int(exit_file.read_text()) if exit_file.is_file() else None
+        if receipt_sha is None:
+            steps = data / "steps.json"
+            receipt = pair / "receipt.json"
+            if steps.is_symlink() or receipt.is_symlink():
+                raise ValueError(f"unexpected replay metadata link at {pair}")
+            receipt_sha = digest_file(receipt)
+            memory = None
+            for step in read(steps) if steps.is_file() else []:
+                command = step.get("command", [])
+                if step["side"] == "linux" and "--memory-mib" in command:
+                    memory = int(command[command.index("--memory-mib") + 1])
+        for row in victims:
+            yield serial, dict(row, memory_mib=memory, guest_exit_code=guest_exit, receipt_sha256=receipt_sha)
 
 
 def snapshot(cell, snapshots, registered=False):
@@ -273,6 +311,13 @@ def campaign_tables(root, reg, stage, snapshots=None):
             for victim in linux_guest_oom(folder, row):
                 oom_rows.append(dict(experiment=exp, key=key, side=side, serial=(folder / "serial.log").relative_to(root),
                                      receipt_sha256=receipt_sha, **victim))
+            if exp == "E1" and side == "pair":
+                # Offline grading can replace the pair receipt. Bind each
+                # kernel event to the original capture and its own console.
+                cell_dir = root / exp / key
+                capture = cell_dir / "raw" / side if (cell_dir / "capture-seal.json").is_file() else folder
+                for serial, victim in replay_guest_oom(capture):
+                    oom_rows.append(dict(experiment=exp, key=key, side=side, serial=serial.relative_to(root), **victim))
     if work_rows:
         table(stage / "observed-work.csv", ["experiment","key","side","variant","trial","attempt","seed","workload",
               "unit","expected","completed","logical_calls","wire_calls","input_tokens","output_tokens","metric","value",
