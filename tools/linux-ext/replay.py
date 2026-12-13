@@ -69,6 +69,9 @@ def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=
                 if lifetime is not None:
                     ceiling = min(lifetime / 1000, ceiling)
                 args["timeout"] = max(args.get("timeout", 0), floor, ceiling)
+                if (lifetime and lifetime > args["timeout"] * 1000 and replay is not None
+                        and {"job_lifetime_ms", "resume", "replay"} <= properties.keys()):
+                    args["job_lifetime_ms"] = lifetime
             if replay is not None and "replay" in properties:
                 args["replay"] = replay
             return namespace, name, args
@@ -278,6 +281,7 @@ class Replay:
         self.polls = 0
         self.session_id = None
         self.pending_shell = None
+        self.resumable = False
         self.shell_controls = []
         self.shell_terminals = []
         self.response_control = None
@@ -301,14 +305,16 @@ class Replay:
         self.response_control = None
         turn = ordinal - len(self.shell_controls) if self.plan else ordinal
         self.logical_index = turn
+        seen = None
         # Requests rejected by a fixed plan still count on the wire. A retry
         # cannot skip their unissued logical step or index past the recording.
         if self.plan:
             if turn != len(self.sent):
                 raise ValueError("request outside the fixed sequence")
             if self.persistent and 0 < turn <= len(self.tools):
-                from shell_continuation import require_interpreter_result
-                require_interpreter_result(route, req, f"call_{ordinal - 1}", turn - 1)
+                from shell_continuation import observe_interpreter
+                seen = observe_interpreter(route, req, turn - 1, ordinal, self.pending_shell,
+                                           self.tools[turn - 1], self.resumable)
             # A foreground-only round needs its matching tool result even when
             # the next response is just the transport closeout.
             if (route == "messages" and not self.persistent and 0 < turn <= len(self.tools)
@@ -327,16 +333,16 @@ class Replay:
                 and self.tools[turn - 1][1] in ("exec_command", "Bash")):
             from shell_continuation import observe
             seen = observe(route,req,tools,turn-1,ordinal,self.pending_shell,catalog)
-            if seen:
-                receipt, tool, self.pending_shell = seen
-                if tool is not None:
-                    self.polls += 1
-                    self.shell_controls.append(receipt)
-                    self.response_control = receipt
-                    return events(route,ordinal,tool,"",logical_call("shell_control",tool[2]),control=True)
-                self.shell_terminals.append(receipt)
-                if receipt["exit_code"] != 0:
-                    raise ValueError(f"native adapter process exited {receipt['exit_code']}")
+        if seen:
+            receipt, tool, self.pending_shell = seen
+            if tool is not None:
+                self.polls += 1
+                self.shell_controls.append(receipt)
+                self.response_control = receipt
+                return events(route,ordinal,tool,"",logical_call("shell_control",tool[2]),control=True)
+            self.shell_terminals.append(receipt)
+            if receipt["exit_code"] != 0:
+                raise ValueError(f"native adapter process exited {receipt['exit_code']}")
         if self.plan and turn == len(self.plan["rounds"]):
             script = self.plan.get("sha256")
             if (self.plan.get("final_tool_reply") is True and 0 < turn == len(self.codes) and script
@@ -436,7 +442,7 @@ class Replay:
                 observe_shell = bool(self.plan and i in self.plan.get("terminal_observations", ()))
                 replay = None
                 wait_for_exit = observe_shell
-                if self.persistent and self.plan and self.plan.get("adapter_wait_ms"):
+                if self.persistent and self.plan and (self.plan.get("adapter_wait_ms") or observe_shell):
                     sessions = [op for op in self.plan.get("recorded_sessions", {}).values() if op["ordinal"] == i]
                     if sessions:
                         wait_for_exit = any(op.get("expected") not in (None, "running") for op in sessions)
@@ -448,6 +454,7 @@ class Replay:
                                   job_lifetime_ms=self.plan.get("job_lifetime_ms", {}).get(str(i)) if self.plan else None,
                                   terminal_job_lifetime_ms=self.plan.get("terminal_job_lifetime_ms", {}).get(str(i)) if self.plan else None)
             self.tools.append([tool[0],tool[1]])
+            self.resumable = self.persistent and "job_lifetime_ms" in tool[2]
         elif i > len(self.codes):
             raise ValueError("unexpected extra turn")
         self.sent.append(time.monotonic_ns())

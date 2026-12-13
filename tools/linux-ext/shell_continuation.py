@@ -64,7 +64,7 @@ class InterpreterResultError(ValueError):
                          f"{self.receipt['reason']} (exit {self.receipt['exit_code']})")
 
 
-def require_interpreter_result(route, req, call_id, logical):
+def require_interpreter_result(route, req, call_id, logical, *, allow_running=False):
     block = tool_result_block(route, req, call_id)
     if block is None:
         raise InterpreterResultError(call_id, logical, None, {"reason": "missing tool result"})
@@ -80,12 +80,41 @@ def require_interpreter_result(route, req, call_id, logical):
             status = json.loads(text)
         except ValueError:
             continue
-        if (isinstance(status, dict) and type(status.get("exit_code")) is int
+        if (isinstance(status, dict) and (type(status.get("exit_code")) is int
+                or ("exit_code" in status and status["exit_code"] is None))
                 and isinstance(status.get("reason"), str) and isinstance(status.get("output"), str)):
             statuses.append(status)
     status = statuses[0] if len(statuses) == 1 else {"reason": "missing or ambiguous interpreter status"}
-    if block.get("is_error") or status["reason"] != "exit" or status.get("exit_code") != 0:
+    running = (allow_running and status["reason"] == "running" and status.get("exit_code") is None
+               and status.get("output") == "")
+    if block.get("is_error") or not (running or (status["reason"] == "exit" and status.get("exit_code") == 0)):
         raise InterpreterResultError(call_id, logical, block, status)
+    return status
+
+
+def observe_interpreter(route, req, logical, ordinal, pending, tool, resumable):
+    source = f"call_{ordinal - 1}"
+    status = require_interpreter_result(route, req, source, logical, allow_running=resumable)
+    running = status["reason"] == "running"
+    if not running and pending is None:
+        return None
+    activity = status.get("activity")
+    if (not isinstance(activity, str) or not re.fullmatch("[0-9a-f]{32}", activity)
+            or (pending and pending["activity"] != activity)):
+        raise ValueError("resident continuation lost its activity")
+    page = status["output"].encode()
+    result = json.dumps(status, sort_keys=True, separators=(",", ":")).encode()
+    receipt = dict(round=logical, source=source, activity=activity, state="running" if running else "completed",
+                   exit_code=status["exit_code"], offset=0, next_offset=len(page),
+                   page_sha256=hashlib.sha256(page).hexdigest(), result_bytes=len(result),
+                   result_sha256=hashlib.sha256(result).hexdigest())
+    if pending:
+        receipt["since_control_ns"] = time.monotonic_ns() - pending["sent_ns"]
+    if not running:
+        return receipt, None, None
+    args = dict(code="", resume=activity)
+    receipt.update(kind="session_result", id=f"call_{ordinal}", arguments=args)
+    return receipt, (*tool, args), dict(activity=activity, sent_ns=time.monotonic_ns())
 
 
 def codex_page(text):

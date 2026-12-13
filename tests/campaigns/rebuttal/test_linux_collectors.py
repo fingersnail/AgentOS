@@ -208,6 +208,81 @@ class LinuxCollectorTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cannot represent"):
                     invocation(tools, "pass", True, adapter_wait_ms=301000)
 
+    def test_resident_continuation_uses_one_execution_and_one_logical_turn(self):
+        from q1.linux_wire import verify_controls
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+
+        with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
+                [sys.executable, "-B", str(ext / "mcp.py"), "--cwd", tmp],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            def rpc(method, params):
+                print(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)), file=proc.stdin, flush=True)
+                return json.loads(proc.stdout.readline())
+
+            try:
+                schema = next(t for t in rpc("tools/list", {})["result"]["tools"] if t["name"] == "python")["inputSchema"]
+                schema["properties"]["timeout"]["maximum"] = 0.1
+                tools = [dict(name="mcp__session__python", parameters=schema)]
+                plan = dict(rounds=[[{"tool": "exec_command"}], [{"tool": "complete"}]],
+                            terminal_observations=[0], terminal_job_lifetime_ms={"0": 4000})
+                code = "import time; open('calls','a').write('x'); time.sleep(0.25); print('finished')"
+                for route, cli in (("responses", "codex"), ("messages", "claude")):
+                    with self.subTest(cli=cli):
+                        replay = Replay([code], True, None, plan=plan, cli=cli)
+                        request = {"tools": tools}
+                        activity = None
+                        for index in range(40):
+                            message, _ = replay.response(route, request)
+                            if len(replay.sent) == 2:
+                                break
+                            args = (message["content"][0]["input"] if route == "messages"
+                                    else json.loads(message["output"][0]["arguments"]))
+                            if not index:
+                                self.assertEqual((args["job_lifetime_ms"], args["timeout"]), (4000, 0.1))
+                            else:
+                                self.assertEqual(args, dict(code="", resume=activity))
+                                self.assertEqual(replay.response_control["round"], 0)
+                            result = rpc("tools/call", dict(name="python", arguments=args))["result"]
+                            text = result["content"][0]["text"]
+                            status = json.loads(text)
+                            if not index:
+                                activity = status["activity"]
+                                self.assertEqual(status["reason"], "running")
+                                bad = rpc("tools/call", dict(name="python", arguments=dict(code="pass", resume=activity)))
+                                self.assertIn("error", bad)
+                            if route == "messages":
+                                block = dict(type="tool_result", tool_use_id=f"call_{index}", content=text)
+                                request["messages"] = [{"role": "user", "content": [block]}]
+                            else:
+                                request["input"] = [dict(type="function_call_output", call_id=f"call_{index}", output=text)]
+                        self.assertEqual(len(replay.sent), 2)
+                        self.assertEqual(status["output"].strip(), "finished")
+                        self.assertEqual(len(replay.tools), 1)
+                        self.assertGreater(replay.polls, 0)
+                        row = dict(shell_controls=replay.shell_controls, shell_terminals=replay.shell_terminals,
+                                   pending_tool_polls=replay.polls)
+                        verify_controls(row, plan)
+                        replay.shell_controls[0]["arguments"]["resume"] = "other"
+                        with self.assertRaises(ValueError):
+                            verify_controls(row, plan)
+                self.assertEqual((Path(tmp) / "calls").read_text(), "xx")
+                args = dict(code="import time; time.sleep(3)", replay=dict(lane=0, round=0, sessions=[]),
+                            timeout=0.05, job_lifetime_ms=150)
+                for _ in range(10):
+                    result = rpc("tools/call", dict(name="python", arguments=args))["result"]
+                    status = json.loads(result["content"][0]["text"])
+                    if status["reason"] != "running":
+                        break
+                    args = dict(code="", resume=status["activity"])
+                self.assertTrue(result["isError"])
+                self.assertEqual((status["reason"], status["exit_code"]), ("timeout", 124))
+                self.assertIn("error", rpc("tools/call", dict(name="python", arguments=args)))
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+
     def test_fixed_resident_round_requires_a_successful_interpreter_result(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):

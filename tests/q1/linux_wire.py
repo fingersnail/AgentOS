@@ -76,7 +76,16 @@ def verify_controls(row, plan):
                 if item.get("id") != f"call_{source+1}" or item["state"] != "running" or item["exit_code"] is not None:
                     raise ValueError("native control was not prompted by a running observation")
                 args = item["arguments"]
-                if item["kind"] == "write_stdin":
+                if item["kind"] != chain[0]["kind"]:
+                    raise ValueError("native control changed its read operation")
+                if item["kind"] == "session_result":
+                    budget = (plan.get("job_lifetime_ms", {}).get(str(turn))
+                              or plan.get("terminal_job_lifetime_ms", {}).get(str(turn)))
+                    if (not budget or not isinstance(activity, str) or len(activity) != 32 or len(bytes.fromhex(activity)) != 16
+                            or args != dict(code="", resume=activity) or item["next_offset"] != 0
+                            or item["page_sha256"] != hashlib.sha256(b"").hexdigest()):
+                        raise ValueError("resident control sent input or switched execution")
+                elif item["kind"] == "write_stdin":
                     if str(args["session_id"]) != activity or args["chars"] != "" or args["yield_time_ms"] != 5000:
                         raise ValueError("native control sent new input or switched process")
                 elif item["kind"] != "TaskOutput" or args != dict(task_id=activity, block=True, timeout=30000):
