@@ -20,7 +20,7 @@ from q1.replay_bundle import validate
 RECORDED_EXEC = ("/ext/bin/recorded-exec",)
 
 
-def run_session_observer(source, argv):
+def run_session_observer(source, argv, volume_root=None):
     """Run the registered observer in a private child of the active Python interpreter."""
     import os
     import subprocess
@@ -29,6 +29,16 @@ def run_session_observer(source, argv):
 
     archive = os.environ.get("Q593_OBSERVATIONS") or "/measure/recorded-sessions"
     child_env = dict(Q593_OBSERVATIONS=archive, PYTHONDONTWRITEBYTECODE="1")
+    if volume_root:
+        # Only the supervised command needs the task packages. Inherit the
+        # same paths as a regular terminal command without polluting the worker.
+        lib = volume_root + "/usr/lib/python3.12"
+        shared = volume_root + "/lib/x86_64-linux-gnu"
+        child_env["PYTHONPATH"] = lib
+        child_env["PATH"] = volume_root + "/opt/d70/bin:" + os.environ["PATH"]
+        if os.path.isdir(shared) and (os.path.isdir(lib + "/numpy") or os.path.isfile(shared + "/libgfortran.so.5")):
+            previous = os.environ.get("LD_LIBRARY_PATH")
+            child_env["LD_LIBRARY_PATH"] = shared + (":" + previous if previous else "")
     if len(os.listdir("/proc/self/task")) > 1:
         # A library in this worker can own native threads and locks across turns.
         program = "import sys\nsys.argv[1:] = " + repr(argv) + "\n" + source
@@ -171,12 +181,13 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=
                     cmd = op["recorded_exit"]["command"]
                 if "recorded_session" in op:
                     recorded_sessions[f"{i}/{index}"] = op["recorded_session"]
-                    # Standalone observers use only the standard library. Volume-backed
-                    # commands use the shell's package and linker environment below.
-                    if "session_observer_argv" in op and not volume_root and not preview:
+                    # The observer uses only the standard library. Avoid launching
+                    # a new Bash and Python process on every observation.
+                    if "session_observer_argv" in op and not preview:
                         plan["isolated_terminal_exec"] = True
                         statements.append(inspect.getsource(run_session_observer))
-                        statements.append(f"run_session_observer({SESSION.read_text()!r}, {op['session_observer_argv']!r})")
+                        statements.append(f"run_session_observer({SESSION.read_text()!r}, "
+                                          f"{op['session_observer_argv']!r}, {volume_root!r})")
                         continue
                 if "job_lifetime_ms" in op:
                     cmd = 'export Q593_OBSERVATIONS="${Q593_OBSERVATIONS:-/measure/recorded-sessions}"\n' + cmd

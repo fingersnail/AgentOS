@@ -94,6 +94,44 @@ class RecordedObserverTest(unittest.TestCase):
             self.assertEqual((work / "result").read_text(), "42\n")
             self.assertEqual({p.name for p in work.iterdir()}, {"sample.py", "result"})
 
+    def test_volume_observer_supplies_paths_only_to_the_recorded_child(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from terminal_bundles import linux_plan, run_session_observer
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            journal = work / "observations"
+            script_sha = hashlib.sha256(os.fsencode(directory)).hexdigest()
+            script = dict(script_sha256=script_sha, rounds=[dict(operations=[dict(tool="message")])] * 2)
+            stat = work.stat()
+            job = Path("/tmp") / f"e1-session-{os.getuid()}-{stat.st_dev}-{stat.st_ino}-{script_sha}-41"
+            self.addCleanup(shutil.rmtree, job, True)
+            tools = RecordedTools(script, directory, job_lifetime_ms=8000, session_launcher=("/usr/bin/env",))
+            command = ('while ! test -f release; do sleep 0.01; done\n'
+                       'printf "%s\\n" "$PYTHONPATH" "$PATH" "$PYTHONDONTWRITEBYTECODE" > paths')
+            events = [tools.session("open", 41, 0, 0, 50, command), tools.session("poll", 41, 1, 0, 50, "0")]
+            plan = linux_plan(dict(file_plan=dict(rounds=[[op] for op in events], final_tool_reply=True),
+                                   tool_volume_sha256=script_sha))
+            self.assertEqual(plan["adapter_wait_ms"], {"0": 5050, "1": 5050})
+            with patch.dict(os.environ, Q593_OBSERVATIONS=str(journal), LD_LIBRARY_PATH="/prior"):
+                before = dict(os.environ)
+                exec(plan["linux"][0], {})
+                (work / "release").touch()
+                exec(plan["linux"][1], {})
+                root = "/opt/tbvolumes/" + script_sha
+                self.assertEqual((work/"paths").read_text().splitlines(),
+                                 [root + "/usr/lib/python3.12", root + "/opt/d70/bin:" + before["PATH"], "1"])
+                self.assertEqual(json.loads((journal/"41-1-0.json").read_bytes())["exit_code"], 0)
+                shared = work / "lib/x86_64-linux-gnu"
+                shared.mkdir(parents=True)
+                (shared / "libgfortran.so.5").touch()
+                run_session_observer("import os, pathlib\ndef main(out):\n"
+                                     "    pathlib.Path(out).write_text(os.environ['LD_LIBRARY_PATH'])",
+                                     [str(work/"libs")], directory)
+                self.assertEqual((work/"libs").read_text(), f"{shared}:/prior")
+                self.assertEqual(before, dict(os.environ))
+
     def test_observer_keeps_worker_descriptors_private_and_reports_the_real_exit(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):
