@@ -192,6 +192,22 @@ class LinuxCollectorTest(unittest.TestCase):
             args = json.loads(reply["output"][0]["arguments"])
             self.assertEqual(args.get("timeout"), expected)
 
+    def test_resident_timeout_survives_loss_of_numeric_schema_bounds(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import invocation
+
+        # The client can project MCP's number schema without minimum/maximum.
+        for bounds, cap in (({"type": "number"}, 300), ({"maximum": 900}, 300), ({"maximum": 80}, 80)):
+            tools = [{"name": "mcp__session__python", "parameters": {"properties": {"timeout": bounds}}}]
+            with self.subTest(bounds=bounds):
+                _, _, args = invocation(tools, "pass", True, terminal_job_lifetime_ms=7200000, wait_for_exit=True)
+                self.assertEqual(args["timeout"], cap)
+                _, _, poll = invocation(tools, "pass", True, adapter_wait_ms=35000)
+                self.assertEqual(poll["timeout"], 35)
+                with self.assertRaisesRegex(ValueError, "cannot represent"):
+                    invocation(tools, "pass", True, adapter_wait_ms=301000)
+
     def test_fixed_resident_round_requires_a_successful_interpreter_result(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):

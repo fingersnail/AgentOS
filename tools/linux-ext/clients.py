@@ -5,6 +5,8 @@ from pathlib import Path
 
 
 DEFAULT_SESSION_TIMEOUT = 360
+SESSION_TIMEOUT_MIN = 0.01
+SESSION_TIMEOUT_MAX = 300
 
 
 def select_deployment(parser, args):
@@ -29,6 +31,7 @@ def options(cli, workspace, stats=None, root=None):
     if cli == "codex":
         config = {"features.shell_tool": False, "features.unified_exec": False,
                   "mcp_servers.session.command": server, "mcp_servers.session.args": args,
+                  "mcp_servers.session.tool_timeout_sec": SESSION_TIMEOUT_MAX,
                   "mcp_servers.session.required": True, "mcp_servers.session.default_tools_approval_mode": "approve"}
         return [arg for key, value in config.items() for arg in ("-c", f"{key}={json.dumps(value)}")]
     if cli == "claude":

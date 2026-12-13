@@ -7,6 +7,7 @@ import os
 import sys
 import uuid
 
+from clients import SESSION_TIMEOUT_MAX, SESSION_TIMEOUT_MIN
 from interpreters import Interpreter
 
 INDEX = {"type": "integer", "minimum": 0}
@@ -15,7 +16,7 @@ TRACE = {"type": "object", "properties": {"lane": INDEX, "round": INDEX,
          "additionalProperties": False}
 SCHEMA = {"type": "object", "properties": {
     "code": {"type": "string", "description": "Foreground source code for this session."},
-    "timeout": {"type": "number", "minimum": 0.01, "maximum": 300}, "replay": TRACE},
+    "timeout": {"type": "number", "minimum": SESSION_TIMEOUT_MIN, "maximum": SESSION_TIMEOUT_MAX}, "replay": TRACE},
     "required": ["code"], "additionalProperties": False}
 TOOLS = [{"name": name, "description": f"Run {name} code in the session's persistent {name} process.",
           "inputSchema": SCHEMA} for name in ("shell", "python")]
@@ -38,7 +39,7 @@ async def serve(cwd, stats, warm_python=False):
             args = params["arguments"]
             code, timeout = args["code"], args.get("timeout", 30)
             if (not isinstance(code, str) or "\x00" in code or type(timeout) not in (int, float)
-                    or not 0.01 <= timeout <= 300):
+                    or not SESSION_TIMEOUT_MIN <= timeout <= SESSION_TIMEOUT_MAX):
                 raise ValueError("invalid code or timeout")
             receipt = dict(server_session=server_session, request_id=key, timeout_explicit="timeout" in args)
             if "replay" in args:

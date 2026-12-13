@@ -11,6 +11,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from clients import SESSION_TIMEOUT_MAX, SESSION_TIMEOUT_MIN
+
 
 def catalog(tools, namespace=None):
     for tool in tools:
@@ -46,22 +48,27 @@ def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=
             args = {"code": code}
             properties = schema.get("properties", {})
             bounds = properties.get("timeout")
+            # A client may strip numeric constraints when converting an MCP
+            # tool to a function schema. The session server still enforces them.
+            if bounds is not None:
+                floor = max(SESSION_TIMEOUT_MIN, bounds.get("minimum", SESSION_TIMEOUT_MIN))
+                ceiling = min(SESSION_TIMEOUT_MAX, bounds.get("maximum", SESSION_TIMEOUT_MAX))
+                if floor > ceiling:
+                    raise ValueError("resident tool has no supported timeout")
             if adapter_wait_ms:
                 if type(adapter_wait_ms) is not int or adapter_wait_ms < 0:
                     raise ValueError("resident adapter wait must be positive integer milliseconds")
                 seconds = adapter_wait_ms / 1000
-                if bounds is None or not bounds.get("minimum", 0) <= seconds <= bounds.get("maximum", float("inf")):
+                if bounds is None or not floor <= seconds <= ceiling:
                     raise ValueError("resident tool cannot represent the registered timeout")
                 args["timeout"] = seconds
             if wait_for_exit and bounds is not None:
                 # A final observation must collect the exit of the existing process.
                 # Its signed yield interval stays inside the observer. The enclosing
                 # interpreter can wait up to the child budget and the tool's own cap.
-                ceiling = bounds.get("maximum")
                 if lifetime is not None:
-                    ceiling = min(lifetime / 1000, ceiling) if ceiling is not None else lifetime / 1000
-                if ceiling is not None:
-                    args["timeout"] = max(args.get("timeout", 0), bounds.get("minimum", 0), ceiling)
+                    ceiling = min(lifetime / 1000, ceiling)
+                args["timeout"] = max(args.get("timeout", 0), floor, ceiling)
             if replay is not None and "replay" in properties:
                 args["replay"] = replay
             return namespace, name, args
