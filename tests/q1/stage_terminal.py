@@ -163,6 +163,8 @@ def run_pair(args):
     override = getattr(args, "arm_timeout", None)
     arm_timeout = arm_timeout_seconds(args.width, d77=d77, override=override)
     pack = validate(args.bundle, args.sha256)
+    # A signed task fixes the replay window on both guests. Offline checking has its own arm budget.
+    capture_timeout = pack.get("replay_budget", {}).get("total_s", arm_timeout)
     check_mode(pack, json.loads((args.bundle/"blobs"/pack["script"]).read_bytes()), args.mode)
     root = args.out.resolve()
     arm_set = capture_phase(getattr(args, "d77_arm_set", "all"), root)
@@ -211,14 +213,14 @@ def run_pair(args):
     if not args.smoke or getattr(args, "task_vm", False):
         linux.append("--task-vm")
     clocks = getattr(args, "e1_clocks", False)
-    if d77 or clocks or override is not None:
-        gw.extend(["--timeout", str(arm_timeout)])
-        linux.extend(["--trial-timeout", str(arm_timeout)])
+    if d77 or clocks or override is not None or "replay_budget" in pack:
+        gw.extend(["--timeout", str(capture_timeout)])
+        linux.extend(["--trial-timeout", str(capture_timeout)])
     if clocks:
         gw.append("--record-session-times")
     if d77:
         from experiments.d77_capture import run as record_replay
-        return record_replay(args, root, gw, linux, env, pack, arm_timeout_s=arm_timeout)
+        return record_replay(args, root, gw, linux, env, pack, arm_timeout_s=capture_timeout)
     config = getattr(args, "linux_configuration", None)
     if config:
         if args.delay != "none" or config[0] not in ("codex", "claude") or config[1] not in ("off", "on") or config[2] not in ("default", "resident"):
@@ -316,11 +318,14 @@ def run_pair(args):
               if (root / side / ("capture.json" if side == "gateway" else "series.json")).is_file()]
     if clocks:
         observed = linux_clocks(root / "linux")
-        save(root / "time-limits.json", dict(policy="Q618" if arm_timeout == BATCH_SECONDS else "explicit-arm-timeout",
-                                             effective_session_s=None, gateway=dict(batch_s=arm_timeout, session_s=None),
-                                             linux_trial_timeout_argument_s=arm_timeout, linux=observed))
+        policy = "Q618" if arm_timeout == BATCH_SECONDS else "explicit-arm-timeout"
+        if "replay_budget" in pack:
+            policy = "registered-task-budget"
+        save(root / "time-limits.json", dict(policy=policy, checker_timeout_s=arm_timeout,
+                                             effective_session_s=None, gateway=dict(batch_s=capture_timeout, session_s=None),
+                                             linux_trial_timeout_argument_s=capture_timeout, linux=observed))
         if len(observed) != (1 if config else 8) or any(
-                (row["batch_s"], row["session_s"]) != (BATCH_SECONDS, arm_timeout) for row in observed):
+                (row["batch_s"], row["session_s"]) != (BATCH_SECONDS, capture_timeout) for row in observed):
             return 1
     if any(capture) or len(graded) != 2 or any(graded):
         return 1

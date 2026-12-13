@@ -1,4 +1,6 @@
 import json
+import os
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,6 +9,7 @@ from unittest.mock import patch
 import campaign
 from freeze import digest, image_role
 from q1.quality_campaign import QualityBudget
+from q1 import stage_terminal
 from q1.stage_terminal import qualified_tasks
 from schedule import distinct_jobs, required_inputs, schedule
 
@@ -25,6 +28,57 @@ class SelectionTest(unittest.TestCase):
 
     def args(self, *extra):
         return campaign.parse_args(self.common + list(extra))
+
+    def test_e1_task_budget_reaches_both_collectors_and_preserves_checker_limit(self):
+        (self.root / "blobs").mkdir()
+        (self.root / "blobs/script").write_text("{}")
+        limit = 7200
+        for task_limit in (None, 900):
+            with self.subTest(task_limit=task_limit):
+                out = self.root / f"pair-{task_limit}"
+                pack = {"script": "script"}
+                if task_limit is not None:
+                    pack["replay_budget"] = {"total_s": task_limit, "foreground_wait_s": 850}
+                args = stage_terminal.arguments([
+                    "--bundle", str(self.root), "--sha256", "abc", "--kernel", str(self.root / "stock"),
+                    "--width", "1", "--mode", "A", "--pair", "1", "--delay", "none", "--smoke",
+                    "--e1-clocks", "--arm-timeout", str(limit), "--rebuttal-slot", "0", "--out", str(out),
+                    "--linux-configuration", "codex", "on", "default"])
+
+                def launch(command, **kwargs):
+                    if "--collect-only" not in command:
+                        return 23
+                    folder = Path(command[command.index("--out") + 1])
+                    folder.mkdir()
+                    name = "capture.json" if folder.name == "gateway" else "series.json"
+                    (folder / name).write_text("{}")
+                    if folder.name == "linux":
+                        guest = folder / "round-1/guest"
+                        guest.mkdir(parents=True)
+                        trial = command[command.index("--trial-timeout") + 1]
+                        cell = {"name": "codex", "command": ["vm", "--timeout", "7200", "--trial-timeout", trial]}
+                        (guest / "environment.json").write_text(json.dumps({"cells": [cell]}))
+                    return 0
+
+                with patch.object(stage_terminal, "validate", return_value=pack), \
+                     patch.object(stage_terminal, "snapshot", return_value={}), \
+                     patch("campaigns.rebuttal.slots.owns_capture", return_value=True), \
+                     patch("campaigns.rebuttal.slots.pinned", return_value=nullcontext()), \
+                     patch("campaigns.rebuttal.slots.grade_fds", return_value=()), \
+                     patch.dict(os.environ, REBUTTAL_CHECKER_IMAGE="fixture"), \
+                     patch.object(stage_terminal.subprocess, "call", side_effect=launch):
+                    self.assertEqual(stage_terminal.run_pair(args), 1)
+                steps = json.loads((out / "steps.json").read_bytes())
+                self.assertEqual([s["rc"] for s in steps], [0, 0, 23, 23])
+                for step in steps:
+                    checking = step["phase"] == "grade-only"
+                    flag = "--timeout" if checking or step["side"] == "gateway" else "--trial-timeout"
+                    cmd = step["command"]
+                    self.assertEqual(int(cmd[cmd.index(flag) + 1]), limit if checking else task_limit or limit)
+                receipt = json.loads((out / "time-limits.json").read_bytes())
+                self.assertEqual(receipt["gateway"]["batch_s"], task_limit or limit)
+                self.assertEqual(receipt["linux"][0]["session_s"], task_limit or limit)
+                self.assertEqual(receipt["checker_timeout_s"], limit)
 
     def test_plan_registers_only_the_requested_cell(self):
         with patch.object(campaign, "RESULTS", self.root), \
