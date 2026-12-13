@@ -7,10 +7,12 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from campaigns.rebuttal.replay_events import (
     audit,
     compare_output,
+    guest,
     guest_controls,
     native_actions,
     observations,
@@ -240,6 +242,48 @@ class EventComparisonTest(unittest.TestCase):
         counts, first, *_ = trace(["r0", "r1"], [response(0, 2), response(1, 1)], "script")
         self.assertEqual(first, (1, "out of order"))
         self.assertEqual(counts["out_of_order"], 2)
+
+    def test_retries_and_gaps_do_not_shift_later_turns(self):
+        expected = ["r0", "r1", "r2", "r3"]
+        calls = [response(i, t) for t, i in enumerate([0, 0, 1, 3])]
+        counts, first, steps, *_ = trace(expected, calls, "script")
+        self.assertEqual(first, (0, "duplicate"))
+        self.assertEqual((counts["responses"], counts["duplicates"], counts["missing"]), (4, 1, 1))
+        self.assertEqual([s["logical_round"] for s in steps], [0, 0, 1, 3])
+        self.assertEqual(counts["out_of_order"], 0)
+        calls.append(response(2, 4))
+        counts, *_ = trace(expected, calls, "script")
+        self.assertEqual((counts["duplicates"], counts["out_of_order"]), (1, 2))
+
+    def test_gateway_retry_checks_each_offer_against_its_source_turn(self):
+        folder = Path("gateway")
+        src = dict(task="demo", script="script", rounds=["r0", "r1"], actions=[[{}], []], bundle="bundle")
+        plan = dict(
+            sha256="script", round_sha256=src["rounds"], rounds=src["actions"], guest=[[["file_write", []]], []]
+        )
+        receipts = {
+            folder / "logical-plans.json": {"demo": plan},
+            folder / "capture.json": {"bundle_sha256": "bundle", "rows": [{"id": 0, "message": "m"}]},
+        }
+        seal = Mock()
+        seal.read.side_effect = receipts.__getitem__
+        wire = [dict(response(i, t), message="m") for t, i in enumerate([0, 0, 1])]
+        offers = [
+            dict(e, index=0, sequence=e["logical_round"], tools=["file_write"] if e["logical_round"] == 0 else [])
+            for e in wire
+        ]
+        results = {"m": {(0, 0): dict(content="ok", turns={1}, conflict=False)}}
+        with (
+            patch("campaigns.rebuttal.replay_events.lines", side_effect=[offers, wire, offers, wire]),
+            patch("campaigns.rebuttal.replay_events.feedback", return_value=results),
+        ):
+            rows, *_ = guest(seal, folder, src, 1)
+            self.assertEqual(rows[0]["first"], (0, "duplicate"))
+            c = rows[0]["counters"]
+            self.assertEqual((c["observed_tools"], c["result_ids"], c["wrong_action_rounds"]), (2, 1, 0))
+            offers[1]["tools"] = ["shell_run"]
+            rows, *_ = guest(seal, folder, src, 1)
+            self.assertEqual(rows[0]["counters"]["wrong_action_rounds"], 1)
 
     def test_controls_and_failed_requests_are_not_logical_turns(self):
         calls = [

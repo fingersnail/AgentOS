@@ -78,12 +78,13 @@ def source(roster, row):
 def trace(expected, events, script):
     """Keep transport errors, controls and logical responses on separate axes."""
     counts = Counter()
-    present = set()
+    first_seen = {}
+    first_position = None
     logical = []
     first = None
     modes = set()
     seeds = set()
-    for event in sorted(events, key=lambda row: row["start_ns"]):
+    for position, event in enumerate(sorted(events, key=lambda row: row["start_ns"])):
         counts["requests"] += 1
         modes.add(str(event.get("mode", "")))
         if "seed" in event:
@@ -104,12 +105,11 @@ def trace(expected, events, script):
             counts["extra"] += 1
             issue = "extra response"
         else:
-            if number in present:
+            if number in first_seen:
                 counts["duplicates"] += 1
                 issue = "duplicate"
-            if number != len(logical):
-                counts["out_of_order"] += 1
-                issue = issue or "out of order"
+            else:
+                first_seen[number] = position
             if (
                 event.get("script_sha256") != script
                 or event.get("logical_sha256") != expected[number]
@@ -117,11 +117,19 @@ def trace(expected, events, script):
             ):
                 counts["wrong"] += 1
                 issue = issue or "different response"
-            present.add(number)
             logical.append(event)
         if issue and not first:
+            first_position = position
             first = (number if type(number) is int else len(logical), issue)
-    missing = sorted(set(range(len(expected))) - present)
+    # Compare first arrivals with the source restricted to observed turns.
+    # A missing turn or a retry cannot move every later turn out of order.
+    for turn, expected_turn in zip(first_seen, sorted(first_seen)):
+        if turn != expected_turn:
+            counts["out_of_order"] += 1
+            if first_position is None or first_seen[turn] <= first_position:
+                first_position = first_seen[turn]
+                first = (turn, "out of order")
+    missing = sorted(set(range(len(expected))) - first_seen.keys())
     counts["missing"] = len(missing)
     counts["responses"] = len(logical)
     if missing and (not first or first[0] > missing[0]):
@@ -371,8 +379,12 @@ def guest(seal, folder, src, width):
         for i, event in enumerate(sent):
             tools = event.get("tools", [])
             c["observed_tools"] += len(tools)
-            if i >= len(commands) or tools != commands[i]:
-                issue(row, i, "wrong_action_rounds", "adapter action order")
+            # Each physical offer, including a retry, names its source turn.
+            turn = event.get("sequence")
+            if type(turn) is not int or not 0 <= turn < len(commands):
+                issue(row, i, "wrong_action_rounds", "invalid adapter turn")
+            elif tools != commands[turn]:
+                issue(row, turn, "wrong_action_rounds", "adapter action order")
         actual = returns.pop(message, {})
         c["result_ids"] = len(actual)
         for i, j in sorted(expected - actual.keys()):
