@@ -21,6 +21,9 @@ def task_systems(root, count, uid, gid, port):
         raise ValueError("task VM unexpectedly has a default route")
     mounted = []
     try:
+        # Every lane starts from the same read-only guest /usr export.
+        lower = os.walk("/usr") if count > 0 else ()
+        directories = [Path(parent).relative_to("/usr") for parent, _, _ in lower]
         for n in range(count):
             lane = root / str(n)
             lane.mkdir(parents=True)
@@ -29,8 +32,8 @@ def task_systems(root, count, uid, gid, port):
                 path.mkdir()
             upper, work, view = paths
             # Directory copy-ups must be writable by the mapped task user.
-            for parent, dirs, _ in os.walk("/usr"):
-                dest = upper / Path(parent).relative_to("/usr")
+            for directory in directories:
+                dest = upper / directory
                 dest.mkdir(exist_ok=True)
                 os.chown(dest, uid, gid)
             options = f"lowerdir=/usr,upperdir={upper},workdir={work},index=off"

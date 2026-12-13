@@ -19,6 +19,31 @@ from progress import monitored, preserve_checker_verdicts, progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_private_task_roots_share_one_directory_scan(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
+            mocks.enter_context(patch.object(sys, "path", [str(ext), *sys.path]))
+            import task_environment
+
+            root = Path(tmp)
+            port, routes = root / "port", root / "routes"
+            port.write_text("4139")
+            routes.write_text("Iface Destination\n")
+            guest_paths = {"/run/m7-fixed-model-port": port, "/proc/net/route": routes}
+            mocks.enter_context(patch.object(task_environment, "Path", lambda p: guest_paths.get(p, Path(p))))
+            lower_dirs = [("/usr", ["lib"], []), ("/usr/lib", ["pkg"], []), ("/usr/lib/pkg", [], [])]
+            walk = mocks.enter_context(patch.object(os, "walk", side_effect=lambda _: iter(lower_dirs)))
+            policy = json.dumps({"nftables": [{"chain": {"policy": "drop"}}]}).encode()
+            mocks.enter_context(patch.object(subprocess, "check_output", return_value=policy))
+            mocks.enter_context(patch.object(subprocess, "run"))
+
+            with task_environment.task_systems(root / "lanes", 3, os.getuid(), os.getgid(), 4139):
+                packages = [root / "lanes" / str(i) / "upper/lib/pkg" for i in range(3)]
+                self.assertEqual(len({p.stat().st_ino for p in packages}), 3)
+                (packages[0] / "private").touch()
+                self.assertFalse(any((p / "private").exists() for p in packages[1:]))
+            walk.assert_called_once_with("/usr")
+
     def test_failed_wire_audits_preserve_other_configurations(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):
