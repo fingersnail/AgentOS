@@ -88,7 +88,10 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                             raise ValueError("unregistered log listing")
                         command = gateway_listing_command(command, preview)
                     shell_previews[f"{i}/{len(calls)}"] = preview
-                source = (f"export PATH=/opt/d70/bin:/usr/bin:/bin PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1\n"
+                # Each replay environment owns its /tmp. Match the native shell
+                # even when the guest has no passwd database. Commands and
+                # tool volumes can still export their own HOME afterwards.
+                source = ("export HOME=/tmp PATH=/opt/d70/bin:/usr/bin:/bin PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1\n"
                           f"cd {workdir} || exit 1\n" + bash_heredoc(command))
                 if separate_shell_deadlines and ordinary_terminal_command(op):
                     timed_shells.append(f"{i}/{len(calls)}")

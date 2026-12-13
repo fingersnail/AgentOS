@@ -87,6 +87,22 @@ class GatewayDiagnostics(unittest.TestCase):
         self.pack = gateway.validate(self.bundle, self.digest)
         self.blobs = self.bundle / "blobs"
 
+    def test_gateway_shell_uses_the_same_private_home_as_the_native_replay(self):
+        directory = self.root / "shell"
+        digest = write_checker_bundle(directory, "reference_solution", outputs=["/app/answer"],
+                                      command='printf "%s\\n" "$HOME"; HOME=/other; printf "%s\\n" "$HOME"')
+        pack = gateway.validate(directory, digest)
+        blobs = directory / "blobs"
+        task = BundleTask(participant(pack, blobs), None, None, None)
+        with patch("q1.task_protocol.declaration", return_value={"workdir": str(self.root)}):
+            plan = gateway.encode(task, pack, blobs)
+        tool, (command, *_) = plan["guest"][0][1]
+        self.assertEqual(tool, "shell_run")
+        for env in ({}, {"HOME": "/host"}):
+            with self.subTest(env=env):
+                result = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, check=True)
+                self.assertEqual(result.stdout, b"/tmp\n/other\n")
+
     def test_reference_foreground_yield_keeps_the_command_and_its_deadline(self):
         directory = self.root / "foreground"
         digest = write_checker_bundle(directory, "reference_solution", outputs=["/app/answer"],
