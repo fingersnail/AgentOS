@@ -324,6 +324,15 @@ def campaign_tables(root, reg, stage, snapshots=None):
               "relative_to_guest","relative_to_full","rss_bytes","outcome","file","sha256"], work_rows)
     if oom_rows:
         table(stage / "linux-guest-oom.csv", OOM_COLUMNS, oom_rows)
+        # A nested supervisor can exit successfully even when its command
+        # was killed. Surface the evidence without changing the recorded exit,
+        # attributing an unrelated grading error or discarding other causes.
+        kills = Counter((r["experiment"], r["key"]) for r in oom_rows)
+        for row in coverage:
+            count = kills[row["experiment"], row["key"]]
+            if count and row["status"] in ("failed", "capture-failed") and not row["work_reason"]:
+                unit = "kill" if count == 1 else "kills"
+                row["work_reason"] = f"Linux guest global OOM observed ({count} confirmed {unit})"
     if waiting_rows:
         table(stage / "sleep-memory.csv", waiting_memory.FIELDS, waiting_rows)
     fields += PHASE_FIELDS

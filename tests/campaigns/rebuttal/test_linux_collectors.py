@@ -455,9 +455,15 @@ class LinuxCollectorTest(unittest.TestCase):
                 (folder / "guest-exit").write_text("0\n")
                 (folder / "console.log").write_text(lines)
             save(pair / "data/steps.json", [{"side": "linux", "command": ["tool", "--memory-mib", "4096"]}])
-            save(pair / "receipt.json", {"experiment": "E1", "key": "case", "side": "pair", "status": "failed",
-                                         "elf_sha256": "elf", "adapter_commit": "client", "evidence": {}})
-            reg = {"jobs": [("E1", "case", [("pair", [])])], "elf_sha256": "elf", "adapter_commit": "client"}
+            receipt = {"experiment": "E1", "key": "case", "side": "pair", "status": "failed",
+                       "elf_sha256": "elf", "adapter_commit": "client", "evidence": {}}
+            save(pair / "receipt.json", receipt)
+            save(pair.parent / "result.json", {"status": "failed"})
+            other = root / "E1" / "other"
+            other.mkdir()
+            save(other / "result.json", {"status": "failed"})
+            reg = {"jobs": [("E1", key, [("pair", [])]) for key in ("case", "other")],
+                   "elf_sha256": "elf", "adapter_commit": "client"}
             campaign_tables(root, reg, stage)
             with (stage / "linux-guest-oom.csv").open() as stream:
                 row, = csv.DictReader(stream)
@@ -465,6 +471,20 @@ class LinuxCollectorTest(unittest.TestCase):
             self.assertEqual(root / row["serial"], cells / "one/console.log")
             self.assertEqual(row["serial_sha256"], digest_file(cells / "one/console.log"))
             self.assertEqual(row["receipt_sha256"], digest_file(pair / "receipt.json"))
+            with (stage / "coverage.csv").open() as stream:
+                failed, independent = csv.DictReader(stream)
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["work_reason"], "Linux guest global OOM observed (1 confirmed kill)")
+            self.assertEqual(independent["work_reason"], "")
+            # A logged kill is evidence of pressure, not a replacement for the capture outcome.
+            save(pair.parent / "result.json", {"status": "complete"})
+            save(pair / "receipt.json", dict(receipt, status="complete"))
+            passed = root / "second"
+            passed.mkdir()
+            campaign_tables(root, reg, passed)
+            with (passed / "coverage.csv").open() as stream:
+                complete = next(csv.DictReader(stream))
+            self.assertEqual((complete["status"], complete["work_reason"]), ("complete", ""))
 
     def test_e3_memory_uses_one_task_table_at_the_first_confirmed_global_kill(self):
         from campaigns.rebuttal.waiting_memory import DEPLOYMENT
