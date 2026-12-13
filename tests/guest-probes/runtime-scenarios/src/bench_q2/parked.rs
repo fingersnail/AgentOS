@@ -18,7 +18,6 @@ struct Lane {
 
 pub(crate) struct GroupCarriers {
     lanes: Vec<Arc<Lane>>,
-    progress: Option<Bell>,
     submitted: AtomicUsize,
     completed: AtomicUsize,
     receipts: AtomicUsize,
@@ -41,7 +40,6 @@ pub(crate) fn install(r: &mut Registry, carriers: &Arc<dyn Carriers>) -> Option<
                 })
             })
             .collect(),
-        progress: (n > 1).then(Bell::new),
         submitted: AtomicUsize::new(0),
         completed: AtomicUsize::new(0),
         receipts: AtomicUsize::new(0),
@@ -64,12 +62,7 @@ pub(crate) fn install(r: &mut Registry, carriers: &Arc<dyn Carriers>) -> Option<
                     let n = step();
                     lane.runs.fetch_add(1, Ordering::Relaxed);
                     pool.receipts.fetch_add(n, Ordering::Release);
-                    let completed = pool.completed.fetch_add(1, Ordering::AcqRel) + 1;
-                    if let Some(progress) = &pool.progress
-                        && completed == pool.submitted.load(Ordering::Acquire)
-                    {
-                        progress.signal();
-                    }
+                    pool.completed.fetch_add(1, Ordering::Release);
                 } else {
                     drop(pool);
                     lane.bell.wait(observed);
@@ -123,7 +116,6 @@ impl GroupCarriers {
 
     pub(super) fn drain(&self, target: usize, idle: fn()) -> usize {
         loop {
-            let wait = self.progress.as_ref().map(|event| (event, event.generation()));
             let before = self.submitted.load(Ordering::Acquire);
             if self.completed.load(Ordering::Acquire) == before && self.admissions() >= target {
                 // Parked services are excluded from the platform's idle count.
@@ -133,16 +125,8 @@ impl GroupCarriers {
                     return self.admissions();
                 }
             }
-            if let Some((event, observed)) = wait {
-                // Drain ready work here first. The last remote completion wakes
-                // this publisher, including when it races the counter checks.
-                if !agent_base::carriers::yield_to_ready() {
-                    event.wait(observed);
-                }
-            } else {
-                // Every receiver shares the publisher's CPU.
-                agent_base::carriers::yield_now();
-            }
+            // The prepared-wake submission service may still be carrying its signal.
+            agent_base::carriers::yield_now();
         }
     }
 }
