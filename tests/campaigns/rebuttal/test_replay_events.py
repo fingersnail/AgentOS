@@ -11,6 +11,7 @@ from pathlib import Path
 from campaigns.rebuttal.replay_events import (
     audit,
     compare_output,
+    native_actions,
     observations,
     streams,
     trace,
@@ -35,6 +36,89 @@ def response(i, start):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_projected_tool_identity_and_turns(self):
+        plan = {"linux": ["first", "second"]}
+        row = observations({"script": "s", "rounds": []}, 0, [], [], True)
+        peer = {"tools": [["mcp__session", "python"], [None, "Bash"]]}
+        native_actions(row, plan, {"interpreter": "resident"}, peer, [])
+        self.assertEqual(row["first"], (1, "different native action"))
+        self.assertEqual(row["counters"]["wrong_action_rounds"], 1)
+        peer["tools"] = [[None, "exec_command"]]
+        native_actions(row, plan, {"interpreter": "default", "cli": "codex"}, peer, [])
+        self.assertEqual(row["counters"]["missing_actions"], 1)
+
+    def test_native_read_continuity_and_physical_order(self):
+        plan = {"linux": ["run"], "terminal_observations": [0]}
+        page = {
+            "round": 0,
+            "activity": "7",
+            "offset": 0,
+            "next_offset": 1,
+            "page_sha256": "01" * 32,
+            "result_sha256": "02" * 32,
+            "result_bytes": 1,
+        }
+        control = dict(
+            page,
+            source="call_0",
+            state="running",
+            exit_code=None,
+            kind="write_stdin",
+            id="call_1",
+            arguments={"session_id": 7, "chars": "", "yield_time_ms": 5000},
+        )
+        end = dict(
+            page,
+            source="call_1",
+            state="completed",
+            exit_code=0,
+            since_control_ns=1,
+            offset=1,
+        )
+        peer = {
+            "tools": [[None, "exec_command"]],
+            "polls": 1,
+            "shell_controls": [control],
+            "shell_terminals": [end],
+        }
+        batch = {"interpreter": "default", "cli": "codex"}
+        wire = [
+            response(0, 1),
+            {"status": "complete", "start_ns": 2, "shell_control": control},
+            response(1, 3),
+        ]
+
+        def check():
+            row = observations({"script": "script", "rounds": []}, 0, [], [], True)
+            native_actions(row, plan, batch, peer, wire)
+            return row["counters"]
+
+        self.assertEqual(check()["linked_controls"], 1)
+        wire[1]["start_ns"] = 4
+        self.assertEqual(check()["result_order"], 1)
+        self.assertEqual(check()["linked_controls"], 0)
+        wire[1]["shell_control"] = dict(control, activity="8")
+        self.assertEqual(check()["control_conflicts"], 1)
+        wire[1]["shell_control"] = control
+        wire[1]["start_ns"] = 2
+        end["offset"] = 0
+        self.assertEqual(check()["control_conflicts"], 1)
+        end["offset"] = 1
+        peer["shell_controls"].append(dict(control, round=1, source="call_2", id="call_3"))
+        peer["polls"] = 2
+        wire.append(
+            {
+                "status": "complete",
+                "start_ns": 4,
+                "shell_control": peer["shell_controls"][1],
+            }
+        )
+        plan.update(linux=["run", "run"], terminal_observations=[0, 1])
+        peer["tools"] *= 2
+        row = observations({"script": "script", "rounds": []}, 0, [], [], True)
+        native_actions(row, plan, batch, peer, wire)
+        self.assertEqual(row["first"][0], 1)
+
     def test_equal_length_replacement_and_reordering(self):
         calls = [response(0, 3), response(0, 1), response(2, 5)]
         calls[-1]["logical_sha256"] = "another"

@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from q1.bundle_task import logical_replies
+from q1.linux_wire import verify_controls
 from q1.recorded_plan import script_digest
 from q1.recorded_tools import OUTPUT
 from q1.replay_bundle import validate
@@ -118,7 +119,7 @@ def trace(expected, events, script):
             present.add(number)
             logical.append(event)
         if issue and not first:
-            first = (number if number is not None else len(logical), issue)
+            first = (number if type(number) is int else len(logical), issue)
     missing = sorted(set(range(len(expected))) - present)
     counts["missing"] = len(missing)
     counts["responses"] = len(logical)
@@ -325,6 +326,92 @@ def guest(seal, folder, src, width):
     return rows, sum(map(len, events.values())), sum(map(len, provider.values())), sum(map(len, returns.values()))
 
 
+def native_actions(row, plan, batch, peer, wire):
+    """Check the CLI wrapper for each action and the causal chain of live reads."""
+    tools = peer.get("tools", [])
+    count = row["counters"]
+    count["planned_tools"] = expected = len(plan["linux"])
+    count["observed_tools"] = len(tools)
+    count["native_tool_errors"] = len(peer.get("errors", []))
+    # The plan's signed operations are grouped into one invocation per turn.
+    # A tool name is evidence of the wrapper, not the subprocess output.
+    for turn in range(max(expected, len(tools))):
+        if turn >= len(tools):
+            issue(row, turn, "missing_actions", "native action missing")
+            continue
+        if turn >= expected:
+            issue(row, turn, "extra_actions", "extra native action")
+            continue
+        namespace, tool = tools[turn]
+        if plan.get("terminal_session") is not None:
+            allowed = {"exec_command" if turn == 0 else "write_stdin"}
+        elif batch["interpreter"] == "resident":
+            allowed = {"mcp__session__python"}
+        elif batch["cli"] == "codex":
+            allowed = {"shell_command", "shell"} if plan.get("codex_sync_shell") else {"exec_command"}
+        else:
+            allowed = {"Bash", "bash"}
+        name = f"{namespace}__{tool}" if namespace else tool
+        if name not in allowed:
+            issue(row, turn, "wrong_action_rounds", "different native action")
+
+    controls = peer.get("shell_controls", [])
+    observed = []
+    preceding = None
+    for event in sorted(wire, key=lambda e: e["start_ns"]):
+        if event["status"] != "complete":
+            continue
+        control = event.get("shell_control")
+        if control is None:
+            preceding = event.get("logical_round")
+        elif control.get("kind") == "replay_end":
+            if not plan.get("final_tool_reply") or control["after_round"] != preceding:
+                issue(row, preceding or 0, "result_order", "unexpected transport closeout")
+        else:
+            observed.append(control)
+            if preceding is None or control["round"] != preceding:
+                issue(
+                    row,
+                    control["round"],
+                    "result_order",
+                    "control outside its logical turn",
+                )
+    if observed != controls:
+        i = next(
+            (i for i, pair in enumerate(zip(observed, controls)) if pair[0] != pair[1]),
+            min(len(observed), len(controls)),
+        )
+        turn = min(stream[i]["round"] for stream in (controls, observed) if i < len(stream))
+        issue(row, turn, "control_conflicts", "provider and wire controls differ")
+    terminals = peer.get("shell_terminals", [])
+    if controls or terminals or peer.get("polls"):
+        try:
+            verify_controls(dict(peer, pending_tool_polls=peer.get("polls", 0)), plan)
+        except ValueError as exc:
+            # The verifier checks a whole history. Locate the first broken
+            # chain without attributing it to an earlier successful read.
+            for turn in sorted({x["round"] for x in controls + terminals}):
+                prefix = [x for x in controls if x["round"] <= turn]
+                ends = [x for x in terminals if x["round"] <= turn]
+                try:
+                    verify_controls(
+                        {
+                            "pending_tool_polls": len(prefix),
+                            "shell_controls": prefix,
+                            "shell_terminals": ends,
+                        },
+                        plan,
+                    )
+                except ValueError as error:
+                    issue(row, turn, "control_conflicts", str(error))
+                    break
+            else:
+                issue(row, preceding or 0, "control_conflicts", str(exc))
+        else:
+            if observed == controls and not count["result_order"]:
+                count["linked_controls"] = len(controls)
+
+
 def linux(seal, folder, src, width):
     plan = plan_for(seal, folder, src)
     for cell in sorted((folder / "round-1/guest/cells").glob("*")):
@@ -346,12 +433,11 @@ def linux(seal, folder, src, width):
         for lane in range(width):
             actual = by_lane.get(lane, {})
             peer = provider[lane] if lane < len(provider) else {}
-            row = observations(src, lane, events.pop(lane, []), peer.get("file_rounds", []), True)
+            wire = events.pop(lane, [])
+            row = observations(src, lane, wire, peer.get("file_rounds", []), True)
+            native_actions(row, plan, batch, peer, wire)
             c = row["counters"]
             c["delivered"] = int(bool((actual.get("original_check") or {}).get("sha256")))
-            c["planned_tools"] = len(plan["linux"])
-            c["observed_tools"] = len(peer.get("tools", []))
-            c["native_tool_errors"] = len(peer.get("errors", []))
             # Per-turn CLI tools wrap sequential commands. Only observations with
             # a signed session coordinate expose an independent output digest.
             found = set()
