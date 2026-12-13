@@ -4,6 +4,20 @@ import hashlib
 import json
 
 
+def provider_rounds(records):
+    """Read a complete permutation of native receipts in logical order.
+
+    host_fixture workers append after flushing the last frame and hashing
+    the response. A later turn can finish that bookkeeping first. Keep
+    ambiguous or partial evidence intact for the caller's discrepancy audit.
+    Request order is checked independently on the wire.
+    """
+    turns = [r.get("logical_round") for r in records]
+    if all(type(t) is int for t in turns) and sorted(turns) == list(range(len(records))):
+        return sorted(records, key=lambda r: r["logical_round"])
+    return records
+
+
 def counts(directory):
     if directory.parent.name != "cells" or directory.parent.parent.name != "guest":
         return None

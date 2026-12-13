@@ -11,7 +11,7 @@ from q1.row_archive import read_rows
 from .clock_fields import check_rule, masked, rule_for
 from .bundle_gateway import audit
 from .file_plan import digest
-from .linux_wire import verify_controls
+from .linux_wire import provider_rounds, verify_controls
 from .model_delay import timed_calls
 from .terminalbench import COMMIT
 
@@ -88,7 +88,7 @@ def native_logical_calls(row, calls, plan):
     requests = row.get("model_requests")
     require(row.get("model_calls") == len(calls) and (requests is None or requests == len(calls)),
             "native physical HTTP count differs")
-    return sorted(logical, key=lambda c: c["logical_round"])
+    return sorted(logical, key=lambda c: c["start_ns"])
 
 
 def native_delivery(cell, name, i, s, calls, registered, plan):
@@ -98,11 +98,12 @@ def native_delivery(cell, name, i, s, calls, registered, plan):
             f"{cell} lane {i}: incomplete native session")
     raw = native_logical_calls(s, calls, registered)
     require(len(raw) == turns, f"{cell} lane {i}: logical HTTP count differs")
-    for j, (record, forwarded) in enumerate(zip(s["file_rounds"], raw)):
+    for j, (record, forwarded) in enumerate(zip(provider_rounds(s["file_rounds"]), raw)):
         expected = dict(logical_round=j, logical_sha256=plan["round_sha256"][j],
                         logical_tokens=max(1, (plan["logical_bytes"][j] + 3) // 4),
                         script_sha256=plan["sha256"], task=name)
-        require(all(record.get(k) == v == forwarded.get(k) for k, v in expected.items())
+        require(type(record.get("logical_round")) is int and type(forwarded.get("logical_round")) is int
+                and all(record.get(k) == v == forwarded.get(k) for k, v in expected.items())
                 and record["wire_sha256"] == forwarded["forwarded_sha256"] == forwarded["origin_sha256"],
                 f"{cell} lane {i} turn {j}: different reply")
     floor = sum(c["target_ns"][-1] for c in raw)

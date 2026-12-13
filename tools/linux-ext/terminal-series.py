@@ -153,6 +153,7 @@ def new_series(args, folder, mode):
 
 def verify_file_rounds(path, folder, series):
     """Match CLI replies and forwarded bytes to the exact task plan independently of timing."""
+    from q1.linux_wire import provider_rounds
     from q1.model_wire import logical_round
     plans = json.loads((folder / "logical-plans.json").read_bytes())
     from shell_continuation import verify_controls
@@ -168,9 +169,9 @@ def verify_file_rounds(path, folder, series):
             if (row.get("model_calls") != len(plan["rounds"]) + len(controls) or len(steps) != len(plan["rounds"])
                     or not row.get("completed")):
                 raise ValueError("incomplete CLI logical sequence for "+row["task"])
-            for i, receipt in enumerate(steps):
+            for i, receipt in enumerate(provider_rounds(steps)):
                 step = logical_round(plan, i)
-                if any(receipt.get(k) != value for k,value in step.items()):
+                if type(receipt.get("logical_round")) is not int or any(receipt.get(k) != value for k,value in step.items()):
                     raise ValueError("CLI logical response differs from "+row["task"])
                 digest = receipt["wire_sha256"]
                 if len(bytes.fromhex(digest)) != 32:

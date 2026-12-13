@@ -21,6 +21,7 @@ from campaigns.rebuttal.replay_events import (
 )
 from campaigns.rebuttal.replay_work import digest
 from q1 import shell_controls
+from q1.bundle_compare import native_delivery
 
 
 def response(i, start):
@@ -284,6 +285,30 @@ class EventComparisonTest(unittest.TestCase):
             offers[1]["tools"] = ["shell_run"]
             rows, *_ = guest(seal, folder, src, 1)
             self.assertEqual(rows[0]["counters"]["wrong_action_rounds"], 1)
+
+    def test_native_provider_completion_order_is_independent_of_request_order(self):
+        src = {"rounds": ["r0", "r1"], "script": "script"}
+        plan = dict(rounds=[{}, {}], sha256="script", round_sha256=src["rounds"], logical_bytes=[4, 4])
+        wire = [dict(response(i, i + 1), task="demo", logical_tokens=1, target_ns=[1]) for i in (0, 1)]
+        replies = [dict(wire[i], wire_sha256=f"w{i}") for i in (1, 0)]
+        output = dict(base64="", sha256=hashlib.sha256(b"").hexdigest())
+        session = dict(task="demo", completed=True, model_calls=2, file_rounds=replies, original_check=output)
+
+        def delivery():
+            return native_delivery("cell", "demo", 0, session, wire, plan, plan)
+
+        self.assertIsNone(observations(src, 0, wire, replies, True)["first"])
+        self.assertEqual(delivery(), (2, output["sha256"]))
+        self.assertEqual([r["logical_round"] for r in replies], [1, 0])
+        for change in (dict(wire_sha256="bad"), dict(logical_round=0), dict(logical_round=True)):
+            with self.subTest(change=change), patch.dict(replies[0], change):
+                self.assertGreater(observations(src, 0, wire, replies, True)["counters"]["provider_disagreements"], 0)
+                with self.assertRaisesRegex(ValueError, "different reply"):
+                    delivery()
+        wire[0]["start_ns"] = 3
+        self.assertEqual(observations(src, 0, wire, replies, True)["counters"]["out_of_order"], 2)
+        with self.assertRaisesRegex(ValueError, "different reply"):
+            delivery()
 
     def test_controls_and_failed_requests_are_not_logical_turns(self):
         calls = [

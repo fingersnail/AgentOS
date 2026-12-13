@@ -18,7 +18,7 @@ from pathlib import Path
 
 from q1 import shell_controls
 from q1.bundle_task import logical_replies
-from q1.linux_wire import verify_controls
+from q1.linux_wire import provider_rounds, verify_controls
 from q1.recorded_plan import script_digest
 from q1.recorded_tools import OUTPUT
 from q1.replay_bundle import validate
@@ -164,12 +164,15 @@ def lines(seal, path):
 
 def observations(src, lane, wire, provider, native):
     c, first, steps, modes, seeds = trace(src["rounds"], wire, src["script"])
+    if native:
+        provider = provider_rounds(provider)
     if len(steps) != len(provider):
         c["provider_count_difference"] += abs(len(steps) - len(provider))
         first = first or (min(len(steps), len(provider)), "provider count")
     for i, (event, peer) in enumerate(zip(steps, provider)):
         if (
-            event["logical_round"] != peer.get("logical_round" if native else "sequence")
+            (native and type(peer.get("logical_round")) is not int)
+            or event["logical_round"] != peer.get("logical_round" if native else "sequence")
             or event.get("logical_sha256") != peer.get("logical_sha256")
             or event.get("script_sha256") != peer.get("script_sha256")
             or native
