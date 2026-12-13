@@ -22,7 +22,7 @@ def catalog(tools, namespace=None):
 
 def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=None, sync_shell=False,
                adapter_wait_ms=0, job_lifetime_ms=None, terminal_job_lifetime_ms=None, replay=None,
-               observe_shell=False):
+               observe_shell=False, reference_shell_budget=False):
     lifetime = job_lifetime_ms or terminal_job_lifetime_ms
     if foreground_wait_ms is not None and (type(foreground_wait_ms) is not int or foreground_wait_ms <= 0):
         raise ValueError("foreground_wait_ms must be a positive integer")
@@ -76,7 +76,14 @@ def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=
                     args["timeoutMs"] = max(lifetime or foreground_wait_ms, adapter_wait_ms)
                 return namespace, name, args
             if foreground_wait_ms is not None and not can_wait:
-                raise ValueError("fixed foreground wait requires exec_command.yield_time_ms")
+                # An observed Bash command may yield early. Its native timeout can enforce the
+                # whole foreground window when the signed child also ends at that exact boundary.
+                if not (fixed_file and name == "Bash" and reference_shell_budget and observe_shell
+                        and lifetime == foreground_wait_ms and "timeout" in properties):
+                    raise ValueError("fixed foreground wait requires exec_command.yield_time_ms")
+                bounds = properties["timeout"]
+                if not bounds.get("minimum", 0) <= lifetime <= bounds.get("maximum", float("inf")):
+                    raise ValueError("native Bash cannot represent the signed timeout")
             if name == "Bash" and lifetime and "timeout" in properties:
                 # This is a command timeout, not an initial foreground wait.
                 args["timeout"] = lifetime
@@ -396,6 +403,9 @@ class Replay:
         tool = None
         if i < len(self.codes):
             wait = self.plan.get("foreground_wait_ms") if self.plan else None
+            if self.plan and self.plan.get("reference_shell_budget") and i not in self.plan.get("terminal_observations", ()):
+                # Native compute and file operations have no shell foreground window in the signed guest plan.
+                wait = None
             if session is not None:
                 interaction_wait = session["yield_time_ms"]
                 if type(interaction_wait) is not int or type(wait) is not int or not 0 < interaction_wait <= wait:
@@ -415,6 +425,7 @@ class Replay:
                 tool = invocation(tools, self.codes[i], self.persistent, fixed_file=bool(self.plan),
                                   foreground_wait_ms=wait, adapter_wait_ms=adapter_wait, sync_shell=sync_shell,
                                   replay=replay, observe_shell=bool(self.plan and i in self.plan.get("terminal_observations", ())),
+                                  reference_shell_budget=bool(self.plan and self.plan.get("reference_shell_budget")),
                                   job_lifetime_ms=self.plan.get("job_lifetime_ms", {}).get(str(i)) if self.plan else None,
                                   terminal_job_lifetime_ms=self.plan.get("terminal_job_lifetime_ms", {}).get(str(i)) if self.plan else None)
             self.tools.append([tool[0],tool[1]])

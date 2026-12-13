@@ -41,6 +41,14 @@ def ordinary_terminal_command(op):
     return op["tool"] == "exec_command" and op.get("terminal_observation") is True and "adapter_wait_ms" not in op
 
 
+def shell_deadlines(op, foreground_ms, arm_ms, separate):
+    if separate and ordinary_terminal_command(op):
+        return foreground_ms, arm_ms
+    wait = op.get("job_lifetime_ms", max(foreground_ms, op.get("adapter_wait_ms", 0)))
+    lifetime = op.get("job_lifetime_ms", max(wait, 60_000))
+    return wait, min(lifetime, arm_ms) if separate else lifetime
+
+
 def shell_preview(result):
     """Identify a complete recorded stdout/stderr stream longer than the guest's first page."""
     if not isinstance(result, str):

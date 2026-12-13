@@ -23,7 +23,7 @@ from .workloads import guest_batch
 
 
 def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, separate_shell_deadlines=False):
-    from .recorded_tools import ordinary_terminal_command
+    from .recorded_tools import ordinary_terminal_command, shell_deadlines
     from .task_protocol import declaration
     if separate_shell_deadlines and (type(job_lifetime_ms) is not int or job_lifetime_ms <= 0):
         raise ValueError("explicit shell deadlines require a positive job lifetime")
@@ -92,12 +92,7 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                           f"cd {workdir} || exit 1\n" + bash_heredoc(command))
                 if separate_shell_deadlines and ordinary_terminal_command(op):
                     timed_shells.append(f"{i}/{len(calls)}")
-                    wait, lifetime = shell_wait_ms, job_lifetime_ms
-                else:
-                    wait = op.get("job_lifetime_ms", max(shell_wait_ms, op.get("adapter_wait_ms", 0)))
-                    lifetime = op.get("job_lifetime_ms", max(wait, 60_000))
-                    if separate_shell_deadlines:
-                        lifetime = min(lifetime, job_lifetime_ms)
+                wait, lifetime = shell_deadlines(op, shell_wait_ms, job_lifetime_ms, separate_shell_deadlines)
                 calls.append(["shell_run", [source, wait, lifetime, True]])
             elif op["tool"] != "complete":
                 raise ValueError(f"unknown reference operation {op['tool']}")

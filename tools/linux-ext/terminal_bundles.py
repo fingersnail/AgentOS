@@ -9,7 +9,7 @@ from q1.bundle_task import participant
 from q1.file_plan import canonical
 from q1.recorded_listing import check_listing, compact_preview, registered_listing
 from q1.recorded_preview import check_linux_preview, registered_clock
-from q1.recorded_tools import SESSION, ordinary_terminal_command
+from q1.recorded_tools import SESSION, ordinary_terminal_command, shell_deadlines
 from q1.reference_shell import bash_stdin
 from q1.reference_volume import digest as volume_digest, linux_tree
 from q1.replay_bundle import validate
@@ -92,11 +92,13 @@ def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None,
     return result
 
 
-def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=False):
+def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=False, reference_budget=None):
     if terminal_job_lifetime_ms is not None and (
             type(terminal_job_lifetime_ms) is not int or terminal_job_lifetime_ms <= 0):
         raise ValueError("terminal job lifetime must be a positive integer")
     plan = dict(spec["file_plan"])
+    if reference_budget is not None:
+        plan["reference_shell_budget"] = True
     commands = []
     adapter_waits = {}
     job_lifetimes = {}
@@ -112,6 +114,10 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=
     for i, ops in enumerate(adapter_rounds):
         native = spec.get("native_steps", {}).get(str(i), {})
         shells = [op for op in ops if op["tool"] == "exec_command"]
+        if reference_budget is not None and len(shells) == 1 and native.get("kind") != "compute":
+            # One native Bash call can use exactly the same child cutoff as this signed shell step.
+            _, terminal_lifetimes[str(i)] = shell_deadlines(
+                shells[0], plan["foreground_wait_ms"], 1000 * reference_budget["total_s"], True)
         if shells and (all(op.get("terminal_observation") for op in shells)
                        or (observe_reference_shells and native.get("kind") != "compute")):
             terminal_rounds.append(i)
@@ -286,8 +292,11 @@ def register(folder, requested, volumes, *, sync_shell=False, job_lifetime_ms=No
         spec = participant(pack, source / "blobs", job_lifetime_ms=job_lifetime_ms,
                            terminal_images=separate_shell_deadlines, session_launcher=RECORDED_EXEC)
         observe_reference_shells = separate_shell_deadlines and pack["provider_source"] == "reference_solution"
+        reference_budget = None
+        if observe_reference_shells and not spec["file_plan"].get("terminal_session"):
+            reference_budget = pack.get("replay_budget")
         plans[name] = linux_plan(spec, terminal_job_lifetime_ms=job_lifetime_ms if separate_shell_deadlines else None,
-                                 observe_reference_shells=observe_reference_shells)
+                                 observe_reference_shells=observe_reference_shells, reference_budget=reference_budget)
         target = folder / "bundles" / sha
         (target / "blobs").mkdir(parents=True)
         for checksum in pack["blobs"]:
@@ -298,9 +307,11 @@ def register(folder, requested, volumes, *, sync_shell=False, job_lifetime_ms=No
         validate(target, sha)
         entries[name] = dict(sha256=sha, volume=locations.get(required), source=pack["provider_source"],
                              workspace_metadata=spec["workspace_metadata"])
-        if observe_reference_shells and plans[name].get("terminal_observations"):
+        if observe_reference_shells and (plans[name].get("terminal_observations") or reference_budget is not None):
             # The guest reopens this index. Older registrations retain their original foreground behavior.
             entries[name]["observe_reference_shells"] = True
+        if reference_budget is not None:
+            entries[name]["reference_shell_budget"] = True
         if plans[name].get("job_lifetime_ms"):
             entries[name]["job_lifetime_ms"] = job_lifetime_ms
         if plans[name].get("terminal_job_lifetime_ms"):
@@ -338,8 +349,13 @@ def read_index(index, *, mirror_dir=None, volumes_dir=None):
         observe_reference_shells = entry.get("observe_reference_shells", False)
         if type(observe_reference_shells) is not bool or (observe_reference_shells and entry["source"] != "reference_solution"):
             raise ValueError("reference shell observations require a reference solution")
+        reference_budget = None
+        if entry.get("reference_shell_budget"):
+            if not observe_reference_shells or "replay_budget" not in pack or spec["file_plan"].get("terminal_session"):
+                raise ValueError("fixed reference shell limits require a signed noninteractive reference budget")
+            reference_budget = pack["replay_budget"]
         spec["file_plan"] = linux_plan(spec, terminal_job_lifetime_ms=entry.get("terminal_job_lifetime_ms"),
-                                       observe_reference_shells=observe_reference_shells)
+                                       observe_reference_shells=observe_reference_shells, reference_budget=reference_budget)
         if "sync_shell_sha256" in entry:
             if entry["sync_shell_sha256"] != select_sync_shell(spec["file_plan"], name):
                 raise ValueError(f"{name}: synchronous shell registration changed")

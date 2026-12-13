@@ -248,6 +248,35 @@ class LinuxCollectorTest(unittest.TestCase):
             spec["native_steps"] = {"0": dict(kind="compute", output="/app/answer", linux_python="pass")}
             self.assertNotIn("terminal_observations", linux_plan(spec, observe_reference_shells=True))
 
+    def test_fixed_reference_budget_uses_native_bash_only_for_equivalent_shell_windows(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+            from terminal_bundles import linux_plan
+
+            shell = {"tool": "exec_command", "arguments": {"cmd": "true"}}
+            spec = {"file_plan": {"rounds": [[shell], [shell], [{"tool": "complete"}]], "foreground_wait_ms": 850_000},
+                    "output": "answer", "native_steps": {"1": {"kind": "compute", "output": "/app/answer", "linux_python": "pass"}}}
+            plan = linux_plan(spec, observe_reference_shells=True, terminal_job_lifetime_ms=900_000,
+                              reference_budget={"total_s": 900})
+            self.assertEqual(plan["terminal_job_lifetime_ms"], {"0": 850_000})
+            self.assertEqual(plan["terminal_observations"], [0])
+            tools = [{"name": "Bash", "input_schema": {"properties": {"command": {}, "timeout": {}}}},
+                     {"name": "TaskOutput"}]
+            replay = Replay(plan["linux"], False, None, plan=plan, cli="claude")
+            first, _ = replay.response("messages", {"tools": tools})
+            call = first["content"][0]
+            self.assertEqual(call["input"]["timeout"], 850_000)
+            block = {"type": "tool_result", "tool_use_id": call["id"], "content": "done"}
+            second, _ = replay.response("messages", {"tools": tools, "messages": [{"role": "user", "content": [block]}]})
+            self.assertNotIn("timeout", second["content"][0]["input"])
+            for changes in ({"reference_shell_budget": False}, {"terminal_job_lifetime_ms": {"0": 900_000}}):
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "fixed foreground wait"):
+                    Replay(plan["linux"], False, None, plan={**plan, **changes}, cli="claude").response("messages", {"tools": tools})
+            tools[0]["input_schema"]["properties"]["timeout"] = {"maximum": 600_000}
+            with self.assertRaisesRegex(ValueError, "cannot represent"):
+                Replay(plan["linux"], False, None, plan=plan, cli="claude").response("messages", {"tools": tools})
+
     def test_reference_codex_yield_precedes_final_closeout(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         script = "1" * 64
