@@ -22,7 +22,7 @@ def catalog(tools, namespace=None):
 
 def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=None, sync_shell=False,
                adapter_wait_ms=0, job_lifetime_ms=None, terminal_job_lifetime_ms=None, replay=None,
-               observe_shell=False, reference_shell_budget=False):
+               observe_shell=False, reference_shell_budget=False, wait_for_exit=False):
     lifetime = job_lifetime_ms or terminal_job_lifetime_ms
     if foreground_wait_ms is not None and (type(foreground_wait_ms) is not int or foreground_wait_ms <= 0):
         raise ValueError("foreground_wait_ms must be a positive integer")
@@ -45,14 +45,23 @@ def invocation(tools, code, persistent, *, fixed_file=False, foreground_wait_ms=
         if persistent and "session" in full and name.lower().endswith("python"):
             args = {"code": code}
             properties = schema.get("properties", {})
+            bounds = properties.get("timeout")
             if adapter_wait_ms:
                 if type(adapter_wait_ms) is not int or adapter_wait_ms < 0:
                     raise ValueError("resident adapter wait must be positive integer milliseconds")
                 seconds = adapter_wait_ms / 1000
-                bounds = properties.get("timeout")
                 if bounds is None or not bounds.get("minimum", 0) <= seconds <= bounds.get("maximum", float("inf")):
                     raise ValueError("resident tool cannot represent the registered timeout")
                 args["timeout"] = seconds
+            if wait_for_exit and bounds is not None:
+                # A final observation must collect the exit of the existing process.
+                # Its signed yield interval stays inside the observer. The enclosing
+                # interpreter can wait up to the child budget and the tool's own cap.
+                ceiling = bounds.get("maximum")
+                if lifetime is not None:
+                    ceiling = min(lifetime / 1000, ceiling) if ceiling is not None else lifetime / 1000
+                if ceiling is not None:
+                    args["timeout"] = max(args.get("timeout", 0), bounds.get("minimum", 0), ceiling)
             if replay is not None and "replay" in properties:
                 args["replay"] = replay
             return namespace, name, args
@@ -417,14 +426,17 @@ class Replay:
                 if sync_shell:
                     wait = self.plan.get("codex_sync_wait_ms", wait)
                 adapter_wait = self.plan.get("adapter_wait_ms", {}).get(str(i), 0) if self.plan else 0
+                observe_shell = bool(self.plan and i in self.plan.get("terminal_observations", ()))
                 replay = None
+                wait_for_exit = observe_shell
                 if self.persistent and self.plan and self.plan.get("adapter_wait_ms"):
-                    sessions = [op["session"] for op in self.plan.get("recorded_sessions", {}).values()
-                                if op["ordinal"] == i]
-                    replay = dict(lane=self.lane, round=i, sessions=sessions)
+                    sessions = [op for op in self.plan.get("recorded_sessions", {}).values() if op["ordinal"] == i]
+                    if sessions:
+                        wait_for_exit = any(op.get("expected") not in (None, "running") for op in sessions)
+                    replay = dict(lane=self.lane, round=i, sessions=[op["session"] for op in sessions])
                 tool = invocation(tools, self.codes[i], self.persistent, fixed_file=bool(self.plan),
                                   foreground_wait_ms=wait, adapter_wait_ms=adapter_wait, sync_shell=sync_shell,
-                                  replay=replay, observe_shell=bool(self.plan and i in self.plan.get("terminal_observations", ())),
+                                  replay=replay, observe_shell=observe_shell, wait_for_exit=wait_for_exit,
                                   reference_shell_budget=bool(self.plan and self.plan.get("reference_shell_budget")),
                                   job_lifetime_ms=self.plan.get("job_lifetime_ms", {}).get(str(i)) if self.plan else None,
                                   terminal_job_lifetime_ms=self.plan.get("terminal_job_lifetime_ms", {}).get(str(i)) if self.plan else None)

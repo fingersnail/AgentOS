@@ -157,6 +157,41 @@ class LinuxCollectorTest(unittest.TestCase):
             finally:
                 resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
+    def test_resident_terminal_observation_outlives_one_poll(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+
+        properties = {"code": {}, "timeout": {"minimum": 0.01, "maximum": 300}, "replay": {}}
+        tools = [{"name": "mcp__session__python", "input_schema": {"properties": properties}}]
+        for expected, lifetime, timeout in (("running", 7200000, 35), (None, 7200000, 35),
+                                            ("0", 7200000, 300), ("1", 62500, 62.5)):
+            with self.subTest(expected=expected, lifetime=lifetime):
+                plan = {"rounds": [[{"tool": "exec_command"}], [{"tool": "complete"}]],
+                        "adapter_wait_ms": {"0": 35000}, "terminal_observations": [0],
+                        "job_lifetime_ms": {"0": lifetime},
+                        "recorded_sessions": {"0/0": dict(session=9, ordinal=0, expected=expected, wait_ms=30000)}}
+                replay = Replay(["pass"], True, None, plan=plan, cli="claude")
+                reply, _ = replay.response("messages", {"tools": tools})
+                args = reply["content"][0]["input"]
+                self.assertEqual(args["timeout"], timeout)
+                self.assertEqual(args["replay"]["sessions"], [9])
+                self.assertEqual(plan["recorded_sessions"]["0/0"]["wait_ms"], 30000)
+
+    def test_resident_foreground_shell_respects_declared_cap_and_child_budget(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from replay import Replay
+
+        tools = [{"name": "mcp__session__python", "parameters": {"properties": {"timeout": {"maximum": 90}}}}]
+        for observed, budget, expected in ((True, {}, 90), (True, {"0": 40000}, 40), (False, {}, None)):
+            plan = {"rounds": [[{"tool": "exec_command"}], [{"tool": "complete"}]],
+                    "terminal_observations": [0] if observed else [], "terminal_job_lifetime_ms": budget}
+            replay = Replay(["pass"], True, None, plan=plan, cli="codex")
+            reply, _ = replay.response("responses", {"tools": tools})
+            args = json.loads(reply["output"][0]["arguments"])
+            self.assertEqual(args.get("timeout"), expected)
+
     def test_fixed_resident_round_requires_a_successful_interpreter_result(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with patch.object(sys, "path", [str(ext), *sys.path]):
