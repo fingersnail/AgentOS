@@ -115,6 +115,29 @@ class EventComparisonTest(unittest.TestCase):
             ),
             (1, 1, 1),
         )
+        # A real expiry can be echoed in a rejected request without a
+        # logical response. The activity and bytes must still match.
+        rejected = dict(start_ns=9, status="error", stage="fixed gateway", transport_error=False,
+                        forwarded_frames=0, reason="shell job ended in state timed_out")
+        wire.extend([rejected, dict(rejected, start_ns=10, reason="worker assignment rejected")])
+        counts, first = check()
+        self.assertEqual((counts["terminal_timeouts"], counts["open_controls"]), (0, 1))
+        self.assertEqual(first, (1, "request rejected before shell terminal was verified"))
+        name = page(1, True)["source"]
+        job = dict(json.loads(records[name]["result"]), state="timed_out", exit_code=None)
+        records[name]["result"] = json.dumps(job)
+        counts, first = check()
+        self.assertEqual(first, (1, "shell job timed out"))
+        self.assertEqual((counts["linked_controls"], counts["terminal_timeouts"]), (2, 1))
+        self.assertEqual((counts["open_controls"], counts["missing_terminals"]), (0, 0))
+        self.assertEqual((counts["responses"], counts["missing"], counts["request_errors"]), (2, 1, 2))
+        for bad in ({"activity": 0}, {"offset": 0}, {"text": ""}, {"bytes": 1}, {"state": "completed"}):
+            with self.subTest(bad=bad):
+                records[name]["result"] = json.dumps(job | bad)
+                counts, first = check()
+                self.assertEqual((counts["terminal_timeouts"], counts["control_conflicts"]), (0, 1))
+                self.assertEqual((counts["missing_terminals"], counts["open_controls"]), (1, 1))
+        del wire[-2:]
         wire.append(dict(response(2, 9), shell_terminals=[page(1, True)]))
         counts, first = check()
         self.assertIsNone(first)

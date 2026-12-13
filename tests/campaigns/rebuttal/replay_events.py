@@ -260,16 +260,45 @@ def feedback(seal, folder, messages, *, pages=None):
     return results
 
 
+def expired_read(control, rejected, records):
+    """A rejected provider request can carry the real, unsuccessful wait_* result."""
+    if not (control and control["state"] == "running" and rejected.get("status") == "error"
+            and rejected.get("stage") == "fixed gateway" and rejected.get("transport_error") is False
+            and rejected.get("forwarded_frames") == 0 and "logical_round" not in rejected
+            and rejected.get("reason") == "shell job ended in state timed_out"):
+        return False
+    record = records.get(control["id"])
+    if record is None:
+        return False
+    job = json.loads(record["result"])
+    # The error text alone cannot identify the command. Require a contiguous,
+    # complete terminal page from the activity we actually asked to read.
+    if (record["call"] != control["id"] or job["state"] != "timed_out" or job["exit_code"] is not None
+            or job["activity"] != control["activity"] or job["output"] != control["output"]
+            or job["version"] < control["version"] or job["total_bytes"] < control["total_bytes"]
+            or job["offset"] != control["next_offset"] or job["next_offset"] != job["total_bytes"]
+            or job["stream"] != "stdout+stderr" or job["truncated"] is not False):
+        raise ValueError("inconsistent timed-out shell page")
+    if "bytes" in job and not isinstance(job["bytes"], list):
+        raise ValueError("invalid timed-out shell byte array")
+    data = bytes(job["bytes"]) if "bytes" in job else job["text"].encode()
+    if len(data) != job["next_offset"] - job["offset"]:
+        raise ValueError("invalid timed-out shell output length")
+    return True
+
+
 def guest_controls(row, wire, message, plan, records):
     """Reconcile physical reads with activity pages, including incomplete captures."""
     counts = row["counters"]
     if not counts["controls"]:
         return
     turn = 0
+    previous = current = None
 
     def ordered():
-        nonlocal turn
+        nonlocal turn, previous, current
         for call in sorted(wire, key=lambda event: event["start_ns"]):
+            previous, current = current, call
             if call.get("shell_control") and call.get("script_sha256") != plan["sha256"]:
                 raise ValueError("shell control belongs to another script")
             yield call
@@ -280,8 +309,21 @@ def guest_controls(row, wire, message, plan, records):
         _, proof = shell_controls.logical_calls(ordered(), message, plan, records)
     except shell_controls.MissingTerminal as exc:
         counts["linked_controls"] += exc.linked
+        reason = str(exc)
+        if current and current.get("status") == "error":
+            reason = "request rejected before shell terminal was verified"
+            try:
+                control = previous and previous.get("shell_control")
+                if exc.count == 1 and expired_read(control, current, records):
+                    # Do not count the rejected HTTP as a response or permit
+                    # a successful delivery. Only the activity has closed.
+                    counts["linked_controls"] += exc.open_reads
+                    issue(row, exc.turn, "terminal_timeouts", "shell job timed out")
+                    return
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                issue(row, exc.turn, "control_conflicts", "invalid timed-out shell receipt")
         counts["open_controls"] += exc.open_reads
-        issue(row, exc.turn, "missing_terminals", str(exc), exc.count)
+        issue(row, exc.turn, "missing_terminals", reason, exc.count)
     except KeyError:
         issue(row, turn, "control_conflicts", "missing shell control receipt or field")
     except ValueError as exc:
