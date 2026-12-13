@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from mcp import serve
-from terminal_tasks import volume_mounts
+from terminal_tasks import volume_mounts, workspace_mounts, workspace_paths
 
 
 def reap_session():
@@ -90,19 +90,22 @@ def idle_services(slots):
 
 
 class WarmSlot:
-    def __init__(self, *, bundle=False, volume_digest=None):
+    def __init__(self, *, workspace_roots=None, volume_digest=None):
         self.volume_digest = volume_digest
+        self.workspace_roots = workspace_roots
         self.resources = contextlib.ExitStack()
         try:
             root = Path(self.resources.enter_context(tempfile.TemporaryDirectory(prefix="m7-slot-")))
             self.work, self.scratch, self.stats = root/"work", root/"tmp", root/"steps"
             self.measure = root / "measure"
-            self.data = root / "data" if bundle else None
-            if self.data:
-                self.data.mkdir()
-            self.work.mkdir()
-            self.scratch.mkdir()
-            self.measure.mkdir()
+            self.data = root / "data"
+            roots = workspace_paths(workspace_roots, self.work, self.data) if workspace_roots is not None else {}
+            # The guest's temporary directory is tmpfs. Keep POSIX semaphores
+            # private to the lease without making the device tree writable.
+            shm = root / "shm"
+            self.directories = {self.work, self.scratch, self.measure, shm, *roots.values()}
+            for directory in self.directories:
+                directory.mkdir()
             self.stats.touch(mode=0o600)
             self.control, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             self.resources.callback(self.control.close)
@@ -110,11 +113,11 @@ class WarmSlot:
             cmd = ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--as-pid-1",
                    "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                   "--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev",
+                   "--proc", "/proc", "--dev", "/dev", "--bind", str(shm), "/dev/shm", "--remount-ro", "/dev",
                    "--ro-bind", str(Path(__file__).resolve().parent), "/ext",
                    *(["--ro-bind", "/m7/mirror", "/opt/tbmirror"] if Path("/m7/mirror").is_dir() else []),
                    *volume_mounts(volume_digest),
-                   *(["--bind", str(self.data), "/data", "--symlink", "/work", "/app"] if self.data else []),
+                   *(workspace_mounts(roots) if workspace_roots is not None else []),
                    "--bind", str(self.work), "/work", "--bind", str(self.scratch), "/tmp",
                    "--bind", str(self.measure), "/measure",
                    "--bind", str(self.stats), "/stats.jsonl", "--remount-ro", "/", "--chdir", "/work",
@@ -145,7 +148,7 @@ class WarmSlot:
 
     def clear(self):
         # The previous lease has been reaped, including background jobs and open descriptors.
-        for directory in (self.work, self.scratch, self.measure, *([self.data] if self.data else [])):
+        for directory in self.directories:
             for path in directory.iterdir():
                 if path.is_dir() and not path.is_symlink():
                     shutil.rmtree(path)

@@ -201,6 +201,12 @@ def worker(args):
     if args.bundle_tasks or set(args.task).intersection(terminal_tasks.NAMES):
         catalog.update(terminal_tasks.guest_tasks(Path("/m7") / terminal_tasks.MANIFEST))
     configs = list(itertools.product(args.scheduler, args.interpreter))
+
+    def mounts(name):
+        task = catalog[name]
+        roots = terminal_tasks.workspace_roots(task) if args.bundle_tasks else None
+        return getattr(task, "tool_volume_sha256", None), roots
+
     with socket.socket(fileno=args.worker_fd) as channel:
         for size in args.sessions:
             with contextlib.ExitStack() as stack:
@@ -211,20 +217,20 @@ def worker(args):
                     for name in batches[0][1]:
                         lifetime = stack.enter_context(contextlib.ExitStack())
                         lifetimes.append(lifetime)
-                        digest = getattr(catalog[name], "tool_volume_sha256", None)
+                        digest, roots = mounts(name)
                         slots.append(lifetime.enter_context(contextlib.closing(
-                            WarmSlot(bundle=args.bundle_tasks, volume_digest=digest))))
+                            WarmSlot(workspace_roots=roots, volume_digest=digest))))
                     idle = idle_services(slots)
                     (args.out / f"service-{size}.json").write_text(json.dumps(idle))
                     marker(channel, "service", str(size))
                 for index, (cli, (label, order)) in enumerate(itertools.product(args.cli, batches)):
-                    # A slot owns its mount namespace. Reuse it across tasks with the same volume.
+                    # A slot owns its mount namespace for the lifetime of its template.
                     for lane, slot in enumerate(slots):
-                        digest = getattr(catalog[order[lane]], "tool_volume_sha256", None)
-                        if slot.volume_digest != digest:
+                        digest, roots = mounts(order[lane])
+                        if (slot.volume_digest, slot.workspace_roots) != (digest, roots):
                             lifetimes[lane].close()
                             slots[lane] = lifetimes[lane].enter_context(contextlib.closing(
-                                WarmSlot(bundle=args.bundle_tasks, volume_digest=digest)))
+                                WarmSlot(workspace_roots=roots, volume_digest=digest)))
                     first = index % len(configs)
                     for policy, mode in configs[first:] + configs[:first]:
                         batch(

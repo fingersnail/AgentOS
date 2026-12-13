@@ -118,9 +118,12 @@ def steps(task):
     check = task.template[1].replace("'/app/", "'./").replace("'/app'", "'.'")
     return [f"assert Path({task.output!r}).is_file()", check]
 
-def materialize_bundle(task, work, data):
+def workspace_roots(task):
+    return tuple(getattr(task, "workspace_roots", ("/app", "/data")))
+
+
+def workspace_paths(declared, work, data):
     roots = {}
-    declared = getattr(task, "workspace_roots", ("/app", "/data"))
     for name in declared:
         if name not in ("/app", "/data", "/workspace") or name in roots:
             raise ValueError(f"invalid or duplicate participant root {name!r}")
@@ -130,6 +133,11 @@ def materialize_bundle(task, work, data):
             roots[name] = work.parent / "workspace"
         else:
             roots[name] = work
+    return roots
+
+
+def materialize_bundle(task, work, data):
+    roots = workspace_paths(workspace_roots(task), work, data)
 
     def target(name):
         path = Path(name)
