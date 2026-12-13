@@ -59,7 +59,8 @@ def run_session_observer(source, argv):
         raise RuntimeError(f"recorded session {argv[0]} exited {code}")
 
 
-def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None, check=False):
+def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None, check=False,
+                     recorded_launcher=False):
     """Give the command and its descendants one deadline, independent of CLI polling."""
     import os
     import signal
@@ -73,15 +74,20 @@ def run_terminal_job(argv, *, input, cwd, lifetime_ms, stdout=None, stderr=None,
     previous = signal.signal(signal.SIGTERM, terminate)
     child = None
     try:
+        # recorded-exec supervises the payload separately. Its connection must close
+        # when the native interpreter terminates its own process group.
         child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=stdout,
-                                 stderr=stderr, start_new_session=True)
+                                 stderr=stderr, start_new_session=not recorded_launcher)
         out, err = child.communicate(input, timeout=max(0, deadline - time.monotonic()))
     except BaseException:
         if child is not None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if recorded_launcher:
+                child.kill()
+            else:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             child.communicate()
         raise
     finally:
@@ -196,7 +202,7 @@ def linux_plan(spec, *, terminal_job_lifetime_ms=None, observe_reference_shells=
                     if str(i) not in terminal_lifetimes:
                         statements.append(inspect.getsource(run_terminal_job))
                         terminal_lifetimes[str(i)] = terminal_job_lifetime_ms
-                    run = f"run_terminal_job({arguments},lifetime_ms={terminal_job_lifetime_ms}"
+                    run = f"run_terminal_job({arguments},lifetime_ms={terminal_job_lifetime_ms},recorded_launcher=True"
                 else:
                     run = f"subprocess.run({arguments}"
                 if preview:

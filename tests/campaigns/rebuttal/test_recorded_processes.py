@@ -1,4 +1,5 @@
 """Process visibility and lifetime at the fixed Linux terminal entry point."""
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -6,6 +7,8 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,58 @@ import unittest
 from unittest.mock import patch
 
 from q1.recorded_tools import RecordedTools
+
+
+class RecordedLauncherLifetime(unittest.IsolatedAsyncioTestCase):
+    async def test_native_cancel_and_child_deadline_disconnect_the_launcher(self):
+        ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
+        with patch.object(sys, "path", [str(ext), *sys.path]):
+            from interpreters import Interpreter
+            import terminal_bundles
+
+        for cancel in (True, False):
+            with self.subTest(native_cancel=cancel), tempfile.TemporaryDirectory() as directory, \
+                    socket.socket(socket.AF_UNIX) as listener:
+                endpoint = str(Path(directory) / "lane.sock")
+                listener.bind(endpoint)
+                listener.listen(1)
+                listener.setblocking(False)
+                # Point the real socket client at this peer and hold its registered request open.
+                entry = (f"import sys; sys.path.insert(0, {str(ext)!r}); import recorded_lane; "
+                         f"recorded_lane.SOCKET={endpoint!r}; sys.exit(recorded_lane.run_shell(sys.argv[1:]))")
+                op = dict(tool="exec_command", arguments=dict(cmd="true"), terminal_observation=True)
+                with patch.object(terminal_bundles, "RECORDED_EXEC", (sys.executable, "-c", entry)):
+                    plan = terminal_bundles.linux_plan(dict(file_plan=dict(rounds=[[op]], final_tool_reply=True)),
+                                                       terminal_job_lifetime_ms=8000 if cancel else 1500)
+                code = plan["linux"][0].replace("cwd='/app'", f"cwd={directory!r}")
+                worker = Interpreter("python", directory)
+                request = asyncio.create_task(worker.execute(code))
+                loop = asyncio.get_running_loop()
+                launcher_pid = None
+                try:
+                    peer, _ = await asyncio.wait_for(loop.sock_accept(listener), 5)
+                    with peer:
+                        peer.setblocking(False)
+                        launcher_pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                        self.assertEqual(await asyncio.wait_for(loop.sock_recv(peer, 1), 5), b"F")
+                        if cancel:
+                            request.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await request
+                        else:
+                            result = await asyncio.wait_for(request, 5)
+                            self.assertIn("TimeoutExpired", result["output"])
+                        self.assertTrue(select.select([peer], [], [], 0)[0], "recorded launcher still connected")
+                        self.assertEqual(peer.recv(1), b"")
+                finally:
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+                    await worker.close()
+                    if launcher_pid is not None:
+                        try:
+                            await asyncio.to_thread(os.waitpid, launcher_pid, 0)
+                        except ChildProcessError:
+                            pass
 
 
 class RecordedObserverTest(unittest.TestCase):
