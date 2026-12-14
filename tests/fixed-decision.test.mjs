@@ -65,3 +65,28 @@ test('a rejected appended tool result leaves the original delegation replayable'
   body.messages[0].content = content.replace('任务 1', '任务 2');
   assert.equal(turn(history), turn({}));
 });
+
+test('a timed-out shell read and later unassigned requests never advance file replay', () => {
+  const id = 'a'.repeat(32);
+  const plan = {version:'file-interface-v2', guest:[[['shell_run',[]]],[]],
+    rounds:[[{tool:'shell_run'}],[{tool:'complete'}]], terminal_observations:['0/0'],
+    sha256:'1'.repeat(64), round_sha256:['2'.repeat(64),'3'.repeat(64)], logical_bytes:[12,8]};
+  const tools = [['shell_run',[]],['shell_output',['activity','offset','wait']]]
+    .map(([name,required]) => ({function:{name,parameters:{required}}}));
+  const read = messages => fileDecision({fixture:plan}, JSON.stringify({messages, tools, stream:true}), 'fixture', 0);
+  const messages = [{role:'user',content:`Delegate input web-input_${id}, original message message_${id}.\n任务 1（fixture）`}];
+  const job = {activity:'activity_'+id, output:'environment-region_'+id, stream:'stdout+stderr',
+    state:'running', exit_code:null, offset:0, next_offset:0, total_bytes:0, version:1, truncated:false, text:''};
+  function append(call, name, args, result) {
+    messages.push({role:'assistant',tool_calls:[{id:call,type:'function',function:{name,arguments:JSON.stringify(args)}}]},
+      {role:'tool',tool_call_id:call,content:JSON.stringify(result)});
+  }
+  append('file_'+id+'_0_0', 'shell_run', {}, job);
+  const control = read(messages).observation.shell_control;
+  assert.equal(control.wait, true);
+  append(control.id, 'shell_output', {activity:job.activity,offset:0,wait:true}, {...job,state:'timed_out',version:2});
+  assert.throws(() => read(messages), /shell job ended in state timed_out/);
+  for (let i=0; i<6; i++)
+    assert.throws(() => read([{role:'user',content:'retry'}]), /expected a named worker assignment/);
+  assert.throws(() => read(messages), /shell job ended in state timed_out/);
+});
