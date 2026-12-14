@@ -201,9 +201,11 @@ class GatewayDiagnostics(unittest.TestCase):
               patch.object(gateway, "fixed_endpoint", recorded_peer), patch.object(gateway, "guest_batch", guest),
               patch.object(BundleTask, "check_workspace", autospec=True, side_effect=local_checker) as checker):
             capture_rc = gateway.replay(args, self.pack, task)
-            self.assertEqual(capture_rc, int(repeat_reply))
-            status = capture_rc or gateway.grade_capture(args, task)
-        trial = json.loads((root / ("capture.json" if capture_rc else "trial.json")).read_bytes())
+            self.assertEqual(capture_rc, int(repeat_reply or answer is None))
+            # A divergent trace fails collection, but offline diagnosis of its
+            # preserved rows must still explain the missing ordinary path.
+            status = capture_rc if repeat_reply else gateway.grade_capture(args, task)
+        trial = json.loads((root / ("capture.json" if repeat_reply else "trial.json")).read_bytes())
         self.assertEqual((trial["actual_http"], trial["expected_http"]), (3 if repeat_reply else 2, 2))
         shape = root / "request-shapes.jsonl"
         self.assertEqual(shape.exists(), inspect)

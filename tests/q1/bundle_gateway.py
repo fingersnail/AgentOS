@@ -167,8 +167,18 @@ def audit(root, rows, plan, requests, *, phase_profile=False):
     return audit_capture(root, rows, plan, requests, phase_profile=phase_profile)
 
 
-def audit_capture(root, rows, plan, requests, *, phase_profile=False):
-    """Verify the recorded work and delivery without depending on offline grading."""
+def registered_work(root, rows, plan, requests):
+    """Check real deliveries and the ordered registered turns, including shell continuations."""
+    for row in rows:
+        lane = row["id"]
+        for issue in ("script_error", "fixed_divergence", "gateway_error", "delivery_error"):
+            if row.get(issue):
+                raise ValueError(f"session {lane}: {issue}")
+        status = row.get("session_status", "complete")
+        if status not in ("complete", "timing_unavailable"):
+            raise ValueError(f"session {lane}: {status}")
+        if not row.get("message") or not row.get("answer_sha256") or not row.get("file"):
+            raise ValueError(f"session {lane}: missing worker message or file delivery")
     expected = len(rows) * len(plan["rounds"])
     trace = defaultdict(list)
     for line in (root / "delay.jsonl").read_bytes().splitlines():
@@ -177,16 +187,20 @@ def audit_capture(root, rows, plan, requests, *, phase_profile=False):
     from .shell_controls import logical_calls, observations
     evidence = observations(root, trace)
     controls = {}
-    floors = []
-    intervals = []
+    sessions = []
     for row in rows:
-        calls = sorted(trace.pop(row.get("message"), []), key=lambda c: c["start_ns"])
+        calls = sorted(trace.pop(row["message"], []), key=lambda c: c["start_ns"])
+        for call in calls:
+            if call.get("status") != "complete":
+                reason = "shell job ended in state timed_out"
+                if call.get("reason") != reason:
+                    reason = "unsuccessful gateway request"
+                raise ValueError(f"session {row['id']}: {reason}")
         calls, controls[str(row["id"])] = logical_calls(calls, row.get("message"), plan, evidence)
         if len(calls) != len(plan["rounds"]):
             raise ValueError(
                 f"session {row['id']} received {len(calls)} replies, expected {len(plan['rounds'])}"
             )
-        floor = 0
         for i, call in enumerate(calls):
             if (
                 call["status"],
@@ -204,16 +218,10 @@ def audit_capture(root, rows, plan, requests, *, phase_profile=False):
                 raise ValueError(
                     f"session {row['id']} round {i}: mismatched logical reply"
                 )
-            if call.get("mode") == "recorded":
-                from .recorded_timing import verify
-                verify(call, plan["recorded_ns"][i])
-            floor += call["target_ns"][-1]
-            if phase_profile:
-                intervals.append((call["start_ns"], call["end_ns"]))
-        floors.append(floor)
+        sessions.append(calls)
         if row["file"]["sha256"] != row["answer_sha256"]:
             raise ValueError(
-                f"session {row['id']}: original checker or delivery failed"
+                f"session {row['id']}: delivery digest differs"
             )
     count = sum(c["count"] for c in controls.values())
     if requests != expected + count or trace:
@@ -225,6 +233,24 @@ def audit_capture(root, rows, plan, requests, *, phase_profile=False):
         artifact_sha256=[r["answer_sha256"] for r in rows],
         status="complete",
     )
+    return verified, sessions
+
+
+def audit_capture(root, rows, plan, requests, *, phase_profile=False):
+    """Verify the recorded work and delivery without depending on offline grading."""
+    verified, sessions = registered_work(root, rows, plan, requests)
+    floors = []
+    intervals = []
+    for calls in sessions:
+        floor = 0
+        for i, call in enumerate(calls):
+            if call.get("mode") == "recorded":
+                from .recorded_timing import verify
+                verify(call, plan["recorded_ns"][i])
+            floor += call["target_ns"][-1]
+            if phase_profile:
+                intervals.append((call["start_ns"], call["end_ns"]))
+        floors.append(floor)
     if gap := observation_gap(rows):
         return dict(**verified, timing_unavailable=gap)
     wall = max(r["end_ns"] for r in rows) - min(r["start_ns"] for r in rows)
@@ -603,11 +629,29 @@ def write_capture(root, result, width):
         errors.append(f"gateway observation interrupted ({result['observer_error']})")
     if len(result["rows"]) != width:
         errors.append(f"received {len(result['rows'])} session rows for width {width}")
+    # A clocked final reply can itself report a failed delegation. Keep the
+    # fact that observations landed separate from completion of the script.
+    result["collection_status"] = "interrupted" if errors else "recorded"
     expected = result["expected_http"]
     controls = result["control_requests"]
     if result["actual_http"] != expected + controls:
         errors.append(f"received {result['actual_http']} HTTP requests for {expected} registered replies "
                       f"and {controls} shell control requests")
+    if len(result["rows"]) == width:
+        try:
+            plans = json.loads((root / "logical-plans.json").read_bytes())
+            if not isinstance(plans, dict) or len(plans) != 1:
+                raise ValueError("expected one registered gateway task")
+            (task, plan), = plans.items()
+            if (plan["sha256"] != result["script_sha256"] or not plan["rounds"]
+                    or expected != width * len(plan["rounds"])):
+                raise ValueError("capture does not match the registered script")
+            if any(row["id"] != lane or row["task"] != task for lane, row in enumerate(result["rows"])):
+                raise ValueError("gateway session identity differs from submitted task")
+            registered_work(root, result["rows"], plan, result["actual_http"])
+        except (KeyError, IndexError, TypeError, ValueError, OSError) as exc:
+            errors.append(f"registered replay incomplete ({exc})")
+    result["replay_status"] = "incomplete" if errors else "matched"
     result["status"] = "failed" if errors else "collected"
     if errors:
         result["reason"] = ". ".join(errors)
