@@ -965,6 +965,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
             }
             Ok(entry)
         };
+        if self.deletion_reader.get().is_some() {
+            return self.with_live_targets(env, None, lookup);
+        }
         let entry = self.with_table(env, lookup)?;
         if let FileEntry::File(binding) = &entry && !matches!(binding.target, Target::Open(_)) {
             // Reconcile the observed slot and repeat the lookup in case the path changed.

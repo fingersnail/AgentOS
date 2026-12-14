@@ -202,7 +202,7 @@ impl BindingTable {
         let open = self.files.handles.get(&id)?;
         let mut first = open.slot;
         let mut count = 0;
-        for binding in self.file_view() {
+        for binding in self.file_candidates(open.region.object.kind == iface_environment::TOOL_VOLUME_FILE_KIND) {
             if matches!(&binding.target, Target::Region(r) if r == &open.region) {
                 first = first.min(binding.slot);
                 count += 1;
@@ -217,7 +217,7 @@ impl BindingTable {
         if (self.files.eofs.contains_key(&k) || self.files.inodes.contains_key(&k) || self.files.times.contains_key(&k) || self.files.shared.contains_key(&k))
             && !self.files.open_windows.contains_key(&k)
             && !self
-                .file_view()
+                .file_candidates(region.object.kind == iface_environment::TOOL_VOLUME_FILE_KIND)
                 .any(|b| matches!(&b.target, Target::Region(r) if r == region))
         {
             self.files.eofs.remove(&k);
@@ -425,8 +425,9 @@ impl BindingTable {
         let mut changes = Vec::new();
         // Select every still-linked alias of the expected backing before editing any slot.
         if updates.iter().any(|u| u.expected != u.backing) {
+            let include_mount = updates.iter().any(|u| u.expected.object.kind == iface_environment::TOOL_VOLUME_FILE_KIND);
             let aliases: Vec<_> = self
-                .file_view()
+                .file_candidates(include_mount)
                 .filter_map(|b| {
                     let Target::Region(r) = &b.target else {
                         return None;

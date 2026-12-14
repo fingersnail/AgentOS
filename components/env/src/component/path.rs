@@ -29,19 +29,29 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
         }
 
         let probe = |table: &mut BindingTable, effects: &mut Effects| {
-            Ok(self.probe_path_in_table(env, table, effects, path, policy))
+            Ok(self.probe_path_in_table(env, table, effects, path, policy)
+                .map(|(file, declared)| (file, declared, table.redirects_pins())))
         };
-        let (mut file, mut declared) = self.with_table(env, probe).map_err(FilePathError::Environment)??;
-        if !declared && let FileEntry::File(binding) = &file.entry
-            && !matches!(binding.target, Target::Open(_))
-        {
-            (file, declared) = self.with_live_targets(env, Some(&[binding.slot]), probe)
-                .map_err(FilePathError::Environment)??;
-        }
+        // A watched table reconciles deletions on admission. Probe it once,
+        // after any restored targets have been checked. Unwatched providers
+        // still need to validate the selected slot outside the table lock.
+        let (mut file, declared, trial) = if self.deletion_reader.get().is_some() {
+            self.with_live_targets(env, None, probe).map_err(FilePathError::Environment)??
+        } else {
+            let first = self.with_table(env, probe).map_err(FilePathError::Environment)??;
+            if !first.1 && let FileEntry::File(binding) = &first.0.entry
+                && !matches!(binding.target, Target::Open(_))
+            {
+                self.with_live_targets(env, Some(&[binding.slot]), probe)
+                    .map_err(FilePathError::Environment)??
+            } else {
+                first
+            }
+        };
         if declared {
             let _ = self.flush_events();
         }
-        if !file.private_on_write {
+        if trial && !file.private_on_write {
             file.entry = self.capture_entry(env, file.entry).map_err(FilePathError::Environment)?;
         }
         Ok(file)

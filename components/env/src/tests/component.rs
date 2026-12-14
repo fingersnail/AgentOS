@@ -8,6 +8,36 @@ use iface_object::{ObjectError, ObjectStore, ReferenceKind};
 use std::{sync::mpsc, thread, time::Duration};
 
 #[test]
+fn watched_mount_probes_and_sparse_snapshots() {
+    let f = Fixture::new();
+    f.env.watch_deletions().unwrap();
+    let env = f.env.create().unwrap();
+    let source = f.object(iface_environment::TOOL_VOLUME_FILE_KIND, 4096);
+    let target = region(&source, 0, 4096);
+    for n in 0..3 {
+        let path = alloc::format!("/usr/lib/pkg/module{n}.py");
+        let slot = f.env.declare(&env, &path, TargetKind::Region, Some(&path)).unwrap();
+        f.env.bind(&env, slot, target.clone()).unwrap();
+    }
+    f.env.finish_tool_volume_mount(&env).unwrap();
+    let path = "/usr/lib/pkg/module1.py";
+    let observed = f.env.observe_file_path(&env, path).unwrap();
+    assert!(matches!(observed.entry, iface_environment::FileEntry::File(b) if b.target == target));
+    let slot = f.env.find(&env, path).unwrap();
+    let private = f.object("bytes", 4);
+    f.env.bind(&env, slot, region(&private, 0, 4)).unwrap();
+    f.env.boundary(&env).unwrap();
+    let bindings = f.env.image_region_mappings(&env).unwrap();
+    assert_eq!(bindings.local.len(), 1);
+    assert_eq!(bindings.local[0].0, slot);
+    assert_eq!(bindings.mounted.unwrap().len(), 3);
+    f.env.remove(&env, slot).unwrap();
+    f.env.boundary(&env).unwrap();
+    assert_eq!(f.env.image_region_mappings(&env).unwrap().removed, vec![slot]);
+    assert_eq!(f.env.probe_file_path(&env, path, None).unwrap(), iface_environment::FileEntry::Absent);
+}
+
+#[test]
 fn probing_below_a_file_preserves_its_binding_and_accepts_real_late_paths() {
     use iface_environment::{FileEntry, FilePathError};
     let f = Fixture::new();

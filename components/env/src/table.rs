@@ -369,6 +369,13 @@ impl BindingTable {
     }
 
     fn states(&self) -> impl Iterator<Item = &SlotState> {
+        self.selected_states(true)
+    }
+
+    // Unmodified mounted slots are always volume regions. Image snapshots
+    // already retain them through the shared rows, and a local backing cannot
+    // alias them. Preserve slot order, including private removals in the middle.
+    fn selected_states(&self, include_mount: bool) -> impl Iterator<Item = &SlotState> {
         let middle = self.volume.as_ref().map_or(self.slots.len(), |v| v.first as usize - self.builtin_count());
         let (before, after) = self.slots.split_at(middle);
         self.builtins
@@ -376,8 +383,10 @@ impl BindingTable {
             .flat_map(|base| &base.slots)
             .map(|s| self.overrides.get(&s.entry.binding.slot).unwrap_or(s))
             .chain(before)
-            .chain(self.volume.iter().flat_map(|v| &v.rows)
+            .chain(self.volume.iter().filter(move |_| include_mount).flat_map(|v| &v.rows)
                 .map(|s| self.overrides.get(&s.entry.binding.slot).unwrap_or(s)))
+            .chain(self.volume.iter().filter(move |_| !include_mount)
+                .flat_map(|v| self.overrides.range(v.first..).map(|(_, s)| s)))
             .chain(after)
     }
 
@@ -439,8 +448,13 @@ impl BindingTable {
     }
 
     pub fn file_view(&self) -> impl Iterator<Item = &Binding> {
-        self.entries()
-            .map(|e| &e.binding)
+        self.file_candidates(true)
+    }
+
+    fn file_candidates(&self, include_mount: bool) -> impl Iterator<Item = &Binding> {
+        self.selected_states(include_mount)
+            .filter(|s| s.entry.present)
+            .map(|s| &s.entry.binding)
             .filter(|b| b.path.is_some())
     }
 
@@ -501,12 +515,9 @@ impl BindingTable {
     pub(crate) fn image_regions(&self) -> Result<iface_environment::ImageRegionMappings, EnvironmentError> {
         let mut local = Vec::new();
         let mut removed = Vec::new();
-        for state in self.states() {
+        for state in self.selected_states(false) {
             let binding = &state.entry.binding;
             let mounted = self.volume.as_ref().is_some_and(|volume| volume.get(binding.slot).is_some());
-            if mounted && !self.overrides.contains_key(&binding.slot) {
-                continue;
-            }
             if state.entry.present && let Target::Region(region) = &binding.target {
                 local.try_reserve(1).map_err(|_| EnvironmentError::OutOfMemory)?;
                 local.push((binding.slot, region.try_clone()?));
