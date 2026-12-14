@@ -27,6 +27,28 @@ def client_stdin(payload):
             yield reader
 
 
+async def launch_client(*args, **kwargs):
+    # The subprocess can run well before asyncio hands back its handle. A
+    # sibling failure in that interval must not skip the spawn/reap journal.
+    owner = asyncio.current_task()
+
+    async def start():
+        if owner.cancelling():
+            raise asyncio.CancelledError
+        requested = time.monotonic_ns()
+        return requested, await asyncio.create_subprocess_exec(*args, **kwargs)
+
+    launch = asyncio.create_task(start())
+    cancelled = None
+    while not launch.done():
+        try:
+            await asyncio.shield(launch)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    requested, proc = launch.result()
+    return requested, proc, cancelled
+
+
 async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry")):
     arrivals = plan["arrivals"]
     entered = {(r[1], r[2]): asyncio.Event() for r in arrivals}
@@ -80,8 +102,7 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                     env["DSH_HOME"] = str(root/"home"/".dsh")
                 (root/"home"/".codex").mkdir(exist_ok=True)
                 with (dest/"stderr").open("w") as err, client_stdin(payload) as stdin:
-                    requested = time.monotonic_ns()
-                    proc = await asyncio.create_subprocess_exec(
+                    requested, proc, cancelled = await launch_client(
                         entry, dest/"stdout", *argv, env=env, cwd=cwd,
                         stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=err)
                 client = dict(instance=scope, turn_id=turn, pid=proc.pid)
@@ -90,6 +111,9 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                     # dispatcher. The entry timestamp comes from the child.
                     clients.write(json.dumps(dict(client, event="spawn", requested_ns=requested,
                                                   at_ns=time.monotonic_ns()))+"\n")
+                    if cancelled is not None:
+                        # Reap in finally without publishing a wake or releasing dependents.
+                        raise cancelled
                     if proc.stdin is not None:
                         proc.stdin.write(payload)
                         proc.stdin.close()

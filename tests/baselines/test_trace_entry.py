@@ -161,6 +161,55 @@ print("client stderr", file=sys.stderr)
                              (reaped["pid"], "reap", 19))
             self.assertEqual((root/"finished.jsonl").read_text(), "")
 
+    def test_cancellation_during_launch_records_and_reaps_without_delivering(self):
+        create = asyncio.create_subprocess_exec
+        plan = dict(cli="codex", argv=["sleep", "60"], arrivals=[[0, "s", "t", "a", None, None, None]],
+                    effects=[[[]]], boundaries=[[None]])
+
+        async def cancel_in_flight(root):
+            started = asyncio.Event()
+            release = asyncio.Event()
+            child = None
+
+            async def delayed_handle(*args, **kwargs):
+                nonlocal child
+                child = await create(*args, **kwargs)
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    # Simulate asyncio closing a transport before returning the handle.
+                    child.kill()
+                    await child.wait()
+                    raise
+                return child
+
+            with patch.object(asyncio, "create_subprocess_exec", delayed_handle):
+                task = asyncio.create_task(replay(plan, root, root/"work", self.entry))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 5)
+                    self.assertEqual(child.returncode, -9)
+                    return child.pid
+                finally:
+                    release.set()
+                    if child is not None and child.returncode is None:
+                        child.kill()
+                        await child.wait()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pid = asyncio.run(cancel_in_flight(root))
+            spawn, reap = map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines())
+            self.assertEqual((spawn["event"], spawn["pid"]), ("spawn", pid))
+            self.assertEqual((reap["event"], reap["pid"], reap["returncode"]), ("reap", pid, -9))
+            self.assertEqual((root/"wakes.jsonl").read_text(), "")
+            self.assertEqual((root/"finished.jsonl").read_text(), "")
+
     def test_failure_reaps_a_concurrent_client(self):
         stub = """
 import os, signal, sys, time
