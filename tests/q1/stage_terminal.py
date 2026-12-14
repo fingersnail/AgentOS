@@ -327,6 +327,10 @@ def run_pair(args):
         if len(observed) != (1 if config else 8) or any(
                 (row["batch_s"], row["session_s"]) != (BATCH_SECONDS, capture_timeout) for row in observed):
             return 1
+    # Keep the two checker exits in steps.json. A private VM timeout
+    # cannot be interpreted as a negative original answer.
+    if phase == "grade" and 124 in graded:
+        return 124
     if any(capture) or len(graded) != 2 or any(graded):
         return 1
     memory = pair_memory(root, memory_mib, 1 if config else 8)

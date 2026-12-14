@@ -81,6 +81,38 @@ class ReplayEntryTest(unittest.TestCase):
                     checker.assert_called_once()
                     self.assertEqual(checker.call_args.args[0].timeout, timeout)
 
+    def test_inner_vm_timeout_retains_partial_progress_and_reports_timeout(self):
+        partial = self.data / "answers/0000-task/check.json"
+        partial.parent.mkdir(parents=True)
+        verdict = b'{"first":{"passed":true}}'
+
+        def wait(timeout=None):
+            if timeout is None:
+                return -9
+            self.assertEqual(timeout, 27)
+            partial.write_bytes(verdict)
+            raise subprocess.TimeoutExpired("checker", timeout)
+
+        with (tempfile.TemporaryFile() as lease,
+              patch.object(slots, "kit", return_value=self.root),
+              patch.object(slots, "grade_lease", return_value=contextlib.nullcontext((lease, {"vm_mib": 1}))),
+              patch.object(subprocess, "check_output", return_value=b"tests/campaigns/rebuttal/checker_vm.py\0"),
+              patch.object(subprocess, "Popen") as launch):
+            proc = launch.return_value.__enter__.return_value
+            proc.pid = os.getpid()
+            proc.wait.side_effect = wait
+            proc.poll.return_value = None
+            rc = model_pair.main(["--phase", "grade", "--image", str(self.image),
+                                  "--checker-timeout", "27", "--", *self.command])
+            self.assertEqual(rc, 124)
+            proc.kill.assert_called_once()
+            self.assertEqual(proc.wait.call_count, 2)
+        self.assertEqual(partial.read_bytes(), verdict)
+        self.assertFalse((self.data.parent / "guest-exit").exists())
+        resource = json.loads((self.data.parent / "grading-resource.json").read_bytes())
+        self.assertEqual(resource["qemu_timeout_s"], 27)
+        self.assertIn("qemu_ended_ns", resource)
+
     def test_capture_arguments_and_failure_are_preserved(self):
         for options in ([], ["--timeout", "9"]):
             inner = [*self.command, *options]

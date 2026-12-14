@@ -145,6 +145,11 @@ def run_reserved(a, quality, vm, lease, info):
                 from benchmarks.artifacts import save_json
                 save_json(a.arm / "grading-resource.json", info)
                 rc = proc.wait(timeout=a.timeout)
+            except subprocess.TimeoutExpired:
+                # This VM limit can fire before the parent cell deadline. Its
+                # partial files remain available to the export in the caller.
+                info["qemu_timeout_s"] = a.timeout
+                return 124
             finally:
                 if proc.poll() is None:
                     proc.kill()

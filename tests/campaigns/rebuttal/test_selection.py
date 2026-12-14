@@ -68,8 +68,13 @@ class SelectionTest(unittest.TestCase):
                      patch.dict(os.environ, REBUTTAL_CHECKER_IMAGE="fixture"), \
                      patch.object(stage_terminal.subprocess, "call", side_effect=launch):
                     self.assertEqual(stage_terminal.run_pair(args), 1)
+                    # Reopen the sealed pair in the same order. One checker reaches
+                    # its own VM cap before the enclosing cell watchdog fires.
+                    args.phase = "grade"
+                    with patch.object(stage_terminal.subprocess, "call", side_effect=[23, 124]):
+                        self.assertEqual(stage_terminal.run_pair(args), 124)
                 steps = json.loads((out / "steps.json").read_bytes())
-                self.assertEqual([s["rc"] for s in steps], [0, 0, 23, 23])
+                self.assertEqual([s["rc"] for s in steps], [0, 0, 23, 23, 23, 124])
                 for step in steps:
                     checking = step["phase"] == "grade-only"
                     flag = "--timeout" if checking or step["side"] == "gateway" else "--trial-timeout"
