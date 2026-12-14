@@ -333,11 +333,23 @@ class PhaseTests(unittest.TestCase):
                     self.assertEqual(idle, limit)
                     observed.append(limit)
                     now[0] += duration
+                    if duration > limit:
+                        save_json(folder / "grade-stall.json", dict(cause="maximum elapsed"))
+                        (folder / "grade-partial-checks.zip").write_bytes(b"partial checks")
+                        return 124
                     return 7 if folder.name == "B" else 0
 
                 with patch.object(campaign.time, "monotonic", side_effect=lambda: now[0]), patch.object(campaign, "monitored", child):
                     self.assertFalse(campaign.execute_cell(options, group, plan, self.tmp, self.tmp, "grade", {}))
                 self.assertEqual(observed, limits)
+                first = read_json(group / "A/receipt.json")
+                second = read_json(group / "B/receipt.json")
+                if duration == 11:
+                    self.assertEqual(first["exit_code"], 124)
+                    for name in ("grade-stall.json", "grade-partial-checks.zip"):
+                        self.assertEqual(first["evidence"].get(name), digest_file(group / "A" / name))
+                        self.assertNotIn(name, second["evidence"])
+                    self.assertIn("before checker launch", second["collector_error"])
                 self.assertEqual(read_json(group / "B/receipt.json")["exit_code"], 7 if duration == 4 else 124)
 
     def test_native_guest_grades_a_single_delivered_file(self):

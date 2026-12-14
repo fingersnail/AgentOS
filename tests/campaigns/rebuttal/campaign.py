@@ -265,6 +265,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             if receipt["status"] == "complete":
                 receipt["status"] = "captured"
         if phase == "grade":
+            # The watchdog writes beside data/. Bind partial checks to the
+            # exact score attempt without changing the timeout or its verdict.
+            for name in ("grade-stall.json", "grade-partial-checks.zip"):
+                if (folder / name).is_file():
+                    files[name] = digest_file(folder / name)
             receipt.update(capture_exit_code=previous["exit_code"], capture_command=previous["command"],
                            grading_ns=receipt["elapsed_ns"], elapsed_ns=previous["elapsed_ns"])
             if previous["status"] != "captured":
