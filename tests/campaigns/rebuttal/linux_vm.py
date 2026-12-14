@@ -66,6 +66,15 @@ def append_collectors(image, root, collectors):
                    cwd=root, check=True)
 
 
+def append_launcher(image, launcher):
+    with tarfile.open(image, "a") as archive:
+        entry = archive.gettarinfo(str(launcher), arcname="src/tests/baselines/trace-entry")
+        # The linker uses the host umask, but the guest CLI runs unprivileged.
+        entry.mode = 0o755
+        with launcher.open("rb") as binary:
+            archive.addfile(entry, binary)
+
+
 def run(a):
     out = a.out.parent
     cpus = os.environ["REBUTTAL_CPUS"]
@@ -93,8 +102,7 @@ def run(a):
         if a.experiment == "E3" and a.side in ("claude", "codex", "dsh"):
             from baselines.trace_entry import build_entry
             launcher = build_entry(job / "trace-entry")
-            with tarfile.open(job / "adapter.tar", "a") as archive:
-                archive.add(launcher, arcname="src/tests/baselines/trace-entry")
+            append_launcher(job / "adapter.tar", launcher)
             binaries["trace-entry"] = digest_file(launcher)
         executables = []
         for name in (("codex", "claude") if a.side == "waiting" else (a.side,)):

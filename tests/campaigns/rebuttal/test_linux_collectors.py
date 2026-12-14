@@ -19,6 +19,24 @@ from progress import monitored, preserve_checker_verdicts, progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_launcher_has_guest_execute_permission_after_private_build(self):
+        from linux_vm import append_launcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "trace-entry"
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+            image = root / "adapter.tar"
+            with tarfile.open(image, "w"):
+                pass
+            append_launcher(image, binary)
+            with tarfile.open(image) as archive:
+                entry = archive.getmember("src/tests/baselines/trace-entry")
+                self.assertEqual(entry.mode, 0o755)
+                self.assertEqual(archive.extractfile(entry).read(), binary.read_bytes())
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o700)
+
     def test_guest_collectors_readable_after_private_checkout(self):
         from linux_vm import append_collectors
 
