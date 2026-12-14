@@ -210,6 +210,38 @@ print("client stderr", file=sys.stderr)
             self.assertEqual((root/"wakes.jsonl").read_text(), "")
             self.assertEqual((root/"finished.jsonl").read_text(), "")
 
+    def test_failure_blocks_an_already_queued_launch(self):
+        create = asyncio.create_subprocess_exec
+        launched = []
+
+        async def failing(*args, **kwargs):
+            launched.append(args[1].parent.name)
+            proc = await create(*args, **kwargs)
+            await proc.wait()
+
+            async def report_exit():
+                # The entry wakes the dependent. Let it queue its launch just
+                # before the first task reports the error to the task group.
+                await asyncio.sleep(0)
+                return proc.returncode
+
+            proc.wait = report_exit
+            return proc
+
+        plan = dict(cli="claude", argv=["sh", "-c", "exit 19"],
+                    arrivals=[[0, "s", "first", "a", None, None, None],
+                              [0, "s", "second", "b", None, None, "first"]],
+                    effects=[[[]]] * 2, boundaries=[[None]] * 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(asyncio, "create_subprocess_exec", failing):
+                with self.assertRaises(ExceptionGroup) as caught:
+                    asyncio.run(replay(plan, root, root/"work", self.entry))
+            self.assertIn("exited 19", str(caught.exception.exceptions[0]))
+            self.assertEqual(launched, ["turn-0"])
+            self.assertEqual(json.loads((root/"wakes.jsonl").read_text())["turn_id"], "first")
+            self.assertEqual((root/"finished.jsonl").read_text(), "")
+
     def test_failure_reaps_a_concurrent_client(self):
         stub = """
 import os, signal, sys, time

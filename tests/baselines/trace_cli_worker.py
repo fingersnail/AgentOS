@@ -27,13 +27,13 @@ def client_stdin(payload):
             yield reader
 
 
-async def launch_client(*args, **kwargs):
+async def launch_client(stopping, *args, **kwargs):
     # The subprocess can run well before asyncio hands back its handle. A
     # sibling failure in that interval must not skip the spawn/reap journal.
     owner = asyncio.current_task()
 
     async def start():
-        if owner.cancelling():
+        if owner.cancelling() or stopping.is_set():
             raise asyncio.CancelledError
         requested = time.monotonic_ns()
         return requested, await asyncio.create_subprocess_exec(*args, **kwargs)
@@ -62,6 +62,7 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
         directories[key] = root
     previous = {}
     sessions = {}
+    stopping = asyncio.Event()
     start = time.monotonic_ns()
     with ((out/"wakes.jsonl").open("x", buffering=1) as wakes,
           (out/"finished.jsonl").open("x", buffering=1) as finishes,
@@ -74,6 +75,8 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
             published = time.monotonic_ns()
             owner = scope, agent
             async with locks[owner]:
+                if stopping.is_set():
+                    raise asyncio.CancelledError
                 prior = previous.get(owner)
                 root = directories[owner]
                 cwd = root/"cwd"
@@ -103,6 +106,7 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                 (root/"home"/".codex").mkdir(exist_ok=True)
                 with (dest/"stderr").open("w") as err, client_stdin(payload) as stdin:
                     requested, proc, cancelled = await launch_client(
+                        stopping,
                         entry, dest/"stdout", *argv, env=env, cwd=cwd,
                         stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=err)
                 client = dict(instance=scope, turn_id=turn, pid=proc.pid)
@@ -168,9 +172,18 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                 previous[owner] = end
                 finishes.write(json.dumps(dict(instance=scope, turn_id=turn, delivered=published, finished=end))+"\n")
 
+        async def run_turn(index, row):
+            try:
+                await deliver(index, row)
+            except Exception:
+                # TaskGroup cancels siblings in a later callback. Hundreds of
+                # queued launches can reach exec before that callback runs.
+                stopping.set()
+                raise
+
         async with asyncio.TaskGroup() as group:
             for index, row in enumerate(arrivals):
-                group.create_task(deliver(index, row))
+                group.create_task(run_turn(index, row))
     return dict(start_ns=start, end_ns=max(previous.values(), default=start), completed_turns=len(arrivals),
                 tool_replay_behavior="recorded-tool-overlap-v1")
 
