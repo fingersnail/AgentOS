@@ -180,6 +180,16 @@ impl ChatStream {
                 single_header(head, "Retry-After").and_then(|field| retry_after(field, unix_now));
             return Err(ModelError::RateLimited { retry_after_ns });
         }
+        // A client error is a refusal, not a malformed model decision. Leave
+        // transient timeouts, early data and explicit retry hints recoverable.
+        if (400..500).contains(&head.status)
+            && !matches!(head.status, 408 | 425)
+            && single_header(head, "Retry-After")
+                .and_then(|field| retry_after(field, unix_now))
+                .is_none()
+        {
+            return Err(ModelError::RequestRejected { status: head.status });
+        }
         if !(200..300).contains(&head.status) {
             return Err(ModelError::InvalidResponse);
         }

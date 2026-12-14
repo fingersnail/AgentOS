@@ -7,6 +7,7 @@ enum Fault {
     Dial,
     Prefix,
     RateLimit,
+    Rejected,
     LostReply,
     Deadline,
     Header,
@@ -57,6 +58,7 @@ impl Tcp for Wire {
         );
         let response = match fault {
             Some(Fault::RateLimit) => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            Some(Fault::Rejected) => "HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\n\r\nprivate".to_owned(),
             Some(Fault::LostReply) => String::new(),
             Some(Fault::Header) => head[..15].to_owned(),
             Some(Fault::Text) => format!("{head}{TEXT}"),
@@ -236,10 +238,16 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         ));
         assert_eq!(parts.len(), 1);
     } else {
-        assert_eq!(result, Err(ModelError::OutcomeUnknown));
         assert!(parts.is_empty());
         let failed = events.iter().find(|e| e.kind == MODEL_FAILED).unwrap();
+        if matches!(fault, Fault::Rejected) {
+            assert_eq!(result, Err(ModelError::RequestRejected { status: 409 }));
+            assert_eq!(field(failed, "http_status"), 409);
+        } else {
+            assert_eq!(result, Err(ModelError::OutcomeUnknown));
+        }
         let reason = match fault {
+            Fault::Rejected => "request_rejected",
             Fault::LostReply => "timeout",
             Fault::Deadline => "deadline",
             Fault::Text | Fault::Tool => "reset",
@@ -263,6 +271,13 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         );
     }
     assert!(sched.take_result(&req.caller, &id).is_none());
+}
+
+#[test]
+fn rejected_requests_report_status_once_without_publishing_a_model_answer() {
+    for call in [Call::WithTools, Call::TextDecision] {
+        run(Fault::Rejected, false, call);
+    }
 }
 
 #[test]

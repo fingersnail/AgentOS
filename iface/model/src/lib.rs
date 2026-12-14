@@ -151,6 +151,9 @@ pub enum ModelError {
     /// The transport accepted the complete POST but no complete reply was
     /// verified. The provider may have executed it. Do not replay the turn.
     OutcomeUnknown,
+    /// The provider refused this request before returning a model answer.
+    /// A new decision or another agent cannot correct a protocol rejection.
+    RequestRejected { status: u16 },
     InvalidResponse,
     OutputLimit,
     ContentFiltered,

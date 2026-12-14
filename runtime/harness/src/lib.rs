@@ -25,6 +25,7 @@ use journal::{Invocation, Offered, Phase, Turn};
 pub const EMPTY_MODEL_REPLY: &str = "The model did not return any content that can be displayed.";
 /// Stable failure code for observers deciding whether another agent may take over.
 pub const MODEL_OUTCOME_UNKNOWN: &str = "model.outcome_unknown";
+pub const MODEL_REQUEST_REJECTED: &str = "model.request_rejected";
 pub const UNEXPECTED_TOOL_REPLY: &str = "This round requires a text decision, but the model returned a tool call.";
 
 pub struct Services {
@@ -191,6 +192,13 @@ pub trait ToolDispatch: Send + Sync {
 fn failure(e: impl core::fmt::Debug) -> String {
     format!("{e:?}")
 }
+fn model_failure(error: &iface_model::ModelError) -> String {
+    match error {
+        iface_model::ModelError::OutcomeUnknown => MODEL_OUTCOME_UNKNOWN.into(),
+        iface_model::ModelError::RequestRejected { .. } => MODEL_REQUEST_REJECTED.into(),
+        other => failure(other),
+    }
+}
 fn step(continuation: Continuation) -> Step {
     Step {
         calls: Vec::new(),
@@ -348,7 +356,7 @@ impl RunningTurn<'_> {
                 },
                 SubmitOptions { sources: vec![Arc::new(snapshot)], interval: None },
             )
-            .map_err(failure)?;
+            .map_err(|e| model_failure(&e))?;
         t.phase = Phase::Model(id.clone());
         let result = self.observer.observe(
             &input.caller,
@@ -672,9 +680,6 @@ impl RunningTurn<'_> {
                 let Some(result) = self.services.model.take_result(&input.caller, id) else {
                     return Ok(step(Continuation::Wait(WaitCondition::Model(id.clone()))));
                 };
-                if matches!(result, Err(iface_model::ModelError::OutcomeUnknown)) {
-                    return Err(MODEL_OUTCOME_UNKNOWN.into());
-                }
                 if matches!(&result, Err(iface_model::ModelError::OutputLimit))
                     || matches!(&result, Ok(chunks) if matches!(chunks.last(),
                         Some(Chunk::Finished(end)) if end.reason == iface_model::FinishReason::Length))
@@ -690,7 +695,7 @@ impl RunningTurn<'_> {
                         });
                     }
                 }
-                self.model_reply(input, t, result.as_ref().map_err(failure)?)
+                self.model_reply(input, t, result.as_ref().map_err(model_failure)?)
             }
             Phase::Interface(id) => {
                 let reply = self

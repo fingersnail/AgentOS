@@ -61,6 +61,7 @@ impl super::Job {
                 Some(TransferFailure::Transport) | None => "transport",
             },
             ModelError::RateLimited { .. } => "rate_limited",
+            ModelError::RequestRejected { .. } => "request_rejected",
             ModelError::InvalidResponse => "invalid_response",
             ModelError::Cancelled => "cancelled",
             ModelError::InvalidRequest => "invalid_request",
@@ -81,6 +82,9 @@ impl super::Job {
                 value: Value::Text(reason.into())
             },
         ];
+        if let ModelError::RequestRejected { status } = error {
+            fields.push(attr("http_status", u64::from(*status)));
+        }
         if let Some(n) = written {
             fields.push(attr("request_bytes_written", n));
         }

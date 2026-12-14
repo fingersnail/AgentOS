@@ -854,8 +854,8 @@ impl RoleObserver {
             let visible = facade::public_reason(reason);
             // Preserve this code across the asynchronous handoff. The facade
             // must reach the same decision from mail and from activity state.
-            let stored = if reason == model_harness::MODEL_OUTCOME_UNKNOWN {
-                model_harness::MODEL_OUTCOME_UNKNOWN
+            let stored = if facade::closes_request(reason) {
+                reason
             } else {
                 desk.report(caller, source, visible, false)?;
                 visible
@@ -885,7 +885,7 @@ impl RoleObserver {
                     return Ok(());
                 }
                 let visible = facade::public_reason(reason);
-                if reason == model_harness::MODEL_OUTCOME_UNKNOWN {
+                if facade::closes_request(reason) {
                     return desk.end_decision(source, &mut ticket, visible);
                 }
                 if matches!(

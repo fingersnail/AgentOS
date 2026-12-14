@@ -14,6 +14,31 @@ fn ok_head() -> ResponseHead {
 }
 
 #[test]
+fn distinguish_request_rejection_from_a_bad_answer_and_recoverable_statuses() {
+    let mut head = ok_head();
+    for status in [400, 401, 403, 409, 413, 422] {
+        head.status = status;
+        assert_eq!(
+            ChatStream::from_head(&head, None, 1024).err(),
+            Some(ModelError::RequestRejected { status })
+        );
+    }
+    for status in [408, 425, 503] {
+        head.status = status;
+        assert_eq!(
+            ChatStream::from_head(&head, None, 1024).err(),
+            Some(ModelError::InvalidResponse)
+        );
+    }
+    head.status = 413;
+    head.headers.push(("Retry-After".into(), b"10".to_vec()));
+    assert_eq!(
+        ChatStream::from_head(&head, None, 1024).err(),
+        Some(ModelError::InvalidResponse)
+    );
+}
+
+#[test]
 fn sse_lines_bom_utf8_ids_retries_and_eof() {
     let wire = "\u{feff}: heartbeat\rid: a\r\nretry: 1200\n\nevent: update\rdata: 海\r\ndata:\ndata:  x\r\rid: bad\0id\r\ndata: late";
     let mut decoder = sse::Decoder::new(64);

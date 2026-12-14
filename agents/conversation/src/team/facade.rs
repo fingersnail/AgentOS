@@ -484,7 +484,7 @@ impl Desk {
         link: &Handoff,
         reason: &str,
     ) -> Result<(), String> {
-        let uncertain = reason == model_harness::MODEL_OUTCOME_UNKNOWN;
+        let terminal = closes_request(reason);
         let reason = public_reason(reason);
         // A later wake of the same worker can fail after it delivered the answer.
         if self.linked("web-replied", &link.input)?.is_some()
@@ -502,7 +502,7 @@ impl Desk {
                 return Ok(());
             }
         }
-        if uncertain {
+        if terminal {
             return self.status_line(link, reason.into(), true);
         }
         let entries = self.records.entries(&self.chat).map_err(err)?;
@@ -871,6 +871,15 @@ pub(super) fn candidate(candidates: &Json, agent: &ObjectId) -> bool {
         })
 }
 
+// Both activity inspection and worker mail reach this decision. Match only
+// stable failure codes, never the visible text or the failed tool's output.
+pub(super) fn closes_request(reason: &str) -> bool {
+    matches!(
+        reason,
+        model_harness::MODEL_OUTCOME_UNKNOWN | model_harness::MODEL_REQUEST_REJECTED
+    )
+}
+
 pub(super) fn public_reason(reason: &str) -> &'static str {
     // Stored failures may contain either a code or its public description.
     // Reassignment and inspection use the same allowlist across boots.
@@ -898,6 +907,10 @@ pub(super) fn public_reason(reason: &str) -> &'static str {
         (
             &["Transport"],
             "Model service connection interrupted or timeout.",
+        ),
+        (
+            &[model_harness::MODEL_REQUEST_REJECTED],
+            "The model service rejected the request.",
         ),
         (
             &[model_harness::MODEL_OUTCOME_UNKNOWN],
