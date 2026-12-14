@@ -75,6 +75,16 @@ def append_launcher(image, launcher):
             archive.addfile(entry, binary)
 
 
+DSH_TOOLCHAIN = Path("tests/campaigns/t0387/toolchain")
+
+
+def append_dsh_modules(image, modules):
+    # Like the linux-ext export, make the guest copy readable after the UID
+    # change without changing the private npm installation or its symlinks.
+    subprocess.run(["tar", "rf", str(image), "--mode=a+rX", "-C", str(modules),
+                    "--transform", f"flags=rh;s,^\\.,src/{DSH_TOOLCHAIN}/node_modules,", "."], check=True)
+
+
 def run(a):
     out = a.out.parent
     cpus = os.environ["REBUTTAL_CPUS"]
@@ -112,13 +122,11 @@ def run(a):
                 binaries[name] = digest_file(binary)
                 executables.append(binary)
         if a.side == "dsh":
-            toolchain = Path("tests/campaigns/t0387/toolchain")
-            modules, receipt = installed_toolchain(ROOT / toolchain.parent, digest_file)
+            modules, receipt = installed_toolchain(ROOT / DSH_TOOLCHAIN.parent, digest_file)
             executables.append(modules / NODE)
             binaries.update(dsh=receipt["entry_sha256"], node=receipt["node_sha256"])
             save(out / "dsh-toolchain.json", receipt)
-            subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", str(modules),
-                            "--transform", f"flags=rh;s,^\\.,src/{toolchain}/node_modules,", "."], check=True)
+            append_dsh_modules(job / "adapter.tar", modules)
         runtime = job / "system.tar"
         base_digest = digest_file(runtime)
         added_libraries = add_runtime_libraries(runtime, executables)

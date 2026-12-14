@@ -56,6 +56,36 @@ class LinuxCollectorTest(unittest.TestCase):
                 self.assertEqual(archive.extractfile(entry).read(), script.read_bytes())
             self.assertEqual(script.stat().st_mode & 0o777, 0o600)
 
+    def test_guest_dsh_modules_readable_after_private_install(self):
+        from linux_vm import append_dsh_modules
+        from campaigns.t0387.adapter import NODE, ENTRY
+
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "node_modules"
+            modules.mkdir(mode=0o700)
+            for name, mode in ((NODE, 0o700), (ENTRY, 0o600)):
+                path = modules / name
+                path.parent.mkdir(parents=True)
+                path.parent.chmod(0o700)
+                path.write_bytes(name.encode())
+                path.chmod(mode)
+            image = Path(tmp) / "adapter.tar"
+            with tarfile.open(image, "w"):
+                pass
+            append_dsh_modules(image, modules)
+            prefix = "src/tests/campaigns/t0387/toolchain/node_modules"
+            with tarfile.open(image) as archive:
+                for member in archive:
+                    if member.isdir():
+                        self.assertEqual(member.mode & 0o005, 0o005, member.name)
+                for name, mode in ((NODE, 0o755), (ENTRY, 0o644)):
+                    member = archive.getmember(f"{prefix}/{name}")
+                    self.assertEqual(member.mode, mode)
+                    self.assertEqual(archive.extractfile(member).read(), name.encode())
+            self.assertEqual(modules.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((modules / NODE).stat().st_mode & 0o777, 0o700)
+            self.assertEqual((modules / ENTRY).stat().st_mode & 0o777, 0o600)
+
     def test_private_task_roots_share_one_directory_scan(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
