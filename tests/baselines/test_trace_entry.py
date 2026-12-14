@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from baselines.trace_cli_worker import replay
 from baselines.trace_entry import build_entry
@@ -60,6 +61,56 @@ sys.stdout.write("x" * 300000)
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout, b"")
             self.assertIn(b"Q1_LANE_NOFILE", proc.stderr)
+
+    def test_codex_has_prompt_and_eof_before_dispatcher_resumes(self):
+        # A burst can keep the dispatcher launching peers after this client
+        # has already reached exec. Hold back its handle until it has read EOF.
+        create = asyncio.create_subprocess_exec
+
+        async def delayed_handle(*args, **kwargs):
+            proc = await create(*args, **kwargs)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3)
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+                raise
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(cli="codex", argv=["cat"], arrivals=[[0, "s", "turn", "a", None, None, None]],
+                        effects=[[[]]], boundaries=[[None]])
+            with patch.object(asyncio, "create_subprocess_exec", delayed_handle):
+                asyncio.run(replay(plan, root, root/"work", self.entry))
+            self.assertEqual((root/"turn-0/stdout").read_bytes(), b"Q1_TURN s turn\n")
+            spawn, reap = map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines())
+            step = json.loads((root/"wakes.jsonl").read_text())["step_ns"]
+            self.assertLessEqual(spawn["requested_ns"], step)
+            self.assertLessEqual(step, spawn["at_ns"])
+            self.assertEqual(reap["returncode"], 0)
+
+    def test_codex_long_identifier_is_streamed_without_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            turn = "t" * (select.PIPE_BUF * 32)
+            plan = dict(cli="codex", argv=["cat"], arrivals=[[0, "s", turn, "a", None, None, None]],
+                        effects=[[[]]], boundaries=[[None]])
+            asyncio.run(replay(plan, root, root/"work", self.entry))
+            self.assertEqual((root/"turn-0/stdout").read_text(), f"Q1_TURN s {turn}\n")
+
+    def test_prompt_pipe_is_closed_when_launch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(cli="codex", argv=["cat"], arrivals=[[0, "s", "t", "a", None, None, None]],
+                        effects=[[[]]], boundaries=[[None]])
+            descriptors = Path("/proc/self/fd")
+            before = set(descriptors.iterdir())
+            with self.assertRaises(ExceptionGroup) as caught:
+                asyncio.run(replay(plan, root, root/"work", root/"missing"))
+            self.assertIsInstance(caught.exception.exceptions[0], FileNotFoundError)
+            self.assertEqual(set(descriptors.iterdir()), before)
 
     def test_dependency_session_resume_and_client_reaping(self):
         stub = """

@@ -1,10 +1,30 @@
 """Schedule trace arrivals inside the measured Linux process tree."""
 import asyncio
+from contextlib import contextmanager
 import json
 import os
+import select
 import shutil
 from pathlib import Path
 import time
+
+
+@contextmanager
+def client_stdin(payload):
+    if payload is None:
+        yield asyncio.subprocess.DEVNULL
+    elif len(payload) > select.PIPE_BUF:
+        # An unusually long identifier needs a concurrent reader to drain the pipe.
+        yield asyncio.subprocess.PIPE
+    else:
+        # Subprocess setup can resume long after exec during a burst. Give
+        # Codex both its input and EOF before starting the client. One atomic
+        # write fits in an empty pipe even with the smallest Linux pipe size.
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader:
+            with os.fdopen(write_fd, "wb") as writer:
+                writer.write(payload)
+            yield reader
 
 
 async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry")):
@@ -49,24 +69,29 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                     else:
                         argv.append("--continue")
                 prompt = f"Q1_TURN {scope} {turn}"
-                stdin = asyncio.subprocess.PIPE
                 if plan["cli"] in ("claude", "dsh"):
                     # Claude --print times out if a busy dispatcher fills stdin after startup.
                     argv.append(prompt)
-                    stdin = asyncio.subprocess.DEVNULL
+                    payload = None
+                else:
+                    payload = (prompt + "\n").encode()
                 env = dict(os.environ, HOME=str(root/"home"), CODEX_HOME=str(root/"home"/".codex"))
                 if plan["cli"] == "dsh":
                     env["DSH_HOME"] = str(root/"home"/".dsh")
                 (root/"home"/".codex").mkdir(exist_ok=True)
-                with (dest/"stderr").open("w") as err:
+                with (dest/"stderr").open("w") as err, client_stdin(payload) as stdin:
+                    requested = time.monotonic_ns()
                     proc = await asyncio.create_subprocess_exec(
                         entry, dest/"stdout", *argv, env=env, cwd=cwd,
                         stdin=stdin, stdout=asyncio.subprocess.PIPE, stderr=err)
                 client = dict(instance=scope, turn_id=turn, pid=proc.pid)
                 try:
-                    clients.write(json.dumps(dict(client, event="spawn", at_ns=time.monotonic_ns()))+"\n")
+                    # at_ns records when the handle became available to the
+                    # dispatcher. The entry timestamp comes from the child.
+                    clients.write(json.dumps(dict(client, event="spawn", requested_ns=requested,
+                                                  at_ns=time.monotonic_ns()))+"\n")
                     if proc.stdin is not None:
-                        proc.stdin.write((prompt + "\n").encode())
+                        proc.stdin.write(payload)
                         proc.stdin.close()
                     first = int(await proc.stdout.readline())
                     entered[scope, turn].set()
