@@ -23,6 +23,8 @@ use iface_object::{ObjectId, Objects};
 use journal::{Invocation, Offered, Phase, Turn};
 
 pub const EMPTY_MODEL_REPLY: &str = "The model did not return any content that can be displayed.";
+/// Stable failure code for observers deciding whether another agent may take over.
+pub const MODEL_OUTCOME_UNKNOWN: &str = "model.outcome_unknown";
 pub const UNEXPECTED_TOOL_REPLY: &str = "This round requires a text decision, but the model returned a tool call.";
 
 pub struct Services {
@@ -336,7 +338,7 @@ impl RunningTurn<'_> {
         let id = self
             .services
             .model
-            .submit_with(
+            .submit_turn(
                 Request {
                     caller: input.caller.clone(),
                     context: view,
@@ -670,6 +672,9 @@ impl RunningTurn<'_> {
                 let Some(result) = self.services.model.take_result(&input.caller, id) else {
                     return Ok(step(Continuation::Wait(WaitCondition::Model(id.clone()))));
                 };
+                if matches!(result, Err(iface_model::ModelError::OutcomeUnknown)) {
+                    return Err(MODEL_OUTCOME_UNKNOWN.into());
+                }
                 if matches!(&result, Err(iface_model::ModelError::OutputLimit))
                     || matches!(&result, Ok(chunks) if matches!(chunks.last(),
                         Some(Chunk::Finished(end)) if end.reason == iface_model::FinishReason::Length))

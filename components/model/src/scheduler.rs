@@ -76,6 +76,7 @@ impl Default for Policy {
 }
 // Queued requests own their input. Receive state is allocated on dispatch.
 struct Queued {
+    restart_text: bool,
     source_cpu: u32,
     trace_activity: Option<TraceId>,
     interval: Option<Arc<iface_model::RequestInterval>>,
@@ -832,18 +833,12 @@ impl<L: Locked<State>> Scheduler<L> {
                 value: u64::from(job.attempt),
             });
         }
-        let observer: Arc<dyn ExchangeObserver> =
-            if self.profile_calls || self.publication.is_some() || job.interval.is_some() {
-                let attempt = Arc::new(observation::RequestObserver::new(
-                    self.profile_calls.then_some(job.id.random as u64),
-                    job.interval.clone(),
-                    self.counters.clone(),
-                ));
-                job.observation = Some(attempt.clone());
-                attempt
-            } else {
-                self.counters.clone()
-            };
+        let observer = Arc::new(observation::RequestObserver::new(
+            self.profile_calls.then_some(job.id.random as u64),
+            job.interval.clone(),
+            self.counters.clone(),
+        ));
+        job.observation = Some(observer.clone());
         let options = ProviderOptions {
             transport: iface_http::ExchangeOptions {
                 observer: Some(observer),
@@ -1007,11 +1002,15 @@ impl<L: Locked<State>> Scheduler<L> {
     ) -> Result<bool, ModelError> {
         // Closing a partial HTTP upload records its final local byte count.
         drop(job.stream.take());
-        let error = self
+        let cleanup = self
             .rollback(job)
-            .and_then(|_| self.close_output(job))
-            .err()
-            .unwrap_or(error);
+            .and_then(|_| self.close_output(job));
+        // A local cleanup failure cannot make replaying a sent turn safe.
+        let error = if error == ModelError::Transport && job.sent() {
+            ModelError::OutcomeUnknown
+        } else {
+            cleanup.err().unwrap_or(error)
+        };
         self.finish_result(job, Some(error.clone()), usage);
         let mut fields = job.failure_fields(&error, "failure_reason", deadline_expired);
         if let Some(usage) = usage {
@@ -1026,6 +1025,17 @@ impl<L: Locked<State>> Scheduler<L> {
         Ok(true)
     }
     fn retry(&self, mut job: Job, error: ModelError, now: u64) -> Result<bool, ModelError> {
+        // A socket reset, timeout or premature EOF cannot revoke a complete
+        // POST. Only standalone, unfinished text streams support speculative
+        // restart. A 429 explicitly rejects the request and has its own cooldown.
+        if error == ModelError::Transport && job.sent() {
+            let partial_text = job.restart_text
+                && matches!(job.chunks.last(), Some(Chunk::Text(_)))
+                && job.stream.as_ref().is_some_and(|s| s.can_restart_text());
+            if !partial_text {
+                return self.fail(&mut job, error);
+            }
+        }
         job.stream = None;
         job.chunks.clear();
         let count = job.appended;
@@ -1214,26 +1224,12 @@ impl<L: Locked<State>> Scheduler<L> {
         Ok(self.ready.len() != 0)
     }
 
-}
-impl<L: Locked<State> + Send + Sync> ModelIo for Scheduler<L> {
-    fn counters(&self) -> ModelCounters {
-        let c = &self.counters;
-        let requests = c.requests.load(Ordering::Relaxed);
-        let (model_io_requests, direct_requests) = if !self.reuse_connections {
-            (0, requests)
-        } else {
-            (requests, 0)
-        };
-        ModelCounters {
-            connections: c.connections.load(Ordering::Relaxed),
-            request_connections: c.request_connections.load(Ordering::Relaxed),
-            tls_handshakes: c.handshakes.load(Ordering::Relaxed),
-            model_io_requests,
-            direct_requests,
-            prefix_cache_hits: c.cached.load(Ordering::Relaxed),
-        }
-    }
-    fn submit_with(&self, request: Request, options: SubmitOptions) -> Result<ObjectId, ModelError> {
+    fn enqueue(
+        &self,
+        restart_text: bool,
+        request: Request,
+        options: SubmitOptions,
+    ) -> Result<ObjectId, ModelError> {
         let SubmitOptions { sources, interval } = options;
         let source_cpu = (self.services.current_cpu)();
         self.counters
@@ -1257,6 +1253,7 @@ impl<L: Locked<State> + Send + Sync> ModelIo for Scheduler<L> {
             }
         });
         let mut queued = Queued {
+            restart_text,
             source_cpu,
             trace_activity,
             interval,
@@ -1323,6 +1320,31 @@ impl<L: Locked<State> + Send + Sync> ModelIo for Scheduler<L> {
             notify();
         }
         Ok(id)
+    }
+}
+impl<L: Locked<State> + Send + Sync> ModelIo for Scheduler<L> {
+    fn counters(&self) -> ModelCounters {
+        let c = &self.counters;
+        let requests = c.requests.load(Ordering::Relaxed);
+        let (model_io_requests, direct_requests) = if !self.reuse_connections {
+            (0, requests)
+        } else {
+            (requests, 0)
+        };
+        ModelCounters {
+            connections: c.connections.load(Ordering::Relaxed),
+            request_connections: c.request_connections.load(Ordering::Relaxed),
+            tls_handshakes: c.handshakes.load(Ordering::Relaxed),
+            model_io_requests,
+            direct_requests,
+            prefix_cache_hits: c.cached.load(Ordering::Relaxed),
+        }
+    }
+    fn submit_with(&self, request: Request, options: SubmitOptions) -> Result<ObjectId, ModelError> {
+        self.enqueue(request.tools.is_empty(), request, options)
+    }
+    fn submit_turn(&self, request: Request, options: SubmitOptions) -> Result<ObjectId, ModelError> {
+        self.enqueue(false, request, options)
     }
     fn take_result(&self, caller: &CallContext, request: &ObjectId) -> Option<Outcome> {
         let result = self.change_work(|s| {

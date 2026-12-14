@@ -3,8 +3,8 @@ use agent_base::sync::ThreadLock;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iface_http::{IdleLimits, TransferFailure};
 
-/// Only diagnostic exchanges carry this wrapper. Accounting, send admission and idle
-/// expiry all belong to the original observer, including after this request completes.
+/// Send completion belongs to a single attempt, including when tracing is off.
+/// Accounting, send admission and idle expiry still share the original pool.
 pub(super) struct RequestObserver {
     stage_id: Option<u64>,
     shared: Arc<Counters>,
@@ -32,6 +32,12 @@ impl RequestObserver {
 }
 
 impl super::Job {
+    pub(super) fn sent(&self) -> bool {
+        self.observation
+            .as_ref()
+            .is_some_and(|o| o.sent.load(Ordering::Acquire))
+    }
+
     pub(super) fn failure_fields(
         &self,
         error: &ModelError,
@@ -46,8 +52,8 @@ impl super::Job {
             .map(|observer| observer.transfer.with(|value| *value))
             .unwrap_or_default();
         let reason = match error {
-            ModelError::Transport if deadline_expired => "deadline",
-            ModelError::Transport => match failure {
+            ModelError::Transport | ModelError::OutcomeUnknown if deadline_expired => "deadline",
+            ModelError::Transport | ModelError::OutcomeUnknown => match failure {
                 Some(TransferFailure::Connect) => "connect",
                 Some(TransferFailure::Timeout) => "timeout",
                 Some(TransferFailure::Reset) => "reset",

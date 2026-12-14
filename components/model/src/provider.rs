@@ -224,6 +224,14 @@ impl Stream {
     }
 }
 impl ProviderStream for Stream {
+    fn can_restart_text(&self) -> bool {
+        self.tools.is_empty()
+            && self.calls.is_empty()
+            && self.finish_reason.is_none()
+            && self.usage.is_none()
+            && !self.done
+    }
+
     fn take_decoded_text(&mut self) -> Vec<String> {
         let mut text = Vec::new();
         while matches!(self.chunks.front(), Some(Chunk::Text(_))) {

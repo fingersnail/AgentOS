@@ -166,6 +166,22 @@ impl Desk {
             .map(|(m, v)| (m.agent, v))
             .collect())
     }
+    // A retry from the backlog would submit another decision for the same input.
+    pub(super) fn end_decision(
+        &self,
+        id: &ObjectId,
+        t: &mut Ticket,
+        reason: &str,
+    ) -> Result<(), String> {
+        if !self.eligible(t, id)? {
+            return Ok(());
+        }
+        let link = self.status_handoff(t)?;
+        t.stage = Stage::Exhausted;
+        t.reason = reason.into();
+        self.put(id, t, &[&t.message])?;
+        self.status_line(&link, reason.into(), true)
+    }
     pub fn backlog(&self, id: &ObjectId, t: &mut Ticket, reason: &str) -> Result<(), String> {
         if !self.eligible(t, id)? || matches!(t.stage, Stage::Backlog | Stage::Exhausted) {
             return Ok(());
@@ -468,6 +484,7 @@ impl Desk {
         link: &Handoff,
         reason: &str,
     ) -> Result<(), String> {
+        let uncertain = reason == model_harness::MODEL_OUTCOME_UNKNOWN;
         let reason = public_reason(reason);
         // A later wake of the same worker can fail after it delivered the answer.
         if self.linked("web-replied", &link.input)?.is_some()
@@ -484,6 +501,9 @@ impl Desk {
             if pending.expected.as_ref() == Some(&link.input) {
                 return Ok(());
             }
+        }
+        if uncertain {
+            return self.status_line(link, reason.into(), true);
         }
         let entries = self.records.entries(&self.chat).map_err(err)?;
         let facade = self.member(Role::Facade)?.agent;
@@ -852,8 +872,8 @@ pub(super) fn candidate(candidates: &Json, agent: &ObjectId) -> bool {
 }
 
 pub(super) fn public_reason(reason: &str) -> &'static str {
-    // A stored worker failure already contains its public description. Reassignment
-    // and inspection use the same allowlist, including for records from earlier boots.
+    // Stored failures may contain either a code or its public description.
+    // Reassignment and inspection use the same allowlist across boots.
     const KNOWN: &[(&[&str], &str)] = &[
         (
             &["OutputLimit"],
@@ -878,6 +898,10 @@ pub(super) fn public_reason(reason: &str) -> &'static str {
         (
             &["Transport"],
             "Model service connection interrupted or timeout.",
+        ),
+        (
+            &[model_harness::MODEL_OUTCOME_UNKNOWN],
+            "The model request was sent, but its outcome is unknown. This turn will not be retried automatically.",
         ),
         (&["QueueFull"], "The model request queue is full."),
         (&["Cancelled"], "The model request was canceled."),

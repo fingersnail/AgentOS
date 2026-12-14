@@ -356,3 +356,50 @@ fn worker_failures_project_safe_messages_and_reassign_using_the_same_public_reas
         assert!(!ticket.reason.contains("private path"));
     }
 }
+
+#[test]
+fn lost_decision_reply_closes_the_ticket_without_backlog_or_repeat_delivery() {
+    for (role, stage) in [
+        (Role::Steward, Stage::Steward),
+        (Role::Router, Stage::Router),
+    ] {
+        let f = Fixture::new();
+        let d = &f.desk;
+        let message = f.message();
+        let id = d.stage_route(&message, None, "", None).unwrap();
+        let mut ticket: Ticket = d.get(&id).unwrap();
+        ticket.stage = stage;
+        d.put(&id, &ticket, &[&message]).unwrap();
+        let caller = CallContext {
+            agent: d.member(role).unwrap().agent,
+            activity: d.new_id("activity").unwrap(),
+        };
+        let observer = roles::RoleObserver {
+            desk: d.clone(),
+            role,
+            history: worker_history::WorkerHistory::new(),
+        };
+        for _ in 0..2 {
+            let step = d
+                .outbound
+                .root_step(&caller.activity, || {
+                    observer.observe(
+                        &caller,
+                        &id,
+                        Notice::Failed(model_harness::MODEL_OUTCOME_UNKNOWN),
+                    )
+                })
+                .unwrap();
+            assert!(step.calls.is_empty());
+        }
+        let ticket: Ticket = d.get(&id).unwrap();
+        assert_eq!(ticket.stage, Stage::Exhausted);
+        assert_eq!((ticket.backlog_retries, ticket.decision_retries), (0, 0));
+        let link = d.current(&message).unwrap().unwrap();
+        assert!(d.linked("web-replied", &link.input).unwrap().is_some());
+        let rows = d.records.entries(&d.chat).unwrap();
+        assert_eq!(rows.iter().filter(|e| matches!(e,
+            ConversationEntry::Output(p) if p.handoff == link && p.kind == ProjectionKind::Reply
+        )).count(), 1);
+    }
+}

@@ -148,6 +148,9 @@ pub enum ModelError {
     Event,
     RateLimited { retry_after_ns: Option<u64> },
     Transport,
+    /// The transport accepted the complete POST but no complete reply was
+    /// verified. The provider may have executed it. Do not replay the turn.
+    OutcomeUnknown,
     InvalidResponse,
     OutputLimit,
     ContentFiltered,
@@ -156,6 +159,12 @@ pub enum ModelError {
 }
 
 pub trait ProviderStream: Send {
+    /// Only an unfinished text stream with no actions or settlement can be
+    /// restarted by a caller that allows speculative text replacement.
+    fn can_restart_text(&self) -> bool {
+        false
+    }
+
     /// Arm a one-shot after an empty poll. A successful registration returns the
     /// next absolute clock deadline (u64::MAX for an untimed wait). The wake
     /// may run before this method returns. Poll-only streams return None.
@@ -257,6 +266,11 @@ pub trait ModelIo: Send + Sync {
         self.submit_with(request, SubmitOptions::default())
     }
     fn submit_with(&self, request: Request, options: SubmitOptions) -> Result<ObjectId, ModelError>;
+    /// An agent turn must not restart even a text-only decision after upload.
+    /// Backends supporting speculative text retries must disable them here.
+    fn submit_turn(&self, request: Request, options: SubmitOptions) -> Result<ObjectId, ModelError> {
+        self.submit_with(request, options)
+    }
     fn cancel(&self, request: &ObjectId) -> Result<(), ModelError>;
     fn take_result(&self, caller: &CallContext, request: &ObjectId) -> Option<Outcome>;
 }

@@ -5,6 +5,8 @@
 mod load_cpu;
 #[path = "support/queue.rs"]
 mod queue;
+#[path = "support/replay.rs"]
+mod replay;
 #[path = "support/transport.rs"]
 mod transport;
 use agent_assembly::{Registry, RunUntilIdle};

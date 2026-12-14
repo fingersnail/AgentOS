@@ -852,8 +852,15 @@ impl RoleObserver {
                 desk.trace("failure", || json!({"agent":caller.agent.to_string(),"message":work.message.to_string(),"input":source.to_string(),"reason":reason}));
             }
             let visible = facade::public_reason(reason);
-            desk.report(caller, source, visible, false)?;
-            desk.put(&key("web-failure", source), &visible, &[source])?;
+            // Preserve this code across the asynchronous handoff. The facade
+            // must reach the same decision from mail and from activity state.
+            let stored = if reason == model_harness::MODEL_OUTCOME_UNKNOWN {
+                model_harness::MODEL_OUTCOME_UNKNOWN
+            } else {
+                desk.report(caller, source, visible, false)?;
+                visible
+            };
+            desk.put(&key("web-failure", source), &stored, &[source])?;
             desk.outbound.send(
                 caller,
                 desk.member(Role::Facade)?.agent,
@@ -878,6 +885,9 @@ impl RoleObserver {
                     return Ok(());
                 }
                 let visible = facade::public_reason(reason);
+                if reason == model_harness::MODEL_OUTCOME_UNKNOWN {
+                    return desk.end_decision(source, &mut ticket, visible);
+                }
                 if matches!(
                     reason,
                     model_harness::EMPTY_MODEL_REPLY
