@@ -19,6 +19,25 @@ from progress import monitored, preserve_checker_verdicts, progress
 
 
 class LinuxCollectorTest(unittest.TestCase):
+    def test_guest_collectors_readable_after_private_checkout(self):
+        from linux_vm import append_collectors
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "tests/collector.py"
+            script.parent.mkdir()
+            script.write_bytes(b"print('ready')\n")
+            script.chmod(0o600)
+            image = root / "adapter.tar"
+            with tarfile.open(image, "w"):
+                pass
+            append_collectors(image, root, ["tests/collector.py"])
+            with tarfile.open(image) as archive:
+                entry = archive.getmember("src/tests/collector.py")
+                self.assertEqual(entry.mode, 0o644)
+                self.assertEqual(archive.extractfile(entry).read(), script.read_bytes())
+            self.assertEqual(script.stat().st_mode & 0o777, 0o600)
+
     def test_private_task_roots_share_one_directory_scan(self):
         ext = Path(__file__).resolve().parents[3] / "tools/linux-ext"
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:

@@ -59,6 +59,13 @@ def sample_qemu(launcher, peaks):
         pass
 
 
+def append_collectors(image, root, collectors):
+    # These scripts run as UID 1000 after root extracts the archive. A private
+    # checkout can use 0600, so set permissions only on the two guest copies.
+    subprocess.run(["tar", "rf", str(image), "--mode=0644", "--transform", "s,^,src/,", *collectors],
+                   cwd=root, check=True)
+
+
 def run(a):
     out = a.out.parent
     cpus = os.environ["REBUTTAL_CPUS"]
@@ -79,8 +86,7 @@ def run(a):
         with (job / "adapter.tar").open("wb") as stream:
             subprocess.run(["git", "archive", "--prefix=src/", "HEAD", "tests", "tools", "components",
                             *[f":(exclude){path}" for path in collectors]], cwd=ROOT, stdout=stream, check=True)
-        subprocess.run(["tar", "rf", str(job / "adapter.tar"), "--transform", "s,^,src/,", *collectors],
-                       cwd=Path(__file__).resolve().parents[3], check=True)
+        append_collectors(job / "adapter.tar", Path(__file__).resolve().parents[3], collectors)
         (job / "cache/verifier").mkdir(parents=True)
         subprocess.run(["tar", "rf", str(job / "adapter.tar"), "-C", tmp, "cache"], check=True)
         binaries = {}
