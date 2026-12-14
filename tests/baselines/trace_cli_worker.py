@@ -5,6 +5,7 @@ import json
 import os
 import select
 import shutil
+import signal
 from pathlib import Path
 import time
 
@@ -47,6 +48,26 @@ async def launch_client(stopping, *args, **kwargs):
             cancelled = exc
     requested, proc = launch.result()
     return requested, proc, cancelled
+
+
+def cancel_client(proc):
+    # Popen.kill() polls first. If the child just exited, that poll can
+    # consume its status before asyncio's watcher and turn it into 255.
+    # Pin the process for signalling and leave waitpid to asyncio.
+    try:
+        fd = os.pidfd_open(proc.pid)
+        try:
+            # A watcher may already have reaped the child before its callback.
+            # Check ownership without reaping or signalling a recycled PID.
+            if os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
+    except (ChildProcessError, ProcessLookupError):
+        return
+    except (AttributeError, OSError):
+        # Keep cancellation working without pidfd support or spare descriptors.
+        proc.kill()
 
 
 async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry")):
@@ -132,7 +153,7 @@ async def replay(plan, out, work=Path("/work"), entry=Path("/driver/trace-entry"
                 finally:
                     if proc.returncode is None:
                         try:
-                            proc.kill()
+                            cancel_client(proc)
                         except ProcessLookupError:
                             pass
                         await proc.wait()

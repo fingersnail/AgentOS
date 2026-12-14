@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from baselines import trace_cli_worker
 from baselines.trace_cli_worker import replay
 from baselines.trace_entry import build_entry
 
@@ -207,6 +208,44 @@ print("client stderr", file=sys.stderr)
             spawn, reap = map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines())
             self.assertEqual((spawn["event"], spawn["pid"]), ("spawn", pid))
             self.assertEqual((reap["event"], reap["pid"], reap["returncode"]), ("reap", pid, -9))
+            self.assertEqual((root/"wakes.jsonl").read_text(), "")
+            self.assertEqual((root/"finished.jsonl").read_text(), "")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "requires Linux pidfds")
+    def test_cancel_after_exit_preserves_pending_status(self):
+        # Hold the event loop between kernel exit and asyncio's waitpid callback.
+        # Cancellation here must keep the real status in the lifecycle receipt.
+        launch = trace_cli_worker.launch_client
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root/"release"
+            script = """
+import sys, time
+from pathlib import Path
+deadline = time.monotonic() + 5
+while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
+sys.exit(23)
+"""
+            plan = dict(cli="codex", argv=[sys.executable, "-c", script, str(release)],
+                        arrivals=[[0, "s", "t", "a", None, None, None]],
+                        effects=[[[]]], boundaries=[[None]])
+
+            async def cancelled_launch(*args, **kwargs):
+                requested, child, _ = await launch(*args, **kwargs)
+                fd = os.pidfd_open(child.pid)
+                try:
+                    release.touch()
+                    self.assertEqual(select.select([fd], [], [], 5)[0], [fd])
+                    self.assertIsNone(child.returncode)
+                finally:
+                    os.close(fd)
+                return requested, child, asyncio.CancelledError()
+
+            with patch.object(trace_cli_worker, "launch_client", cancelled_launch):
+                asyncio.run(replay(plan, root, root/"work", self.entry))
+            spawn, reap = map(json.loads, (root/"client-lifecycle.jsonl").read_text().splitlines())
+            self.assertEqual((reap["event"], reap["pid"], reap["returncode"]), ("reap", spawn["pid"], 23))
             self.assertEqual((root/"wakes.jsonl").read_text(), "")
             self.assertEqual((root/"finished.jsonl").read_text(), "")
 
