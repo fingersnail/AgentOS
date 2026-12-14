@@ -76,6 +76,41 @@ fn reserved_processes_are_reclaimed_on_every_failed_publication() {
 }
 
 #[test]
+fn cancelled_carrier_does_not_reenter_userspace_or_republish_its_process() {
+    let f = Fixture::new();
+    let id = f.start(&f.context, &f.env, &f.program);
+    let linux = &f.linux;
+    assert_eq!(linux.activities.next(0).unwrap().id, id);
+    let process = linux.take(&id).unwrap();
+    let space = Arc::downgrade(&process.image.space);
+    linux.activities.cancel(&id).unwrap();
+    // The host execution panics on entry. The carrier still owns the image
+    // even though the cancellation finalizer already removed its task.
+    linux.advance(&id, process, None).unwrap();
+    assert!(space.upgrade().is_none());
+    assert!(linux.processes.with(|all| all.is_empty()));
+    assert!(linux.tasks.with(|all| all.is_empty()));
+}
+
+#[test]
+fn cancellation_disarms_a_deadline_in_either_registration_order() {
+    for registered in [true, false] {
+        let f = Fixture::new();
+        let id = f.start(&f.context, &f.env, &f.program);
+        let process = f.linux.take(&id).unwrap();
+        let wake = &process.wake;
+        if registered {
+            assert!(wake.arm(Some(1_000_000)).unwrap());
+        }
+        f.linux.activities.cancel(&id).unwrap();
+        if !registered {
+            assert!(!wake.arm(Some(1_000_000)).unwrap());
+        }
+        assert!(!wake.armed.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
 fn cancelling_a_tree_releases_its_address_spaces_and_file_mappings() {
     let f = Fixture::new();
     let parent = f.start(&f.context, &f.env, &f.program);

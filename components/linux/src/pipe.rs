@@ -17,6 +17,9 @@ pub(super) struct Wake {
     pub pipe_watch: AtomicBool,
     pub key: WaitCondition,
     pub generation: AtomicU64,
+    // The task registry and the carrier both retain this token while the
+    // process is checked out. Use a scalar guard word for the getpid fast path.
+    pub ended: AtomicU64,
     pub armed: AtomicBool,
     pub pending: AtomicU64,
     pub blocked: AtomicU64,
@@ -40,6 +43,7 @@ impl Wake {
                 },
             },
             generation: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
             armed: AtomicBool::new(false),
             pending: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
@@ -47,6 +51,25 @@ impl Wake {
             retiring: AtomicBool::new(false),
             activities,
         })
+    }
+    pub fn disarm(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let _ = self.activities.set_wait_deadline(&self.key, None);
+        }
+    }
+    pub fn arm(&self, deadline: Option<u64>) -> Result<bool, ObjectError> {
+        if let Some(end) = deadline {
+            self.activities.set_wait_deadline(&self.key, Some(end))
+                .map_err(|_| ObjectError::Conflict)?;
+        }
+        self.armed.store(true, Ordering::SeqCst);
+        // Pair with task_ended: if it missed the registration, we must
+        // withdraw it here. No later dispatch will disarm a cancelled task.
+        if self.ended.load(Ordering::SeqCst) != 0 {
+            self.disarm();
+            return Ok(false);
+        }
+        Ok(true)
     }
     pub fn notify(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);

@@ -704,9 +704,7 @@ impl Linux {
         tail: Option<&mut ExecutorStep>,
     ) -> Result<(), ObjectError> {
         use core::sync::atomic::Ordering;
-        if p.wake.armed.swap(false, Ordering::SeqCst) {
-            let _ = self.activities.set_wait_deadline(&p.wake.key, None);
-        }
+        p.wake.disarm();
         let mut fault_pages = memory::FaultPages::default();
         // Direct dispatch gives the caller a chance to drain active measurements
         // between syscall bursts. Tail dispatch uses the carrier scheduler.
@@ -715,6 +713,9 @@ impl Linux {
         #[cfg(feature = "observations")]
         let mut traced_traps = 0;
         loop {
+            if p.wake.ended.load(Ordering::Acquire) != 0 {
+                return Ok(());
+            }
             #[cfg(feature = "observations")]
             if trace_slice {
                 if traced_traps == 128 {
@@ -756,7 +757,7 @@ impl Linux {
                     || {
                         let _users = p.image.gate.user();
                         // Check again if reclamation allowed a concurrent exit_group.
-                        if p.threads.ending().is_some() {
+                        if p.wake.ended.load(Ordering::Acquire) != 0 || p.threads.ending().is_some() {
                             return Ok(None);
                         }
                         self.profile.timed("linux.profile.phase.domain.run", || {
@@ -773,6 +774,7 @@ impl Linux {
                                     ScalarGuard::U64(&p.wake.pending, 0),
                                     ScalarGuard::U64(&p.threads.pending, 0),
                                     p.threads.running_guard(),
+                                    ScalarGuard::U64(&p.wake.ended, 0),
                                 ],
                             )
                         }).map(Some)
@@ -785,6 +787,11 @@ impl Linux {
             } else {
                 None
             };
+            // A cancelled carrier may have returned with a syscall or fault.
+            // Drop the image before servicing it, including for lease-free jobs.
+            if p.wake.ended.load(Ordering::Acquire) != 0 {
+                return Ok(());
+            }
             if matches!(trap, Some(Ok(Exit::Preempted))) {
                 break;
             }
@@ -979,12 +986,9 @@ impl Linux {
                     p.retry = Some((number, args));
                     let resume = p.resume();
                     let wake = p.wake.clone();
-                    if let Some(end) = p.deadline {
-                        self.activities
-                            .set_wait_deadline(&wake.key, Some(end))
-                            .map_err(|_| ObjectError::Conflict)?;
+                    if !wake.arm(p.deadline)? {
+                        return Ok(());
                     }
-                    wake.armed.store(true, Ordering::SeqCst);
                     let interrupted = p.vfork_parent.is_none()
                         && wake.pending.load(Ordering::SeqCst) & !p.mask != 0;
                     self.put(id, p);

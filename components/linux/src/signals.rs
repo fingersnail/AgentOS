@@ -169,6 +169,7 @@ impl Linux {
     pub fn task_ended(&self, id: &ObjectId) {
         let removed = self.tasks.with(|tasks| {
             let (pid, task) = tasks.remove_activity(id)?;
+            task.wake.ended.store(1, Ordering::SeqCst);
             task.threads.usage.retire(&task.usage);
             let parent = (pid == task.threads.id)
                 .then(|| tasks.get(&task.parent).map(|t| t.threads.clone()))
@@ -179,9 +180,7 @@ impl Linux {
             if let Some(latch) = task.vfork {
                 latch.release();
             }
-            if task.wake.armed.load(Ordering::SeqCst) {
-                let _ = self.activities.set_wait_deadline(&task.wake.key, None);
-            }
+            task.wake.disarm();
             if let Some(parent) = parent {
                 self.signal_group(&parent, 17);
             }
