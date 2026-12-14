@@ -70,7 +70,10 @@ impl File {
         {
             return Err(ObjectError::InvalidData);
         }
-        if dst.len() >= PAGE_SIZE {
+        // A page-aligned pread of exactly one page should reuse the same
+        // reclaimable page as mmap and smaller reads. Stream larger extents
+        // directly to avoid keeping a second copy of bulk loads.
+        if dst.len() > PAGE_SIZE || (dst.len() == PAGE_SIZE && !offset.is_multiple_of(PAGE_SIZE)) {
             return self.copy_extents(offset, dst);
         }
         while !dst.is_empty() {
@@ -425,6 +428,23 @@ mod tests {
 
         assert!(matches!(block_buffer(usize::MAX), Err(ObjectError::Exhausted)));
         assert!(block_buffer(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aligned_page_reads_share_one_disk_fetch_and_can_be_reclaimed() {
+        let disk = Arc::new(medium("/lib/data"));
+        let volume = Volume::new(disk.clone());
+        let file = volume.file(&volume.catalog().unwrap().paths["/lib/data"].object).unwrap();
+        let mut dst = vec![0; PAGE_SIZE];
+        let before = disk.reads.load(Ordering::Relaxed);
+        for _ in 0..128 {
+            file.read(0, &mut dst).unwrap();
+            assert!(dst.iter().all(|&byte| byte == 0xab));
+        }
+        assert_eq!(disk.reads.load(Ordering::Relaxed) - before, 1);
+        volume.discard_unused_pages();
+        file.read(0, &mut dst).unwrap();
+        assert_eq!(disk.reads.load(Ordering::Relaxed) - before, 2);
     }
 
     #[test]
