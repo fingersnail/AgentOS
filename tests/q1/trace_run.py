@@ -124,7 +124,7 @@ def guest_model_score(expected, calls, summary, planned_turns):
         actual = wires[turn]
         # The provider labels requests by arrival order. Only a complete, matching
         # wire plan for this turn rules out a lost or displaced logical segment.
-        wire_matches_plan = (complete and any(key in exceptions for key in phases[turn])
+        wire_matches_plan = (any(key in exceptions for key in phases[turn])
             and len(actual) == len(phases[turn])
             and all(call.get("status") == "complete" and call.get("segment_id") == key[2]
                     and usage_matches(call, expected[key])
@@ -139,7 +139,11 @@ def guest_model_score(expected, calls, summary, planned_turns):
                     events[-1]["outcome"] == "model.completed")
                 if not closed_retry:
                     wrong += 1
-                elif wire_matches_plan and len(events) > 1:
+                # A failed peer does not turn a partial write into a provider
+                # call. For incomplete runs require explicit unsent receipts
+                # for the entire retry prefix and an exact per-turn wire plan.
+                elif (wire_matches_plan and len(events) > 1
+                      and (complete or all(e.get("request_sent") is False for e in events[:-1]))):
                     unobserved.extend(events[:-1])
                     logical.append((key, events[-1], True))
                     continue
