@@ -60,7 +60,8 @@ def counts(directory):
                 **{k: data.get(k) for k in ("cli", "scheduler", "interpreter")})
 
 
-def verify_controls(row, plan):
+def verify_controls(row, plan, *, failed_terminal=None):
+    """Only diagnostics may supply a corroborated failed terminal for linkage."""
     controls = row.get("shell_controls", [])
     terminals = row.get("shell_terminals", [])
     if len(controls) != row.get("pending_tool_polls", 0):
@@ -84,7 +85,8 @@ def verify_controls(row, plan):
                 raise ValueError("native shell control missing elapsed wait")
             cursor = item["next_offset"]
             if index == len(chain)-1:
-                if item not in terminals or item["state"] != "completed" or item["exit_code"] != 0:
+                if (item not in terminals or item["state"] != "completed"
+                        or (item["exit_code"] != 0 and item is not failed_terminal)):
                     raise ValueError("native shell control missing its real terminal result")
             else:
                 if item.get("id") != f"call_{source+1}" or item["state"] != "running" or item["exit_code"] is not None:

@@ -20,7 +20,7 @@ from campaigns.rebuttal.replay_events import (
     trace,
 )
 from campaigns.rebuttal.replay_work import digest
-from q1 import shell_controls
+from q1 import linux_wire, shell_controls
 from q1.bundle_compare import native_delivery
 
 
@@ -209,6 +209,35 @@ class EventComparisonTest(unittest.TestCase):
             return row["counters"]
 
         self.assertEqual(check()["linked_controls"], 1)
+        # The adapter records a completed nonzero terminal before rejecting
+        # the request. Its reads can be linked even though replay must fail.
+        success = wire.pop()
+        end["exit_code"] = 1
+        error = "native adapter process exited 1"
+        peer["errors"] = [error]
+        rejected = {"status": "error", "reason": error, "start_ns": 3}
+        wire.append(rejected)
+        with self.assertRaises(ValueError):
+            linux_wire.verify_controls(dict(peer, pending_tool_polls=1), plan)
+        row = observations({"script": "script", "rounds": ["r0", "r1"]}, 0, wire, [], True)
+        native_actions(row, plan, batch, peer, wire)
+        self.assertEqual(row["first"], (0, error))
+        for key, expected in (("linked_controls", 1), ("control_conflicts", 0),
+                              ("native_tool_errors", 1), ("request_errors", 1)):
+            self.assertEqual(row["counters"][key], expected)
+        for item, key, value in ((rejected, "reason", "different"), (rejected, "start_ns", 1),
+                                 (peer, "errors", []), (end, "state", "running"),
+                                 (end, "source", "call_3"), (end, "offset", 0),
+                                 (end, "exit_code", True), (peer, "shell_terminals", [])):
+            original = item[key]
+            item[key] = value
+            with self.subTest(key=key):
+                self.assertEqual(check()["control_conflicts"], 1)
+                self.assertEqual(check()["linked_controls"], 0)
+            item[key] = original
+        wire[-1] = success
+        del peer["errors"]
+        end["exit_code"] = 0
         wire[1]["start_ns"] = 4
         self.assertEqual(check()["result_order"], 1)
         self.assertEqual(check()["linked_controls"], 0)

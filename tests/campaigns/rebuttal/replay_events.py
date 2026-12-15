@@ -452,7 +452,8 @@ def native_actions(row, plan, batch, peer, wire):
     controls = peer.get("shell_controls", [])
     observed = []
     preceding = None
-    for event in sorted(wire, key=lambda e: e["start_ns"]):
+    ordered = sorted(wire, key=lambda e: e["start_ns"])
+    for event in ordered:
         if event["status"] != "complete":
             continue
         control = event.get("shell_control")
@@ -480,7 +481,21 @@ def native_actions(row, plan, batch, peer, wire):
     terminals = peer.get("shell_terminals", [])
     if controls or terminals or peer.get("polls"):
         try:
-            verify_controls(dict(peer, pending_tool_polls=peer.get("polls", 0)), plan)
+            # A failed process can still close a read chain. The adapter
+            # records its terminal before rejecting the next model request.
+            failed = None
+            if terminals and controls and observed == controls and len(ordered) >= 2:
+                end = terminals[-1]
+                code = end["exit_code"]
+                reason = f"native adapter process exited {code}"
+                if (type(code) is int and code != 0 and peer.get("errors") == [reason]
+                        and ordered[-1]["status"] == "error" and ordered[-1].get("reason") == reason
+                        and ordered[-2].get("shell_control") == controls[-1]
+                        and ordered[-2]["start_ns"] < ordered[-1]["start_ns"]
+                        and end["round"] == preceding == controls[-1]["round"]):
+                    failed = end
+            verify_controls(dict(peer, pending_tool_polls=peer.get("polls", 0)), plan,
+                            failed_terminal=failed)
         except ValueError as exc:
             # The verifier checks a whole history. Locate the first broken
             # chain without attributing it to an earlier successful read.
@@ -504,6 +519,8 @@ def native_actions(row, plan, batch, peer, wire):
         else:
             if observed == controls and not count["result_order"]:
                 count["linked_controls"] = len(controls)
+                if failed is not None:
+                    issue(row, failed["round"], "native_tool_errors", reason, count=0)
 
 
 def linux(seal, folder, src, width):
