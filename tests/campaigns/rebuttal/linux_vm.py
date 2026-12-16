@@ -13,6 +13,7 @@ from campaigns.rebuttal.waiting_memory import DEPLOYMENT
 from campaigns.t0387.adapter import NODE, installed_toolchain
 from benchmarks.host_load import assess_load, load_snapshot
 from repro import ROOT, digest_file, read, save
+from worker_scratch import parent as scratch_parent
 
 sys.path.insert(0, str(ROOT / "tools/linux-ext"))
 from guest import library_paths
@@ -88,7 +89,7 @@ def append_dsh_modules(image, modules):
 def run(a):
     out = a.out.parent
     cpus = os.environ["REBUTTAL_CPUS"]
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="linux-peer-") as tmp:
+    with tempfile.TemporaryDirectory(dir=scratch_parent("/tmp"), prefix="linux-peer-") as tmp:
         job = Path(tmp)
         spec = dict(experiment=a.experiment, side=a.side, timeout=a.timeout, counts=a.counts, repeat=a.repeat)
         if a.experiment == "E3":

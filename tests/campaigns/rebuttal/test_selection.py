@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 import campaign
+import freeze
+import worker_scratch
 from freeze import digest, image_role
 from q1.quality_campaign import QualityBudget
 from q1 import stage_terminal
@@ -15,6 +17,39 @@ from schedule import distinct_jobs, required_inputs, schedule
 
 
 class SelectionTest(unittest.TestCase):
+    def test_freeze_replaces_inherited_target_and_publishes_both_images(self):
+        destination = self.root / "published"
+        build_dirs = []
+
+        def stock(command, *, check, env):
+            target = Path(env["CARGO_TARGET_DIR"])
+            build_dirs.append(target.parent)
+            self.assertEqual(target.parent.parent, worker_scratch.parent())
+            self.assertEqual(Path(env["TMPDIR"]), target.parent / "tmp")
+            binary = target / "x86_64-unknown-none/release/agent-kernel"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"stock")
+
+        def output(command, **kwargs):
+            if command[0] == "git":
+                return "" if command[1] == "status" else "a" * 40
+            probe = Path(kwargs["env"]["CARGO_TARGET_DIR"]) / "agent-probe-kernel"
+            self.assertEqual(probe.parent.parent, build_dirs[0])
+            probe.write_bytes(b"probe")
+            return str(probe)
+
+        with (patch.object(freeze.socket, "gethostname", return_value="gpusrv62"),
+              patch.object(worker_scratch, "on_worker", return_value=True),
+              patch.object(worker_scratch, "RESULTS", self.root.resolve()),
+              patch.dict(os.environ, CARGO_TARGET_DIR="/tmp/old-target"),
+              patch.object(freeze.subprocess, "check_output", output),
+              patch.object(freeze.subprocess, "run", stock)):
+            freeze.freeze(destination)
+        self.assertFalse(build_dirs[0].exists())
+        self.assertEqual((destination / "agent-kernel").read_bytes(), b"stock")
+        self.assertEqual((destination / "agent-probe-kernel").read_bytes(), b"probe")
+        freeze.verify(json.loads((destination / "kernel-build.json").read_text()))
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

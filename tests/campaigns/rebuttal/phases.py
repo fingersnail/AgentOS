@@ -91,6 +91,7 @@ def seal(cell, work, plan, captured):
 
 def score(cell, grade):
     from campaigns.rebuttal.slots import grade_cpus, grade_lease, pinned, require_independent
+    from worker_scratch import workspace
     boundary = os.environ.get("REBUTTAL_COORDINATOR_PID")
     require_independent(int(boundary) if boundary else None)
     capture_lock = capture_record(cell) / "lock"
@@ -136,11 +137,11 @@ def score(cell, grade):
         save_json(status_path, status)
         ok = False
         try:
-            with grade_lease() as (lease, resource), TemporaryDirectory(prefix="agent-os-score-", dir="/tmp") as tmp:
+            with grade_lease() as (lease, resource), workspace("agent-os-score-") as tmp:
                 status.update(grading="running", started_ns=resource["acquired_ns"])
                 save_json(receipt / "state.json", status)
                 save_json(status_path, status)
-                work = Path(tmp) / "cell"
+                work = tmp / "cell"
                 shutil.copytree(cell / "raw", work, symlinks=True)
                 if inventory(work) != record["files"]:
                     raise ValueError("sealed capture contents or permissions changed")

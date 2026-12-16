@@ -22,7 +22,7 @@ def freeze(destination):
         raise ValueError("freeze requires the gpusrv62 build worker")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     changes = subprocess.check_output(["git", "status", "--porcelain"], text=True).splitlines()
-    if os.environ.get("AGENT_OS_REMOTE_WORKER") == "1":
+    if os.environ.get("AGENT_OS_REMOTE_WORKER") == "1" and os.environ.get("CARGO_TARGET_DIR"):
         build = Path(os.environ["CARGO_TARGET_DIR"])
         for name, target in (("target", build), ("tests/results", build.parent / "results")):
             path = Path(name)
@@ -30,12 +30,21 @@ def freeze(destination):
                 changes.remove("?? " + name)
     if changes:
         raise ValueError("freeze requires a clean build checkout")
+    sys.path.insert(1, str(Path(__file__).resolve().parents[3] / "tools"))
+    from worker_scratch import build_env, parent
+    # Direct launchers can still export a target in an old control directory.
+    # Publish both images outside this per-freeze build before releasing it.
+    with TemporaryDirectory(prefix="freeze-", dir=parent()) as work:
+        build_images(destination, commit, build_env(Path(work)))
+
+
+def build_images(destination, commit, env):
     stock_command = ["cargo", "build", "--locked", "--release", "-p", "agent-kernel",
                      "--target", "x86_64-unknown-none"]
     probe_command = [sys.executable, "-B", "tests/guest-probes/build.py"]
-    subprocess.run(stock_command, check=True)
-    stock = Path(os.environ["CARGO_TARGET_DIR"]) / "x86_64-unknown-none/release/agent-kernel"
-    probe = Path(subprocess.check_output(probe_command, text=True).strip())
+    subprocess.run(stock_command, check=True, env=env)
+    stock = Path(env["CARGO_TARGET_DIR"]) / "x86_64-unknown-none/release/agent-kernel"
+    probe = Path(subprocess.check_output(probe_command, text=True, env=env).strip())
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp) / "images"

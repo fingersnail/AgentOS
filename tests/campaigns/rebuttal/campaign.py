@@ -10,7 +10,6 @@ import shutil
 import socket
 import subprocess
 import sys
-from tempfile import mkdtemp
 import time
 
 from repro import ROOT as SUITE_ROOT, digest_file, read, save, timing_issues
@@ -21,6 +20,7 @@ from benchmarks.core import measurement_gap
 from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs
 from model_pair import DEFAULT_CELL_TIMEOUT, replay_pair_result
 from slots import HELPERS, capture_lease, pinned, timing_cpus
+from worker_scratch import workspace
 from phases import collection, grading_queue, seal
 from progress import monitored
 
@@ -83,12 +83,11 @@ def main(a):
         tasks = quality_roster({point[0] for point in points}, a.smoke)
         RecordingBudget(a.budget_ledger, tasks[0])
         register(a.budget_ledger,a.deployment,tasks)
-    work = Path(mkdtemp(prefix="agent-os-campaign-", dir="/tmp"))
-    home = prepare_home(work, a.cache)
     ok = True
     assets = {name: str(getattr(a, name)) if getattr(a, name) else None for name in
               ("kernel", "probe_kernel", "cache", "checker_image", "toolbox", "budget_ledger")}
-    try:
+    with workspace("agent-os-campaign-") as work:
+        home = prepare_home(work, a.cache)
         with grading_queue(a.capture_only) as (submit, scores):
             for exp, key, arms in jobs:
                 group = work / exp / key
@@ -119,8 +118,6 @@ def main(a):
                 shutil.rmtree(group)
                 ok &= passed
             ok &= all(future.result() for future in scores)
-    finally:
-        shutil.rmtree(work)
     return int(not ok)
 
 

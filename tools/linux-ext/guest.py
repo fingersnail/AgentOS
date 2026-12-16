@@ -324,7 +324,9 @@ def main():
         p.error("guest time limits must be positive")
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix="m7-guest-") as td, ExitStack() as handles:
+    sys.path.insert(1, str(REPO / "tools"))
+    from worker_scratch import parent as scratch_parent
+    with tempfile.TemporaryDirectory(dir=scratch_parent(), prefix="m7-guest-") as td, ExitStack() as handles:
         tmp = Path(td)
         usr = tmp / "system"
         timed = "--timed-cell" in command
