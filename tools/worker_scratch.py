@@ -101,6 +101,11 @@ def run(root, command, *, mirror=False):
         (src / "target").symlink_to(root / "target")
         if (src / "tests").is_dir():
             (src / "tests/results").symlink_to(root / "results")
+            # The checkout ignores the directory but git still reports the
+            # worker-created symlink. Only exclude it in this disposable clone.
+            if (src / ".git/info").is_dir():
+                with (src / ".git/info/exclude").open("a") as rules:
+                    rules.write("\n/tests/results\n")
         before = source_manifest(src)
     print(f"worker scratch: {root}", file=sys.stderr, flush=True)
     status = subprocess.call(command, env=env)

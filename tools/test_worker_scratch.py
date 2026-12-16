@@ -1,6 +1,7 @@
 """Exercise the worker's directory policy without using the live volume."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,3 +85,15 @@ sys.exit(23)
         self.assertTrue(output.is_file())
         for name in ("cache", "target", "tmp"):
             self.assertFalse((job / name).exists())
+
+    def test_result_link_does_not_dirty_a_sealed_adapter(self):
+        job = scratch.parent() / "job"
+        job.mkdir(mode=0o700)
+        src = job / "src"
+        src.mkdir(mode=0o700)
+        (src / "tests").mkdir()
+        subprocess.run(["git", "init", "-q", src], check=True)
+        (src / ".git/info/exclude").write_text("/target\n/tests/results/\n")
+        command = ["bash", "-ec", 'cd "$1"; test -L tests/results; test -z "$(git status --porcelain)"; '
+                   'touch unexpected; test "$(git status --porcelain)" = "?? unexpected"', "test", str(src)]
+        self.assertEqual(scratch.run(job, command, mirror=True), 0)
