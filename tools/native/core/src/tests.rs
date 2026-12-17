@@ -227,6 +227,21 @@ fn language_package_runs_through_dispatch_and_shell() {
     assert_ne!(reply(&r)["status"], 0);
 }
 #[test]
+fn wire_environment_cannot_claim_process_identity() {
+    let request = json!({"v":1,"argv":["python3","-c","import os; print(os.getpid())"],
+                         "cwd":"/w","env":{"PID":"2","PPID":"1"},"pid":2});
+    let r: Value =
+        serde_json::from_slice(&dispatch(&serde_json::to_vec(&request).unwrap())).unwrap();
+    assert_ne!(r["status"], 0);
+    assert_eq!(r["stdout_b64"], "");
+    assert!(
+        String::from_utf8(decode(r["stderr_b64"].as_str().unwrap()).unwrap())
+            .unwrap()
+            .contains("process identity unavailable")
+    );
+}
+
+#[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
     fs.load(&mut Request {

@@ -115,6 +115,19 @@ function* database() {
   return 'pages';
 }
 function* children() {
+  completed(yield run(`PID=57 python3 -c 'import os; print(os.getpid()); os.kill(os.getpid(),0)'`),0,'1\n');
+  const pid = yield run(`python3 -c 'import os; print(os.getpid())' & p=$!; wait "$p"; echo "$p"`);
+  assert.equal(pid.exit_code,0);
+  assert.match(pid.text,/^([1-9][0-9]*)\n\1\n$/);
+  assert.notEqual(pid.text,'1\n1\n');
+  const denied = yield run(`python3 -c 'import os; os.kill(os.getpid()+1,0)'`);
+  assert.notEqual(denied.exit_code,0);
+  assert.match(denied.text,/PermissionError/);
+  completed(yield run(`python3 -c 'import os, signal
+try:
+    os.kill(os.getpid(),signal.SIGINT)
+except KeyboardInterrupt:
+    print("handled")'`),0,'handled\n');
   completed(yield run('sleep 8 & p=$!; kill -0 "$p" && kill -INT "$p"; wait "$p"; echo "$?"'),0,'130\n');
   completed(yield run('printf child > child.log & p=$!; wait "$p" && cat child.log'),0,'child');
   completed(yield run('sleep 8 & p=$!; ps -ef | grep -c sleep; kill "$p"; wait "$p"'),143,'1\n');
@@ -145,7 +158,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,8,13,5,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,8,13,9,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

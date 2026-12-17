@@ -109,7 +109,14 @@ shell state and access to the same private workspace. `$!`, `jobs`, `ps`,
 outstanding children and 1024 starts per invocation. Children cannot spawn
 more children. Wait collects output and status, and leaving the group
 signals remaining children. Python timer waits use the same guest clock
-and observe cancellation. With native tools enabled the v1 file I/O
+and observe cancellation. The worker supplies `Workspace::process_id`
+to Python for `os.getpid()` and self-directed signals. The foreground
+interpreter runs on the shell leader (PID 1). A background interpreter
+sees its own child ID, the same number reported by `$!`. Wire requests
+cannot supply a PID. A Python process can probe or interrupt itself but
+cannot access another process by guessing an ID.
+
+With native tools enabled the v1 file I/O
 descriptor of `work.run_file` accepts an optional `shell` array of pairs
 `[variable, absolute_output_path]`. Each name and path must be unique,
 and each path must be in `outputs`. The next shell turn reads and removes

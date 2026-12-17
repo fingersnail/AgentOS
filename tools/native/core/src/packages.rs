@@ -372,7 +372,12 @@ impl Context<'_> {
         for invoke in packages {
             let cancel = || self.fs.cancelled() || self.fs.interrupted();
             let reply = if python {
-                wagent_native_language::invoke_timed(&bytes, &cancel, self.fs.timer())
+                wagent_native_language::invoke_in_process(
+                    &bytes,
+                    &cancel,
+                    self.fs.timer(),
+                    self.fs.process_id(),
+                )
             } else {
                 invoke(&bytes, &cancel)
             };

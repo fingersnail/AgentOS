@@ -45,6 +45,9 @@ pub trait Workspace {
     fn timer(&self) -> Option<&dyn Timer> {
         None
     }
+    fn process_id(&self) -> Option<core::num::NonZeroU32> {
+        None
+    }
     fn spawn(&self, _name: &str, _script: Script) -> Result<u32> {
         Err("background jobs unavailable".into())
     }

@@ -168,6 +168,7 @@ impl Group {
             deadline,
             interrupted: stop,
             group: self,
+            pid: core::num::NonZeroU32::new(pid).expect("child ids start at two"),
             signal: Some(&signal),
         };
         let mut result = loop {

@@ -39,6 +39,7 @@ struct View<'a> {
     deadline: u64,
     interrupted: &'a Arc<AtomicBool>,
     group: &'a Group,
+    pid: core::num::NonZeroU32,
     signal: Option<&'a Arc<core::sync::atomic::AtomicU8>>,
 }
 // A pager must not re-resolve the path on every page. A concurrent
@@ -184,6 +185,9 @@ impl Workspace for View<'_> {
     }
     fn timer(&self) -> Option<&dyn wagent_native_core::Timer> {
         Some(self)
+    }
+    fn process_id(&self) -> Option<core::num::NonZeroU32> {
+        Some(self.pid)
     }
     fn interrupted(&self) -> bool {
         self.signal.is_some_and(|s| s.load(Ordering::Acquire) != 0)
@@ -405,6 +409,8 @@ impl CommandLine {
             deadline,
             interrupted,
             group,
+            // The foreground interpreter runs in place on the group leader.
+            pid: core::num::NonZeroU32::MIN,
             signal: None,
         };
         let script = if let Some(saved) = command.saved.take() {
