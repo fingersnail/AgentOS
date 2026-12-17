@@ -21,6 +21,15 @@ fn independent_sql_workers_have_private_connections_and_stack_budgets() {
     });
 }
 #[test]
+fn empty_read_and_empty_loop_cannot_restart_a_descriptor_or_replenish_fuel() {
+    let r = sh("while :; do :; done; echo wrong");
+    assert_ne!(r["status"], 0);
+    assert_eq!(r["stdout_b64"], "");
+    let r = sh("echo a | sh -c 'read x; read y || echo \"$x/$y\"; cat'");
+    assert_eq!(r["status"], 0, "{r:?}");
+    assert_eq!(r["stdout_b64"], B64.encode("a/\n"));
+}
+#[test]
 fn owned_stdin_survives_plain_cat_and_a_redirect_takes_precedence_over_a_pipe() {
     let input = vec![0xff; MAX_BYTES];
     let ptr = input.as_ptr();

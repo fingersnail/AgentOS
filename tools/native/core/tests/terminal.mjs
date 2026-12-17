@@ -63,6 +63,16 @@ function* input() {
   assert.equal(stop.state,'cancelled');
   assert.equal(stop.exit_code,130);
   completed(yield run('test ! -e should-not-exist'),0,'');
+  const more = yield run('read a b; echo "$a|$b"; IFS=: read -r x y; echo "$x|$y"', 'open:73', 10);
+  assert.equal(more.state,'running');
+  const continued = yield run('joined\\\n', 'send:73', 50);
+  assert.equal(continued.state,'running');
+  assert.equal(continued.text,'');
+  const fields = yield run('up  a b\nx:y:z\n', 'send:73');
+  assert.equal(more.activity,fields.activity);
+  completed(fields,0,'joinedup|a b\nx|y:z\n');
+  completed(yield run(`x=before; printf 'a b\\nc d\\n' | while read x y; do echo "$x/$y"; done; echo "$x"`),0,'a/b\nc/d\nbefore\n');
+  completed(yield run(`printf 'one\\ntwo\\ntail' | bash -c 'read a; read b; echo "$a/$b"; cat; cat'`),0,'one/two\ntail');
   return 'stdin';
 }
 function* pages() {
@@ -187,7 +197,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,7,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,12,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

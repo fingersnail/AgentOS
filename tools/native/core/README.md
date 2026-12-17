@@ -49,7 +49,15 @@ has its own directory and variables. Sourced scripts share the caller's
 state. An if/elif/else or for statement can be tested as a unit in an AND/OR
 list. A skipped condition does not execute any arm. Pipeline negation uses
 the final status after pipefail. The saved cursor retains the active arm when
-an OS timer suspends the shell. Custom IFS, backticks, arithmetic expansion and general job control
+an OS timer suspends the shell. While and until loops test the condition
+on each iteration and share the command and nesting limits with for loops.
+A loop at the end of a pipe consumes the upstream descriptor in a private
+shell. A finite input has one read position across successive reads, sourced
+scripts and plain cat. Redirects give the command its own descriptor.
+Package calls consume a whole input buffer. Data filters with only named
+data files leave stdin in place. Partial consumption inside an external
+package cannot be reported through v1. Custom IFS in word expansion,
+backticks, arithmetic expansion and general job control
 are outside this subset.
 
 ## Guest entry
@@ -91,7 +99,9 @@ foreground interval or `join:N` to wait until completion. Use a single Ctrl-C
 byte with `interrupt:N`. Use `send:N` with UTF-8 text to supply input and
 `eof:N` with an empty string to close the input side. These return the next
 page with the same foreground wait rules as a poll. A top-level `read [-r]
-[name]` consumes a line. Plain `cat` streams lines until EOF. Input may arrive
+[name ...]` consumes a logical line and assigns its fields using ASCII IFS.
+Without -r a backslash quotes a separator or joins two physical lines.
+Plain `cat` streams lines until EOF. Input may arrive
 in fragments, with a 1 MiB cumulative bound per job. EOF also releases a
 partial line. No terminal driver, echo or job-control signals are implied.
 Pipelines, here-strings and file redirections use their own input.

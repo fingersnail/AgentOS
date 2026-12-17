@@ -3,11 +3,12 @@
 //! command errors still belong to the package.
 use super::*;
 
-pub(super) fn inputs<'a>(cmd: &str, args: &'a [String]) -> Vec<&'a str> {
+pub(super) fn plan<'a>(cmd: &str, args: &'a [String]) -> (Vec<&'a str>, bool) {
     let mut files = Vec::new();
     if matches!(cmd, "tr" | "sqlite3") {
-        return files;
+        return (files, true);
     }
+    let mut named_data = false;
     let mut program = matches!(
         cmd,
         "awk" | "grep" | "egrep" | "fgrep" | "rg" | "sed" | "jq" | "sparql"
@@ -88,10 +89,14 @@ pub(super) fn inputs<'a>(cmd: &str, args: &'a [String]) -> Vec<&'a str> {
                     })
             })
         {
+            named_data = true;
             files.push(s);
         }
     }
-    files
+    // A script such as sed -f, or sort's output file, is a lookup but
+    // does not replace stdin. A dash among data operands also selects fd 0.
+    let stream = !named_data || files.contains(&"-");
+    (files, stream)
 }
 
 #[cfg(test)]
@@ -116,7 +121,7 @@ mod tests {
             ("csvcut -d , --columns key rows", "rows"),
         ] {
             let argv: Vec<String> = args.split_whitespace().map(String::from).collect();
-            assert_eq!(inputs(&argv[0], &argv[1..]).join(" "), files, "{args}");
+            assert_eq!(plan(&argv[0], &argv[1..]).0.join(" "), files, "{args}");
         }
     }
 }

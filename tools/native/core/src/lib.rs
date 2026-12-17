@@ -21,6 +21,7 @@ mod packages;
 mod shell;
 pub use commands::owns;
 pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages, Timer};
+use shell::input::Input;
 pub use shell::{Script, Step};
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
@@ -188,7 +189,7 @@ impl Session {
             combined: false,
             delay: None,
         };
-        let out = ctx.run(argv, stdin);
+        let out = ctx.run(argv, &mut Input::new(stdin));
         ctx.session.status = out.status;
         out
     }
@@ -294,7 +295,7 @@ impl Context<'_> {
             self.fs.write_owned(p, data, mode)
         }
     }
-    fn run(&mut self, argv: &[String], stdin: Cow<'_, [u8]>) -> Output {
+    fn run(&mut self, argv: &[String], stdin: &mut Input<'_>) -> Output {
         if self.fs.cancelled() {
             return Output::error(130, "cancelled");
         }

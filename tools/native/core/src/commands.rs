@@ -183,7 +183,7 @@ impl Context<'_> {
         &mut self,
         name: &str,
         args: &[String],
-        stdin: Cow<'_, [u8]>,
+        stdin: &mut Input<'_>,
         exec: bool,
     ) -> Result<Output> {
         let path = self.path(name)?;
@@ -198,7 +198,7 @@ impl Context<'_> {
         }
         let bytes = self.read(&path)?;
         if exec && wagent_native_build::is_executable(&bytes) {
-            return self.native_executable(path, bytes, args, stdin);
+            return self.native_executable(path, bytes, args, stdin.take());
         }
         if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
             return Ok(Output::error(126, "binary execution prohibited"));
@@ -213,14 +213,14 @@ impl Context<'_> {
         {
             return Ok(Output::error(126, "unsupported interpreter"));
         }
-        self.subshell(name, args, source, &stdin)
+        self.subshell(name, args, source, stdin)
     }
     fn subshell(
         &mut self,
         zero: &str,
         args: &[String],
         source: &str,
-        stdin: &[u8],
+        stdin: &mut Input<'_>,
     ) -> Result<Output> {
         let old = self.session.clone();
         self.session.positional = vec![zero.into()];
@@ -234,7 +234,7 @@ impl Context<'_> {
         *self.session = old;
         o
     }
-    pub(super) fn command(&mut self, argv: &[String], stdin: Cow<'_, [u8]>) -> Result<Output> {
+    pub(super) fn command(&mut self, argv: &[String], stdin: &mut Input<'_>) -> Result<Output> {
         let cmd = &argv[0];
         let a = &argv[1..];
         let name = match cmd.rsplit_once('/') {
@@ -279,14 +279,14 @@ impl Context<'_> {
                     let (zero, args) = rest
                         .split_first()
                         .map_or((cmd.as_str(), &[][..]), |(z, a)| (z.as_str(), a));
-                    return self.subshell(zero, args, src, &stdin);
+                    return self.subshell(zero, args, src, stdin);
                 }
                 [] => {
                     return self.subshell(
                         name,
                         &[],
-                        core::str::from_utf8(&stdin).map_err(|_| "invalid script")?,
-                        &[],
+                        core::str::from_utf8(&stdin.take()).map_err(|_| "invalid script")?,
+                        &mut Input::default(),
                     );
                 }
                 [file, args @ ..] => return self.script_file(file, args, stdin, false),
@@ -363,36 +363,7 @@ impl Context<'_> {
                     }
                 }
             }
-            "read" => {
-                let raw = a.first().is_some_and(|s| s == "-r");
-                let names = &a[usize::from(raw)..];
-                let key = match names {
-                    [] => "REPLY",
-                    [k] if shell::ident(k) => k,
-                    _ => return Err("read: expected [-r] [name]".into()),
-                };
-                let line = stdin.split(|&b| b == b'\n').next().unwrap_or_default();
-                let line = core::str::from_utf8(line).map_err(|_| "read: invalid text")?;
-                let mut chars = line.chars();
-                let mut value = String::new();
-                while let Some(c) = chars.next() {
-                    if !raw && c == '\\' {
-                        if let Some(c) = chars.next() {
-                            value.push(c)
-                        }
-                    } else if c != '\0' {
-                        value.push(c)
-                    }
-                }
-                if !names.is_empty() {
-                    value = value.trim_matches([' ', '\t']).into()
-                }
-                self.session.env.insert(key.into(), value);
-                return Ok(Output {
-                    status: i32::from(!stdin.contains(&b'\n')),
-                    ..Output::default()
-                });
-            }
+            "read" => return self.read_vars(a, stdin),
             "shift" => {
                 let n = match a {
                     [] => 1,
@@ -447,12 +418,12 @@ impl Context<'_> {
                     return Err("binary source rejected".into());
                 }
                 if args.is_empty() {
-                    return self.script(text, &stdin);
+                    return self.script(text, stdin);
                 }
                 let old = self.session.positional.clone();
                 self.session.positional.truncate(1);
                 self.session.positional.extend_from_slice(args);
-                let o = self.script(text, &stdin);
+                let o = self.script(text, stdin);
                 self.session.positional = old;
                 return o;
             }
@@ -641,14 +612,13 @@ impl Context<'_> {
                 }
                 let mut line = 0;
                 let mut new_line = true;
-                let mut input = Some(stdin);
                 for f in files
                     .iter()
                     .map(String::as_str)
                     .chain(files.is_empty().then_some("-"))
                 {
                     let data = if f == "-" {
-                        input.take().unwrap_or_default().into_owned()
+                        stdin.take().into_owned()
                     } else {
                         self.read(&self.path(f)?)?
                     };

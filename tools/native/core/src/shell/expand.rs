@@ -241,7 +241,7 @@ impl Context<'_> {
         self.left -= 1;
         self.session.errexit = false;
         let combined = core::mem::replace(&mut self.combined, false);
-        let result = self.script(src, &[]);
+        let result = self.script(src, &mut Input::default());
         self.combined = combined;
         self.depth -= 1;
         *self.session = old;

@@ -114,7 +114,7 @@ impl Context<'_> {
     pub(super) fn external(
         &mut self,
         argv: &[String],
-        stdin: Cow<'_, [u8]>,
+        stdin: &mut Input<'_>,
     ) -> Result<Option<Output>> {
         let Some(owner) = package(argv[0].rsplit('/').next().unwrap()) else {
             return Ok(None);
@@ -130,20 +130,27 @@ impl Context<'_> {
     ) -> Result<Output> {
         let mut argv = vec![path.clone()];
         argv.extend_from_slice(args);
-        self.from_package(Package::Build, &argv, stdin, Some((path, data)))?
-            .ok_or_else(|| "invalid native executable".into())
+        self.from_package(
+            Package::Build,
+            &argv,
+            &mut Input::new(stdin),
+            Some((path, data)),
+        )?
+        .ok_or_else(|| "invalid native executable".into())
     }
     fn from_package(
         &mut self,
         owner: Package,
         argv: &[String],
-        stdin: Cow<'_, [u8]>,
+        stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
     ) -> Result<Option<Output>> {
         let name = argv[0].rsplit('/').next().unwrap();
         let data = matches!(owner, Package::Data);
+        let mut stream = true;
         let mut operands = if data {
-            let files = operands::inputs(name, &argv[1..]);
+            let (files, reads_stdin) = operands::plan(name, &argv[1..]);
+            stream = reads_stdin;
             if let Some(output) = self.filter_revision(name, &argv[1..], &files)? {
                 return Ok(Some(output));
             }
@@ -156,7 +163,11 @@ impl Context<'_> {
             argv: argv.to_vec(),
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
-            stdin: stdin.into_owned(),
+            stdin: if stream {
+                stdin.take().into_owned()
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         };
         let stdin = req.stdin.as_slice();
@@ -510,7 +521,7 @@ mod tests {
             ctx.from_package(
                 Package::Test(fake),
                 &["bad".into(), "x".into()],
-                Cow::Borrowed(b"wrong"),
+                &mut Input::new(Cow::Borrowed(b"wrong")),
                 None
             )
             .is_err()
@@ -521,7 +532,7 @@ mod tests {
         ctx.from_package(
             Package::Test(fake),
             &["ok".into(), "x".into()],
-            Cow::Owned(payload),
+            &mut Input::new(Cow::Owned(payload)),
             None,
         )
         .unwrap()

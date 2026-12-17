@@ -1,5 +1,6 @@
 use super::*;
 mod expand;
+pub(crate) mod input;
 use expand::Expansion;
 #[derive(PartialEq, Debug, Clone)]
 enum Token {
@@ -76,7 +77,7 @@ fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, &'s
     for (i, t) in tokens.iter().enumerate() {
         match t {
             Word(w, _) if start => {
-                if w == open {
+                if w == open || close == "done" && matches!(w.as_str(), "for" | "while" | "until") {
                     depth += 1;
                 } else if w == close {
                     depth = depth.checked_sub(1).ok_or("unexpected keyword")?;
@@ -92,7 +93,10 @@ fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, &'s
                         return Ok((i, op));
                     }
                 }
-                start = matches!(w.as_str(), "if" | "then" | "elif" | "else" | "do" | "!");
+                start = matches!(
+                    w.as_str(),
+                    "if" | "then" | "elif" | "else" | "do" | "!" | "while" | "until"
+                );
             }
             _ => start = matches!(t, Op(";" | "&&" | "||" | "&" | "|")),
         }
@@ -158,7 +162,9 @@ impl Script {
             combined: self.combined,
             delay: None,
         };
-        let out = ctx.resume_block(&self.tokens, b"", Some(&mut self.cursor), false);
+        let mut input = Input::default();
+        input.terminal = ctx.fs.terminal().is_some();
+        let out = ctx.resume_block(&self.tokens, &mut input, Some(&mut self.cursor), false);
         self.fuel = ctx.left;
         if let Some(nanoseconds) = ctx.delay.filter(|n| *n > 0) {
             return Step::Sleep {
@@ -412,7 +418,7 @@ impl Context<'_> {
     fn simple(
         &mut self,
         t: &[Token],
-        stdin: Cow<'_, [u8]>,
+        stdin: &mut Input<'_>,
         piped: bool,
         stream: Option<(&mut Output, &mut usize)>,
     ) -> Result<Output> {
@@ -509,6 +515,7 @@ impl Context<'_> {
         // Redirections and pipelines supply their own stdin. A foreground
         // read or plain cat on a labelled terminal waits for real input.
         if input.is_none()
+            && stdin.terminal
             && let Some((out, published)) = stream
             && let Some(tty) = self.fs.terminal()
             && let [cmd, rest @ ..] = &args[assignments..]
@@ -523,9 +530,7 @@ impl Context<'_> {
                 tty.publish(part)
             };
             flush(core::mem::take(out), published)?;
-            if cmd == "read" {
-                input = Some(tty.read_line()?.unwrap_or_default());
-            } else {
+            if cmd == "cat" {
                 let mut data = Vec::new();
                 while let Some(line) = tty.read_line()? {
                     if matches!(dst, Sink::Stdout) {
@@ -561,7 +566,8 @@ impl Context<'_> {
         self.combined = dst == err
             || (combined && !piped && matches!(dst, Sink::Stdout) && matches!(err, Sink::Stderr));
         let old_line = core::mem::replace(&mut self.session.line, source_line);
-        let mut output = self.run(&args, input.map(Cow::Owned).unwrap_or(stdin));
+        let mut redirected = input.map(|bytes| Input::new(Cow::Owned(bytes)));
+        let mut output = self.run(&args, redirected.as_mut().unwrap_or(stdin));
         self.session.line = old_line;
         self.combined = combined;
         for (k, old) in saved.into_iter().rev() {
@@ -595,12 +601,18 @@ impl Context<'_> {
         }
         Ok(output)
     }
-    pub(super) fn script(&mut self, src: &str, stdin: &[u8]) -> Result<Output> {
+    pub(super) fn script(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
         self.block(&lex(src, 1)?, stdin)
     }
     // Loop bodies reuse the parsed tokens and share the same fuel and output
     // limits as their parent. An empty body must consume fuel too.
-    fn for_loop(&mut self, t: &[Token], stdin: &[u8], run: bool, tested: bool) -> Result<Output> {
+    fn for_loop(
+        &mut self,
+        t: &[Token],
+        stdin: &mut Input<'_>,
+        run: bool,
+        tested: bool,
+    ) -> Result<Output> {
         let [Word(..), Word(key, _), Word(kw, _), ..] = t else {
             return Err("invalid for loop".into());
         };
@@ -661,13 +673,84 @@ impl Context<'_> {
         }
         Ok(out)
     }
-    fn block(&mut self, tokens: &[Token], stdin: &[u8]) -> Result<Output> {
+    // Conditions mask errexit and contribute bytes but not the loop's
+    // final status. The condition and the body consume one descriptor.
+    fn condition_loop(
+        &mut self,
+        tokens: &[Token],
+        stdin: &mut Input<'_>,
+        run: bool,
+        tested: bool,
+        until: bool,
+    ) -> Result<Output> {
+        let mut command = true;
+        let mut boundary = None;
+        for (i, t) in tokens.iter().enumerate() {
+            match t {
+                Word(w, _) if command && w == "do" => {
+                    boundary = Some(i);
+                    break;
+                }
+                Word(w, _) if command && matches!(w.as_str(), "for" | "while" | "until") => {
+                    return Err("nested loop predicate unavailable".into());
+                }
+                _ => command = matches!(t, Op(";" | "&&" | "||" | "|")),
+            }
+        }
+        let i = boundary.ok_or("missing do")?;
+        let (condition, body) = (&tokens[..i], &tokens[i + 1..]);
+        if !condition.iter().any(|t| matches!(t, Word(..)))
+            || !body.iter().any(|t| matches!(t, Word(..)))
+        {
+            return Err("missing loop command".into());
+        }
+        let mut out = Output::default();
+        if !run {
+            return Ok(out);
+        }
+        loop {
+            if self.left == 0 || self.depth >= 8 {
+                return Err("loop limit".into());
+            }
+            self.left -= 1;
+            for (group, predicate) in [(condition, true), (body, false)] {
+                self.depth += 1;
+                let part = self.resume_block(group, stdin, None, predicate || tested);
+                self.depth -= 1;
+                let mut part = part?;
+                collect(&mut out.stdout, &mut part.stdout);
+                collect(&mut out.stderr, &mut part.stderr);
+                if out.stdout.len() + out.stderr.len() > MAX_BYTES {
+                    return Err("output limit".into());
+                }
+                if self.fs.cancelled() || self.fs.interrupted() {
+                    out.status = 130;
+                    return Ok(out);
+                }
+                if self.session.exiting {
+                    out.status = part.status;
+                    return Ok(out);
+                }
+                if predicate {
+                    if (part.status == 0) == until {
+                        return Ok(out);
+                    }
+                } else {
+                    out.status = part.status;
+                    if !tested && self.session.errexit && out.status != 0 {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    fn block(&mut self, tokens: &[Token], stdin: &mut Input<'_>) -> Result<Output> {
         self.resume_block(tokens, stdin, None, false)
     }
     fn resume_block(
         &mut self,
         tokens: &[Token],
-        stdin: &[u8],
+        stdin: &mut Input<'_>,
         mut resume: Option<&mut Cursor>,
         masked: bool,
     ) -> Result<Output> {
@@ -711,14 +794,35 @@ impl Context<'_> {
                     .any(|b| b.tested || b.phase == Phase::Condition);
             if let Word(w, _) = &tokens[i] {
                 match w.as_str() {
-                    "for" => {
+                    "for" | "while" | "until" => {
                         let run = active && accepts(flow, self.session.status);
-                        let (end, next) = compound_end(&tokens[i..], "for", "done")?;
+                        let (end, next) = compound_end(&tokens[i..], w, "done")?;
                         let invert = core::mem::take(&mut negate);
                         let tested = tested || next != ";" || invert;
-                        let mut part = self.for_loop(&tokens[i..i + end], stdin, run, tested)?;
+                        let mut incoming = pipe.take().map(|bytes| Input::new(Cow::Owned(bytes)));
+                        let isolated = incoming.is_some().then(|| self.session.clone());
+                        let input = incoming.as_mut().unwrap_or(stdin);
+                        let part = if w == "for" {
+                            self.for_loop(&tokens[i..i + end], input, run, tested)
+                        } else {
+                            self.condition_loop(
+                                &tokens[i + 1..i + end],
+                                input,
+                                run,
+                                tested,
+                                w == "until",
+                            )
+                        };
+                        if let Some(old) = isolated {
+                            *self.session = old;
+                        }
+                        let mut part = part?;
                         i += end + 2;
                         if run {
+                            if self.session.pipefail && part.status == 0 {
+                                part.status = pipe_error;
+                            }
+                            pipe_error = 0;
                             if invert {
                                 part.status = i32::from(part.status == 0);
                             }
@@ -742,6 +846,9 @@ impl Context<'_> {
                         continue;
                     }
                     "if" => {
+                        if flow == "|" {
+                            return Err("pipeline into if unavailable".into());
+                        }
                         if branches.len() >= 32 {
                             return Err("conditional nesting limit".into());
                         }
@@ -859,12 +966,12 @@ impl Context<'_> {
                 continue;
             }
             if active && accepts(flow, self.session.status) {
-                let incoming: Option<Vec<u8>> = pipe.take();
+                let mut incoming = pipe.take().map(|bytes| Input::new(Cow::Owned(bytes)));
                 let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
                 let mut r = self
                     .simple(
                         &tokens[start..i],
-                        incoming.map(Cow::Owned).unwrap_or(Cow::Borrowed(stdin)),
+                        incoming.as_mut().unwrap_or(stdin),
                         next == "|",
                         (resume.is_some() && isolated.is_none())
                             .then_some((&mut out, &mut published)),
