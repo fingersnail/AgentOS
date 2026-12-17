@@ -1,0 +1,159 @@
+# Native tool acceptance
+
+This opt-in test path leaves the A/B registration, scoring code, deadlines and
+ordinary regression entry points unchanged. Start with [the inventory](COVERAGE.md).
+The host programs below prepare inputs, drive QEMU and check evidence. They do
+not implement guest commands. No recording or expected answer is part of this tree.
+
+Use an offline toolchain, Python 3.11+, Node 22, GNU binutils, QEMU and the
+dependencies of the existing terminal gateway. Run from the repository root.
+Use a fresh private directory for every run. On the results host create
+`SCRATCH` under the approved per-user scratch root, with mode 0700. Keep generated
+reports, model logs, reconstructed manifests and any captures there. Never put
+them in a checkout. Keep the pre-existing short socket and lease paths.
+
+```sh
+umask 077
+export TMPDIR="$SCRATCH" TMP="$SCRATCH" TEMP="$SCRATCH" XDG_CACHE_HOME="$SCRATCH/cache"
+export CARGO_TARGET_DIR="$SCRATCH/build"
+source scripts/env.sh
+python3 -B tests/native-tools/test_harness.py
+PYTHONPATH="$SCRATCH/libs" python3 -B tests/native-tools/test_inventory.py
+```
+
+The first command checks the checker using synthetic records, including denial
+of altered commands, delivery paths, CPU shape, extra disks, ELF outputs, tool
+substitution, lost replies, changed bytes, bad base64 and incomplete matrices.
+The second uses the parser packages listed in the inventory. It checks nested
+pipelines, command substitution, Python subprocesses, edited Make recipes,
+recursive sources and dynamic gaps. Neither produces workload evidence.
+
+## Public nonregistered inputs
+
+```sh
+python3 -B tests/native-tools/probe.py --list --seed 17
+python3 -B tests/native-tools/probe.py --out "$SCRATCH/wire" --seed 17 --case stdin-3 --case workspace
+python3 -B tests/native-tools/probe.py --out "$SCRATCH/ownership" --package core --case missing --case relative
+python3 -B tests/native-tools/probe.py --out "$SCRATCH/all-wire"
+```
+
+`probe.py` builds an isolated offline Multiboot test program from `probe.rs`,
+`probe.ld` and the real `wagent_native_core::dispatch`. Only its scratch manifest
+and lockfile are written. `--build-only` stops before boot. A fresh single-CPU
+TCG VM receives exactly one v1 request as its sole module, with no disks, NIC,
+Linux tool image, host filesystem, answer or model channel. It returns the raw
+JSON on debugcon and exits via the debug device. The shared VM lease is mandatory
+on remote workers. On local systems without that kit this probe takes the
+standard physical-core lease. A VM timeout or absent response always fails.
+This ABI test measures neither the OS scheduler nor KVM performance.
+
+Use `--package core|data|language|build` with named cases owned by that
+package to link its `invoke` directly. The harness also sends a generated
+unowned command and requires None with no output. An assigned case returning
+None fails, including an error case. A missing crate fails at build time.
+
+The printed seed reproduces random bytes, names, numerical inputs and program
+constants. `--case` is repeatable. See `cases.py` for each expected result.
+
+* `stdin-*` checks zero length, base64 padding, page boundaries, binary content
+  and a long response. `relative`, `sparse`, `cwd-env`, `pipeline`, `exit`,
+  `stderr` and `unknown` check v1 field semantics, status 23/127 and independent
+  streams. The gateway's combined preview alone cannot check stderr.
+* `invalid-*`, `arg-limit`, `missing` and `no-*` check paths, duplicate file and
+  directory roles, traversal, mode, encoding, limits, permission errors, process
+  and volume access, and rejection of ELF. Failure must be explicit.
+* `workspace` and `copy-rename` pass only observed deltas to the next invocation.
+  Check mode changes, removal, preservation and errors. `nonzero-delta` checks
+  committed effects before an error. Unexpected files fail.
+* Text, binary, database, editor, child process, compiler and proof cases
+  exercise fresh data. `compile-run` feeds the same newly built executable two
+  inputs. `compile-error` and `proof-error` cannot pass by reporting a missing
+  command. These tests can fail while the corresponding port is pending.
+
+`v1.json` lists results by name. Mismatches show the step, expected result and
+actual status, output or delta. Repeat using the printed seed, failing case
+and a new directory.
+
+## Private workers in AgentOS
+
+Build the regular kernel and a separate kernel with `model-harness/native-tools`
+in distinct target directories as described in
+[the core README](../../tools/native/core/README.md). Use the original registered
+kernel for the comparator when evaluating a frozen registration. The following
+commands require the configured remote VM kit and exclusive shared VM lock.
+
+```sh
+python3 -B tests/native-tools/worker.py --kernel "$NATIVE_ELF" --out "$SCRATCH/workers"
+```
+
+`worker.mjs` uses `fixedBatch` and the regular QEMU gateway with no toolbox or
+volume. Two workers use the same private names and different random values.
+Verify cwd, environment, pipeline output and persisted bytes across
+`native_run(command,cwd,session,wait_ms,lifetime_ms)` start/resume/end/once,
+including the exit code of a failing command. Challenge unavailable Linux,
+volume and host paths and a job that exceeds its lifetime. Require timed_out,
+a null exit code and no late write. `worker.log` contains the failed assertion
+or launch error. The model driver sends only the next call and checks each
+response before acknowledging a challenge.
+
+## Frozen differential
+
+Use the private CSV line number from the inventory. A is opened in place.
+B is reconstructed in scratch and digest-checked. Supply the existing verifier
+cache and, only when pinned by the manifest, `--checker-volume PATH`. The
+reference command runs in the original AgentOS QEMU guest with its Linux
+tooling. The second guest uses the opt-in native path. Both use the same bundle
+and original grader. Keep the original replay evidence and checker dependencies
+available in the authorized environment.
+
+```sh
+PYTHONPATH="$SCRATCH/libs" python3 -B tests/native-tools/paired.py \
+  --registration "$REGISTRATION" --line "$LINE" --original "$ORIGINAL_ELF" \
+  --native "$NATIVE_ELF" --cache "$CHECKER_CACHE" --out "$SCRATCH/pair"
+python3 -B tests/native-tools/coverage_report.py "$SCRATCH/inventory.json" \
+  "$SCRATCH/pair" --out "$SCRATCH/coverage.json"
+```
+
+For one diagnostic point append `--width 1 --delay none` to `paired.py`.
+The default matrix uses 1/16/128 workers, none/uniform/recorded delay, the
+gateway's fixed seed 17 and 4096 MiB per VM. Use `--memory-mib` for both arms
+together. Run under the registered CPU leases, respectively 16–17, 14–17 and
+10–17, with one guest vCPU per selected CPU. Require KVM. Collection runs
+sequentially in alternating arm order. The checker runs afterward, outside
+the QEMU measurement window. The supplied volume remains available to the
+original verifier. Native launch rejects a volume, boot files and unexpected
+host channels. `guard.py` checks actual emulator arguments after the gateway
+and accounting wrappers. `gateway.py` enables serial tool evidence in the
+collection subprocess and checks the plan before boot. The gateway still needs
+its fixed loopback model/control transport. The trust boundary includes QEMU,
+the measured kernels and the existing gateway and checker. This is not an
+attestation against a compromised kernel or host.
+
+For every lane require registered logical hashes, actual ordered tool-call and
+tool completions, full command replies, unchanged delay draws and targets, a
+real delivered file, matching content and a passing original checker. Compare
+exit code and bytes of the combined gateway output. Require strict v1 stream
+checks separately. The checker uses the original criteria, budget and workload
+even for file-only submissions. Results are deliberately incomplete for an
+unimplemented interactive adapter, missing final tool evidence, paging without
+a full response, missing timing, an unavailable recorded delay, or any
+unexplained byte difference. A difference can occur even if both graders
+accept nondeterministic artifacts. The original score remains intact.
+
+Inspect `report.json`, the point's `settings.json`, arm logs, `launch.json`,
+`capture.json`, `trial.json`, `tool-results.jsonl` and `process/usage.json`.
+A failed point also has a private `.failure` traceback. Repeat with that point's
+width, delay and memory in a new folder. No implicit retry or replacement.
+
+Pass multiple output directories to `coverage_report.py` to reopen evidence
+across the registration. It rejects duplicate points. All 56 bundles remain
+in the denominator at each requested width and delay. Missing points give
+nonzero exit status. The default denominator is 504 points. `--delay` restricts
+the requested delay set explicitly. Reports retain raw emulator CPU (user +
+system ns), peak RSS bytes and wall ns with medians and ranges by route and
+resource point. No scaling is applied. Stream, native library, mixed, fallback,
+workspace-only and unidentified lanes remain separate. `enclosing_matches`
+counts matched calls containing each statically discovered dependency.
+A successful enclosing call cannot prove every branch or indirect command ran.
+Unresolved dependencies earn no credit. A workspace-only source delivery
+cannot certify execution of that source.

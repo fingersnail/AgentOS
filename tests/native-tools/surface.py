@@ -81,7 +81,17 @@ def launch_sites(source):
 def scan():
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     specs = list(declarations(files))
-    known = COMMANDS | {s["tool"] for s in specs}
+    packages = {}
+    for name in files:
+        if not re.fullmatch(r"tools/native/[^/]+/src/.*\.rs", name):
+            continue
+        source = (ROOT / name).read_text()
+        owners = re.findall(r"\bfn owns\([^)]*\)\s*->\s*bool\s*\{(.*?)\n\}", source, re.S)
+        entries = [n for n, line in enumerate(source.splitlines(), 1) if "pub fn invoke(" in line]
+        if entries or owners:
+            packages[name] = dict(invoke=entries,
+                                  candidates=sorted(set(re.findall(r'"([^"\n]+)"', "\n".join(owners)))))
+    known = COMMANDS | {s["tool"] for s in specs} | {t for p in packages.values() for t in p["candidates"]}
     index = {}
     for role, (experiments, paths) in SOURCES.items():
         for pattern in paths.split():
@@ -98,7 +108,7 @@ def scan():
                         hits.setdefault(token, []).append(num)
                 index[name] = dict(role=role, experiments=experiments, mentions=hits,
                                    launches=list(launch_sites(source)) if path.suffix == ".py" else [])
-    return dict(declarations=specs, sources=index)
+    return dict(declarations=specs, sources=index, packages=packages)
 
 
 if __name__ == "__main__":
@@ -109,6 +119,7 @@ if __name__ == "__main__":
     if args.summary:
         sites = [s for f in result["sources"].values() for s in f["launches"]]
         result = dict(tools=sorted({s["tool"] for s in result["declarations"]}),
+                      packages=result["packages"],
                       sources=Counter(f["role"] for f in result["sources"].values()),
                       launch_candidates=len(sites), unresolved_heads=sum(s["unresolved"] for s in sites))
     print(json.dumps(result, indent=2, sort_keys=True))

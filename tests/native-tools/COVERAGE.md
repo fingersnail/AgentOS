@@ -27,7 +27,8 @@ fresh output path. The private JSON identifies every row by `line` (header = 1),
 original command dependencies on denied and substituted calls.
 `linux_comparison` is the comparison program's import surface. Keep even these
 redacted indices private. The second script uses public tracked files only. It
-lists Rust CallSpec names and parameters, Linux devices, experiment sources,
+lists Rust CallSpec names and parameters, Linux devices, package entry points
+and literal ownership candidates from `fn owns`, experiment sources,
 candidate token lines and Python launch sites, including unresolved argv heads.
 Mentions can include comments, function names and inactive branches. They are
 review pointers, never measured command counts. Scan on a clean checkout to
@@ -59,7 +60,9 @@ no execution credit.
 The table groups positional operands by meaning. The private index preserves
 order, flag spellings, multiplicity, redirections and nesting. "Candidate"
 means an existing native subset in `tools/native/core/src/{commands,shell}.rs`
-at the inventory baseline. Every unverified family remains pending. A native
+at the inventory baseline `8ddb743`. Subsequent changes through `ce57a52` add
+candidates for cp, mv, rm, touch, find, tree, source, command, which, umask, date,
+set and view_image. Every unverified family remains pending. A native
 subset cannot certify a whole interpreter or the tools it calls.
 
 | Family | Required semantics and dependencies | Baseline |

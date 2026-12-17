@@ -527,6 +527,7 @@ def inventory(registration):
                                    or s.get("classification") in ("algorithm-replacement", "算法替换")
                                    for s in steps.values())
         yield dict(line=line, mode=row["mode"], source=row["source"], kind=kind,
+                   bundle_sha256=row["bundle_sha256"], script_sha256=row["script_sha256"],
                    algorithm_change=bool(algorithm and routes["flow"]), routes=routes, turns=turns)
 
 
@@ -556,9 +557,9 @@ def main():
     items = list(inventory(args.registration))
     require(Counter(i["mode"] for i in items) == {"A": 36, "B": 20}, "incomplete registration")
     overview = summarize(items)
-    checkout = Path(__file__).resolve().parents[2] if len(Path(__file__).resolve().parents) > 2 else None
-    require(not checkout or __file__ == "<stdin>" or not args.out.resolve().is_relative_to(checkout),
-            "keep reports outside the repository")
+    if __file__ != "<stdin>":
+        require(not args.out.resolve().is_relative_to(Path(__file__).resolve().parents[2]),
+                "keep reports outside the repository")
     with open(args.out, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
         json.dump(dict(summary=overview, bundles=items), stream, ensure_ascii=False)
         stream.write("\n")

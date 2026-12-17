@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Run the immutable original and opt-in native guest at matched resource points."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import traceback
+
+from cases import require
+from evidence import compare, digest, failure_route, read, review, validate_plan, CATEGORIES
+from isolation import ROOT, locked_vm, private_output
+sys.path.insert(0, str(ROOT / "tests"))
+from joint.cpu_groups import E1_CPU_GROUPS, TERMINAL_GROUPS
+from joint.timing_locks import reserve_group
+
+
+def materialize(registration, line, scratch):
+    from inventory import bundles, canonical
+    for number, row, root, pack, _, steps, _ in bundles(registration):
+        if number != line:
+            continue
+        if row["mode"] == "A":
+            return root, row
+        # A B manifest is reconstructed from a digest-verified parent. Never edit A.
+        out = scratch / "reconstructed"
+        (out / "blobs").mkdir(parents=True)
+        (out / "bundle.json").write_bytes(canonical(dict(pack, native_steps=steps)))
+        require(digest(out / "bundle.json") == row["bundle_sha256"], "wrong B bundle")
+        for path in (root / "blobs").iterdir():
+            require(path.is_file() and not path.is_symlink(), "unexpected blob entry")
+            # Copy bytes only. Even accidental changes to the scratch copy cannot affect A.
+            with path.open("rb") as source, (out / "blobs" / path.name).open("xb") as destination:
+                while data := source.read(1 << 20):
+                    destination.write(data)
+        return out, row
+    raise ValueError("unknown CSV line")
+
+
+@contextmanager
+def allocation(group):
+    previous = os.sched_getaffinity(0)
+    with locked_vm(), reserve_group(group):
+        try:
+            cpus = TERMINAL_GROUPS[group]
+            os.sched_setaffinity(0, cpus)
+            require(sorted(os.sched_getaffinity(0)) == cpus, "CPU allocation unavailable")
+            yield
+        finally:
+            os.sched_setaffinity(0, previous)
+
+
+def invoke(args, settings, phase, arm, directory, bundle):
+    native = arm == "native"
+    argv = [sys.executable, "-B", str(Path(__file__).with_name("gateway.py").resolve()),
+            "--bundle", str(bundle), "--sha256", settings["bundle_sha256"],
+            "--kernel", str(args.native if native else args.original), "--out", str(directory),
+            "--width", str(settings["width"]), "--delay", settings["delay"], "--match-host-cpus",
+            "--guest-memory-mib", str(settings["memory_mib"]), "--cache", str(args.cache),
+            "--mechanism-counts", "--full-tool-results", "--" + phase + "-only"]
+    if native:
+        argv.append("--native-tools")
+    # checked_task verifies the pinned volume even during collection. The native
+    # guest receives neither the path nor its contents. Grading is a separate process.
+    if args.checker_volume:
+        argv.extend(["--tool-volume", str(args.checker_volume)])
+    env = {k: v for k, v in os.environ.items() if k in {
+        "HOME", "PATH", "LANG", "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME",
+        "AGENT_OS_TOOLCHAIN_DIR", "AGENT_OS_VM_RESERVED", "AGENT_OS_REMOTE_WORKER",
+        "AGENT_OS_TIMING_LOCK_DIR", "AGENT_OS_REPLAY_EVIDENCE", "LD_LIBRARY_PATH", "QEMU_MODULE_DIR"}}
+    env.update(AGENT_OS_DISK_DIR=env["TMPDIR"], PYTHONDONTWRITEBYTECODE="1",
+               AGENT_OS_D77_SCRIPT_SHA256=settings["script_sha256"],
+               AGENT_OS_QEMU_CHECK_CPUS=",".join(map(str, settings["cpus"])))
+    if args.registration:
+        env["AGENT_OS_REPLAY_EVIDENCE"] = str(args.registration / "replay-evidence")
+    with directory.with_suffix("." + phase + ".log").open("xb") as log:
+        rc = subprocess.run(argv, cwd=ROOT, stdout=log, stderr=log, env=env).returncode
+    require(rc == 0, f"{arm} {phase} exited {rc}")
+
+
+def point(args, root, settings, bundle, pack, script, index):
+    from q1.task_protocol import declaration
+    from q1.bundle_task import delivery_paths
+    root.mkdir()
+    names = ["original", "native"]
+    if index % 2:
+        names.reverse()
+    settings["order"] = names
+    (root / "settings.json").write_text(json.dumps(settings))
+    with allocation(settings["group"]):
+        for arm in names:
+            invoke(args, settings, "collect", arm, root / arm, bundle)
+    for arm in names:
+        invoke(args, settings, "grade", arm, root / arm, bundle)
+    plan, = read(root / "native/logical-plans.json").values()
+    validate_plan(plan, script, pack, declaration(pack["task"])["workdir"], delivery_paths(pack, script))
+    pair = compare(review(root / "original", False, settings), review(root / "native", True, settings), script)
+    return dict(width=settings["width"], delay=settings["delay"], seed=settings["seed"],
+                group=settings["group"], memory_mib=settings["memory_mib"], **pair)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--registration", type=Path, required=True)
+    p.add_argument("--line", type=int, required=True, help="private CSV line, header is 1")
+    p.add_argument("--original", type=Path, required=True)
+    p.add_argument("--native", type=Path, required=True)
+    p.add_argument("--cache", type=Path, required=True, help="original pinned checker cache")
+    p.add_argument("--checker-volume", type=Path)
+    p.add_argument("--width", action="append", type=int, choices=tuple(E1_CPU_GROUPS))
+    p.add_argument("--delay", action="append", choices=["none", "uniform", "recorded"])
+    p.add_argument("--memory-mib", type=int, default=4096)
+    p.add_argument("--out", type=Path, required=True)
+    args = p.parse_args()
+    for field in ("registration", "original", "native", "cache", "checker_volume"):
+        if value := getattr(args, field):
+            setattr(args, field, value.resolve(strict=True))
+    out = private_output(args.out)
+    bundle, row = materialize(args.registration, args.line, out)
+    pack = read(bundle / "bundle.json")
+    script = read(bundle / "blobs" / pack["script"])
+    targets = [(w, delay) for w in args.width or (1, 16, 128)
+               for delay in args.delay or ("none", "uniform", "recorded")]
+    require(len(set(targets)) == len(targets), "duplicate matrix point")
+    report = dict(line=args.line, requested=len(targets), completed=[], failures=[], failure_routes={},
+                  lanes={k: 0 for k in CATEGORIES})
+    base = dict(memory_mib=args.memory_mib, seed=17, bundle_sha256=row["bundle_sha256"],
+                script_sha256=row["script_sha256"], original=digest(args.original), native=digest(args.native))
+    for i, (width, delay) in enumerate(targets):
+        group = E1_CPU_GROUPS[width][-1]
+        settings = dict(base, width=width, delay=delay, group=group, cpus=TERMINAL_GROUPS[group])
+        name = f"w{width}-{delay}"
+        try:
+            result = point(args, out / name, settings, bundle, pack, script, i)
+            report["completed"].append(result)
+            for key, count in result["native"]["lanes"].items():
+                report["lanes"][key] += count
+            print(name, "matched", flush=True)
+        except (OSError, ValueError, KeyError, RuntimeError, IndexError, TypeError) as error:
+            # A missing artifact is an uncovered point. Retain all original captures.
+            (out / (name + ".failure")).write_text(traceback.format_exc())
+            report["failures"].append(name)
+            route = failure_route(out / name / "native")
+            report["failure_routes"][name] = route
+            report["lanes"][route] += width
+            print(name, "failed", type(error).__name__, flush=True)
+        report["coverage"] = len(report["completed"]) / len(targets)
+        (out / "report.json").write_text(json.dumps(report, indent=2))
+    return int(bool(report["failures"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
