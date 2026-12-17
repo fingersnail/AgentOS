@@ -1105,9 +1105,7 @@ impl Vm<'_> {
                 "re.IGNORECASE" | "re.I" => I(2),
                 "re.S" | "re.DOTALL" => I(16),
                 "re.X" | "re.VERBOSE" => I(64),
-                "sqlite3.sqlite_version" => {
-                    return Err("NotImplementedError: native SQLite engine version".into());
-                }
+                "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
                 "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
                 "rdflib.__version__"
                 | "cvxpy.__version__"
@@ -1593,6 +1591,20 @@ impl Vm<'_> {
                             _ => s.trim_end_matches(f),
                         })
                     }
+                    "count" if (1..=3).contains(&a.len()) && kw.is_empty() => {
+                        let needle = x()?.string()?;
+                        let len = s.chars().count() as i64;
+                        let offset = |i: i64| if i < 0 { (len + i).max(0) } else { i };
+                        let start = offset(a.get(1).map(V::int).transpose()?.unwrap_or(0));
+                        let end = offset(a.get(2).map(V::int).transpose()?.unwrap_or(len)).min(len);
+                        if start > end {
+                            I(0)
+                        } else {
+                            let pos =
+                                |n: i64| s.char_indices().nth(n as usize).map_or(s.len(), |x| x.0);
+                            I(s[pos(start)..pos(end)].matches(needle).count() as i64)
+                        }
+                    }
                     "find" | "index" if a.len() == 1 => {
                         let pos = s
                             .find(x()?.string()?)
@@ -1851,6 +1863,31 @@ impl Vm<'_> {
                 }
                 Nil
             }
+            "chr" | "ord" if a.len() != 1 => {
+                return Err(format!("TypeError: {n} expects exactly one argument"));
+            }
+            "chr" => {
+                let value = x()?.int()?;
+                if !(0..=0x10ffff).contains(&value) {
+                    return Err("ValueError: chr() arg not in range(0x110000)".into());
+                }
+                // VM strings are valid UTF-8. Never substitute a replacement
+                // character for a lone surrogate.
+                let c = char::from_u32(value as u32)
+                    .ok_or("NotImplementedError: isolated surrogate in chr()")?;
+                V::text(c.encode_utf8(&mut [0; 4]))
+            }
+            "ord" => I(match x()? {
+                S(s) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => i64::from(c as u32),
+                        _ => return Err("TypeError: ord() expected one character".into()),
+                    }
+                }
+                Bytes(b) if b.len() == 1 => i64::from(b[0]),
+                _ => return Err("TypeError: ord() expected one character".into()),
+            }),
             "len" => I(match x()? {
                 S(s) => s.chars().count(),
                 Numeric(b) => b.array.borrow().len(),

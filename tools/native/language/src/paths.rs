@@ -108,8 +108,9 @@ impl Fs {
             {
                 return Err("OSError: Directory not empty".into());
             }
-            self.dirs.remove(p);
+            let mode = self.dirs.remove(p).ok_or("FileNotFoundError")?;
             if self.new_dirs.remove(p).is_none() {
+                self.deleted_dirs.insert(p.into(), mode);
                 self.removed.insert(p.into());
             }
         } else {
@@ -177,7 +178,17 @@ impl Fs {
                 return Err("FileExistsError".into());
             }
             if self.removed.contains(d) {
-                return Err("NotImplementedError: replace directory in one delta".into());
+                // The workspace accepts only a final delta. Recreating the same
+                // directory with the same permissions cancels its removal.
+                // A file-to-directory change or a different mode cannot be
+                // represented by this protocol.
+                let requested = if d == p { mode & 0o755 } else { 0o755 };
+                if self.deleted_dirs.get(d) != Some(&requested) {
+                    return Err(
+                        "NotImplementedError: change of workspace entry type or directory mode"
+                            .into(),
+                    );
+                }
             }
             stack.push(d);
             d = parent(d)
@@ -195,7 +206,11 @@ impl Fs {
             limited(self.dirs.len() + 1, 4096)?;
             let m = if dir == p { mode & 0o755 } else { 0o755 };
             self.dirs.insert(dir.into(), m);
-            self.new_dirs.insert(dir.into(), m);
+            if self.deleted_dirs.remove(dir).is_some() {
+                self.removed.remove(dir);
+            } else {
+                self.new_dirs.insert(dir.into(), m);
+            }
         }
         Ok(())
     }
@@ -246,7 +261,10 @@ impl Vm<'_> {
                 } else if self.fs.new_dirs.contains_key(&p) {
                     self.fs.dirs.insert(p.clone(), m);
                     self.fs.new_dirs.insert(p, m);
-                } else if self.fs.dirs.contains_key(&p) {
+                } else if let Some(existing) = self.fs.dirs.get(&p) {
+                    if *existing == m {
+                        return Ok(Nil);
+                    }
                     return Err("NotImplementedError: chmod existing directory".into());
                 } else {
                     return Err("FileNotFoundError".into());

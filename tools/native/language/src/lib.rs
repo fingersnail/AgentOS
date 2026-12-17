@@ -64,6 +64,7 @@ struct Fs {
     created: BTreeSet<String>,
     new_dirs: BTreeMap<String, u16>,
     removed: BTreeSet<String>,
+    deleted_dirs: BTreeMap<String, u16>,
     input: Vec<u8>,
     out: Vec<u8>,
     err: Vec<u8>,
@@ -239,6 +240,9 @@ impl Fs {
         MAX.saturating_sub(other)
     }
     fn write(&mut self, p: &str, b: &[u8], at: usize, truncate: bool) -> R<()> {
+        if self.deleted_dirs.contains_key(p) {
+            return Err("NotImplementedError: replace directory with file".into());
+        }
         let m = self.access(p, false, true, true)?;
         let n = at.checked_add(b.len()).ok_or("OverflowError")?;
         limited(n, self.space_for(p))?;
@@ -269,6 +273,7 @@ impl Fs {
         Ok(())
     }
     fn finish(&mut self, result: R<i32>, retain: bool) -> NativeResponse {
+        self.deleted_dirs.clear();
         self.created.clear();
         let status = match result {
             Ok(n) => n,

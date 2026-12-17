@@ -9,6 +9,9 @@ use graphitesql::{
     sql::{self, ast::Statement},
 };
 
+// This is the compatibility version returned by SELECT sqlite_version()
+// in the linked engine, not the identity of a CPython or SQLite C build.
+pub(crate) const SQLITE_VERSION: &str = graphitesql::TARGET_SQLITE_VERSION;
 pub(super) struct Store {
     conn: Box<Connection>,
     main: Main,
@@ -100,8 +103,10 @@ impl Store {
                 problem(e)
             }
         };
+        let query = matches!(stmt, Statement::Select(_) | Statement::Explain { .. })
+            || matches!(&stmt,Statement::Pragma(p) if p.name.eq_ignore_ascii_case("index_list"));
         match stmt {
-            Statement::Select(_) | Statement::Explain { .. } => {
+            _ if query => {
                 drop(stmt);
                 let query = self
                     .conn

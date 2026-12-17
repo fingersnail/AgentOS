@@ -162,6 +162,9 @@ is safe Rust with no_std and alloc. No program stream is generated.
   stack budgets local to each query. It works in memory or on a supplied
   SQLite file. The interpreter binds parameters, tracks independent cursors
   and converts rows to Python tuples on fetchone, fetchmany or fetchall.
+  Read-only metadata includes PRAGMA index_list. sqlite3.sqlite_version
+  names the SQL engine's SQLite compatibility target, also returned by
+  sqlite_version(). Write pragmas remain unavailable.
   Closing or replacing a cursor releases its pending rows. GraphiteSQL still
   materializes the SQL result before checking the 65,536 row and remaining
   arena limits. Very large intermediate results can exhaust the allocator
@@ -179,7 +182,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
   explicit inputs for directory traversal. rglob supports * and simple
   extension patterns. The package can create and remove directories, set
   permissions on new directories and writable files, read and write UTF-8
-  or bytes and remove trees in child-first order. There are no symlinks
+  or bytes and remove trees in child-first order. Recreating a removed
+  directory in one request retains its original mode. A different mode or
+  a cross-type replacement cannot be published in one delta and fails
+  explicitly. There are no symlinks
   or open-file unlinks. Dynamic paths outside the supplied view are absent.
 * JSON loads preserves insertion order, replaces duplicate values in place
   and parses raw numbers independently of Cargo feature unification.

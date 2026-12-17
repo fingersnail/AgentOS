@@ -599,3 +599,98 @@ assert len(g.query('SELECT ?s WHERE { ?s t:missing ?x . }'))==0
         assert_eq!(r.status, 1);
     }
 }
+
+#[test]
+fn rebuilding_same_directory_keeps_only_the_net_effects() {
+    let mut q = request(&[
+        "python3",
+        "-c",
+        r#"import os, shutil
+for i in range(2):
+    shutil.rmtree("out")
+    os.makedirs("out", mode=0o700)
+    os.chmod("out", 0o700)
+    os.makedirs("out/nested", mode=0o700)
+    with open("out/nested/new","w") as f:
+        f.write(str(i))
+    os.chmod("out/nested/new", 0o600)
+"#,
+    ]);
+    for dir in ["/work/out", "/work/out/nested", "/work/out/drop"] {
+        q.dirs.insert(dir.into(), 0o700);
+    }
+    for path in ["/work/out/drop/old", "/work/out/nested/new"] {
+        q.files.insert(
+            path.into(),
+            NativeFile {
+                mode: 0o600,
+                data: b"prior".to_vec(),
+            },
+        );
+    }
+    let r = ok(invoke_native(q, Context::default()).unwrap());
+    assert!(r.mkdirs.is_empty());
+    assert_eq!(r.removes, ["/work/out/drop/old", "/work/out/drop"]);
+    assert_eq!(r.writes.len(), 1);
+    assert_eq!(r.writes["/work/out/nested/new"].data, b"1");
+    assert_eq!(r.writes["/work/out/nested/new"].mode, 0o600);
+}
+
+#[test]
+fn replacing_entries_cannot_publish_conflicting_deltas() {
+    for command in ["os.mkdir('out',0o755)", "open('out','w')"] {
+        let mut q = request(&[
+            "python",
+            "-c",
+            &format!("import os\nos.rmdir('out')\n{command}"),
+        ]);
+        q.dirs.insert("/work/out".into(), 0o700);
+        let r = invoke_native(q, Context::default()).unwrap();
+        assert_eq!(r.status, 1);
+        assert_eq!(r.removes, ["/work/out"]);
+        assert!(r.writes.is_empty() && r.mkdirs.is_empty());
+    }
+}
+
+#[test]
+fn read_index_metadata_and_engine_version_but_reject_write_pragmas() {
+    let r = ok(run(r#"import sqlite3
+db=sqlite3.connect(":memory:")
+assert sqlite3.sqlite_version == db.execute("select sqlite_version()").fetchone()[0]
+db.execute("create table src(id integer, label text)")
+db.execute("create index labels on src(label)")
+assert db.execute("PRAGMA index_list('src')").fetchone()[1]=='labels'
+assert db.execute("PRAGMA index_list('absent')").fetchall()==[]
+assert 'é;é;'.count(';')==2
+assert 'é;é;'.count('',1,-1)==3
+assert 'abc'.count('',5)==0
+assert 'aaaaa'.count('aa')==2
+"#));
+    assert!(r.writes.is_empty());
+    let bad = run(r#"import sqlite3
+sqlite3.connect(':memory:').execute('PRAGMA user_version=1')"#);
+    assert_eq!(bad.status, 1);
+}
+
+#[test]
+fn character_codes_use_scalars_and_single_bytes() {
+    let r = ok(run(
+        "print(chr(65), ord('界'), ord(chr(128008)), ord(b'x'), ord(chr(0)))",
+    ));
+    assert_eq!(r.stdout, b"A 30028 128008 120 0\n");
+    for (expr, kind) in [
+        ("chr(-1)", "ValueError"),
+        ("chr(1114112)", "ValueError"),
+        ("chr(55296)", "NotImplementedError"),
+        ("chr(2.0)", "TypeError"),
+        ("ord('')", "TypeError"),
+        ("ord('xy')", "TypeError"),
+        ("ord(b'ab')", "TypeError"),
+        ("ord(5)", "TypeError"),
+        ("chr(1,2)", "TypeError"),
+    ] {
+        let r = run(expr);
+        assert_eq!(r.status, 1, "{expr}");
+        assert!(r.stderr.starts_with(kind.as_bytes()), "{expr}");
+    }
+}
