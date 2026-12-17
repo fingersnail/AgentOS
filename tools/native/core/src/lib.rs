@@ -144,6 +144,7 @@ impl Session {
             session: self,
             left: 4096,
             depth: 0,
+            combined: false,
             delay: None,
         };
         let out = ctx.run(argv, stdin);
@@ -156,6 +157,7 @@ struct Context<'a> {
     session: &'a mut Session,
     left: usize,
     depth: u8,
+    combined: bool,
     delay: Option<u64>,
 }
 fn check_path(path: &str) -> Result<()> {

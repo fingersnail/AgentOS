@@ -247,6 +247,34 @@ fn scheduler_parks_before_side_effects_and_resumes_once() {
     }
 }
 #[test]
+fn guest_merges_at_command_boundaries_but_preserves_captures_and_redirections() {
+    let mut fs = Memory::default();
+    fs.load(&mut Request {
+        cwd: "/w".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let s = Script::new(
+        Session::new("/w").unwrap(),
+        r#"
+        echo first >&2; echo second
+        x=$(echo diagnostic >&2; echo value); echo "$x"
+        sh -c 'echo nested >&2; echo result' | cat
+        sh -c 'echo A >&2; echo B' >both 2>&1; cat both
+        for i in 1 2; do echo err$i >&2; echo ok$i; done
+        echo hidden 2>err >&2; echo visible; cat err
+    "#,
+    )
+    .unwrap()
+    .with_combined_output();
+    let Step::Done(_, o) = s.advance(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(o.status, 0);
+    assert!(o.stderr.is_empty());
+    assert_eq!(o.stdout, b"first\nsecond\ndiagnostic\nvalue\nnested\nresult\nA\nB\nerr1\nok1\nerr2\nok2\nvisible\nhidden\n");
+}
+#[test]
 fn sleep_releases_each_output_chunk_once() {
     let mut fs = Memory::default();
     fs.load(&mut Request {

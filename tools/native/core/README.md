@@ -53,7 +53,9 @@ or wait for the final bytes, or shell_cancel to request interruption.
 Cancellation and lifetime checks are cooperative between commands and at
 file operations. A suspension publishes the bytes produced so far. The
 output version advances once per nonempty publication and once when
-the job ends. Reads use byte offsets across revisions. A missing package
+the job ends. Reads use byte offsets across revisions. The guest joins
+stdout and stderr at command boundaries. Package v1 keeps separate streams,
+so interleaving inside one package call is unavailable. A missing package
 or unsupported syntax is an error. The shell does not execute machine code
 or consult the host.
 

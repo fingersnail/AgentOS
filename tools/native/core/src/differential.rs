@@ -32,6 +32,7 @@ fn bash_bytes_exit_mode_and_cwd() {
         "umask 027; for x in a b c; do printf '%s\\n' \"$x\" >> dest; done; test -s dest",
         "printf '#!/bin/sh\\necho ran\\n' > dest; chmod 700 dest && ./dest",
         "set -o pipefail; printf '%s' sample >dest; false | cat",
+        "sh -c 'echo before >&2; echo after' >dest 2>&1; cat dest; echo separate >&2",
     ]
     .iter()
     .enumerate()

@@ -16,6 +16,7 @@ pub struct Script {
     tokens: Vec<Token>,
     cursor: Cursor,
     fuel: usize,
+    combined: bool,
 }
 pub enum Step {
     Done(Session, Output),
@@ -51,7 +52,14 @@ impl Script {
             tokens: lex(source)?,
             cursor: Cursor::default(),
             fuel: 4096,
+            combined: false,
         })
+    }
+    /// The guest delivers a single byte stream. Join at shell command
+    /// boundaries so earlier diagnostics precede later commands' output.
+    pub fn with_combined_output(mut self) -> Self {
+        self.combined = true;
+        self
     }
     /// Hand the activity owner only the bytes since the previous suspension.
     /// Removing bytes never replenishes the script's output budget.
@@ -67,6 +75,7 @@ impl Script {
             session: &mut self.session,
             left: self.fuel,
             depth: 1,
+            combined: self.combined,
             delay: None,
         };
         let out = ctx.resume_block(&self.tokens, b"", Some(&mut self.cursor));
@@ -124,7 +133,7 @@ pub(super) fn duration(args: &[String]) -> Result<u64> {
         .try_fold(0u64, |sum, v| sum.checked_add(parse(v)?))
         .ok_or_else(|| "sleep: invalid interval".into())
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Sink {
     Stdout,
     Stderr,
@@ -298,6 +307,7 @@ impl Context<'_> {
         &mut self,
         t: &[Token],
         stdin: &[u8],
+        piped: bool,
         stream: Option<(&mut Output, &mut usize)>,
     ) -> Result<(Output, bool)> {
         let resumable = stream.is_some();
@@ -437,7 +447,13 @@ impl Context<'_> {
         if resumable {
             self.delay = Some(0);
         }
+        // A nested shell only merges channels when both descriptors refer
+        // to the same destination. In particular, a pipe takes stdout alone.
+        let combined = self.combined;
+        self.combined = dst == err
+            || (combined && !piped && matches!(dst, Sink::Stdout) && matches!(err, Sink::Stderr));
         let mut output = self.run(&args, input.as_deref().unwrap_or(stdin));
+        self.combined = combined;
         for (k, old) in saved.into_iter().rev() {
             match old {
                 Some(v) => {
@@ -451,7 +467,11 @@ impl Context<'_> {
         let mut written = None;
         let stdout = core::mem::take(&mut output.stdout);
         let stderr = core::mem::take(&mut output.stderr);
-        output.stderr = expansion.diagnostics;
+        if combined && !piped {
+            output.stdout = expansion.diagnostics;
+        } else {
+            output.stderr = expansion.diagnostics;
+        }
         for (target, mut data) in [(dst, stdout), (err, stderr)] {
             match target {
                 Sink::Stdout => output.stdout.append(&mut data),
@@ -521,7 +541,11 @@ impl Context<'_> {
             return Err("missing done".into());
         }
         let mut out = Output::default();
-        out.stderr = expansion.diagnostics;
+        if self.combined {
+            out.stdout = expansion.diagnostics;
+        } else {
+            out.stderr = expansion.diagnostics;
+        }
         for value in words {
             if self.left == 0 || self.depth >= 8 {
                 return Err("loop limit".into());
@@ -605,6 +629,9 @@ impl Context<'_> {
                             out.status = part.status;
                             out.stdout.append(&mut part.stdout);
                             out.stderr.append(&mut part.stderr);
+                            if self.combined {
+                                out.stdout.append(&mut out.stderr);
+                            }
                             if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                                 return Err("output limit".into());
                             }
@@ -682,6 +709,7 @@ impl Context<'_> {
                         tokens: tokens[start..i].to_vec(),
                         cursor: Cursor::default(),
                         fuel: self.left,
+                        combined: self.combined,
                     };
                     self.session.last_pid = Some(self.fs.spawn(name, child)?);
                     self.session.status = 0;
@@ -703,6 +731,7 @@ impl Context<'_> {
                     .simple(
                         &tokens[start..i],
                         incoming.as_deref().unwrap_or(stdin),
+                        next == "|",
                         (resume.is_some() && isolated.is_none())
                             .then_some((&mut out, &mut published)),
                     )
@@ -728,6 +757,9 @@ impl Context<'_> {
                     pipe = Some(r.stdout)
                 } else {
                     out.stdout.append(&mut r.stdout)
+                }
+                if self.combined {
+                    out.stdout.append(&mut out.stderr);
                 }
                 if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                     return Err("output limit".into());

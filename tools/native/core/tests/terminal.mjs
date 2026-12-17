@@ -65,6 +65,7 @@ function* input() {
   return 'stdin';
 }
 function* pages() {
+  completed(yield run("echo early >&2; v=$(echo notice >&2; echo capture); echo $v; sh -c 'echo err >&2; echo last'"),0,'early\nnotice\ncapture\nerr\nlast\n');
   const job = yield run('sleep .02; echo final', 'once', 0);
   const initial = shellPage(null,job,'open',true);
   const done = yield ['shell_output',[job.activity,0,true]];
@@ -125,7 +126,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,6,5,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,6,5,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

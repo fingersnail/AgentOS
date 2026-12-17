@@ -513,6 +513,7 @@ mod tests {
         fs.write("/d/other", b"hidden", 0o644).unwrap();
         let mut s = Session::new("/d").unwrap();
         let mut ctx = Context {
+            combined: false,
             fs: &mut fs,
             session: &mut s,
             left: 10,

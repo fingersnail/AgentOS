@@ -440,7 +440,8 @@ impl CommandLine {
             };
             let compiled = view
                 .import(&mut shell)
-                .and_then(|()| Script::new(shell, &command.src));
+                .and_then(|()| Script::new(shell, &command.src))
+                .map(Script::with_combined_output);
             command.src = String::new();
             match compiled {
                 Ok(program) => program,
