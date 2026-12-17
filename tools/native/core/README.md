@@ -79,6 +79,9 @@ In a toolbox-free guest the assignment owns a private `/tmp` directory
 used for HOME and TMPDIR. New temporary roots have mode 0700. Files can
 grow under the same local directory quota policy as the workspace.
 An attached entry retains its mode, contents and existing creation quota.
+An independent `file_write` in this private native view uses the initial
+022 mask when creating a file. Replacing contents preserves permissions.
+Shell redirects pass the current shell's mask at creation time.
 The OS shell starts with PATH=/usr/bin:/bin and LANG=en_US.UTF-8.
 For ASCII names, `tree` and `ls` compare base letters and digits before
 case and punctuation in this locale. LC_ALL and LC_COLLATE take priority.

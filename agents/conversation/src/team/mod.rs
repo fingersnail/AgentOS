@@ -289,8 +289,7 @@ fn mount_desk(
     let outputs = r.require::<Arc<dyn ConversationOutputs>>().clone();
     let chat = outputs.create_conversation().map_err(err)?;
     let boot = r.require::<Arc<dyn iface_platform::BootFiles>>();
-    let has_tools =
-        boot.get("linux-tools.json").is_some() || boot.get("linux-tools.pack").is_some();
+    let has_tools = crate::has_toolbox(boot.as_ref());
     let config = r.require::<Arc<dyn iface_platform::BootConfig>>();
     let trace_enabled = config.get("GATEWAY_TRACE") == Some("1");
     let desk = Arc::new(Desk {

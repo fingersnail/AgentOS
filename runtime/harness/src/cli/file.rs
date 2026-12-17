@@ -201,6 +201,16 @@ impl CommandLine {
         path: &str,
         operation: FileOperation,
     ) -> Result<CallOutcome, CallError> {
+        let mask = self.s.workspaces.file_umask();
+        let operation = match operation {
+            FileOperation::Write(text) if mask != 0 && self.s.workspaces.owns_view(start)? => {
+                FileOperation::WriteWithMode {
+                    bytes: text.into_bytes(),
+                    create_mode: 0o666 & !mask,
+                }
+            }
+            other => other,
+        };
         self.run_file(
             caller,
             start,
@@ -221,17 +231,15 @@ impl CommandLine {
         let env = &start.environment;
         let files = self.files.get().ok_or(CallError::UnknownInterface)?;
         let mut result = files.execute(caller, env, command)?;
-        let size = match &command.operation {
-            FileOperation::Write(text) => text.len(),
-            FileOperation::WriteBytes(bytes) => bytes.len(),
-            _ => return Ok(result),
+        let Some((bytes, _)) = command.operation.write_input() else {
+            return Ok(result);
         };
         if let FileResult::Missing { slot, .. } = &result
             && self.s.workspaces.owns_view(start)?
         {
             // Creating the requested destination is the sole new storage. A
             // writer that loses fill_if_open must use the winning binding.
-            let capacity = size.max(iface_object::PAGE_SIZE) as u64;
+            let capacity = bytes.len().max(iface_object::PAGE_SIZE) as u64;
             let object = self.object(caller, "env.region.create", vec![Value::U64(capacity)])?;
             let target = Target::Region(Region {
                 object: object.clone(),

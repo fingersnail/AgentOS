@@ -668,7 +668,7 @@ fn private_stream_channels_require_declared_outputs_and_the_owning_worker() {
     let version = d.env.mapping_pin(&region.object).unwrap().source;
     let bytes = d.objects.retain_version(&version).unwrap().read().unwrap().data.bytes;
     assert_eq!(bytes, b"$text\n");
-    let files = WorkerFiles(d.store.clone());
+    let files = WorkerFiles(d.store.clone(), 0);
     let mut start = Start {
         agent: worker.agent,
         program: version.clone(),

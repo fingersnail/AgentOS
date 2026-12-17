@@ -74,6 +74,14 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  completed(yield ['file_write',['/tmp/created','first']],0,'');
+  const created = yield run('ls -l /tmp/created && chmod 0700 /tmp/created');
+  assert.equal(created.exit_code,0);
+  assert.match(created.text,/^-rw-r--r--\s/);
+  completed(yield ['file_write',['/tmp/created','short']],0,'');
+  const replaced = yield run('ls -l /tmp/created && cat /tmp/created');
+  assert.equal(replaced.exit_code,0);
+  assert.match(replaced.text,/^-rwx------\s.*\nshort$/);
   completed(yield run(`python3 -c "print('p'*8192)" > /tmp/page && echo tail >> /tmp/page && wc -c < /tmp/page`),0,'8198\n');
   completed(yield run("test -d \"$TMPDIR\" && python3 -c \"open('/tmp/example','w').write('mine')\" && cat /tmp/example"),0,'mine');
   completed(yield run("printf 'one\\nTWO\\n' | grep -n TWO | tr A-Z a-z"),0,'2:two\n');
@@ -126,7 +134,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,6,5,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,10,5,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

@@ -303,11 +303,12 @@ impl Workspace for View<'_> {
     }
     fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
         let previous = self.stat(p)?;
-        match self.file(p, FileOperation::WriteBytes(data.to_vec()))? {
-            FileResult::Completed { code: 0, .. } if previous.is_some_and(|s| s.mode == mode) => {
-                Ok(())
+        let op = FileOperation::WriteWithMode { bytes: data.to_vec(), create_mode: mode };
+        match self.file(p, op)? {
+            FileResult::Completed { code: 0, .. } if previous.is_some_and(|s| s.mode != mode) => {
+                self.chmod(p, mode)
             }
-            FileResult::Completed { code: 0, .. } => self.chmod(p, mode),
+            FileResult::Completed { code: 0, .. } => Ok(()),
             FileResult::Completed { text, .. } if !text.is_empty() => Err(text),
             _ => Err(format!("{p}: write failed")),
         }

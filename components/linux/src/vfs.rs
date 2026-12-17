@@ -726,10 +726,11 @@ impl Files {
         svc: &Linux,
         env: &ObjectId,
         path: &str,
-        write: bool,
+        create_mode: Option<u16>,
     ) -> Sys<Lookup<Arc<RegionFile>>> {
-        let flags = if write { 1 | 0o100 | 0o1000 } else { 0 };
-        match Self::lookup(svc, env, path, flags, 0o666, OpenRequest::FileTool)? {
+        let flags = if create_mode.is_some() { 1 | 0o100 | 0o1000 } else { 0 };
+        let mode = u64::from(create_mode.unwrap_or(0));
+        match Self::lookup(svc, env, path, flags, mode, OpenRequest::FileTool)? {
             Lookup::Found(Node::Region(_, file)) => Ok(Lookup::Found(file)),
             Lookup::Found(Node::Directory(_)) => Err(21),
             Lookup::Found(_) => Err(19),

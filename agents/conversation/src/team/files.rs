@@ -6,9 +6,13 @@ use iface_environment::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(crate) struct WorkerFiles(pub Arc<dyn ObjectStore>);
+pub(crate) struct WorkerFiles(pub Arc<dyn ObjectStore>, pub u16);
 
 impl iface_harness::PrivateWorkspaces for WorkerFiles {
+    fn file_umask(&self) -> u16 {
+        self.1
+    }
+
     fn owns_view(&self, start: &Start) -> Result<bool, CallError> {
         let Some(input) = start.input.as_ref().filter(|id| id.kind == "web-input") else {
             return Ok(false);

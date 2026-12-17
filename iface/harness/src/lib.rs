@@ -113,6 +113,20 @@ pub enum FileOperation {
     Edit { old: String, new: String },
     /// Binary content from a native workspace command. No UTF-8 conversion.
     WriteBytes(Vec<u8>),
+    /// Only a newly created file receives these permissions. Replacement
+    /// keeps the existing binding's mode, even if another writer won creation.
+    WriteWithMode { bytes: Vec<u8>, create_mode: u16 },
+}
+
+impl FileOperation {
+    pub fn write_input(&self) -> Option<(&[u8], u16)> {
+        match self {
+            Self::Write(text) => Some((text.as_bytes(), 0o666)),
+            Self::WriteBytes(bytes) => Some((bytes, 0o666)),
+            Self::WriteWithMode { bytes, create_mode } => Some((bytes, *create_mode & 0o777)),
+            _ => None,
+        }
+    }
 }
 
 /// An immutable backing version, shared by all pages of a file result.
@@ -171,6 +185,12 @@ pub trait FileMetadata: Send + Sync {
 /// The delegation authority identifies an activity running in its assigned private file view.
 pub trait PrivateWorkspaces: Send + Sync {
     fn owns_view(&self, start: &iface_activity::Start) -> Result<bool, CallError>;
+
+    /// Independent file_write calls use the assignment's initial mask.
+    /// Existing workspaces retain the unmasked file-tool convention.
+    fn file_umask(&self) -> u16 {
+        0
+    }
 
     /// Explicit stream outputs for the worker shell. The caller must verify
     /// the named file still denotes the published revision before consuming it.

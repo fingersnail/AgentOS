@@ -75,7 +75,7 @@ impl iface_harness::BoundFiles for Linux {
         {
             return Ok(false);
         }
-        Ok(matches!(Files::lookup_region(self, env, &path, false),
+        Ok(matches!(Files::lookup_region(self, env, &path, None),
             Ok(Lookup::Found(file)) if file.backing().as_ref() == original))
     }
 
@@ -86,12 +86,13 @@ impl iface_harness::BoundFiles for Linux {
         cmd: &FileCommand,
     ) -> Result<iface_harness::FileResult, CallError> {
         use iface_harness::{FileBytes, FileResult, FileSlice};
-        let writing = matches!(cmd.operation, FileOperation::Write(_) | FileOperation::WriteBytes(_));
+        let input = cmd.operation.write_input();
+        let writing = input.is_some();
         let path = match self.resolve_name(&vfs::JobEnvironment::attach(self, env), "", &cmd.path, vfs::FinalLink::Follow) {
             Ok(path) => path,
             Err(errno) => return Ok(file_error(cmd, writing, errno)),
         };
-        let file = match Files::lookup_region(self, env, &path, writing) {
+        let file = match Files::lookup_region(self, env, &path, input.map(|(_, mode)| mode)) {
             Ok(Lookup::Found(file)) => file,
             Ok(Lookup::Missing(slot, _)) => return Ok(FileResult::Missing { path, slot }),
             Err(errno) => return Ok(file_error(cmd, writing, errno)),
@@ -99,14 +100,13 @@ impl iface_harness::BoundFiles for Linux {
         file.with_transfer(|| {
             let backing = file.backing();
             let replacement_bytes;
-            let bytes = match &cmd.operation {
-                FileOperation::Write(text) => text.as_bytes(),
-                FileOperation::WriteBytes(data) => data.as_slice(),
-                operation => {
+            let bytes = match input {
+                Some((data, _)) => data,
+                None => {
                     let source = self.mapper.bound_file_snapshot(&backing.object)?;
                     let length =
                         usize::try_from(file.committed.load(Ordering::Acquire)).map_err(failed)?;
-                    let FileOperation::Edit { old, new } = operation else {
+                    let FileOperation::Edit { old, new } = &cmd.operation else {
                         return Ok(FileResult::Read(FileSlice {
                             region: backing.as_ref().clone(),
                             length,
@@ -133,7 +133,7 @@ impl iface_harness::BoundFiles for Linux {
                             });
                         }
                     };
-                    match Files::lookup_region(self, env, &path, true) {
+                    match Files::lookup_region(self, env, &path, Some(0o666)) {
                         Ok(Lookup::Found(dest)) if dest.backing() == backing => {}
                         Ok(_) => return Err(failed("file binding changed")),
                         Err(errno) => return Ok(file_error(cmd, true, errno)),
@@ -164,7 +164,14 @@ impl iface_harness::BoundFiles for Linux {
 
 #[cfg(test)]
 mod tests {
-    use super::replacement;
+    use super::{FileOperation, replacement};
+    #[test]
+    fn explicit_mode_only_changes_native_creation_requests() {
+        assert_eq!(FileOperation::Read.write_input(), None);
+        assert_eq!(FileOperation::Write("x".into()).write_input(), Some((&b"x"[..], 0o666)));
+        let op = FileOperation::WriteWithMode { bytes: alloc::vec![0, 255], create_mode: 0o1640 };
+        assert_eq!(op.write_input(), Some((&[0, 255][..], 0o640)));
+    }
     #[test]
     fn edit_preserves_newlines_and_matches_overlapping_literal_bytes() {
         assert_eq!(
