@@ -161,14 +161,31 @@ fn csv_quoted_records() {
     assert_ne!(run(&["csvcut", "-c", "absent"], csv, &[]).status, 0)
 }
 
-// GraphiteSQL's no_std stack guard stores the entry stack pointer globally,
-// including between calls. Exercise the same single-stack contract as a
-// native-tools guest, without enabling a host-only std engine.
 #[test]
-fn sqlite_guest_session() {
-    sql_cross_invocation_window_and_transaction();
-    sql_script_and_errors();
-    sql_snapshot_does_not_copy_the_payload();
+fn sql_carrier_interleaving() {
+    extern crate std;
+    // A process-wide stack address makes a shallow query fail when the next
+    // invocation moves to a different carrier. Each connection is independent.
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        for n in 1..=4 {
+            let ready = &start;
+            s.spawn(move || {
+                ready.wait();
+                for i in 1..=4 {
+                    let q = format!("WITH t(v) AS (VALUES ({n}),({i})) SELECT sum(v) FROM t;");
+                    assert_eq!(
+                        pipe(&["sqlite3", ":memory:", &q], b""),
+                        format!("{}\n", n + i).as_bytes()
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn sql_shell_introspection() {
     let s = "CREATE TABLE Four(x); CREATE TABLE t(n); CREATE TABLE se(y); CREATE INDEX abc ON t(n);CREATE INDEX j ON Four(x);";
     for (cmd, expected) in [
         (".tables", "Four  se    t   \n"),
@@ -189,6 +206,7 @@ fn sqlite_guest_session() {
         );
     }
 }
+#[test]
 fn sql_cross_invocation_window_and_transaction() {
     let create = "CREATE TABLE scores(k TEXT,b INTEGER); CREATE INDEX idx ON scores(k,b);INSERT INTO scores VALUES('x',17),('x',8),('z',2);";
     let r = run(&["sqlite3", "state", create], b"", &[]);
@@ -248,6 +266,7 @@ fn sql_cross_invocation_window_and_transaction() {
         b"3\n"
     );
 }
+#[test]
 fn sql_script_and_errors() {
     let r = run(
         &["sqlite3", "-header", ":memory:", ".read q"],
@@ -275,6 +294,7 @@ fn sql_script_and_errors() {
     assert_ne!(r.status, 0);
     assert!(r.writes.is_empty())
 }
+#[test]
 fn sql_snapshot_does_not_copy_the_payload() {
     use alloc::rc::Rc;
     use core::cell::Cell;

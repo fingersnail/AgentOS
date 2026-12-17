@@ -10,7 +10,8 @@ function* check(commands) {
     const r = yield ['native_run', [cmd, '/', 'once', 30000, 30000]];
     assert.equal(r.state, 'completed', cmd);
     assert.equal(r.exit_code, status, cmd + ' returned ' + JSON.stringify(r.text));
-    assert.equal(r.text, text, cmd);
+    if (text instanceof RegExp) assert.match(r.text, text, cmd);
+    else assert.equal(r.text, text, cmd);
   }
   return 'verified';
 }
@@ -40,6 +41,10 @@ const cases = [
     ["sqlite3 items.db 'BEGIN; DELETE FROM t; ROLLBACK; SELECT sum(v) FROM t;'", '8\n'],
     ["echo 'WITH w AS (SELECT v, row_number() OVER (ORDER BY v DESC) AS i FROM t) SELECT v FROM w WHERE i=1;' > q.sql; sqlite3 -readonly items.db '.read q.sql'", '5\n'],
     ["sqlite3 -readonly items.db '.tables' | head", 't\n'],
+    ["sqlite3 -readonly items.db 'WITH grouped AS (SELECT k,v,count(*) n FROM t GROUP BY k,v), ranked AS (SELECT k,v,row_number() OVER(PARTITION BY k ORDER BY n DESC, v) as i FROM grouped), counts AS (SELECT a.k,count(b.k) AS n FROM t a JOIN t b ON a.v>=b.v GROUP BY a.k) SELECT a.k,b.v,c.n FROM t a JOIN ranked b ON a.k=b.k JOIN counts c ON c.k=a.k WHERE b.i=1 ORDER BY a.k LIMIT 5;'", "1|3|1\n2|5|2\n"],
+    ["sqlite3 -readonly items.db 'SELECT k,(SELECT s.v FROM t s WHERE s.k=x.k GROUP BY s.v ORDER BY count(*) DESC,s.v LIMIT 1),(SELECT count(*) FROM t y WHERE y.v<=x.v) FROM (SELECT k,v FROM t WHERE v>=(SELECT min(v) FROM t)) x ORDER BY k LIMIT 5;'", "1|3|1\n2|5|2\n"],
+    [`sqlite3 -readonly items.db '${'SELECT ('.repeat(40)}SELECT 1${')'.repeat(40)};'`, /native stack limit reached/, 1],
+    ["sqlite3 -readonly items.db 'SELECT sum(v) FROM t;'", '8\n'],
   ]],
 ];
 const chosen = process.argv[3] === undefined ? cases : [cases[Number(process.argv[3])]];

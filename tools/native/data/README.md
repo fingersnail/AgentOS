@@ -60,8 +60,8 @@ line ending handling. base64 uses the standard padded alphabet.
 
 ## SQLite
 
-The sqlite3 command uses GraphiteSQL 0.2 (blessing license) built without
-default features. It accepts SQL from argv, stdin and .read, handles multiple
+The sqlite3 command uses the [native GraphiteSQL 0.2 port](graphitesql/README.md)
+(blessing license) built without default features. It accepts SQL from argv, stdin and .read, handles multiple
 statements, transactions, joins, CTEs, windows, indexes and schema inspection.
 The v1 adapter deserializes a checkpointed single-file database in memory and
 returns modified SQLite bytes on close. It rolls back open transactions.
@@ -77,10 +77,10 @@ database out of req.files and include any .read scripts and parent modes.
 The shell checks the request path, file and directory permissions and
 refuses writes. The caller supplies a pinned revision. The bounded JSON
 adapter alone cannot transport a database larger than the wire limit.
-GraphiteSQL 0.2's no_std stack accounting assumes a
-single execution stack per engine image. Keep SQL work on one worker, including
-between invocations. A caller must budget the engine's result materialization
-and VM execution in addition to the adapter's byte and statement limits.
+The parser and generator retain their own recursion budgets, so independent
+connections can run on distinct carriers. A caller must still budget result
+materialization and VM execution in addition to the adapter's byte and
+statement limits.
 
 ## Record programs and differences
 

@@ -15,4 +15,4 @@ jaq-std = { version = "3", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 crc32fast = { version = "1", default-features = false }
 csv-core = { version = "0.1", default-features = false }
-graphitesql = { version = "0.2.0", default-features = false }
+graphitesql = { path = "graphitesql", default-features = false }

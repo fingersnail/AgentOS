@@ -1,0 +1,21 @@
+[package]
+name = "graphitesql"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "blessing"
+repository = "https://github.com/KarpelesLab/graphitesql"
+description = "GraphiteSQL with per-parse stack accounting for native workers"
+publish = false
+
+[features]
+default = []
+std = []
+fts5 = []
+unicode = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("capi"))'] }
+
+[lib]
+doctest = false

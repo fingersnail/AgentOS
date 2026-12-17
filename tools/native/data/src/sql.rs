@@ -222,11 +222,13 @@ impl Shell {
         if self.statements > 2048 || s.len() > 65536 {
             return Err("statement limit".into());
         }
-        let mut stmts = db::sql::parse(s).map_err(|e| e.to_string())?;
-        let Some(stmt) = stmts.pop() else {
+        // Keep the parsed statement in its vector. It is large enough to
+        // matter on the caller's stack while the engine compiles a subquery.
+        let stmts = db::sql::parse(s).map_err(|e| e.to_string())?;
+        let Some(stmt) = stmts.first() else {
             return Ok(());
         };
-        if !stmts.is_empty() {
+        if stmts.len() != 1 {
             return Err("multiple statements in segment".into());
         }
         let params = Params::default();
@@ -429,6 +431,23 @@ pub fn execute_snapshot(req: &Request, path: &str, mode: u16, revision: Rc<dyn P
 pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
     run_db(c, a, None)
 }
+// Do not leave a connection or its construction temporaries on a carrier
+// for the full duration of parsing, planning and execution.
+#[inline(never)]
+fn connect(snapshot: Option<Rc<dyn Pages>>, original: &[u8]) -> Result<Box<Connection>> {
+    if let Some(p) = snapshot {
+        return open_snapshot(p).map(Box::new);
+    }
+    let db = if original.is_empty() {
+        Connection::open_memory()
+    } else {
+        Connection::deserialize(original)
+    }
+    .map_err(|e| e.to_string())?;
+    limits(&db);
+    Ok(Box::new(db))
+}
+
 fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) -> Result<()> {
     let mut shell = Shell::default();
     shell.mode("list")?;
@@ -463,7 +482,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
             return Err("database path does not match snapshot".into());
         }
         shell.readonly = true;
-        open_snapshot(revision)?
+        connect(Some(revision), &[])?
     } else {
         if !in_memory {
             let p = c.path(name)?;
@@ -476,14 +495,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
                 c.check(parent(&p), 0o300)?
             }
         }
-        let db = if original.is_empty() {
-            Connection::open_memory()
-        } else {
-            Connection::deserialize(&original)
-        }
-        .map_err(|e| e.to_string())?;
-        limits(&db);
-        db
+        connect(None, &original)?
     };
     if !positional {
         commands.push(
