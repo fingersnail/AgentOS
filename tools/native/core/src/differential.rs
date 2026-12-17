@@ -32,6 +32,8 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        "mkdir -p one/sub/../../two/ && test -d one/sub && test -d two/ && echo done >dest; test ! -e dest/ && test ! -e missing/../dest && cat ./one/../dest",
+        "echo first >dest; test ! -e dest/. && test ! -e dest/../dest && test ! -e absent/dir && echo second >>dest; cat dest",
         r#"n=7; set -- 23 -3; printf '%d\n' "$(($1 + $2 * n))" "$((0x10 + 031))" "$((2 * (9 - n)))" >dest; cat dest"#,
         r#"x=2; while [ "$x" -lt 18 ]; do x=$((x * 2 + 1)); echo "$x"; done >dest; cat dest"#,
         r#"echo "$((1 || 4/0)) $((7 % 3 + 2 << 1)) $((~2 & 7)) $((-3 < 0 && 4 != 1))" >dest; cat dest"#,

@@ -1036,6 +1036,40 @@ fn sh(cmd: &str) -> Value {
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
 #[test]
+fn path_lookups_preserve_intermediate_permissions_and_directory_requirements() {
+    for cmd in [
+        "rm -f start/",
+        "rm start/.",
+        "cat start/",
+        "touch missing/",
+        "chmod 700 start/.",
+        "echo bad > missing/../start",
+        "echo bad > start/../start",
+        "mkdir d; chmod 000 d; echo bad > d/../start",
+        "mkdir d; chmod 000 d; mkdir -p d/../skipped",
+        "mkdir d; chmod 000 d; chmod +x start; PATH=d/..; command -v start",
+        "mkdir d; chmod 000 d; chmod +x start; PATH=d/..; start",
+        "mkdir .",
+    ] {
+        let r = sh(cmd);
+        assert_ne!(r["status"], 0, "{cmd}");
+        assert_eq!(r["removes"], json!([]), "{cmd}");
+        assert!(r["mkdirs"].get("/w/skipped").is_none(), "{cmd}");
+        assert!(r["writes"].get("/w/missing").is_none(), "{cmd}");
+        if !cmd.contains("chmod +x") {
+            assert!(r["writes"].get("/w/start").is_none(), "{cmd}");
+        }
+    }
+    let r =
+        sh("umask 777; mkdir -p first/deep/../../peer/ && test ! -f start/ && test ! -e absent/x");
+    assert_eq!(r["status"], 0);
+    assert_eq!(
+        r["mkdirs"],
+        json!({"/w/first":0o300, "/w/first/deep":0o300, "/w/peer":0})
+    );
+}
+
+#[test]
 fn python_selection_preserves_attached_options_and_package_boundaries() {
     let result = sh(r#"mkdir -p x/pkg y/pkg
 touch x/pkg/__init__.py y/pkg/private.py

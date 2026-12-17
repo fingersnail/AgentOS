@@ -41,6 +41,11 @@ the program stream interfaces.
 Run `cargo test --locked -p wagent-native-core` for working examples. The
 shell subset is under development. Recursive script entry, pipelines, basic
 redirection, status tests and permission changes use the same command API.
+Workspace file operations and script lookup check each directory before
+processing the next path component, including `.` and `..`. A trailing slash
+requires a directory. A failed file lookup makes a shell file test false.
+`mkdir -p` creates intermediate directories in traversal order and grants
+their owner write and search permission even under a restrictive umask.
 The shell splits unquoted expansions on spaces, tabs and newlines by default.
 An ASCII `IFS` up to 1,024 bytes can disable splitting or introduce explicit
 delimiters. A new shell resets inherited separators. Quoted wildcards remain

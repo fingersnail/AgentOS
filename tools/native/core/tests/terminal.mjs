@@ -111,6 +111,12 @@ function* pages() {
   const denied = yield run('touch forbidden >>log');
   assert.notEqual(denied.exit_code,0);
   completed(yield run('test ! -e forbidden'),0,'');
+  completed(yield run('mkdir -p a/b/../../sibling/ && test -d a/b && test -d sibling && echo keep >item'),0,'');
+  for (const cmd of ['rm item/', 'echo lost >missing/../item', 'chmod 000 a; echo lost >a/../item']) {
+    const rejected = yield run(cmd);
+    assert.notEqual(rejected.exit_code,0);
+  }
+  completed(yield run('test ! -e item/. && test ! -e absent/x && cat item'),0,'keep\n');
   completed(yield run("echo early >&2; v=$(echo notice >&2; echo capture); echo $v; sh -c 'echo err >&2; echo last'"),0,'early\nnotice\ncapture\nerr\nlast\n');
   const job = yield run('sleep .02; echo final', 'once', 0);
   const initial = shellPage(null,job,'open',true);
@@ -298,7 +304,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,32,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,32,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

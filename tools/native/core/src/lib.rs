@@ -242,43 +242,59 @@ fn parent(p: &str) -> &str {
         .unwrap_or("/")
 }
 fn resolve(cwd: &str, path: &str) -> Result<String> {
+    walk_path(cwd, path, |_, _| Ok(()))
+}
+
+// Visit the directory for each lookup *before* consuming the next component.
+// In particular, "dir/../x" still looks up ".." in dir. Only an ordinary
+// component of the operand can be created by mkdir -p, never a missing cwd.
+fn walk_path(
+    cwd: &str,
+    path: &str,
+    mut visit: impl FnMut(&str, bool) -> Result<()>,
+) -> Result<String> {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return Err("invalid path".into());
     }
-    let mut p = if path.starts_with('/') {
-        String::new()
-    } else {
-        cwd.trim_end_matches('/').into()
-    };
-    for name in path.split('/') {
-        match name {
-            "" | "." => {}
-            ".." => p.truncate(p.rfind('/').unwrap_or(0)),
-            _ => {
-                p.push('/');
-                p.push_str(name)
+    let mut p = String::from("/");
+    let mut ordinary = false;
+    let base = if path.starts_with('/') { "" } else { cwd };
+    for (prefix, parts) in [(true, base), (false, path)] {
+        for name in parts.split('/').filter(|s| !s.is_empty()) {
+            visit(&p, ordinary)?;
+            ordinary = false;
+            match name {
+                "." => {}
+                ".." => p.truncate(parent(&p).len()),
+                _ => {
+                    if name.len() > 255 {
+                        return Err("invalid path component".into());
+                    }
+                    if p != "/" {
+                        p.push('/');
+                    }
+                    p.push_str(name);
+                    if p.len() > 4096 {
+                        return Err("path too long".into());
+                    }
+                    ordinary = !prefix;
+                }
             }
         }
     }
-    if p.is_empty() {
-        p.push('/')
-    }
-    check_path(&p)?;
     Ok(p)
 }
 impl Context<'_> {
     fn path(&self, s: &str) -> Result<String> {
-        let p = resolve(&self.session.cwd, s)?;
-        let mut dir = parent(&p);
-        loop {
+        let p = walk_path(&self.session.cwd, s, |dir, _| {
             let info = self.info(dir)?;
             if !info.dir || info.mode & 0o100 == 0 {
                 return Err(format!("{dir}: not searchable"));
             }
-            if dir == "/" {
-                break;
-            }
-            dir = parent(dir);
+            Ok(())
+        })?;
+        if s.ends_with('/') && !self.info(&p)?.dir {
+            return Err(format!("{p}: Not a directory"));
         }
         Ok(p)
     }

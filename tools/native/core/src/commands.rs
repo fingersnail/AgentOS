@@ -140,8 +140,18 @@ impl Context<'_> {
             [s] => !s.is_empty(),
             [flag, s] if flag == "-z" => s.is_empty(),
             [flag, s] if flag == "-n" => !s.is_empty(),
-            [flag, s] => {
-                let Some(f) = self.fs.stat(&self.path(s)?)? else {
+            [flag, s]
+                if matches!(
+                    flag.as_str(),
+                    "-d" | "-f" | "-e" | "-s" | "-x" | "-w" | "-r"
+                ) =>
+            {
+                // File predicates are false on lookup failure, including a
+                // missing intermediate directory. Negation applies afterwards.
+                let Ok(path) = self.path(s) else {
+                    return Ok(false);
+                };
+                let Some(f) = self.fs.stat(&path)? else {
                     return Ok(false);
                 };
                 match flag.as_str() {
@@ -274,11 +284,8 @@ impl Context<'_> {
                         present = true;
                         break;
                     }
-                    let p = resolve(
-                        &self.session.cwd,
-                        &format!("{}/{cmd}", if dir.is_empty() { "." } else { dir }),
-                    )?;
-                    if self.path(&p).is_ok()
+                    let candidate = format!("{}/{cmd}", if dir.is_empty() { "." } else { dir });
+                    if let Ok(p) = self.path(&candidate)
                         && self
                             .fs
                             .stat(&p)?
@@ -495,20 +502,23 @@ impl Context<'_> {
                         .map_or(DEFAULT_PATH, String::as_str);
                     let mut found = false;
                     for dir in dirs.split(':') {
-                        let p = if tool.contains('/') {
-                            self.path(tool)?
+                        let candidate = if tool.contains('/') {
+                            tool.clone()
                         } else {
-                            resolve(
-                                &self.session.cwd,
-                                &format!("{}/{tool}", if dir.is_empty() { "." } else { dir }),
-                            )?
+                            format!("{}/{tool}", if dir.is_empty() { "." } else { dir })
                         };
-                        if installed(parent(&p), p.rsplit('/').next().unwrap())
-                            || self.path(&p).is_ok()
-                                && self
-                                    .fs
-                                    .stat(&p)?
-                                    .is_some_and(|st| !st.dir && st.mode & 0o100 != 0)
+                        if let Some((dir, name)) = candidate.rsplit_once('/')
+                            && installed(dir, name)
+                        {
+                            out.extend(format!("{candidate}\n").bytes());
+                            found = true;
+                            break;
+                        }
+                        if let Ok(p) = self.path(&candidate)
+                            && self
+                                .fs
+                                .stat(&p)?
+                                .is_some_and(|st| !st.dir && st.mode & 0o100 != 0)
                         {
                             out.extend(format!("{p}\n").bytes());
                             found = true;
@@ -711,21 +721,29 @@ impl Context<'_> {
                 if paths.is_empty() {
                     return Err("missing path".into());
                 }
+                let cwd = self.session.cwd.clone();
+                let mode = 0o777 & !self.session.umask;
                 for n in paths {
-                    let full = resolve(&self.session.cwd, n)?;
-                    let mut p = String::new();
-                    for part in full.split('/').filter(|s| !s.is_empty()) {
-                        p.push('/');
-                        p.push_str(part);
-                        self.path(&p)?;
-                        match self.fs.stat(&p)? {
-                            Some(s) if s.dir && (parents || p != full) => (),
-                            None if parents || p == full => {
-                                self.writable(&p)?;
-                                self.fs.mkdir(&p, 0o777 & !self.session.umask)?
-                            }
-                            _ => return Err(format!("cannot create {p}")),
+                    let p = walk_path(&cwd, n, |dir, ordinary| {
+                        if self.fs.cancelled() || self.fs.interrupted() {
+                            return Err("cancelled".into());
                         }
+                        match self.fs.stat(dir)? {
+                            Some(s) if s.dir && s.mode & 0o100 != 0 => Ok(()),
+                            None if parents && ordinary => {
+                                self.writable(dir)?;
+                                self.fs.mkdir(dir, mode | 0o300)
+                            }
+                            _ => Err(format!("{dir}: not searchable")),
+                        }
+                    })?;
+                    match self.fs.stat(&p)? {
+                        Some(s) if parents && s.dir => (),
+                        None => {
+                            self.writable(&p)?;
+                            self.fs.mkdir(&p, mode)?
+                        }
+                        _ => return Err(format!("cannot create {p}")),
                     }
                 }
             }
