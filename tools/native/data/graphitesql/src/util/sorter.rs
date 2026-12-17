@@ -16,15 +16,28 @@ use core::cmp::Ordering;
 /// Sort `items` exactly as SQLite's in-memory sorter orders records inserted
 /// in this order, calling `cmp` with the same argument pairs in the same
 /// sequence. Equal items keep their input order (ties take the older run).
-pub fn sqlite_sort_by<T>(items: Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering) -> Vec<T> {
+pub fn sqlite_sort_by<T>(items: Vec<T>, cmp: impl FnMut(&T, &T) -> Ordering) -> Vec<T> {
+    match try_sqlite_sort_by(items, cmp, || Ok::<_, core::convert::Infallible>(())) {
+        Ok(v) => v,
+        Err(never) => match never {},
+    }
+}
+
+/// Preserve the exact comparison order while allowing a caller to abort
+/// both merge and materialization. Partial permutations are never returned.
+pub fn try_sqlite_sort_by<T, E>(
+    items: Vec<T>,
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
+    mut tick: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<T>, E> {
     const NIL: usize = usize::MAX;
     let n = items.len();
     if n < 2 {
-        return items;
+        return Ok(items);
     }
     // Singly linked lists threaded through `next`, holding indices into `items`.
     let mut next = alloc::vec![NIL; n];
-    let mut merge = |next: &mut [usize], mut p1: usize, mut p2: usize| -> usize {
+    let mut merge = |next: &mut [usize], mut p1: usize, mut p2: usize| -> Result<usize, E> {
         let mut head = NIL;
         let mut tail = NIL;
         let mut link = |next: &mut [usize], node: usize| {
@@ -36,6 +49,7 @@ pub fn sqlite_sort_by<T>(items: Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering)
             tail = node;
         };
         loop {
+            tick()?;
             if cmp(&items[p1], &items[p2]) != Ordering::Greater {
                 link(next, p1);
                 p1 = next[p1];
@@ -52,7 +66,7 @@ pub fn sqlite_sort_by<T>(items: Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering)
                 }
             }
         }
-        head
+        Ok(head)
     };
     let mut slots = [NIL; 64];
     // The list is walked newest-first (records were prepended).
@@ -60,7 +74,7 @@ pub fn sqlite_sort_by<T>(items: Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering)
         let mut p = idx;
         let mut i = 0;
         while slots[i] != NIL {
-            p = merge(&mut next, p, slots[i]);
+            p = merge(&mut next, p, slots[i])?;
             slots[i] = NIL;
             i += 1;
         }
@@ -71,16 +85,26 @@ pub fn sqlite_sort_by<T>(items: Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering)
         p = if p == NIL {
             slot
         } else {
-            merge(&mut next, p, slot)
+            merge(&mut next, p, slot)?
         };
     }
-    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(n);
-    while p != NIL {
-        out.push(items[p].take().expect("each index appears once"));
-        p = next[p];
+    // Convert links to destinations in place. Reorder the owned input
+    // without two additional record-sized allocations.
+    let mut items = items;
+    for dest in 0..n {
+        tick()?;
+        p = core::mem::replace(&mut next[p], dest);
     }
-    out
+    for i in 0..n {
+        tick()?;
+        while next[i] != i {
+            tick()?;
+            let j = next[i];
+            items.swap(i, j);
+            next.swap(i, j);
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]

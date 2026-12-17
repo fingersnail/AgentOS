@@ -25,6 +25,7 @@ impl<'v> VdbeExec<'v> {
         &mut self,
         a_op: &'v [VdbeOp],
         env: &mut VdbeEnv,
+        progress: &mut super::Progress,
     ) -> Result<Option<StepResult>> {
         let mut pc = self.pc as usize;
         // On an error the program counter is past the failing instruction,
@@ -64,6 +65,7 @@ impl<'v> VdbeExec<'v> {
             }};
         }
         while let Some(op) = a_op.get(pc) {
+            progress.tick()?;
             match op.opcode {
                 OP_Goto => {
                     pc = op.p2 as usize;

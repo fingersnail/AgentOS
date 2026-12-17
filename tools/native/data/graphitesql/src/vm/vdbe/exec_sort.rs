@@ -19,6 +19,14 @@ impl Sorter {
     /// fall back to the full comparison on a tie. Equal keys keep their
     /// insertion order.
     pub fn sort(&mut self, ki: &KeyInfo) {
+        self.sort_interruptible(ki, &mut super::exec::Progress::new(&|| false))
+            .expect("uninterrupted sort");
+    }
+    pub(super) fn sort_interruptible(
+        &mut self,
+        ki: &KeyInfo,
+        progress: &mut super::exec::Progress,
+    ) -> crate::Result<()> {
         self.pos = 0;
         let mut scratch: Vec<Mem> = Vec::new();
         let recs = core::mem::take(&mut self.recs);
@@ -38,46 +46,58 @@ impl Sorter {
         // first-field comparison would (the same calls, the same results,
         // only cheaper); equal prefixes fall through to it.
         let keyed = mask & (SORTER_TYPE_INTEGER | SORTER_TYPE_TEXT) != 0;
-        let items: Vec<(u64, usize, usize)> = recs
+        let items = recs
             .iter()
             .map(|&(o, l)| {
+                progress.tick()?;
                 let key = if keyed {
                     first_field_key(&data[o..o + l], mask & SORTER_TYPE_INTEGER != 0)
                 } else {
                     0
                 };
-                (key, o, l)
+                Ok((key, o, l))
             })
-            .collect();
-        let sorted = crate::util::sorter::sqlite_sort_by(items, |&(ak, ao, al), &(bk, bo, bl)| {
-            if ak != bk {
-                let r = if ak < bk { -1 } else { 1 };
-                return if desc0 { -r } else { r }.cmp(&0);
-            }
-            let a = &data[ao..ao + al];
-            let b = &data[bo..bo + bl];
-            let first = if mask & SORTER_TYPE_INTEGER != 0 {
-                Some(compare_int_first(a, b))
-            } else if mask & SORTER_TYPE_TEXT != 0 {
-                Some(compare_text_first(a, b))
-            } else {
-                None
-            };
-            let res = match first {
-                Some(0) if multi => full(a, b),
-                Some(0) => 0,
-                Some(r) if desc0 => -r,
-                Some(r) => r,
-                None => full(a, b),
-            };
-            res.cmp(&0)
-        });
-        self.recs = sorted.into_iter().map(|(_, o, l)| (o, l)).collect();
+            .collect::<crate::Result<Vec<_>>>()?;
+        let sorted = crate::util::sorter::try_sqlite_sort_by(
+            items,
+            |&(ak, ao, al), &(bk, bo, bl)| {
+                if ak != bk {
+                    let r = if ak < bk { -1 } else { 1 };
+                    return if desc0 { -r } else { r }.cmp(&0);
+                }
+                let a = &data[ao..ao + al];
+                let b = &data[bo..bo + bl];
+                let first = if mask & SORTER_TYPE_INTEGER != 0 {
+                    Some(compare_int_first(a, b))
+                } else if mask & SORTER_TYPE_TEXT != 0 {
+                    Some(compare_text_first(a, b))
+                } else {
+                    None
+                };
+                let res = match first {
+                    Some(0) if multi => full(a, b),
+                    Some(0) => 0,
+                    Some(r) if desc0 => -r,
+                    Some(r) => r,
+                    None => full(a, b),
+                };
+                res.cmp(&0)
+            },
+            || progress.tick(),
+        )?;
+        self.recs = sorted
+            .into_iter()
+            .map(|(_, o, l)| {
+                progress.tick()?;
+                Ok((o, l))
+            })
+            .collect::<crate::Result<_>>()?;
+        Ok(())
     }
 }
 
 /// The order-preserving prefix of a record's first field for
-/// [`Sorter::sort`]: an integer's value with the sign bit flipped, or a
+/// [`Sorter::sort_interruptible`]: an integer's value with the sign bit flipped, or a
 /// text's first eight bytes big-endian (zero-padded: a shorter text that
 /// is a prefix of a longer one compares no larger, and equal prefixes are
 /// settled by the full comparison).

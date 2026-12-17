@@ -1,0 +1,192 @@
+//! The data v1 ABI rejects extension fields, including within files. Use
+//! protocol types directly and restrict only the accepted keys at this edge.
+use super::*;
+use core::fmt;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
+};
+
+struct Strict<T>(T);
+struct Keys<T>(core::marker::PhantomData<T>);
+impl<'de, T> Deserialize<'de> for Strict<T>
+where
+    Keys<T>: Visitor<'de, Value = T>,
+{
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        d.deserialize_map(Keys(core::marker::PhantomData))
+            .map(Strict)
+    }
+}
+
+impl<'de> Visitor<'de> for Keys<File> {
+    type Value = File;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("file")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut fields: M) -> core::result::Result<File, M::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Key {
+            Mode,
+            DataB64,
+        }
+        let (mut mode, mut data) = (None, None);
+        while let Some(k) = fields.next_key::<Key>()? {
+            match k {
+                Key::Mode if mode.is_none() => mode = Some(fields.next_value()?),
+                Key::DataB64 if data.is_none() => data = Some(fields.next_value()?),
+                _ => return Err(M::Error::custom("duplicate file field")),
+            }
+        }
+        Ok(File {
+            mode: mode.ok_or_else(|| M::Error::missing_field("mode"))?,
+            data_b64: data.ok_or_else(|| M::Error::missing_field("data_b64"))?,
+        })
+    }
+}
+
+impl<'de> Visitor<'de> for Keys<Request> {
+    type Value = Request;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("data v1 request")
+    }
+    fn visit_map<M: MapAccess<'de>>(
+        self,
+        mut fields: M,
+    ) -> core::result::Result<Request, M::Error> {
+        #[derive(Clone, Copy, Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Key {
+            V,
+            Argv,
+            Cwd,
+            Env,
+            StdinB64,
+            Files,
+            Dirs,
+        }
+        let mut r = Request::default();
+        let mut seen = 0u8;
+        while let Some(k) = fields.next_key::<Key>()? {
+            let bit = 1 << k as u8;
+            if seen & bit != 0 {
+                return Err(M::Error::custom("duplicate request field"));
+            }
+            seen |= bit;
+            match k {
+                Key::V => r.v = fields.next_value()?,
+                Key::Argv => r.argv = fields.next_value()?,
+                Key::Cwd => r.cwd = fields.next_value()?,
+                Key::Env => r.env = fields.next_value()?,
+                Key::StdinB64 => r.stdin_b64 = fields.next_value()?,
+                Key::Dirs => r.dirs = fields.next_value()?,
+                Key::Files => {
+                    let files: BTreeMap<String, Strict<File>> = fields.next_value()?;
+                    r.files = files.into_iter().map(|(p, Strict(f))| (p, f)).collect();
+                }
+            }
+        }
+        for k in [Key::V, Key::Argv, Key::Cwd] {
+            if seen & (1 << k as u8) == 0 {
+                return Err(M::Error::custom("missing request field"));
+            }
+        }
+        Ok(r)
+    }
+}
+pub(super) fn wire(r: NativeResponse) -> Reply {
+    Reply {
+        v: r.v,
+        status: r.status,
+        stdout_b64: B64.encode(r.stdout),
+        stderr_b64: B64.encode(r.stderr),
+        writes: r
+            .writes
+            .into_iter()
+            .map(|(p, f)| {
+                (
+                    p,
+                    File {
+                        mode: f.mode,
+                        data_b64: B64.encode(f.data),
+                    },
+                )
+            })
+            .collect(),
+        mkdirs: r.mkdirs,
+        removes: r.removes,
+    }
+}
+fn native(r: &Request) -> Result<NativeRequest> {
+    let mut size = r.stdin_b64.len();
+    if r.files.len() + r.dirs.len() > 4096 {
+        return Err("invalid request".into());
+    }
+    let mut files = BTreeMap::new();
+    for (p, f) in &r.files {
+        size = size.saturating_add(f.data_b64.len());
+        if size > LIMIT * 2 {
+            return Err("input limit".into());
+        }
+        files.insert(
+            p.clone(),
+            NativeFile {
+                mode: f.mode,
+                data: decode(&f.data_b64)?,
+            },
+        );
+    }
+    Ok(NativeRequest {
+        v: r.v,
+        cwd: r.cwd.clone(),
+        argv: r.argv.clone(),
+        env: r.env.clone(),
+        dirs: r.dirs.clone(),
+        files,
+        stdin: decode(&r.stdin_b64)?,
+    })
+}
+pub(super) fn legacy(r: &Request, ctx: protocol::Context) -> Option<Reply> {
+    if r.argv
+        .first()
+        .is_some_and(|n| !basename(n).is_empty() && !owns(n))
+    {
+        return None;
+    }
+    if (ctx.cancelled)() {
+        return Some(wire(failure(130, "cancelled")));
+    }
+    Some(wire(match native(r) {
+        Ok(r) => invoke_native(r, ctx)?,
+        Err(e) => {
+            let cmd = basename(r.argv.first().map_or("", String::as_str));
+            failure(
+                tool(cmd).map_or(1, Tool::error_status),
+                &format!("{cmd}: {e}"),
+            )
+        }
+    }))
+}
+pub fn execute(r: &Request) -> Option<Reply> {
+    legacy(r, Default::default())
+}
+pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
+    invoke_with_cancel(request, &|| false)
+}
+pub fn invoke_with_cancel(request: &[u8], cancelled: Cancel) -> Option<Vec<u8>> {
+    let reply = match (request.len() <= 3 * LIMIT)
+        .then(|| serde_json::from_slice::<Strict<Request>>(request).ok())
+        .flatten()
+    {
+        Some(Strict(r)) => legacy(
+            &r,
+            protocol::Context {
+                cancelled,
+                ..Default::default()
+            },
+        )?,
+        None => wire(failure(2, "invalid request")),
+    };
+    serde_json::to_vec(&reply).ok()
+}

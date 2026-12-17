@@ -24,4 +24,11 @@ directly instead of copying intermediate arms on the stack.
 
 The changes are in src/lib.rs, src/util/stack.rs, src/connection/mod.rs,
 src/sql/parser.rs and src/vm/codegen/{tree,expr,resolve,select,subquery}.rs.
-The remaining library modules come from the upstream release.
+The local cooperative interruption port also affects connection/{mod,
+vm_route,vm_route_ddl}.rs, vm/vdbe/{exec,exec_hot,exec_sort}.rs and
+util/sorter.rs under src. The original entry points supply an inert
+predicate. The interruptible variants borrow a predicate for a single
+call, through cached programs, write transactions and read-only page
+access. VM errors follow the existing statement cleanup path. The merge
+keeps the upstream comparison order and reuses its link array for the
+final permutation. The remaining modules come from the upstream release.

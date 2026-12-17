@@ -205,8 +205,11 @@ pub(super) fn run(c: &mut Context, argv: &[&str]) -> Result<()> {
         Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new(vars.iter().map(|(_, v)| v.clone())));
     let mut last = 4;
     let mut count = 0;
+    let mut budget = Budget::new(c.cancel);
     let mut eval = |input: Val, c: &mut Context| -> Result<()> {
+        budget.tick()?;
         for res in filter.id.run((ctx.clone(), input)).map(unwrap_valr) {
+            budget.tick()?;
             count += 1;
             if count > 65536 {
                 return Err("output count limit".into());

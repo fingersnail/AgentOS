@@ -26,6 +26,40 @@ use alloc::vec::Vec;
 
 use super::QueryResult;
 
+// A single opcode (e.g. COUNT or an overflow value) may walk many
+// pages. Check before fetching a snapshot page, without storing a borrowed
+// callback in the connection, its cache, or a 'static VFS file.
+struct CheckedRead<'a>(&'a dyn crate::pager::PageSource, &'a dyn Fn() -> bool);
+impl crate::pager::PageSource for CheckedRead<'_> {
+    fn page(&self, number: u32) -> Result<crate::pager::Page> {
+        if (self.1)() {
+            return Err(crate::Error::Error("cancelled".into()));
+        }
+        self.0.page(number)
+    }
+    fn header(&self) -> &crate::format::DatabaseHeader {
+        self.0.header()
+    }
+    fn usable_size(&self) -> usize {
+        self.0.usable_size()
+    }
+    fn page_count(&self) -> u32 {
+        self.0.page_count()
+    }
+    fn revalidate_cache(&self) {
+        self.0.revalidate_cache()
+    }
+    fn page_epoch(&self) -> Option<(u64, u64)> {
+        self.0.page_epoch()
+    }
+    fn max_page_count(&self, n: u32) -> Option<u32> {
+        self.0.max_page_count(n)
+    }
+    fn vtab_store(&self) -> Option<&crate::pager::write::VtabStore> {
+        self.0.vtab_store()
+    }
+}
+
 /// A program cache entry by statement.
 type StmtEntry = (Box<Statement>, Rc<Vdbe>);
 
@@ -688,14 +722,20 @@ impl Connection {
     /// before doing anything (`SQLITE_SCHEMA`) is prepared again against the
     /// reloaded schema and rerun, up to [`SQLITE_MAX_SCHEMA_RETRY`] times
     /// (`sqlite3Reprepare`).
-    pub(super) fn vm_query(&self, sql: &str, sel: &Select, params: &Params) -> Result<QueryResult> {
+    pub(super) fn vm_query(
+        &self,
+        sql: &str,
+        sel: &Select,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
         for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
             let prog = self.vm_prepare_cached(
                 |s| matches!(s, Statement::Select(c) if c == sel),
                 || Statement::Select(sel.clone()),
             )?;
             let cache = self.vm_stmt_cache();
-            let Some(r) = self.vm_run_select(&prog, params, Some(&cache)) else {
+            let Some(r) = self.vm_run_select(&prog, params, Some(&cache), cancelled) else {
                 continue;
             };
             if r.is_ok() && sql.len() <= VmStmtCache::MAX_TEXT && !self.auth_ignored.get() {
@@ -712,7 +752,12 @@ impl Connection {
     /// `sqlite3_reset`): no parse, no statement lookup. Takes and releases
     /// the same locks as the general path. `None` means "use the general
     /// path" (nothing has run).
-    pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
+    pub(super) fn vm_query_fast(
+        &self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Result<QueryResult>> {
         // Every `query` prepares its statement, which consults the
         // authorizer: with one, the general path runs.
         if self.shared_cache.is_some() || self.authorizer.borrow().is_some() {
@@ -746,7 +791,7 @@ impl Connection {
             release();
             return None;
         }
-        let r = self.vm_run_select(&prog, params, Some(&cache));
+        let r = self.vm_run_select(&prog, params, Some(&cache), cancelled);
         release();
         r
     }
@@ -784,7 +829,7 @@ impl Connection {
             named: Vec::new(),
         };
         let r = self
-            .vm_run_select(&prog, &params, None)
+            .vm_run_select(&prog, &params, None, &|| false)
             .unwrap_or_else(|| {
                 Err(crate::error::Error::Error(String::from(
                     "database schema has changed",
@@ -804,12 +849,17 @@ impl Connection {
         prog: &Vdbe,
         params: &Params,
         cache: Option<&VmStmtCache>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<Result<QueryResult>> {
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(prog, params, &mut bound);
+        let checked;
         let pager = match &self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
-            Backend::Read(r) => PagerRef::Read(r.as_ref()),
+            Backend::Read(r) => {
+                checked = CheckedRead(r.as_ref(), cancelled);
+                PagerRef::Read(&checked)
+            }
         };
         let mut env = VdbeEnv {
             main: pager,
@@ -825,7 +875,7 @@ impl Connection {
         };
         let mut rows = Vec::new();
         let r = loop {
-            match exec.step(&mut env) {
+            match exec.step_interruptible(&mut env, cancelled) {
                 Ok(StepResult::Row) => {
                     rows.push(exec.result_row().iter().map(mem_to_value).collect());
                 }
@@ -859,6 +909,7 @@ impl Connection {
         stmt: &Statement,
         sql: Option<&str>,
         params: &Params,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<usize> {
         // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
         // the halting OP_Halt's P2 below (update/delete package); RETURNING
@@ -875,7 +926,7 @@ impl Connection {
         for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
             let prog = self.vm_prepare_cached(|s| s == stmt, || stmt.clone())?;
             let cache = self.vm_stmt_cache();
-            let Some(r) = self.vm_dml_run(&prog, params, Some(cache)) else {
+            let Some(r) = self.vm_dml_run(&prog, params, Some(cache), cancelled) else {
                 self.reopen_stmt_savepoint()?;
                 continue;
             };
@@ -913,7 +964,12 @@ impl Connection {
     /// when the text last ran); it then makes the same calls in the same
     /// order (schema-cookie checks, write lock, statement savepoint, commit).
     /// `None` means "use the general path" (nothing has run).
-    pub(super) fn vm_dml_fast(&mut self, sql: &str, params: &Params) -> Option<Result<usize>> {
+    pub(super) fn vm_dml_fast(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Result<usize>> {
         if self.exec_depth.get() != 1
             || self.shared_cache.is_some()
             || self.has_authorizer()
@@ -959,14 +1015,16 @@ impl Connection {
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
-        let r = self.run_dml_atomic_with(|c| match c.vm_dml_run(&prog, params, Some(cache)) {
-            Some(r) => r,
-            // `SQLITE_SCHEMA` before the program did anything: prepare the
-            // statement again, as on the general path.
-            None => {
-                c.reopen_stmt_savepoint()?;
-                let stmt = c.parse_cached(sql)?;
-                c.vm_dml(&stmt, Some(sql), params)
+        let r = self.run_dml_atomic_with(|c| {
+            match c.vm_dml_run(&prog, params, Some(cache), cancelled) {
+                Some(r) => r,
+                // `SQLITE_SCHEMA` before the program did anything: prepare the
+                // statement again, as on the general path.
+                None => {
+                    c.reopen_stmt_savepoint()?;
+                    let stmt = c.parse_cached(sql)?;
+                    c.vm_dml(&stmt, Some(sql), params, cancelled)
+                }
             }
         });
         self.write_target.set(prev_write);
@@ -981,6 +1039,7 @@ impl Connection {
         prog: &Rc<Vdbe>,
         params: &Params,
         cache: Option<Rc<VmStmtCache>>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<Result<usize>> {
         let prog = Rc::clone(prog);
         self.stmt_keep_partial.set(false);
@@ -1053,7 +1112,7 @@ impl Connection {
                     row_changes: record.then_some(&mut changes),
                     aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
                 };
-                exec.step(&mut env)
+                exec.step_interruptible(&mut env, cancelled)
             };
             // A function registered with a connection argument: the
             // program is suspended on its OP_Function; call it with the

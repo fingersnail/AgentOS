@@ -980,7 +980,9 @@ impl Machine {
                         .into_iter()
                         .flat_map(|m| m.keys().cloned())
                         .collect();
+                    let mut budget = Budget::new(c.cancel);
                     for key in keys {
+                        budget.tick()?;
                         self.set(k, Val::Input(key));
                         let f = self.block(c, body)?;
                         if f != Flow::Continue {
@@ -1138,7 +1140,9 @@ pub(super) fn run(c: &mut Context, args: &[&str]) -> Result<()> {
             m.set("FNR", Val::Num(0.));
             let b = c.input(path)?;
             let s = core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 input")?;
+            let mut budget = Budget::new(c.cancel);
             for row in s.split_terminator('\n') {
+                budget.tick()?;
                 for key in ["NR", "FNR"] {
                     m.set(key, Val::Num(m.get(key).num() + 1.))
                 }

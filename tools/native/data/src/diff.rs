@@ -4,7 +4,7 @@ use core::ops::Range;
 
 type Change = (Range<usize>, Range<usize>);
 
-fn changes(a: &[&[u8]], b: &[&[u8]]) -> Result<Vec<Change>> {
+fn changes(cancel: Cancel, a: &[&[u8]], b: &[&[u8]]) -> Result<Vec<Change>> {
     let start = a.iter().zip(b).take_while(|(a, b)| a == b).count();
     let end = a[start..]
         .iter()
@@ -25,9 +25,11 @@ fn changes(a: &[&[u8]], b: &[&[u8]]) -> Result<Vec<Change>> {
         .ok_or("comparison limit")?;
     let mut step = vec![0u8; cells];
     let mut score = vec![0u32; b.len() + 1];
+    let mut budget = Budget::new(cancel);
     for (i, x) in a.iter().enumerate().rev() {
         let mut diag = 0;
         for (j, y) in b.iter().enumerate().rev() {
+            budget.tick()?;
             let old = score[j];
             if x == y {
                 score[j] = diag + 1;
@@ -181,7 +183,7 @@ pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
     }
     let x: Vec<_> = x.split_inclusive(|v| *v == 10).collect();
     let y: Vec<_> = y.split_inclusive(|v| *v == 10).collect();
-    let edits = changes(&x, &y)?;
+    let edits = changes(c.cancel, &x, &y)?;
     if let Some(n) = context {
         // v1 carries modes and bytes only. Never invent a modification time.
         c.emit(format!("--- {left}\n+++ {right}\n").as_bytes())?;

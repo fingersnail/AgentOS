@@ -634,9 +634,14 @@ impl Graph {
     /// Parse Turtle with explicit prefixes and absolute IRIs. No network,
     /// implicit files, inferred triples or external namespace service.
     pub fn parse(s: &str) -> Result<Self> {
+        Self::parse_checked(s, &|| false)
+    }
+    fn parse_checked(s: &str, cancel: Cancel) -> Result<Self> {
+        let mut budget = Budget::new(cancel);
         let mut p = Parser::new(s, false)?;
         let mut patterns = vec![];
         while !p.peek().is_empty() {
+            budget.tick()?;
             if !p.prefix()? {
                 p.triples(&mut patterns)?
             }
@@ -644,6 +649,7 @@ impl Graph {
         let mut g = Self::default();
         let mut seen = BTreeSet::new();
         for pat in patterns {
+            budget.tick()?;
             let [Slot::Value(s), Slot::Value(p), Slot::Value(o)] = pat else {
                 return Err("variable in Turtle".into());
             };
@@ -663,6 +669,10 @@ impl Graph {
     /// Join the solution mappings before applying group filters. ORDER BY
     /// may refer to variables not present in the final projection.
     pub fn select(&self, s: &str) -> Result<Selection> {
+        self.select_checked(s, &|| false)
+    }
+    fn select_checked(&self, s: &str, cancel: Cancel) -> Result<Selection> {
+        let mut budget = Budget::new(cancel);
         let q = Parser::new(s, true)?.query()?;
         let mut rows = vec![Row::new()];
         let mut work = 0;
@@ -670,6 +680,7 @@ impl Graph {
             let mut next = vec![];
             let mut cells = 0;
             for row in &rows {
+                budget.tick()?;
                 let candidates = pattern
                     .iter()
                     .zip(&self.by_term)
@@ -680,6 +691,7 @@ impl Graph {
                     .min_by_key(|list| list.len());
                 for n in 0..candidates.map_or(self.triples.len(), <[usize]>::len) {
                     let triple = &self.triples[candidates.map_or(n, |idx| idx[n])];
+                    budget.tick()?;
                     work += 1;
                     if work > 8 * LIMIT {
                         return Err("join work limit".into());
@@ -701,24 +713,37 @@ impl Graph {
         if q.filters.len().saturating_mul(rows.len()) > LIMIT {
             return Err("filter work limit".into());
         }
-        rows.retain(|r| {
-            q.filters
-                .iter()
-                .all(|f| f.eval(r).as_ref().is_some_and(truth))
-        });
-        if !q.order.is_empty() {
-            rows.sort_by(|a, b| {
-                for (k, desc) in &q.order {
-                    let cmp = match (a.get(k), b.get(k)) {
-                        (Some(x), Some(y)) => x.compare(y),
-                        (x, y) => x.cmp(&y),
-                    };
-                    if !cmp.is_eq() {
-                        return if *desc { cmp.reverse() } else { cmp };
+        if !q.filters.is_empty() {
+            let mut kept = 0;
+            'row: for i in 0..rows.len() {
+                for f in &q.filters {
+                    budget.tick()?;
+                    if !f.eval(&rows[i]).as_ref().is_some_and(truth) {
+                        continue 'row;
                     }
                 }
-                Ordering::Equal
-            })
+                rows.swap(i, kept);
+                kept += 1;
+            }
+            rows.truncate(kept);
+        }
+        if !q.order.is_empty() {
+            rows = graphitesql::util::sorter::try_sqlite_sort_by(
+                rows,
+                |a, b| {
+                    for (k, desc) in &q.order {
+                        let cmp = match (a.get(k), b.get(k)) {
+                            (Some(x), Some(y)) => x.compare(y),
+                            (x, y) => x.cmp(&y),
+                        };
+                        if !cmp.is_eq() {
+                            return if *desc { cmp.reverse() } else { cmp };
+                        }
+                    }
+                    Ordering::Equal
+                },
+                || budget.tick(),
+            )?;
         }
         let mut seen = BTreeSet::new();
         let mut data = vec![];
@@ -727,6 +752,7 @@ impl Graph {
             return Err("projection limit".into());
         }
         for r in rows {
+            budget.tick()?;
             if data.len() >= q.limit {
                 break;
             }
@@ -755,8 +781,11 @@ pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
             "--data" | "-d" => path = Some(args.next().ok_or("missing data path")?),
             "--query" | "-q" => {
                 query = Some(
-                    String::from_utf8(c.input(args.next().ok_or("missing query path")?)?)
-                        .map_err(|_| "invalid UTF-8 query")?,
+                    String::from_utf8(
+                        c.input(args.next().ok_or("missing query path")?)?
+                            .into_owned(),
+                    )
+                    .map_err(|_| "invalid UTF-8 query")?,
                 )
             }
             "--results" => {
@@ -771,8 +800,11 @@ pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
         }
     }
     let b = c.input(path.unwrap_or("-"))?;
-    let graph = Graph::parse(core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 graph")?)?;
-    let result = graph.select(&query.ok_or("missing query")?)?;
+    let graph = Graph::parse_checked(
+        core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 graph")?,
+        c.cancel,
+    )?;
+    let result = graph.select_checked(&query.ok_or("missing query")?, c.cancel)?;
     let sep = if csv { b"," } else { b"\t" };
     let end = if csv { b"\r\n".as_slice() } else { b"\n" };
     for (i, k) in result.variables.iter().enumerate() {

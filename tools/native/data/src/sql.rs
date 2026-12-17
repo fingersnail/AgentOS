@@ -9,12 +9,7 @@ use graphitesql::{
 };
 pub use graphitesql::{Connection, Params, QueryResult, Value};
 
-/// Provide one immutable workspace revision. The owner checks access once
-/// before opening the revision and keeps it pinned until the connection drops.
-pub trait Pages {
-    fn size(&self) -> u64;
-    fn read_exact_at(&self, offset: u64, dest: &mut [u8]) -> Result<()>;
-}
+pub use protocol::Pages;
 struct Snapshot(Rc<dyn Pages>);
 fn denied() -> db::Error {
     db::Error::Io("read-only snapshot".into())
@@ -101,6 +96,7 @@ impl Shell {
         if result.rows.is_empty() {
             return Ok(());
         }
+        let mut budget = Budget::new(c.cancel);
         let mut widths = vec![0; result.columns.len()];
         if self.mode == "column" {
             for (i, w) in widths.iter_mut().enumerate() {
@@ -108,6 +104,7 @@ impl Shell {
                     *w = result.columns[i].len()
                 }
                 for row in &result.rows {
+                    budget.tick()?;
                     if let Some(v) = row.get(i) {
                         *w = (*w).max(to_text(v).len())
                     }
@@ -200,6 +197,7 @@ impl Shell {
             render(c, &names, true)?
         }
         for (i, row) in result.rows.iter().enumerate() {
+            budget.tick()?;
             if self.mode == "json" {
                 c.emit(if i > 0 { b",\n" } else { b"[" })?
             }
@@ -214,6 +212,7 @@ impl Shell {
         Ok(())
     }
     fn statement(&mut self, c: &mut Context, db: &mut Connection, s: &str) -> Result<()> {
+        check_cancel(c.cancel)?;
         let s = s.trim();
         if s.is_empty() {
             return Ok(());
@@ -233,14 +232,17 @@ impl Shell {
         }
         let params = Params::default();
         let result = match stmt {
-            Stmt::Select(_) | Stmt::Explain { .. } => db.query(s),
+            Stmt::Select(_) | Stmt::Explain { .. } => {
+                db.query_params_interruptible(s, &params, c.cancel)
+            }
             Stmt::Begin(_)
             | Stmt::Commit
             | Stmt::Rollback
             | Stmt::Savepoint(_)
             | Stmt::Release(_)
             | Stmt::RollbackTo(_) => {
-                db.execute(s).map_err(|e| e.to_string())?;
+                db.execute_params_interruptible(s, &params, c.cancel)
+                    .map_err(|e| e.to_string())?;
                 return Ok(());
             }
             Stmt::Pragma(p) => {
@@ -265,7 +267,7 @@ impl Shell {
                 if !self.readonly {
                     self.dirty = true
                 }
-                db.execute_pragma(s, &params)
+                db.execute_pragma_interruptible(s, &params, c.cancel)
             }
             Stmt::Vacuum { into: Some(_), .. }
             | Stmt::Attach { .. }
@@ -279,9 +281,10 @@ impl Shell {
                 }
                 self.dirty = true;
                 if matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) {
-                    db.execute_returning(s, &params)
+                    db.execute_returning_interruptible(s, &params, c.cancel)
                 } else {
-                    db.execute(s).map_err(|e| e.to_string())?;
+                    db.execute_params_interruptible(s, &params, c.cancel)
+                        .map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }
@@ -338,7 +341,9 @@ impl Shell {
                         "SELECT name FROM sqlite_master WHERE type='index'{cond} ORDER BY name"
                     ),
                 };
-                let result = db.query(&query).map_err(|e| e.to_string())?;
+                let result = db
+                    .query_params_interruptible(&query, &Params::default(), c.cancel)
+                    .map_err(|e| e.to_string())?;
                 let names: Vec<_> = result
                     .rows
                     .iter()
@@ -385,12 +390,14 @@ impl Shell {
             return Err("SQL include depth".into());
         }
         let mut pending = String::new();
+        let mut budget = Budget::new(c.cancel);
         for line in source.split_inclusive('\n') {
             if pending.trim().is_empty() && line.trim_start().starts_with('.') {
                 self.dot(c, db, line.trim(), depth)?;
                 continue;
             }
             for segment in line.split_inclusive(';') {
+                budget.tick()?;
                 if pending.len() + segment.len() > 65536 {
                     return Err("SQL statement size".into());
                 }
@@ -408,28 +415,34 @@ impl Shell {
 /// revision is supplied separately from the sparse v1 files (e.g. .read
 /// scripts). Never infer a file from a host path or ignore a path mismatch.
 pub fn execute_snapshot(req: &Request, path: &str, mode: u16, revision: Rc<dyn Pages>) -> Reply {
-    let mut c = Context::new(req);
-    let result = c.validate().and_then(|_| {
-        if req.argv[0].rsplit('/').next() != Some("sqlite3")
-            || !canonical(path)
-            || mode > 0o7777
-            || req.files.contains_key(path)
-        {
+    if req.argv.first().is_none_or(|n| basename(n) != "sqlite3") {
+        return wire(failure(1, "invalid database snapshot"));
+    }
+    legacy(
+        req,
+        protocol::Context {
+            snapshot: Some(protocol::Snapshot {
+                path: path.into(),
+                mode,
+                pages: revision,
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("known command")
+}
+pub(super) fn run(c: &mut Context, a: &[&str], snapshot: Option<protocol::Snapshot>) -> Result<()> {
+    if let Some(s) = snapshot {
+        if !canonical(&s.path) || !valid_mode(s.mode) || c.req.files.contains_key(&s.path) {
             return Err("invalid database snapshot".into());
         }
-        if mode & 0o400 == 0 {
-            return Err(format!("{path}: Permission denied"));
+        if s.mode & 0o400 == 0 {
+            return Err(format!("{}: Permission denied", s.path));
         }
-        let args: Vec<_> = req.argv[1..].iter().map(String::as_str).collect();
-        run_db(&mut c, &args, Some((path, revision)))
-    });
-    if let Err(e) = result {
-        c.error(1, &format!("sqlite3: {e}"))
+        run_db(c, a, Some((&s.path, s.pages)))
+    } else {
+        run_db(c, a, None)
     }
-    c.reply()
-}
-pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
-    run_db(c, a, None)
 }
 // Do not leave a connection or its construction temporaries on a carrier
 // for the full duration of parsing, planning and execution.
@@ -476,7 +489,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
     }
     let name = name.unwrap_or(":memory:");
     let in_memory = name == ":memory:" || name.is_empty();
-    let mut original = vec![];
+    let mut original: Cow<[u8]> = Cow::Borrowed(&[]);
     let mut db = if let Some((path, revision)) = snapshot {
         if in_memory || c.path(name)? != path {
             return Err("database path does not match snapshot".into());
@@ -488,7 +501,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
             let p = c.path(name)?;
             if let Some(f) = c.file(&p) {
                 shell.readonly |= f.mode & 0o200 == 0;
-                original = c.read(name)?
+                original = c.bytes(name)?
             } else if shell.readonly {
                 return Err(format!("{name}: No such file or directory"));
             } else {
@@ -505,13 +518,16 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
     let result = commands
         .iter()
         .try_for_each(|s| shell.batch(c, &mut db, s, 0));
+    // The database is private. On interruption drop the whole image,
+    // including prior local commits, without serializing or issuing more SQL.
+    check_cancel(c.cancel)?;
     if !db.is_autocommit() {
         db.execute("ROLLBACK").map_err(|e| e.to_string())?;
     }
     if !in_memory && shell.dirty {
         let bytes = db.serialize().map_err(|e| e.to_string())?;
-        if original != bytes {
-            c.write(name, &bytes, 0o644, false)?
+        if original.as_ref() != bytes {
+            c.write(name, bytes, 0o644, false)?
         }
     }
     result

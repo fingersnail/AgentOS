@@ -581,3 +581,243 @@ fn numeric_keys_and_posix_alternatives() {
     assert_eq!(pipe(&["wc", "-L"], b"a\tb\n123\r4"), b"9\n");
     assert_eq!(pipe(&["wc", "-m"], "xé\n".as_bytes()), b"4\n");
 }
+
+fn request(argv: &[&str], stdin: Vec<u8>) -> NativeRequest {
+    NativeRequest {
+        v: 1,
+        cwd: "/work".into(),
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        stdin,
+        ..Default::default()
+    }
+}
+
+fn interrupt(r: NativeRequest, at: usize) {
+    let polls = core::cell::Cell::new(0);
+    // A one-shot signal must survive cleanup and error translation.
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() == at
+    };
+    let reply = invoke_native(
+        r,
+        protocol::Context {
+            cancelled: &stop,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(polls.get(), at);
+    assert_eq!(reply, failure(130, "cancelled"));
+}
+
+#[test]
+fn interrupt_in_flight_and_discard_effects() {
+    for (args, input) in [
+        (vec!["grep", "-c", "missing"], b"line\n".repeat(10000)),
+        (vec!["sed", "s/a/b/g"], b"a".repeat(24000)),
+        (vec!["awk", "{n++} END{print n}"], b"1\n".repeat(10000)),
+        (vec!["sort", "-u"], b"b\na\n".repeat(10000)),
+        (vec!["gzip", "-c"], vec![0; 256000]),
+        (
+            vec!["gunzip", "-c"],
+            codec::gzip(&vec![0; 256000], 6).unwrap(),
+        ),
+        (vec!["wc"], vec![32; 256000]),
+        (
+            vec![
+                "sqlite3",
+                "db",
+                "CREATE TABLE t(i); BEGIN; WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<5000) INSERT INTO t SELECT * FROM s; COMMIT;",
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "sqlite3",
+                ":memory:",
+                "WITH RECURSIVE t(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<10000) SELECT sum(i) FROM t;",
+            ],
+            vec![],
+        ),
+    ] {
+        interrupt(request(&args, input), 8)
+    }
+    // A finished first file already staged a write and a remove.
+    let mut r = request(&["gzip", "a", "b"], vec![]);
+    for (p, len) in [("/work/a", 32), ("/work/b", 260000)] {
+        r.files.insert(
+            p.into(),
+            NativeFile {
+                mode: 0o600,
+                data: vec![1; len],
+            },
+        );
+    }
+    interrupt(r, 10);
+    let mut r = request(&["sed", "-i.orig", "s/a/b/", "a", "b"], vec![]);
+    for (p, len) in [("/work/a", 1), ("/work/b", 5000)] {
+        r.files.insert(
+            p.into(),
+            NativeFile {
+                mode: 0o600,
+                data: b"a\n".repeat(len),
+            },
+        );
+    }
+    interrupt(r, 10);
+}
+
+#[test]
+fn cancelled_merge_and_cached_vm_are_reusable() {
+    use core::cell::Cell;
+    let steps = Cell::new(0);
+    let mut db = sql::Connection::open_memory().unwrap();
+    db.execute("CREATE TABLE t(i)").unwrap();
+    let insert = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<4096) INSERT INTO t SELECT * FROM s;";
+    let stop = || {
+        steps.set(steps.get() + 1);
+        steps.get() == 12
+    };
+    let params = sql::Params::default();
+    assert!(
+        db.execute_params_interruptible(insert, &params, &stop)
+            .is_err()
+    );
+    assert!(db.query("select i from t").unwrap().rows.is_empty());
+    db.execute(insert).unwrap();
+    let q = "select sum(i) from t";
+    let sum = db.query(q).unwrap();
+    steps.set(0);
+    assert!(db.query_params_interruptible(q, &params, &stop).is_err());
+    assert_eq!(db.query(q).unwrap().rows, sum.rows);
+    // The actual comparison loop must stop, even if no opcode is dispatched.
+    steps.set(0);
+    let mut budget = Budget::new(&stop);
+    let comparisons = Cell::new(0);
+    let r = graphitesql::util::sorter::try_sqlite_sort_by(
+        (0..4096).collect(),
+        |a, b| {
+            comparisons.set(comparisons.get() + 1);
+            a.cmp(b)
+        },
+        || budget.tick(),
+    );
+    assert_eq!(r.unwrap_err(), "cancelled");
+    assert_eq!(comparisons.get(), 11 * 256);
+}
+
+#[test]
+fn snapshot_count_stops_inside_single_opcode() {
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+    struct Image(Vec<u8>, Cell<usize>);
+    impl sql::Pages for Image {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, o: u64, b: &mut [u8]) -> Result<()> {
+            self.1.set(self.1.get() + 1);
+            b.copy_from_slice(&self.0[o as usize..][..b.len()]);
+            Ok(())
+        }
+    }
+    let mut db = sql::Connection::open_memory().unwrap();
+    db.execute_batch("CREATE TABLE t(x); WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<350) INSERT INTO t SELECT zeroblob(3200) FROM s;").unwrap();
+    let src = Rc::new(Image(db.serialize().unwrap(), Cell::new(0)));
+    assert!(src.0.len() > LIMIT);
+    let run = |cancelled: &dyn Fn() -> bool| {
+        invoke_native(
+            request(&["/bin/sqlite3", "db", "select count(*) from t;"], vec![]),
+            protocol::Context {
+                cancelled,
+                snapshot: Some(protocol::Snapshot {
+                    path: "/work/db".into(),
+                    mode: 0o400,
+                    pages: src.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let normal = run(&|| false);
+    assert_eq!(normal.stdout, b"350\n");
+    let all = src.1.replace(0);
+    assert!(all > 64);
+    assert_eq!(run(&|| src.1.get() >= 16), failure(130, "cancelled"));
+    assert_eq!(src.1.get(), 16);
+}
+
+#[test]
+fn cancelled_stream_does_not_fetch_the_next_chunk() {
+    use core::cell::Cell;
+    let reads = Cell::new(0);
+    let chunks = (0..128).map(|_| {
+        reads.set(reads.get() + 1);
+        b"nonmatch\n"
+    });
+    assert_eq!(
+        grep_stream_with_cancel(&["grep", "absent"], chunks, |_| panic!(), &|| reads.get()
+            == 3)
+        .unwrap_err(),
+        "cancelled"
+    );
+    assert_eq!(reads.get(), 3);
+}
+
+#[test]
+fn raw_and_v1_agree_for_aliases_binary_and_limits() {
+    for args in [
+        vec!["/bin/egrep", "X"],
+        vec!["fgrep", "Y"],
+        vec!["rg", "X"],
+        vec!["gzip", "-c"],
+        vec!["gunzip"],
+        vec!["zcat"],
+        vec!["sqlite3", ":memory:", "SELECT 4;"],
+    ] {
+        assert!(owns(args[0]));
+        let input = b"X\x00\xff\n".to_vec();
+        let raw = invoke_native(request(&args, input.clone()), Default::default()).unwrap();
+        assert_eq!(wire(raw), run(&args, &input, &[]));
+    }
+    assert!(invoke_native(request(&["other"], vec![]), Default::default()).is_none());
+    let invalid = invoke_native(request(&["wc"], vec![0; LIMIT + 1]), Default::default()).unwrap();
+    assert!(invalid.status != 0 && invalid.stdout.is_empty());
+    let r = invoke_with_cancel(br#"{"v":1,"argv":["gzip"],"cwd":"/"}"#, &|| true).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Reply>(&r).unwrap(),
+        wire(failure(130, "cancelled"))
+    );
+}
+
+#[test]
+fn stable_merges_across_files_and_strict_v1() {
+    let mut rows = Vec::new();
+    for i in 0..1803 {
+        rows.push(format!("{} {i}\n", i * 317 % 17));
+    }
+    let first = rows[..732].concat();
+    let second = rows[732..].concat();
+    let sorted = run(
+        &["sort", "-s", "-k1,1n", "one", "two"],
+        b"",
+        &[
+            ("/work/one", 0o400, first.as_bytes()),
+            ("/work/two", 0o600, second.as_bytes()),
+        ],
+    );
+    rows.sort_by_key(|r| r.split_once(' ').unwrap().0.parse::<u32>().unwrap());
+    assert_eq!(out(sorted), rows.concat().as_bytes());
+    for b in [
+        br#"{"v":1,"argv":["wc"],"cwd":"/","extra":0}"#.as_slice(),
+        br#"{"v":1,"argv":["wc"],"cwd":"/","files":{"/x":{"mode":384,"data_b64":"","extra":0}}}"#,
+        br#"{"v":1,"v":1,"argv":["wc"],"cwd":"/"}"#,
+    ] {
+        assert_eq!(
+            serde_json::from_slice::<Reply>(&invoke(b).unwrap()).unwrap(),
+            wire(failure(2, "invalid request"))
+        );
+    }
+}

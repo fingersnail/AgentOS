@@ -6,11 +6,8 @@ fn lines(b: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
 fn body(b: &[u8]) -> &[u8] {
     b.strip_suffix(b"\n").unwrap_or(b)
 }
-fn opts<'a>(
-    a: &[&'a str],
-    takes: &str,
-    flags: &str,
-) -> Result<(Vec<(char, &'a str)>, Vec<&'a str>)> {
+type Options<'a> = (Vec<(char, &'a str)>, Vec<&'a str>);
+fn opts<'a>(a: &[&'a str], takes: &str, flags: &str) -> Result<Options<'a>> {
     let mut o = vec![];
     let mut f = vec![];
     let mut it = a.iter().copied();
@@ -85,12 +82,17 @@ fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
         } else {
             sign == Some(b'-')
         };
+        let mut budget = Budget::new(c.cancel);
+        let mut add = |n: usize, b: &[u8]| -> Result<usize> {
+            budget.tick()?;
+            Ok(n + b.len())
+        };
         let len = if bytes {
             n.min(data.len())
         } else if from_end {
-            lines(&data).rev().take(n).map(<[u8]>::len).sum()
+            lines(&data).rev().take(n).try_fold(0, &mut add)?
         } else {
-            lines(&data).take(n).map(<[u8]>::len).sum()
+            lines(&data).take(n).try_fold(0, &mut add)?
         };
         let cut = if from_end { data.len() - len } else { len };
         c.emit(if tail { &data[cut..] } else { &data[..cut] })?
@@ -163,7 +165,10 @@ fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
         let b = c.input(p)?;
         size += b.len();
         let mut wc = Counts::default();
-        wc.update(&b)?;
+        for chunk in b.chunks(16384) {
+            check_cancel(c.cancel)?;
+            wc.update(chunk)?;
+        }
         let [newlines, words, bytes, width] = wc.totals();
         let chars = if utf8 && mask.contains('m') {
             b.utf8_chunks()
@@ -275,15 +280,22 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
             s,
         ));
     }
-    let mut data = vec![];
+    let mut inputs = vec![];
+    let mut size = 0;
     for p in operands(files) {
         let b = c.input(p)?;
-        extend(&mut data, &b)?;
-        if !b.is_empty() && !b.ends_with(b"\n") {
-            extend(&mut data, b"\n")?
+        size += b.len() + usize::from(!b.is_empty() && !b.ends_with(b"\n"));
+        if size > LIMIT {
+            return Err("output limit".into());
         }
+        inputs.push(b);
     }
-    let mut rows: Vec<_> = lines(&data).map(body).collect();
+    let mut budget = Budget::new(c.cancel);
+    let mut rows = Vec::new();
+    for row in inputs.iter().flat_map(|b| lines(b)) {
+        budget.tick()?;
+        rows.push(body(row));
+    }
     fn field(b: &[u8], s: Option<u8>, i: usize, j: usize) -> &[u8] {
         let mut n = 0;
         let mut start = None;
@@ -334,17 +346,65 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
             ord
         }
     };
-    rows.sort_by(compare);
-    if has('u') {
-        rows.dedup_by(|x, y| compare(x, y).is_eq())
+    // Bound the non-interruptible leaf sort. Merge stably, keeping
+    // the earlier record for equal keys even across batch boundaries.
+    let mut width = 256;
+    for run in rows.chunks_mut(width) {
+        check_cancel(c.cancel)?;
+        run.sort_by(compare);
     }
-    let mut out = vec![];
+    let mut scratch = Vec::new();
+    while width < rows.len() {
+        scratch.clear();
+        scratch.reserve(rows.len());
+        for run in rows.chunks(width * 2) {
+            let (mut left, mut right) = run.split_at(width.min(run.len()));
+            while !left.is_empty() && !right.is_empty() {
+                budget.tick()?;
+                // Long runs (including repeated keys) can be copied as a
+                // block. Only the left run may include ties.
+                let (side, pivot, ties) = if !compare(&left[0], &right[0]).is_gt() {
+                    (&mut left, right[0], true)
+                } else {
+                    (&mut right, left[0], false)
+                };
+                let before = |x: &&[u8]| {
+                    if ties {
+                        !compare(x, &pivot).is_gt()
+                    } else {
+                        compare(x, &pivot).is_lt()
+                    }
+                };
+                let n = if side.len() >= 8 && before(&side[7]) {
+                    check_cancel(c.cancel)?;
+                    8 + side[8..].partition_point(before)
+                } else {
+                    1
+                };
+                scratch.extend_from_slice(&side[..n]);
+                *side = &side[n..];
+            }
+            for chunk in [left, right].into_iter().flat_map(|run| run.chunks(1024)) {
+                check_cancel(c.cancel)?;
+                scratch.extend_from_slice(chunk);
+            }
+        }
+        core::mem::swap(&mut rows, &mut scratch);
+        width *= 2;
+    }
+    let mut previous = None;
+    let mut out = Vec::with_capacity(size);
     for row in rows {
+        budget.tick()?;
+        if has('u') && previous.is_some_and(|prev| compare(&prev, &row).is_eq()) {
+            continue;
+        }
+        previous = Some(row);
         extend(&mut out, row)?;
         extend(&mut out, b"\n")?
     }
     if let Some(p) = get('o') {
-        c.write(p, &out, 0o644, false)
+        c.write(p, out, 0o644, false)
     } else {
         c.emit(&out)
     }
@@ -358,7 +418,9 @@ fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
     let data = c.input(f.first().unwrap_or(&"-"))?;
     let mut rows = lines(&data).map(body).peekable();
     let mut out = vec![];
+    let mut budget = Budget::new(c.cancel);
     while let Some(row) = rows.next() {
+        budget.tick()?;
         let mut n = 1;
         while rows
             .next_if(|v| {
@@ -370,6 +432,7 @@ fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
             })
             .is_some()
         {
+            budget.tick()?;
             n += 1
         }
         if (has('d') && n == 1) || (has('u') && n > 1) {
@@ -382,7 +445,7 @@ fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
         extend(&mut out, b"\n")?
     }
     if f.len() == 2 && f[1] != "-" {
-        c.write(f[1], &out, 0o644, false)
+        c.write(f[1], out, 0o644, false)
     } else {
         c.emit(&out)
     }
@@ -425,7 +488,9 @@ fn cut(c: &mut Context, a: &[&str]) -> Result<()> {
     }
     for p in operands(f) {
         let data = c.input(p)?;
+        let mut budget = Budget::new(c.cancel);
         for row in lines(&data).map(body) {
+            budget.tick()?;
             if fields && !row.contains(&delim) {
                 if skip {
                     continue;
@@ -544,11 +609,14 @@ fn tr(c: &mut Context, a: &[&str]) -> Result<()> {
             collapse[x as usize] = true
         }
     }
-    for x in core::mem::take(&mut c.stdin) {
-        if let Some(b) = map[x as usize]
-            && (!collapse[b as usize] || c.out.last() != Some(&b))
-        {
-            c.emit(&[b])?
+    for chunk in core::mem::take(&mut c.stdin).chunks(16384) {
+        check_cancel(c.cancel)?;
+        for &x in chunk {
+            if let Some(b) = map[x as usize]
+                && (!collapse[b as usize] || c.out.last() != Some(&b))
+            {
+                c.emit(&[b])?
+            }
         }
     }
     Ok(())

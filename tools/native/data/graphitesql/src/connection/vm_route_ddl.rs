@@ -363,7 +363,11 @@ impl Connection {
 
     /// Run `prog` to completion on the main database, with the DDL area's
     /// inputs set from the connection. Returns the program's DDL outputs.
-    fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
+    fn vm_run_ddl_program(
+        &mut self,
+        prog: &Vdbe,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<vm::vdbe::exec_ddl::DdlExec> {
         let stmt_journal = prog.uses_stmt_journal && matches!(self.backend, Backend::Write(_));
         self.vm_vtab_stmt_begin(stmt_journal)?;
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
@@ -428,7 +432,7 @@ impl Connection {
                     row_changes: None,
                     aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
                 };
-                exec.step(&mut env)
+                exec.step_interruptible(&mut env, cancelled)
             };
             // A statement the program prepares (pragma_quick_check,
             // sqlite_check_type): it sees the schema the program's
@@ -542,7 +546,7 @@ impl Connection {
             return Ok(());
         }
         let prog = self.vm_compile_ddl(stmt, "", false)?;
-        self.vm_run_ddl_program(&prog).map(|_| ())
+        self.vm_run_ddl_program(&prog, &|| false).map(|_| ())
     }
 
     /// A row-returning `PRAGMA` run through `query`.
@@ -615,9 +619,10 @@ impl Connection {
         stmt: &Statement,
         sql: &str,
         _params: &Params,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<usize> {
         if let Statement::Pragma(pr) = stmt {
-            return self.vm_route_pragma(pr, sql);
+            return self.vm_route_pragma(pr, sql, cancelled);
         }
         if !matches!(
             stmt,
@@ -653,7 +658,7 @@ impl Connection {
             // The program only validates and records the request; the
             // connection carries it out (sqlite3RunVacuum, attachFunc,
             // detachFunc).
-            let r = self.vm_run_ddl_program(&prog).and_then(|d| {
+            let r = self.vm_run_ddl_program(&prog, cancelled).and_then(|d| {
                 match d.request {
                     Some(DdlRequest::Attach { file, name }) => self.exec_attach(
                         file.as_deref().unwrap_or_default(),
@@ -711,7 +716,7 @@ impl Connection {
         (|| {
             self.backend.writer()?.savepoint(SP);
             self.savepoint_attached(SP)?;
-            let r = self.vm_run_ddl_program(&prog).and_then(|d| {
+            let r = self.vm_run_ddl_program(&prog, cancelled).and_then(|d| {
                 self.schema = Schema::read(self.backend.source())?;
                 self.vm_reload_aux_schemas()?;
                 // OP_SqlExec: CREATE TABLE's `SELECT*FROM` of a table with
@@ -1197,7 +1202,12 @@ impl Connection {
     /// `PRAGMA` through `execute` on the VM: compile (which may change the
     /// connection, as `sqlite3Pragma` does), then run the program, its
     /// rows discarded.
-    fn vm_route_pragma(&mut self, pr: &Pragma, sql: &str) -> Result<usize> {
+    fn vm_route_pragma(
+        &mut self,
+        pr: &Pragma,
+        sql: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
         let stmt = Statement::Pragma(pr.clone());
         let prog = self.vm_compile_ddl(&stmt, sql, false)?;
         self.vm_apply_pragma_effects(&prog.pragma_effects)?;
@@ -1205,7 +1215,7 @@ impl Connection {
             op.opcode == vm::opcodes::OP_SetCookie || op.opcode == vm::opcodes::OP_IncrVacuum
         });
         if !pages {
-            let r = self.vm_run_ddl_program(&prog).and_then(|d| {
+            let r = self.vm_run_ddl_program(&prog, cancelled).and_then(|d| {
                 self.vm_apply_journal_changes(&d.journal_changes)?;
                 // OP_SqlExec (PRAGMA optimize's ANALYZEs), outside any
                 // capture of this program's rows.
@@ -1215,7 +1225,7 @@ impl Connection {
                     if p1 & 0x02 != 0 {
                         self.analysis_limit.set(i64::from(*p2));
                     }
-                    let r = self.execute(z);
+                    let r = self.execute_params_interruptible(z, &Params::default(), cancelled);
                     self.analysis_limit.set(saved);
                     if r.is_err() {
                         self.vm_pragma.borrow_mut().captured = captured.clone();
@@ -1232,7 +1242,7 @@ impl Connection {
         self.backend.writer()?.savepoint(SP);
         {
             self.savepoint_attached(SP)?;
-            let r = self.vm_run_ddl_program(&prog);
+            let r = self.vm_run_ddl_program(&prog, cancelled);
             if r.is_ok() {
                 let _ = self.backend.writer()?.release_savepoint(SP);
                 self.release_attached(SP)?;
@@ -1258,11 +1268,21 @@ impl Connection {
     /// page. A statement that is not a `PRAGMA` returns no columns and no
     /// rows.
     pub fn execute_pragma(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
+        self.execute_pragma_interruptible(sql, params, &|| false)
+    }
+
+    /// The callback is borrowed for this call only, including cache hits.
+    pub fn execute_pragma_interruptible(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
         let prev = self.vm_pragma.borrow_mut().captured.replace(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
         });
-        let r = self.execute_params(sql, params);
+        let r = self.execute_params_interruptible(sql, params, cancelled);
         let got = core::mem::replace(&mut self.vm_pragma.borrow_mut().captured, prev);
         r?;
         Ok(got.unwrap_or(QueryResult {

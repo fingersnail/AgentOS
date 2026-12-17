@@ -197,10 +197,18 @@ fn parse_search<'a>(
     ))
 }
 impl Search {
-    fn matched_parts(&self, row: &[u8], mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn matched_parts(
+        &self,
+        row: &[u8],
+        budget: &mut Budget,
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         if self.alternatives.is_empty() {
-            for m in self.re.find_iter(row).filter(|m| !m.is_empty()) {
-                emit(m.as_bytes())?;
+            for m in self.re.find_iter(row) {
+                budget.tick()?;
+                if !m.is_empty() {
+                    emit(m.as_bytes())?;
+                }
             }
             return Ok(());
         }
@@ -212,6 +220,7 @@ impl Search {
             .flatten()
             .min_by_key(|m| (m.start(), core::cmp::Reverse(m.end())))
         {
+            budget.tick()?;
             let next = if m.is_empty() {
                 m.end() + 1
             } else {
@@ -234,12 +243,15 @@ impl Search {
         label: &str,
         multi: bool,
         chunks: I,
+        cancel: Cancel,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
         let has = |k| self.flags.contains(k);
+        let mut budget = Budget::new(cancel);
         let mut count = 0;
         let mut n = 0u64;
         let mut line = |row: &[u8]| -> Result<bool> {
+            budget.tick()?;
             n = n.checked_add(1).ok_or("too many lines")?;
             if self.re.is_match(row) == has('v') {
                 return Ok(true);
@@ -262,7 +274,7 @@ impl Search {
                 };
                 if has('o') {
                     if !has('v') {
-                        self.matched_parts(row, print)?
+                        self.matched_parts(row, &mut budget, print)?
                     }
                 } else {
                     print(row)?
@@ -271,7 +283,7 @@ impl Search {
             Ok(count < self.max)
         };
         if self.max > 0 {
-            records(chunks, &mut line)?;
+            records(chunks, cancel, &mut line)?;
         }
         if !has('q') {
             if has('l') || has('L') {
@@ -292,10 +304,14 @@ impl Search {
 }
 fn records<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
     chunks: I,
+    cancel: Cancel,
     mut line: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<()> {
     let mut partial = Vec::new();
-    for chunk in chunks {
+    let mut chunks = chunks.into_iter();
+    loop {
+        check_cancel(cancel)?;
+        let Some(chunk) = chunks.next() else { break };
         for part in chunk.as_ref().split_inclusive(|&b| b == b'\n') {
             let Some(row) = part.strip_suffix(b"\n") else {
                 extend(&mut partial, part)?;
@@ -331,10 +347,19 @@ pub fn grep_stream<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
     chunks: I,
     emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<i32> {
+    grep_stream_with_cancel(argv, chunks, emit, &|| false)
+}
+/// Stop requesting chunks after interruption, including for negative matches.
+pub fn grep_stream_with_cancel<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+    argv: &[&str],
+    chunks: I,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+    cancel: Cancel,
+) -> Result<i32> {
     let Some((&cmd, args)) = argv.split_first() else {
         return Err("missing command".into());
     };
-    if !matches!(cmd, "grep" | "fgrep" | "egrep" | "rg")
+    if !matches!(tool(cmd), Some(Tool::Grep))
         || argv.len() > 1024
         || argv.iter().any(|s| s.len() > 65536 || s.contains('\0'))
         || argv.iter().map(|s| s.len()).sum::<usize>() > LIMIT
@@ -346,11 +371,17 @@ pub fn grep_stream<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
     if !files.is_empty() && files != ["-"] {
         return Err("file input needs a workspace".into());
     }
-    let found = search.scan("(standard input)", search.flags.contains('H'), chunks, emit)?;
+    let found = search.scan(
+        "(standard input)",
+        search.flags.contains('H'),
+        chunks,
+        cancel,
+        emit,
+    )?;
     Ok(i32::from(!found))
 }
 pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
-    let (search, files) = parse_search(cmd, args, |p| c.input(p))?;
+    let (search, files) = parse_search(cmd, args, |p| c.input(p).map(Cow::into_owned))?;
     let has = |k| search.flags.contains(k);
     let files = operands(files);
     let multi = has('H') || files.len() > 1 && !has('h');
@@ -360,6 +391,7 @@ pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
         let data = match c.input(p) {
             Ok(b) => b,
             Err(e) => {
+                check_cancel(c.cancel)?;
                 error = true;
                 if !has('s') {
                     c.error(2, &format!("{cmd}: {e}"))
@@ -368,7 +400,7 @@ pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
             }
         };
         let label = if p == "-" { "(standard input)" } else { p };
-        found |= search.scan(label, multi, [data], |b| c.emit(b))?;
+        found |= search.scan(label, multi, data.chunks(16384), c.cancel, |b| c.emit(b))?;
         if found && has('q') {
             c.status = 0;
             return Ok(());
@@ -539,10 +571,12 @@ fn substitute(
     row: &[u8],
     global: bool,
     nth: usize,
+    budget: &mut Budget,
 ) -> Result<Option<Vec<u8>>> {
     let mut out = vec![];
     let mut start = None;
     for (i, cap) in re.captures_iter(row).enumerate() {
+        budget.tick()?;
         if i + 1 < nth {
             continue;
         }
@@ -635,6 +669,7 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
     }
     let files = operands(files);
     let mut n = 0;
+    let mut budget = Budget::new(c.cancel);
     for (index, p) in files.iter().enumerate() {
         let data = c.input(p)?;
         if inplace.is_some() {
@@ -658,7 +693,9 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
                 }
                 Ok(())
             };
+            budget.tick()?;
             for edit in &mut ops {
+                budget.tick()?;
                 let matched =
                     edit.active || edit.start.as_ref().is_none_or(|a| a.matches(n, last, &row));
                 if matched && let Some(stop) = &edit.end {
@@ -688,7 +725,7 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
                         print,
                         nth,
                     } => {
-                        if let Some(v) = substitute(re, to, &row, *global, *nth)? {
+                        if let Some(v) = substitute(re, to, &row, *global, *nth, &mut budget)? {
                             row = v;
                             if *print {
                                 emit(&mut out, &row)?
@@ -710,9 +747,9 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
             }
             let mode = c.file(&c.path(p)?).ok_or("missing file")?.mode;
             if !backup.is_empty() {
-                c.write(&format!("{p}{backup}"), &data, mode, true)?
+                c.write(&format!("{p}{backup}"), data.into_owned(), mode, true)?
             }
-            c.write(p, &out, mode, true)?
+            c.write(p, out, mode, true)?
         } else {
             c.emit(&out)?
         }

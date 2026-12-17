@@ -6,11 +6,41 @@ The caller owns pipeline scheduling and the filesystem transaction. Give
 each process just its named inputs and parent modes. Pass stdout bytes to the
 next process as stdin, preserving stderr and the exit status separately.
 
-Use `wagent_native_data::invoke(request)` for the native-tools v1 JSON protocol
-or `execute(&Request)` for typed calls. Only unknown command names return None.
+Use `invoke_native(NativeRequest, wagent_native_protocol::Context)` for
+owned bytes. The v1 entry points `invoke(request)` and `execute(&Request)`
+remain available. `invoke_with_cancel(request, cancelled)` adds a borrowed
+signal to v1. Only unknown command names return None. The strict v1 decoder
+rejects extra fields on files and requests, including unused file entries.
 The adapter uses canonical absolute workspace paths, owner permissions, padded
 base64 and a 1 MiB input/output bound. Missing ancestor metadata implies 0755.
 Commit only validated response deltas to the original workspace.
+
+## Cooperative interruption
+
+The caller supplies a per-invocation predicate. Its first true result
+latches status 130 and the diagnostic `cancelled` and discards all staged
+effects and buffered output. A false result at the last check transfers
+control to the caller, which still checks before applying changes. The
+predicate cannot identify a particular signal or distinguish its source.
+The legacy entry points without a predicate run to completion.
+
+* SQLite polls on entry to VM steps and at most every 256 dispatch or
+  sorter work units. Snapshot SELECT also polls before fetching pages,
+  including inside COUNT. Pass a pinned database via Context.snapshot
+  with only side files in the request. Cancellation drops the private
+  image without serializing it. See [engine changes](graphitesql/README.md).
+* Negative grep matches, sed edits, awk records, diff cells, SPARQL joins
+  and jq iterator results use batches of at most 256 operations.
+  `grep_stream_with_cancel` checks before pulling another chunk. Its
+  streaming sink owns any bytes already delivered.
+* Text sort checks before each stable leaf sort of at most 256 rows and
+  during merges. DEFLATE and inflation bound input and new output per
+  engine call to 16 KiB. wc and tr scan 16 KiB blocks.
+* These are progress bounds, with no wall-clock guarantee. A single
+  parser, regex, collation, jq iterator advance, scalar function, page
+  read, or serialization can run until it returns. In particular a jq
+  filter that never yields cannot be interrupted by the outer iterator.
+  Limits on SQL input and shell output do not cap VM working memory.
 
 Text operations include grep/egrep/fgrep and rg searches, numeric or pattern
 sed ranges, substitutions and in-place edits, byte/line head and tail, wc,

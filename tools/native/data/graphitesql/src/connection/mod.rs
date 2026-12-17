@@ -1071,8 +1071,18 @@ impl Connection {
 
     /// Like [`query`](Self::query) but with bound parameters.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
+        self.query_params_interruptible(sql, params, &|| false)
+    }
+
+    /// The callback is borrowed for this call only, including cache hits.
+    pub fn query_params_interruptible(
+        &self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
         let live = self.misc.stmt_begin(sql);
-        let r = self.query_params_inner(sql, params);
+        let r = self.query_params_inner(sql, params, cancelled);
         self.misc.stmt_end(live);
         r.map_err(|e| self.locate_error(sql, e))
     }
@@ -1099,8 +1109,13 @@ impl Connection {
         }
     }
 
-    fn query_params_inner(&self, sql: &str, params: &Params) -> Result<QueryResult> {
-        if let Some(r) = self.vm_query_fast(sql, params) {
+    fn query_params_inner(
+        &self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
+        if let Some(r) = self.vm_query_fast(sql, params, cancelled) {
             return r;
         }
         let stmt = self.parse_cached(sql)?;
@@ -1151,7 +1166,7 @@ impl Connection {
             Statement::Select(sel) => {
                 self.ensure_read_txn_lock()?;
                 self.check_cte_limit(&sel)?;
-                self.vm_query(sql, &sel, params)
+                self.vm_query(sql, &sel, params, cancelled)
             }
             Statement::Pragma(p) => self.vm_query_pragma(&p),
             Statement::Explain { query_plan, stmt } => {
@@ -1634,6 +1649,16 @@ impl Connection {
 
     /// Like [`execute`](Self::execute) but with bound parameters.
     pub fn execute_params(&mut self, sql: &str, params: &Params) -> Result<usize> {
+        self.execute_params_interruptible(sql, params, &|| false)
+    }
+
+    /// The callback is borrowed for this call only, including cache hits.
+    pub fn execute_params_interruptible(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
         if self.exec_depth.get() == 0 {
             self.settle_blob_tx()?;
         }
@@ -1647,11 +1672,11 @@ impl Connection {
             })
             .and_then(|()| self.parse_cached(sql))
             .and_then(|stmt| self.shared_cache_admit(&stmt))
-            .and_then(|()| self.execute_params_inner(sql, params));
+            .and_then(|()| self.execute_params_inner(sql, params, cancelled));
             self.shared_cache_note_schema();
             r
         } else {
-            self.execute_params_inner(sql, params)
+            self.execute_params_inner(sql, params, cancelled)
         };
         self.misc.stmt_end(live);
         let r = r.map_err(|e| self.classify_constraint(e));
@@ -1667,14 +1692,19 @@ impl Connection {
         r.map_err(|e| self.locate_error(sql, e))
     }
 
-    fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
-        if let Some(r) = self.vm_dml_fast(sql, params) {
+    fn execute_params_inner(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        if let Some(r) = self.vm_dml_fast(sql, params, cancelled) {
             return r;
         }
         let stmt = self.parse_cached(sql)?;
         let prev_dqs = self.dqs_now.get();
         self.dqs_enter(&stmt);
-        let r = self.execute_parsed_stmt(stmt, sql, params);
+        let r = self.execute_parsed_stmt(stmt, sql, params, cancelled);
         self.dqs_now.set(prev_dqs);
         r
     }
@@ -1684,6 +1714,7 @@ impl Connection {
         stmt: Statement,
         sql: &str,
         params: &Params,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<usize> {
         if !self.run_authorizer(&stmt, sql)? {
             return Ok(0);
@@ -1866,7 +1897,7 @@ impl Connection {
         // addresses every database by its `iDb`, so the statement runs in
         // place whatever its target).
         let prev_write = self.write_target.replace(target);
-        let r = self.exec_parsed(stmt, sql, params);
+        let r = self.exec_parsed(stmt, sql, params, cancelled);
         self.write_target.set(prev_write);
         match missing_qual {
             Some((q, name)) => r.map_err(|e| Self::qualify_missing(Some(&q), &name, e)),
@@ -2192,7 +2223,13 @@ impl Connection {
         }
     }
 
-    fn exec_parsed(&mut self, mut stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
+    fn exec_parsed(
+        &mut self,
+        mut stmt: Statement,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
         self.canonicalize_target_name(&mut stmt);
         // `PRAGMA query_only = ON` makes the connection read-only: any statement
         // that would open a write transaction (DML, every CREATE/DROP/ALTER,
@@ -2238,7 +2275,7 @@ impl Connection {
         if is_dml {
             self.stmt_keep_partial.set(false);
             self.stmt_rollback_tx.set(false);
-            return self.run_dml_atomic(stmt, sql, params);
+            return self.run_dml_atomic(stmt, sql, params, cancelled);
         }
         // A user-created object may not borrow the reserved `sqlite_` prefix.
         match &stmt {
@@ -2257,7 +2294,7 @@ impl Connection {
         let affected = match stmt {
             Statement::Select(_) => return Err(Error::Unsupported("use query() for SELECT")),
             Statement::Explain { .. } => return Err(Error::Unsupported("use query() for EXPLAIN")),
-            _ => self.vm_route_ddl(&stmt, sql, params)?,
+            _ => self.vm_route_ddl(&stmt, sql, params, cancelled)?,
         };
 
         if self.autocommit_due() {
@@ -2283,8 +2320,14 @@ impl Connection {
         Ok(affected)
     }
 
-    fn run_dml_atomic(&mut self, stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
-        self.run_dml_atomic_with(|c| c.vm_dml(&stmt, Some(sql), params))
+    fn run_dml_atomic(
+        &mut self,
+        stmt: Statement,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        self.run_dml_atomic_with(|c| c.vm_dml(&stmt, Some(sql), params, cancelled))
     }
 
     /// [`run_dml_atomic`](Self::run_dml_atomic) with the program run by
@@ -2419,15 +2462,30 @@ impl Connection {
     /// effects). Errors on `SELECT`/DDL — use [`query`](Self::query) or
     /// [`execute`](Self::execute) for those.
     pub fn execute_returning(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
-        let r = self.execute_returning_inner(sql, params);
+        self.execute_returning_interruptible(sql, params, &|| false)
+    }
+
+    /// The callback is borrowed for this call only, including cache hits.
+    pub fn execute_returning_interruptible(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
+        let r = self.execute_returning_inner(sql, params, cancelled);
         r.map_err(|e| self.classify_constraint(e))
     }
 
-    fn execute_returning_inner(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
+    fn execute_returning_inner(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
         let prev_dqs = self.dqs_now.get();
         self.dqs_enter(&stmt);
-        let r = self.execute_returning_stmt(stmt, sql, params);
+        let r = self.execute_returning_stmt(stmt, sql, params, cancelled);
         self.dqs_now.set(prev_dqs);
         r
     }
@@ -2437,6 +2495,7 @@ impl Connection {
         stmt: Statement,
         sql: &str,
         params: &Params,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<QueryResult> {
         if !self.run_authorizer(&stmt, sql)? {
             return Ok(QueryResult {
@@ -2461,7 +2520,7 @@ impl Connection {
             & crate::vm::codegen::pragma::db_flags::SQLITE_CountRows
             != 0;
         if returning.is_empty() && !count_rows {
-            self.without_authorizer(|c| c.execute_params(sql, params))?;
+            self.without_authorizer(|c| c.execute_params_interruptible(sql, params, cancelled))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -2470,7 +2529,7 @@ impl Connection {
         self.returning_rows.borrow_mut().clear();
         self.returning_cols.borrow_mut().clear();
         // Already authorized above: the inner run must not re-consult it.
-        self.without_authorizer(|c| c.execute_params(sql, params))?;
+        self.without_authorizer(|c| c.execute_params_interruptible(sql, params, cancelled))?;
         let rows = core::mem::take(&mut *self.returning_rows.borrow_mut());
         let columns = core::mem::take(&mut *self.returning_cols.borrow_mut());
         Ok(QueryResult { columns, rows })

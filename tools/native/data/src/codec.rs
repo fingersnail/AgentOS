@@ -10,7 +10,11 @@ use miniz_oxide::{
     },
 };
 
+const BLOCK: usize = 16384;
 pub fn gzip(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
+    gzip_checked(bytes, level, &|| false)
+}
+fn gzip_checked(bytes: &[u8], level: u8, cancel: Cancel) -> Result<Vec<u8>> {
     if level > 9 || bytes.len() > LIMIT {
         return Err("invalid gzip parameters".into());
     }
@@ -37,10 +41,19 @@ pub fn gzip(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
     let mut encoder = Box::<CompressorOxide>::default();
     encoder.set_format_and_level(DataFormat::Raw, level);
     let mut rest = bytes;
-    let mut block = vec![0; 16384];
+    let mut block = vec![0; BLOCK];
+    let mut crc = crc32fast::Hasher::new();
     loop {
-        let (state, consumed, produced) =
-            compress(&mut encoder, rest, &mut block, TDEFLFlush::Finish);
+        // Output alone does not bound work for highly compressible input.
+        check_cancel(cancel)?;
+        let end = rest.len().min(BLOCK);
+        let flush = if end == rest.len() {
+            TDEFLFlush::Finish
+        } else {
+            TDEFLFlush::None
+        };
+        let (state, consumed, produced) = compress(&mut encoder, &rest[..end], &mut block, flush);
+        crc.update(&rest[..consumed]);
         extend(&mut b, &block[..produced])?;
         rest = &rest[consumed..];
         match state {
@@ -49,7 +62,7 @@ pub fn gzip(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
             _ => return Err("compression failed".into()),
         }
     }
-    extend(&mut b, &crc32fast::hash(bytes).to_le_bytes())?;
+    extend(&mut b, &crc.finalize().to_le_bytes())?;
     extend(&mut b, &(bytes.len() as u32).to_le_bytes())?;
     Ok(b)
 }
@@ -58,7 +71,10 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     *b = tail;
     Ok(head)
 }
-pub fn gunzip(mut bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    gunzip_checked(bytes, &|| false)
+}
+fn gunzip_checked(mut bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > LIMIT {
         return Err("invalid gzip input".into());
     }
@@ -96,15 +112,24 @@ pub fn gunzip(mut bytes: &[u8]) -> Result<Vec<u8>> {
         }
         let mut d = Box::<DecompressorOxide>::default();
         let mut pos = 0;
+        let mut crc = crc32fast::Hasher::new();
         let mut data = vec![0; 4096.min(LIMIT - out.len() + 1)];
         loop {
+            check_cancel(cancel)?;
+            let end = bytes.len().min(BLOCK);
+            let more = if end < bytes.len() {
+                inflate_flags::TINFL_FLAG_HAS_MORE_INPUT
+            } else {
+                0
+            };
             let (status, consumed, written) = decompress(
                 &mut d,
-                bytes,
+                &bytes[..end],
                 &mut data,
                 pos,
-                inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+                inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | more,
             );
+            crc.update(&data[pos..pos + written]);
             pos += written;
             bytes = &bytes[consumed..];
             if pos + out.len() > LIMIT {
@@ -112,8 +137,9 @@ pub fn gunzip(mut bytes: &[u8]) -> Result<Vec<u8>> {
             }
             match status {
                 TINFLStatus::Done => break,
+                TINFLStatus::NeedsMoreInput if more != 0 && consumed > 0 => continue,
                 TINFLStatus::HasMoreOutput => {
-                    let next = (data.len() * 2).min(LIMIT - out.len() + 1);
+                    let next = (data.len() + BLOCK).min(LIMIT - out.len() + 1);
                     if next <= data.len() {
                         return Err("decompression limit".into());
                     }
@@ -122,7 +148,7 @@ pub fn gunzip(mut bytes: &[u8]) -> Result<Vec<u8>> {
                 _ => return Err("corrupt deflate stream".into()),
             }
         }
-        if crc32fast::hash(&data[..pos]).to_le_bytes() != take(&mut bytes, 4)?
+        if crc.finalize().to_le_bytes() != take(&mut bytes, 4)?
             || (pos as u32).to_le_bytes() != take(&mut bytes, 4)?
         {
             return Err("invalid compressed data: crc or length error".into());
@@ -176,9 +202,9 @@ fn archive(c: &mut Context, cmd: &str, a: &[&str]) -> Result<()> {
     for path in operands(files) {
         let data = c.input(path)?;
         let out = if decompress {
-            gunzip(&data)?
+            gunzip_checked(&data, c.cancel)?
         } else {
-            gzip(&data, level)?
+            gzip_checked(&data, level, c.cancel)?
         };
         if test {
             continue;
@@ -203,7 +229,7 @@ fn archive(c: &mut Context, cmd: &str, a: &[&str]) -> Result<()> {
         if !force && c.file(&c.path(&to)?).is_some() {
             return Err(format!("{to} already exists"));
         }
-        c.write(&to, &out, mode, true)?;
+        c.write(&to, out, mode, true)?;
         if !keep {
             c.writes.remove(&src);
             c.removes.insert(src);
@@ -245,8 +271,9 @@ fn base64(c: &mut Context, a: &[&str]) -> Result<()> {
         }
     }
     let mut data = c.input(file.unwrap_or("-"))?;
+    let mut budget = Budget::new(c.cancel);
     if decode {
-        data.retain(|b| {
+        data.to_mut().retain(|b| {
             if ignore {
                 b.is_ascii_alphanumeric() || b"+/=".contains(b)
             } else {
@@ -254,8 +281,10 @@ fn base64(c: &mut Context, a: &[&str]) -> Result<()> {
             }
         });
         for q in data.chunks(4) {
-            if let Ok(b) = B64.decode(q) {
-                c.emit(&b)?
+            budget.tick()?;
+            let mut bytes = [0; 3];
+            if let Ok(n) = B64.decode_slice(q, &mut bytes) {
+                c.emit(&bytes[..n])?
             } else {
                 let n = q
                     .iter()
@@ -272,11 +301,16 @@ fn base64(c: &mut Context, a: &[&str]) -> Result<()> {
             }
         }
     } else {
-        let encoded = B64.encode(&data);
+        let mut encoded = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3 * 4096) {
+            check_cancel(c.cancel)?;
+            B64.encode_string(chunk, &mut encoded);
+        }
         if wrap == 0 {
             return c.emit(encoded.as_bytes());
         }
         for part in encoded.as_bytes().chunks(wrap) {
+            budget.tick()?;
             c.emit(part)?;
             c.emit(b"\n")?
         }
@@ -356,7 +390,9 @@ fn csv(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
     if cmd == "csvjson" {
         c.emit(b"[")?
     }
+    let mut budget = Budget::new(c.cancel);
     csv_rows(&data, delimiter, |cols| {
+        budget.tick()?;
         if header.is_empty() {
             for col in cols {
                 header.push(

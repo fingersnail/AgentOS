@@ -4,12 +4,14 @@
 #[macro_use]
 extern crate alloc;
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use serde::{Deserialize, Serialize};
+pub use protocol::{File, NativeFile, NativeRequest, NativeResponse, Request, Response as Reply};
+use wagent_native_protocol::{self as protocol, valid_mode, valid_path as canonical};
 
 mod awk;
 pub mod codec;
@@ -17,43 +19,40 @@ mod diff;
 mod jq;
 pub mod rdf;
 mod search;
-pub use search::grep_stream;
+pub use search::{grep_stream, grep_stream_with_cancel};
 pub mod sql;
 mod text;
 pub use text::Counts;
 pub const LIMIT: usize = 1024 * 1024;
 pub type Result<T> = core::result::Result<T, String>;
 
-#[derive(Deserialize, Serialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct File {
-    pub mode: u16,
-    pub data_b64: String,
+type Cancel<'a> = &'a dyn Fn() -> bool;
+
+fn check_cancel(cancel: Cancel) -> Result<()> {
+    if cancel() {
+        Err("cancelled".into())
+    } else {
+        Ok(())
+    }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request {
-    pub v: u8,
-    pub argv: Vec<String>,
-    pub cwd: String,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub stdin_b64: String,
-    #[serde(default)]
-    pub files: BTreeMap<String, File>,
-    #[serde(default)]
-    pub dirs: BTreeMap<String, u16>,
+
+/// Count logical operations, e.g. records or comparisons, never input bytes.
+struct Budget<'a> {
+    cancel: Cancel<'a>,
+    left: u8,
 }
-#[derive(Serialize, Deserialize)]
-pub struct Reply {
-    pub v: u8,
-    pub status: i32,
-    pub stdout_b64: String,
-    pub stderr_b64: String,
-    pub writes: BTreeMap<String, File>,
-    pub mkdirs: BTreeMap<String, u16>,
-    pub removes: Vec<String>,
+impl<'a> Budget<'a> {
+    fn new(cancel: Cancel<'a>) -> Self {
+        Self { cancel, left: 0 }
+    }
+    #[inline]
+    fn tick(&mut self) -> Result<()> {
+        if self.left == 0 {
+            check_cancel(self.cancel)?;
+        }
+        self.left = self.left.wrapping_sub(1);
+        Ok(())
+    }
 }
 
 fn parent(p: &str) -> &str {
@@ -62,24 +61,14 @@ fn parent(p: &str) -> &str {
         _ => "/",
     }
 }
-fn canonical(p: &str) -> bool {
-    p.len() <= 4096
-        && !p.contains('\0')
-        && (p == "/"
-            || (p.starts_with('/')
-                && p[1..]
-                    .split('/')
-                    .all(|s| !matches!(s, "" | "." | "..") && s.len() <= 255)))
-}
 fn decode(s: &str) -> Result<Vec<u8>> {
-    if s.len() > 2 * LIMIT {
-        return Err("input limit".into());
-    }
-    let b = B64.decode(s).map_err(|_| "invalid base64")?;
-    if b.len() > LIMIT {
-        return Err("input limit".into());
-    }
-    Ok(b)
+    protocol::decode(s, LIMIT).map_err(|e| {
+        if e == protocol::Error::Limit {
+            "input limit".into()
+        } else {
+            "invalid base64".into()
+        }
+    })
 }
 fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     if out.len().saturating_add(bytes.len()) > LIMIT {
@@ -89,20 +78,22 @@ fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 struct Context<'a> {
-    req: &'a Request,
+    req: &'a NativeRequest,
+    cancel: Cancel<'a>,
     stdin: Vec<u8>,
     out: Vec<u8>,
     errors: Vec<u8>,
     status: i32,
-    writes: BTreeMap<String, File>,
+    writes: BTreeMap<String, NativeFile>,
     removes: BTreeSet<String>,
     written: usize,
 }
 impl<'a> Context<'a> {
-    fn new(req: &'a Request) -> Self {
+    fn new(req: &'a NativeRequest, stdin: Vec<u8>, cancel: Cancel<'a>) -> Self {
         Self {
             req,
-            stdin: vec![],
+            stdin,
+            cancel,
             out: vec![],
             errors: vec![],
             status: 0,
@@ -127,21 +118,31 @@ impl<'a> Context<'a> {
         {
             return Err("invalid request".into());
         }
-        let mut size = r.stdin_b64.len();
+        // Preserve the aggregate v1 padded-size budget even on the raw path.
+        if self.stdin.len() > LIMIT {
+            return Err("input limit".into());
+        }
+        let mut size = self.stdin.len().div_ceil(3) * 4;
+        let mut budget = Budget::new(self.cancel);
         for (p, f) in &r.files {
-            if !canonical(p) || p == "/" || f.mode > 0o7777 || r.dirs.contains_key(p) || p == &r.cwd
+            budget.tick()?;
+            if !canonical(p)
+                || p == "/"
+                || !valid_mode(f.mode)
+                || r.dirs.contains_key(p)
+                || p == &r.cwd
             {
                 return Err("invalid file".into());
             }
-            size = size.saturating_add(f.data_b64.len());
-            if size > LIMIT * 2 {
+            size = size.saturating_add(f.data.len().div_ceil(3) * 4);
+            if size > LIMIT * 2 || f.data.len() > LIMIT {
                 return Err("input limit".into());
             }
         }
-        if r.dirs.iter().any(|(p, m)| !canonical(p) || *m > 0o7777) {
+        if r.dirs.iter().any(|(p, m)| !canonical(p) || !valid_mode(*m)) {
             return Err("invalid directory".into());
         }
-        self.stdin = decode(&r.stdin_b64)?;
+
         self.check(&r.cwd, 0o100)
     }
     fn check(&self, p: &str, mask: u16) -> Result<()> {
@@ -195,7 +196,7 @@ impl<'a> Context<'a> {
         }
         Ok(p)
     }
-    fn file(&self, p: &str) -> Option<&File> {
+    fn file(&self, p: &str) -> Option<&NativeFile> {
         if self.removes.contains(p) {
             None
         } else {
@@ -203,23 +204,38 @@ impl<'a> Context<'a> {
         }
     }
     fn read(&self, s: &str) -> Result<Vec<u8>> {
+        Ok(self.bytes(s)?.into_owned())
+    }
+    // Borrow the caller's immutable bytes across output operations. Only a
+    // re-read of a staged file needs a private copy since writes can replace it.
+    fn bytes(&self, s: &str) -> Result<Cow<'a, [u8]>> {
+        check_cancel(self.cancel)?;
         let p = self.path(s)?;
+        let src = self.req.files.get(&p);
         let f = self
-            .file(&p)
+            .writes
+            .get(&p)
+            .or(src)
+            .filter(|_| !self.removes.contains(&p))
             .ok_or_else(|| format!("{s}: No such file or directory"))?;
         if f.mode & 0o400 == 0 {
             return Err(format!("{s}: Permission denied"));
         }
-        decode(&f.data_b64)
-    }
-    fn input(&mut self, s: &str) -> Result<Vec<u8>> {
-        if s == "-" {
-            Ok(core::mem::take(&mut self.stdin))
-        } else {
-            self.read(s)
+        match src {
+            Some(src) if !self.writes.contains_key(&p) => Ok(Cow::Borrowed(&src.data)),
+            _ => Ok(Cow::Owned(f.data.clone())),
         }
     }
-    fn write(&mut self, s: &str, bytes: &[u8], mode: u16, replace: bool) -> Result<()> {
+    fn input(&mut self, s: &str) -> Result<Cow<'a, [u8]>> {
+        if s == "-" {
+            check_cancel(self.cancel)?;
+            Ok(Cow::Owned(core::mem::take(&mut self.stdin)))
+        } else {
+            self.bytes(s)
+        }
+    }
+    fn write(&mut self, s: &str, bytes: Vec<u8>, mode: u16, replace: bool) -> Result<()> {
+        check_cancel(self.cancel)?;
         let p = self.path(s)?;
         let old = self.file(&p);
         if replace || old.is_none() {
@@ -236,13 +252,7 @@ impl<'a> Context<'a> {
             return Err("write limit".into());
         }
         self.removes.remove(&p);
-        self.writes.insert(
-            p,
-            File {
-                mode,
-                data_b64: B64.encode(bytes),
-            },
-        );
+        self.writes.insert(p, NativeFile { mode, data: bytes });
         Ok(())
     }
     fn emit(&mut self, b: &[u8]) -> Result<()> {
@@ -252,12 +262,12 @@ impl<'a> Context<'a> {
         self.status = n;
         let _ = extend(&mut self.errors, format!("{s}\n").as_bytes());
     }
-    fn reply(self) -> Reply {
-        Reply {
+    fn reply(self) -> NativeResponse {
+        NativeResponse {
             v: 1,
             status: self.status,
-            stdout_b64: B64.encode(self.out),
-            stderr_b64: B64.encode(self.errors),
+            stdout: self.out,
+            stderr: self.errors,
             writes: self.writes,
             mkdirs: BTreeMap::new(),
             removes: self.removes.into_iter().collect(),
@@ -270,96 +280,111 @@ fn operands(mut paths: Vec<&str>) -> Vec<&str> {
     }
     paths
 }
-pub fn owns(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "base64"
-            | "gzip"
-            | "gunzip"
-            | "zcat"
-            | "csvcut"
-            | "csvjson"
-            | "awk"
-            | "diff"
-            | "sparql"
-            | "sqlite3"
-            | "jq"
-            | "grep"
-            | "fgrep"
-            | "egrep"
-            | "rg"
-            | "sed"
-            | "head"
-            | "tail"
-            | "wc"
-            | "sort"
-            | "uniq"
-            | "cut"
-            | "tr"
-    )
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Codec,
+    Awk,
+    Diff,
+    Sparql,
+    Sql,
+    Jq,
+    Grep,
+    Sed,
+    Text,
 }
-/// Run one command in the caller's sparse file view. The caller applies returned deltas.
-pub fn execute(r: &Request) -> Option<Reply> {
-    let mut c = Context::new(r);
-    let cmd = r
-        .argv
-        .first()
-        .map(|n| n.rsplit('/').next().unwrap_or(""))
-        .unwrap_or("");
-    if !cmd.is_empty() && !owns(cmd) {
-        return None;
-    }
-    let result = c.validate().and_then(|_| {
-        let args: Vec<_> = r.argv[1..].iter().map(String::as_str).collect();
-        match cmd {
-            "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => {
-                codec::run(&mut c, cmd, &args)
-            }
-            "awk" => awk::run(&mut c, &args),
-            "diff" => diff::run(&mut c, &args),
-            "sparql" => rdf::run(&mut c, &args),
-            "sqlite3" => sql::run(&mut c, &args),
-            "jq" => jq::run(&mut c, &args),
-            "grep" | "fgrep" | "egrep" | "rg" => search::grep(&mut c, cmd, &args),
-            "sed" => search::sed(&mut c, &args),
-            "" => Err("empty command".into()),
-            _ => text::run(&mut c, cmd, &args),
+fn tool(cmd: &str) -> Option<Tool> {
+    Some(match cmd {
+        "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => Tool::Codec,
+        "awk" => Tool::Awk,
+        "diff" => Tool::Diff,
+        "sparql" => Tool::Sparql,
+        "sqlite3" => Tool::Sql,
+        "jq" => Tool::Jq,
+        "grep" | "fgrep" | "egrep" | "rg" => Tool::Grep,
+        "sed" => Tool::Sed,
+        "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" => Tool::Text,
+        _ => return None,
+    })
+}
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+pub fn owns(cmd: &str) -> bool {
+    tool(basename(cmd)).is_some()
+}
+
+impl Tool {
+    fn error_status(self) -> i32 {
+        if matches!(self, Tool::Grep | Tool::Sed | Tool::Awk | Tool::Diff) {
+            2
+        } else {
+            1
         }
-    });
-    if let Err(e) = result {
-        c.error(
-            if matches!(
-                cmd,
-                "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk" | "diff"
-            ) {
-                2
+    }
+}
+fn failure(status: i32, msg: &str) -> NativeResponse {
+    NativeResponse {
+        v: 1,
+        status,
+        stderr: format!("{msg}\n").into_bytes(),
+        ..Default::default()
+    }
+}
+/// All command effects stay private until the last successful checkpoint.
+/// Latch transient interruption locally, including callbacks during VM unwind.
+pub fn invoke_native(mut r: NativeRequest, ctx: protocol::Context<'_>) -> Option<NativeResponse> {
+    let cmd = basename(r.argv.first().map_or("", String::as_str));
+    if cmd.is_empty() {
+        return Some(failure(
+            1,
+            if r.argv.is_empty() {
+                ": invalid request"
             } else {
-                1
+                ": empty command"
             },
-            &format!("{cmd}: {e}"),
-        )
+        ));
+    }
+    let tool = tool(cmd)?;
+    let stopped = core::cell::Cell::new(false);
+    let cancel = || {
+        if !stopped.get() && (ctx.cancelled)() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
+    let stdin = core::mem::take(&mut r.stdin);
+    let mut c = Context::new(&r, stdin, &cancel);
+    let result = check_cancel(&cancel)
+        .and_then(|_| c.validate())
+        .and_then(|_| {
+            if ctx.snapshot.is_some() && !matches!(tool, Tool::Sql) {
+                return Err("invalid database snapshot".into());
+            }
+            let args: Vec<_> = r.argv[1..].iter().map(String::as_str).collect();
+            match tool {
+                Tool::Codec => codec::run(&mut c, cmd, &args),
+                Tool::Awk => awk::run(&mut c, &args),
+                Tool::Diff => diff::run(&mut c, &args),
+                Tool::Sparql => rdf::run(&mut c, &args),
+                Tool::Sql => sql::run(&mut c, &args, ctx.snapshot),
+                Tool::Jq => jq::run(&mut c, &args),
+                Tool::Grep => search::grep(&mut c, cmd, &args),
+                Tool::Sed => search::sed(&mut c, &args),
+                Tool::Text => text::run(&mut c, cmd, &args),
+            }
+        });
+    if cancel() {
+        return Some(failure(130, "cancelled"));
+    }
+    if let Err(e) = result {
+        c.error(tool.error_status(), &format!("{cmd}: {e}"))
     }
     Some(c.reply())
 }
-/// v1 byte entry. Only unknown command names return None.
-pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
-    let reply = match (request.len() <= 3 * LIMIT)
-        .then(|| serde_json::from_slice::<Request>(request).ok())
-        .flatten()
-    {
-        Some(r) => execute(&r)?,
-        None => Reply {
-            v: 1,
-            status: 2,
-            stdout_b64: String::new(),
-            stderr_b64: B64.encode(b"invalid request\n"),
-            writes: BTreeMap::new(),
-            mkdirs: BTreeMap::new(),
-            removes: vec![],
-        },
-    };
-    serde_json::to_vec(&reply).ok()
-}
 
+mod wire;
+pub use wire::{execute, invoke, invoke_with_cancel};
+use wire::{legacy, wire};
 #[cfg(test)]
 mod tests;
