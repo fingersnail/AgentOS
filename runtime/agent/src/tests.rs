@@ -128,6 +128,7 @@ pub(super) struct HostFixture {
     subs: Mutex<BTreeMap<ObjectId, Subscription>>,
     wakes: Arc<Mutex<VecDeque<(ObjectId, Event)>>>,
     wake_sequence_reads: AtomicU64,
+    reservable_reads: AtomicU64,
     published: Mutex<Vec<Event>>,
     runtime: Mutex<alloc::sync::Weak<Runtime>>,
     categories: Mutex<BTreeMap<ObjectVersion, iface_activity::ExecutorCategory>>,
@@ -236,6 +237,7 @@ impl Objects for HostFixture {
 }
 impl iface_event::PartitionedWakes for HostFixture {
     fn has_reservable_wake(&self, partition: usize) -> bool {
+        self.reservable_reads.fetch_add(1, SeqCst);
         let wakes = self.wakes.lock().unwrap();
         let gates = self.gates.lock().unwrap();
         wakes.iter().any(|(owner, _)| {
@@ -1015,16 +1017,28 @@ fn checking_for_pending_admission_preserves_busy_heads_without_ranking_them() {
     let first = rt.send(&owner, &owner, None, Value::U64(1)).unwrap();
     let second = rt.send(&owner, &owner, None, Value::U64(2)).unwrap();
     let claim = || host.reserve_shared_wake(lane, &Default::default()).unwrap();
-    let pending = || rt.host.deliveries.pending(host.as_ref());
+    let pending = || rt.host.deliveries.pending(host.as_ref(), admission::Miss(u16::MAX));
     let before = host.wake_sequence_reads.load(SeqCst);
     let (_, event, permit) = claim();
     assert_eq!(event.id, first);
     assert!(!pending());
+    assert_eq!(host.wake_sequence_reads.load(SeqCst), before);
+    let before_recheck = host.reservable_reads.load(SeqCst);
+    let miss = rt.reserve_wake(None, &mut BTreeSet::new()).err().unwrap();
+    assert_eq!(miss.0, 1 << lane);
+    let before = host.wake_sequence_reads.load(SeqCst);
     drop(permit);
+    assert!(rt.host.deliveries.pending(host.as_ref(), miss));
+    assert_eq!(host.reservable_reads.load(SeqCst), before_recheck + 1);
     assert!(pending());
     assert_eq!(claim().1.id, second);
     assert!(!pending());
     assert_eq!(host.wake_sequence_reads.load(SeqCst), before);
+    let empty = rt.reserve_wake(None, &mut BTreeSet::new()).err().unwrap();
+    assert_eq!(empty.0, 0);
+    let reads = host.reservable_reads.load(SeqCst);
+    assert!(!rt.host.deliveries.pending(host.as_ref(), empty));
+    assert_eq!(host.reservable_reads.load(SeqCst), reads);
 }
 
 #[test]
@@ -1262,6 +1276,138 @@ fn a_batch_wake_can_use_a_peer_when_one_receivers_preferred_cpu_is_full() {
     host.join();
     let activities = host.activities.lock().unwrap();
     assert_eq!(activities.values().filter(|a| a.start.cause.as_ref() == Some(&cause)).count(), 2);
+}
+
+#[test]
+fn independent_receivers_share_a_batch_without_reordering_an_owner() {
+    let (rt, host) = setup();
+    let program = spec(&rt, Arc::new(HarnessFn(|_| finished())));
+    let a = rt.create(program.clone()).unwrap();
+    host.fresh("fixture");
+    let b = rt.create(program).unwrap();
+    let receiver = rt.enable_wake_receiver(host.clone(), 2, || {}, None, |e| panic!("{e:?}"));
+    receiver.enable_executor_dispatch();
+    let mut event = rt.message_event(&a, &a, None, Value::Unit).unwrap();
+    event.related.push(b);
+    let cause = event.id.clone();
+    host.publish(event).unwrap();
+    assert_eq!(host.workers.lock().unwrap().len(), 2);
+    let later = rt.send(&a, &a, None, Value::Unit).unwrap();
+    // Let the second lane steal first. Neither lane owns a receipt until
+    // it acquires the corresponding gate.
+    let last = host.workers.lock().unwrap().pop_back().unwrap();
+    last();
+    host.join();
+    let root = {
+        let activities = host.activities.lock().unwrap();
+        assert_eq!(activities.len(), 2);
+        assert!(activities.values().all(|x| x.start.cause.as_ref() == Some(&cause)));
+        activities.values().find(|x| x.start.agent == a).unwrap().id.clone()
+    };
+    host.cancel(&root).unwrap();
+    host.join();
+    receiver.retry_pending();
+    assert!(host.workers.lock().unwrap().is_empty());
+    assert_eq!(
+        host.activities.lock().unwrap().values()
+            .filter(|x| x.start.cause.as_ref() == Some(&later)).count(),
+        1
+    );
+}
+
+#[test]
+fn aliased_partitions_can_progress_before_the_first_activation_returns() {
+    use iface_event::{WakeMeasurements, WakeObserver};
+
+    struct JoinPeer(Arc<HostFixture>, AtomicU64);
+    impl WakeObserver for JoinPeer {
+        fn started(&self, _: CpuId) -> Option<u64> { Some(0) }
+        fn finished(&self, _: CpuId, _: u64) {}
+        fn admitted(&self, _: CpuId, _: &ObjectId, _: u64, _: u64) {
+            if self.1.fetch_add(1, SeqCst) == 0 {
+                // Simulate a continuation waiting for its sibling. Run only
+                // work already submitted, without returning to the first drain.
+                self.0.join();
+                assert_eq!(self.1.load(SeqCst), 2);
+            }
+        }
+    }
+
+    for refuse in [false, true] {
+        let (rt, host) = setup();
+        let program = spec(&rt, Arc::new(HarnessFn(|_| finished())));
+        let first = rt.create(program.clone()).unwrap();
+        let lane = iface_event::wake_partition(&first);
+        let peer = core::iter::repeat_with(|| rt.create(program.clone()).unwrap())
+            .take(64)
+            .find(|id| iface_event::wake_partition(id) == (lane ^ 8))
+            .unwrap();
+        let receiver = rt.enable_wake_receiver(host.clone(), 2, || {}, None, |e| panic!("{e:?}"));
+        receiver.enable_executor_dispatch();
+        let seen = Arc::new(JoinPeer(host.clone(), AtomicU64::new(0)));
+        let _observation = receiver.subscribe(seen.clone()).unwrap();
+        let mut event = rt.message_event(&first, &first, None, Value::Unit).unwrap();
+        event.related.push(peer);
+        host.refuse_carrier.store(refuse, SeqCst);
+        host.publish(event).unwrap();
+        if refuse {
+            assert!(host.workers.lock().unwrap().is_empty());
+            receiver.retry_pending();
+        }
+        assert_eq!(host.workers.lock().unwrap().len(), 1);
+        host.join();
+        assert_eq!(seen.1.load(SeqCst), 2);
+        assert_eq!(host.activities.lock().unwrap().len(), 2);
+        assert!(host.wakes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn manual_drain_retires_only_consumed_notices_before_automatic_retry() {
+    let (rt, host) = setup();
+    let driver = rt.enable_wake_receiver(host.clone(), 2, || {}, None, |e| panic!("{e:?}"));
+    let program = spec(&rt, Arc::new(HarnessFn(|_| finished())));
+    let first = rt.create(program.clone()).unwrap();
+    let lane = iface_event::wake_partition(&first);
+    let peer = core::iter::repeat_with(|| rt.create(program.clone()).unwrap())
+        .take(64)
+        .find(|id| iface_event::wake_partition(id) == (lane ^ 8))
+        .unwrap();
+
+    host.manual.store(true, SeqCst);
+    rt.send(&first, &first, None, Value::Unit).unwrap();
+    assert!(rt.wake_one().unwrap().is_some());
+    let reads = host.wake_sequence_reads.load(SeqCst);
+    driver.retry_pending();
+    assert_eq!(host.wake_sequence_reads.load(SeqCst), reads);
+    host.manual.store(false, SeqCst);
+    driver.retry_pending();
+    assert!(host.workers.lock().unwrap().is_empty());
+    assert_eq!(host.wake_sequence_reads.load(SeqCst), reads + 1);
+    driver.retry_pending();
+    assert_eq!(host.wake_sequence_reads.load(SeqCst), reads + 1);
+
+    // A consumed notice and a live one alias the same carrier, but not
+    // the same partition. Only the still queued delivery needs dispatch.
+    host.manual.store(true, SeqCst);
+    let second = core::iter::repeat_with(|| rt.create(program.clone()).unwrap())
+        .take(64)
+        .find(|id| iface_event::wake_partition(id) == lane)
+        .unwrap();
+    rt.send(&first, &second, None, Value::Unit).unwrap();
+    assert!(rt.wake_one().unwrap().is_some());
+    let event = rt.send(&first, &peer, None, Value::Unit).unwrap();
+    host.manual.store(false, SeqCst);
+    driver.retry_pending();
+    assert_eq!(host.workers.lock().unwrap().len(), 1);
+    host.join();
+    assert_eq!(
+        host.activities.lock().unwrap().values()
+            .filter(|a| a.start.cause.as_ref() == Some(&event)).count(),
+        1
+    );
+    driver.retry_pending();
+    assert!(host.workers.lock().unwrap().is_empty());
 }
 
 #[test]

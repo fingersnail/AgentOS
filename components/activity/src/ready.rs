@@ -772,6 +772,13 @@ impl Pools {
         self.lanes.iter().map(|lane| lane.rank_scans.load(Ordering::Relaxed)).sum()
     }
 
+    // Ordinary carriers race each other, explicit consumers and receivers.
+    // Promotion publishes the automatic head before requesting a carrier.
+    // A later promotion or insertion will therefore provide its own handoff.
+    pub fn has_automatic(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.head(true) != u64::MAX)
+    }
+
     fn oldest(&self, automatic: bool) -> Option<(usize, u64)> {
         self.lanes
             .iter()

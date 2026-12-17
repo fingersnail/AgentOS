@@ -141,7 +141,7 @@ pub struct Dispatcher<L> {
     manual_claims: AtomicBool,
     reply_shards: AtomicU32,
     state_publications: Option<Arc<dyn iface_event::UnobservedPublications>>,
-    notification_driver_active: AtomicBool,
+    notification_retry: AtomicBool,
     services: ActivityServices,
 }
 
@@ -216,7 +216,7 @@ impl<L: Locked<ActivityState>> Dispatcher<L> {
             manual_claims: AtomicBool::new(false),
             reply_shards: AtomicU32::new(0),
             state_publications,
-            notification_driver_active: AtomicBool::new(false),
+            notification_retry: AtomicBool::new(false),
             services,
             alarm: None,
             alarm_guard: None,
@@ -540,6 +540,11 @@ impl<L: Locked<ActivityState>> Dispatcher<L> {
             let mut skipped = None;
             let mut rechecked = false;
             while self.simple.load(Ordering::Acquire) {
+                // Another carrier can already have consumed the ticket. Do
+                // not rank, read the clock or look for young homes on a miss.
+                if executor_only && skipped.is_none() && !p.has_automatic() {
+                    return None;
+                }
                 let now = self.services.clock.now_ns();
                 let Some((selection, lane, number, changed)) = p.select(cpu, now, executor_only, skipped) else {
                     if executor_only && !rechecked {
@@ -840,10 +845,32 @@ impl<L: Locked<ActivityState>> Dispatcher<L> {
         self.send_notifications(batch, None)
     }
 
+    // The committer takes the prefix or appends to its active sender. Only
+    // a failed sender leaves an unowned prefix. Skip the shared outbox
+    // entirely on the normal carrier path.
+    fn retry_notifications(&self) -> Result<(), NotifyError> {
+        if !self.notification_retry.load(Ordering::Acquire)
+            || !self.notification_retry.swap(false, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        let batch = self.outbox().with(ActivityState::begin_notifications);
+        self.publish_prefix(batch, None, true)
+    }
+
     fn send_notifications(
         &self,
         batch: Option<LinkedList<Change>>,
+        requests: Option<carrier::Requests>,
+    ) -> Result<(), NotifyError> {
+        self.publish_prefix(batch, requests, false)
+    }
+
+    fn publish_prefix(
+        &self,
+        batch: Option<LinkedList<Change>>,
         mut requests: Option<carrier::Requests>,
+        retry_on_this_carrier: bool,
     ) -> Result<(), NotifyError> {
         let Some(mut batch) = batch else {
             carrier::submit(requests);
@@ -856,11 +883,14 @@ impl<L: Locked<ActivityState>> Dispatcher<L> {
                         batch.append(&mut s.changes);
                         s.changes = core::mem::take(&mut batch);
                         s.emitting = false;
+                        self.notification_retry.store(true, Ordering::Release);
                     });
-                    let retry = (!self.notification_driver_active.load(Ordering::Acquire))
-                        .then(|| self.state.with(|s| s.notification_sender_request()))
-                        .flatten();
-                    carrier::submit(retry);
+                    // Only the sender returning this error can promise to
+                    // retry it. An unrelated worker may have just finished
+                    // checking an empty outbox and be about to retire.
+                    if !retry_on_this_carrier {
+                        carrier::submit(self.state.with(|s| s.notification_sender_request()));
+                    }
                     carrier::submit(requests);
                     return Err(err);
                 }

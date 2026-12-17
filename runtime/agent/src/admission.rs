@@ -28,6 +28,10 @@ impl Receipt {
     }
 }
 
+/// Partitions which had a head but did not grant a permit. A competing
+/// consumer may have taken it, or the owner's gate may still be held.
+pub(super) struct Miss(pub u16);
+
 pub(super) struct Admissions {
     lanes: [Profiled<VecDeque<Receipt>>; WAKE_PARTITIONS],
     /// A permit is held across retries only after admission of its owner failed.
@@ -60,7 +64,7 @@ impl Admissions {
         blocked: &BTreeSet<ObjectId>,
         cpu: usize,
         clock: Option<&dyn Clock>,
-    ) -> Option<Receipt> {
+    ) -> Result<Receipt, Miss> {
         let mut examined = 0u16;
         while let Some(i) = self.next_lane(index, cpu, examined) {
             if self.held.load(Ordering::Acquire) & (1 << i) != 0
@@ -74,10 +78,10 @@ impl Admissions {
                 })
             {
                 r.locked = clock.map_or(0, Clock::now_ns);
-                return Some(r);
+                return Ok(r);
             }
             if let Some((owner, event, permit)) = index.reserve_shared_wake(i, blocked) {
-                return Some(Receipt {
+                return Ok(Receipt {
                     lane: i,
                     owner,
                     event,
@@ -88,7 +92,7 @@ impl Admissions {
             }
             examined |= 1 << i;
         }
-        None
+        Err(Miss(examined))
     }
 
     fn next_lane(
@@ -109,14 +113,26 @@ impl Admissions {
         index.oldest_partition(start, examined)
     }
 
-    pub fn has_held(&self) -> bool {
-        self.held.load(Ordering::Acquire) != 0
+    pub fn held_mask(&self) -> u16 {
+        self.held.load(Ordering::Acquire)
     }
 
-    pub fn pending(&self, index: &dyn PartitionedWakes) -> bool {
-        // Disarming only needs to know whether work exists. The next claim
-        // still chooses the oldest publication, including its CPU tie-break.
-        (0..WAKE_PARTITIONS).any(|i| index.has_reservable_wake(i)) || self.has_held()
+    pub fn has_held(&self) -> bool {
+        self.held_mask() != 0
+    }
+
+    pub fn pending(&self, index: &dyn PartitionedWakes, Miss(mut examined): Miss) -> bool {
+        // The last claim already ruled out every other partition. New
+        // publications set PENDING or submit after disarm. Only revisit
+        // heads that raced reservation, plus receipts outside the index.
+        while examined != 0 {
+            let i = examined.trailing_zeros() as usize;
+            if index.has_reservable_wake(i) {
+                return true;
+            }
+            examined &= examined - 1;
+        }
+        self.has_held()
     }
 
     pub fn resume(&self, receipt: Receipt, live: impl FnOnce() -> bool) {

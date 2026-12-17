@@ -929,7 +929,7 @@ impl Runtime {
         let requested = clock.map_or(0, Clock::now_ns);
         self.reap_deleted()?;
         let mut blocked = BTreeSet::new();
-        while let Some(receipt) = self.reserve_wake(clock, &mut blocked) {
+        while let Ok(receipt) = self.reserve_wake(clock, &mut blocked) {
             received(&receipt.owner, &receipt.event, requested, receipt.locked);
             let owner = receipt.owner.clone();
             match self.activate_reserved(receipt, &mut bound) {
@@ -947,7 +947,7 @@ impl Runtime {
         &self,
         clock: Option<&dyn Clock>,
         blocked: &mut BTreeSet<ObjectId>,
-    ) -> Option<admission::Receipt> {
+    ) -> Result<admission::Receipt, admission::Miss> {
         loop {
             let cpu = self
                 .lifecycle
@@ -973,7 +973,7 @@ impl Runtime {
             // The receipt already reserves this owner. A partition with no
             // starting or bound frames has no earlier wake root to park behind.
             if !shard.has_frames.load(core::sync::atomic::Ordering::Acquire) {
-                return Some(receipt);
+                return Ok(receipt);
             }
             let available = shard.with(|s| {
                 if s.wake_root_busy(&receipt.owner) {
@@ -986,8 +986,8 @@ impl Runtime {
                     Some(receipt)
                 }
             });
-            if available.is_some() {
-                return available;
+            if let Some(receipt) = available {
+                return Ok(receipt);
             }
         }
     }

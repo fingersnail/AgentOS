@@ -1914,6 +1914,42 @@ fn watching_schedule_without_hints_keeps_earlier_ordinary_activity_first() {
 }
 
 #[test]
+fn a_failed_retry_keeps_its_carrier_and_replays_the_prefix_once() {
+    use std::sync::mpsc;
+    type Work = Box<dyn FnOnce() + Send>;
+    struct Queued(mpsc::Sender<Work>);
+    impl Carriers for Queued {
+        fn dispatch(&self, _: CpuId, work: Work) -> Result<(), PlatformError> {
+            self.0.send(work).unwrap();
+            Ok(())
+        }
+    }
+
+    let (d, host) = setup();
+    host.observe_all_activities.store(true, SeqCst);
+    host.fail_publish.store(true, SeqCst);
+    let (submit, jobs) = mpsc::channel();
+    let errors = Arc::new(AtomicUsize::new(0));
+    let seen = errors.clone();
+    let recover = host.clone();
+    let _driver = d.enable_carriers(Arc::new(Queued(submit)), 8, || {}, move |_| {
+        assert_eq!(seen.fetch_add(1, SeqCst), 0);
+        recover.fail_publish.store(false, SeqCst);
+    });
+    let id = d.create(start(None)).unwrap();
+    assert!(d.notification_retry.load(SeqCst));
+    jobs.try_recv().unwrap()();
+    assert!(jobs.try_recv().is_err());
+    assert_eq!(errors.load(SeqCst), 1);
+    assert!(!d.notification_retry.load(SeqCst));
+    assert_eq!(d.next_shared(7).unwrap().id, id);
+    assert_eq!(
+        host.events.lock().unwrap().iter().map(state_name).collect::<Vec<_>>(),
+        ["created", "ready", "running"]
+    );
+}
+
+#[test]
 fn temporary_event_failure_retries_in_commit_order_and_forwards_candidates_once() {
     let (d, host) = setup();
     host.observe_all_activities.store(true, SeqCst);
@@ -2279,6 +2315,32 @@ fn late_grants_keep_the_original_fifo_ticket_for_both_consumers() {
         assert_eq!(d.next_shared(7).unwrap().id, roots[3]);
         assert!(d.next_shared(0).is_none());
     }
+}
+
+#[test]
+fn stale_executor_claim_does_not_sample_the_clock_or_consume_manual_work() {
+    let (d, host) = setup();
+    d.register_category(
+        ExecutorClass::BUILTIN,
+        Arc::new(ObservedExecutor {
+            run: Box::new(|_| panic!("unexpected executor entry")),
+            ended: Mutex::default(),
+        }),
+    ).unwrap();
+    let root = d.create(start(None)).unwrap();
+    let manual = d.create(start(None)).unwrap();
+    let empty = || {
+        let now = host.now.load(SeqCst);
+        assert!(d.claim(7, false, true).is_none());
+        assert_eq!(host.now.load(SeqCst), now);
+    };
+    empty();
+    d.delegate_to_executor(&root);
+    assert_eq!(d.next_shared(7).unwrap().id, root);
+    empty();
+    d.delegate_to_executor(&manual);
+    assert_eq!(d.claim(7, false, true).unwrap().id, manual);
+    empty();
 }
 
 #[test]

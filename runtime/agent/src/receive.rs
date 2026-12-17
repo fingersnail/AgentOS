@@ -1,17 +1,37 @@
 //! Coalesced admission of accepted wakes. The event service signals after enqueue.
 use super::*;
 use alloc::sync::Weak;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use iface_event::WAKE_PARTITIONS;
 use iface_platform::{Carriers, CpuId};
 
-const PENDING: u8 = 1;
-const ACTIVE: u8 = 2;
+// Keep the originating event partitions in the low bits until handoff.
+// PENDING can also mean a prepared mailbox or a retry without an index head.
+const PENDING: u32 = 1 << WAKE_PARTITIONS;
+const ACTIVE: u32 = PENDING << 1;
 const BURST_REARM_SPINS: usize = 128;
+
+// A successor must be posted before running a potentially blocking
+// activation. Prefer a peer if a local reschedule interrupt could switch
+// this carrier away inside dispatch. The successor remains movable.
+fn preferred_cpu(lane: usize, serving: Option<CpuId>, cpus: usize) -> CpuId {
+    if serving == Some(lane as CpuId) {
+        ((lane + 1) % cpus) as CpuId
+    } else {
+        lane as CpuId
+    }
+}
+
+fn next_receiver(slots: &mut u16, local: u16) -> usize {
+    let remote = *slots & !local;
+    let i = if remote == 0 { *slots } else { remote }.trailing_zeros() as usize;
+    *slots &= !(1 << i);
+    i
+}
 
 #[derive(Default)]
 #[repr(align(64))]
-struct Lane(AtomicU8);
+struct Lane(AtomicU32);
 
 pub use iface_event::{WakeObserver, WakeSubmission};
 
@@ -64,6 +84,9 @@ pub struct WakeReceiver {
     // activity ID until an independent receiver carrier can dispatch it.
     direct: Vec<ThreadLock<Option<(usize, ObjectId)>>>,
     kick: ThreadLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    // Deferred event partitions, not carrier lanes. A manual consumer can
+    // drain these before the switch back to automatic execution.
+    manual: AtomicU16,
     retry: AtomicU16,
     activations: Vec<ThreadLock<Activations>>,
     activation_retry: AtomicU16,
@@ -94,6 +117,7 @@ impl Runtime {
                 .map(|_| ThreadLock::new(None))
                 .collect(),
             kick: ThreadLock::new(None),
+            manual: AtomicU16::new(0),
             retry: AtomicU16::new(0),
             activations: (0..cpus.clamp(1, WAKE_PARTITIONS))
                 .map(|_| ThreadLock::new(Activations::default()))
@@ -162,16 +186,17 @@ impl WakeReceiver {
         self.independent_executor.store(true, Ordering::Release);
     }
 
-    fn notify(self: &Arc<Self>, mut partitions: u16) {
-        let mut slots = 0u16;
-        if partitions.count_ones() == 1
-            && let Some(rt) = self.runtime.upgrade()
-        {
+    fn notify(self: &Arc<Self>, partitions: u16) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        if rt.services.activities.manual_claims_enabled() {
+            self.manual.fetch_or(partitions, Ordering::Release);
+            return;
+        }
+        if partitions.count_ones() == 1 {
             let partition = partitions.trailing_zeros() as usize;
-            if !rt.services.activities.manual_claims_enabled()
-                && rt.host.owners[partition]
-                    .has_prepared
-                    .load(Ordering::Acquire)
+            if rt.host.owners[partition].has_prepared.load(Ordering::Acquire)
                 && !self.observing.load(Ordering::Acquire)
                 && let Some(lifecycle) = &rt.lifecycle
             {
@@ -189,20 +214,39 @@ impl WakeReceiver {
                 }
             }
         }
+        self.arm(&rt, partitions, None);
+    }
+
+    fn arm(self: &Arc<Self>, rt: &Runtime, mut partitions: u16, serving: Option<CpuId>) {
+        let mut slots = 0u16;
+        let mut notices = [0u16; WAKE_PARTITIONS];
         while partitions != 0 {
-            let i = partitions.trailing_zeros() as usize % self.lanes.len();
+            let partition = partitions.trailing_zeros() as usize;
+            let i = partition % self.lanes.len();
+            notices[i] |= 1 << partition;
             slots |= 1 << i;
             partitions &= partitions - 1;
         }
-        // Queue one receiver per selected lane. A receiver on the publisher's
-        // CPU runs on its own carrier, including when the publisher yields.
         let parallel = slots.count_ones() > 1;
+        // A local reschedule interrupt can run a whole continuation before
+        // dispatch returns. Submit remote preferences first. The oldest
+        // publication and the owner permit still decide admission.
+        let local = if parallel && self.submission.is_none() {
+            rt.lifecycle.as_ref().map_or(0, |l| {
+                1u16.checked_shl((l.current_cpu)()).unwrap_or(0)
+            })
+        } else {
+            0
+        };
         let mut coalesced = 0;
         while slots != 0 {
-            let i = slots.trailing_zeros() as usize;
-            slots &= slots - 1;
-            if self.lanes[i].0.fetch_or(PENDING, Ordering::AcqRel) & ACTIVE == 0 {
-                self.submit(i, parallel);
+            let i = next_receiver(&mut slots, local);
+            let notice = PENDING | u32::from(notices[i]);
+            if self.lanes[i].0.fetch_or(notice, Ordering::AcqRel) & ACTIVE == 0 {
+                // Movable placement may fall back to the calling CPU. Keep
+                // peer requests distinct until all have been posted. The
+                // publisher's own slot can then be stolen by an idle peer.
+                self.submit(i, parallel && local & (1 << i) == 0, serving);
             } else {
                 coalesced += 1;
             }
@@ -218,7 +262,7 @@ impl WakeReceiver {
         }
     }
 
-    fn submit(self: &Arc<Self>, i: usize, parallel: bool) {
+    fn submit(self: &Arc<Self>, i: usize, prefer_distinct: bool, serving: Option<CpuId>) {
         let Some(rt) = self.runtime.upgrade() else {
             return;
         };
@@ -228,7 +272,9 @@ impl WakeReceiver {
         }
         let state = &self.lanes[i].0;
         if state
-            .compare_exchange(PENDING, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                (v & (PENDING | ACTIVE) == PENDING).then_some((v & !PENDING) | ACTIVE)
+            })
             .is_err()
         {
             return;
@@ -238,16 +284,14 @@ impl WakeReceiver {
             submit(i, Box::new(move || worker.run(i, rt)));
             return;
         }
-        let cpu = i as CpuId;
+        let cpu = preferred_cpu(i, serving, self.lanes.len());
         let admission = |runtime| -> Box<dyn FnOnce() + Send> {
             let worker = self.clone();
             Box::new(move || {
                 worker.run(i, runtime);
             })
         };
-        // Prefer distinct CPUs for a batch. Admission has no affinity, so a
-        // full preferred CPU can hand its work to a peer on this notification.
-        let result = if parallel {
+        let result = if prefer_distinct {
             match self.carriers.dispatch(cpu, admission(rt.clone())) {
                 Err(iface_platform::PlatformError::Busy) => {
                     self.carriers.dispatch_any(cpu, admission(rt))
@@ -263,7 +307,10 @@ impl WakeReceiver {
     }
 
     fn defer(&self, i: usize) {
-        self.lanes[i].0.store(PENDING, Ordering::Release);
+        // Refusing a carrier must not collapse multiple partitions to one.
+        let state = &self.lanes[i].0;
+        state.fetch_or(PENDING, Ordering::AcqRel);
+        state.fetch_and(!ACTIVE, Ordering::Release);
         self.retry.fetch_or(1 << i, Ordering::Release);
     }
 
@@ -277,14 +324,34 @@ impl WakeReceiver {
                 self.start_activation(lane);
             }
         }
-        if self.retry.load(Ordering::Relaxed) == 0 {
-            return;
+        if self.retry.load(Ordering::Relaxed) != 0 {
+            let mut retry = self.retry.swap(0, Ordering::AcqRel);
+            while retry != 0 {
+                let i = retry.trailing_zeros() as usize;
+                retry &= retry - 1;
+                self.submit(i, false, None);
+            }
         }
-        let mut retry = self.retry.swap(0, Ordering::AcqRel);
-        while retry != 0 {
-            let i = retry.trailing_zeros() as usize;
-            retry &= retry - 1;
-            self.submit(i, false);
+        if self.manual.load(Ordering::Relaxed) != 0
+            && let Some(rt) = self.runtime.upgrade()
+            && !rt.services.activities.manual_claims_enabled()
+        {
+            // Detach before testing heads. A concurrent notice either belongs
+            // to this batch, sets a fresh bit or goes through normal dispatch.
+            // Failed admissions left the event queue but still own a permit.
+            let mut pending = self.manual.swap(0, Ordering::Acquire);
+            let mut live = pending & rt.host.deliveries.held_mask();
+            pending &= !live;
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                if rt.services.events.first_sequence(i).is_some() {
+                    live |= 1 << i;
+                }
+            }
+            if live != 0 {
+                self.arm(&rt, live, None);
+            }
         }
     }
 
@@ -330,7 +397,10 @@ impl WakeReceiver {
             Activation::Reserved(wake) => {
                 let partition = wake.receipt.lane;
                 let result = rt.activate_reserved(wake.receipt, &mut |_| {});
+                // Independent receivers hand off before activation. New
+                // deliveries and release of blocked owner gates both notify.
                 if result.is_ok()
+                    && !self.independent_executor.load(Ordering::Acquire)
                     && rt.services.events.has_reservable_wake(partition)
                 {
                     self.notify(1 << partition);
@@ -385,13 +455,22 @@ impl WakeReceiver {
             return true;
         }
         let state = &self.lanes[receiver].0;
-        let notified = state.swap(0, Ordering::AcqRel) & PENDING != 0;
+        let notices = state.swap(0, Ordering::AcqRel);
+        let notified = notices & PENDING != 0;
         let events = &rt.services.events;
-        let mut pending = if events.has_reservable_wake(partition) {
-            1 << partition
-        } else {
-            0
-        };
+        // A batch can map several partitions to one carrier. This carrier
+        // may also have taken an older head from a different lane. Check
+        // only its signalled siblings and the partition it actually claimed.
+        // A blocked image read or continuation must not strand its sibling.
+        let mut check = notices as u16 | (1 << partition);
+        let mut pending = 0;
+        while check != 0 {
+            let i = check.trailing_zeros() as usize;
+            check &= check - 1;
+            if events.has_reservable_wake(i) {
+                pending |= 1 << i;
+            }
+        }
         // A peer can claim the work that set PENDING before this handoff.
         // Disarm first so a later publisher can submit its own worker.
         // Preserve blocked heads, held retries and a mailbox being filled.
@@ -404,7 +483,9 @@ impl WakeReceiver {
             pending |= 1 << receiver;
         }
         if pending != 0 {
-            self.notify(pending);
+            // This handoff can cover a mailbox, even with no event head.
+            // Keep its retry live across a concurrent switch to manual mode.
+            self.arm(rt, pending, Some(cpu));
         }
         self.activate(rt, cpu, lane, wake);
         state
@@ -442,7 +523,7 @@ impl WakeReceiver {
         loop {
             state.fetch_and(!PENDING, Ordering::AcqRel);
             let first = receipts;
-            loop {
+            let miss = loop {
                 // Both the prepared mailbox and the ordinary queue consume
                 // this carrier's admission quantum.
                 if receipts != first && (receipts - first) % 8 == 0 {
@@ -466,8 +547,9 @@ impl WakeReceiver {
                 }
                 let clock = observer.map(|_| rt.services.clock.as_ref());
                 let requested = clock.map_or(0, Clock::now_ns);
-                let Some(receipt) = rt.reserve_wake(clock, &mut BTreeSet::new()) else {
-                    break;
+                let receipt = match rt.reserve_wake(clock, &mut BTreeSet::new()) {
+                    Ok(receipt) => receipt,
+                    Err(miss) => break miss,
                 };
                 let partition = receipt.lane;
                 let timing = observer.map(|sink| (sink.clone(), cpu, requested, receipt.locked));
@@ -481,8 +563,8 @@ impl WakeReceiver {
                 ) {
                     return receipts;
                 }
-            }
-            if rt.host.deliveries.pending(rt.services.events.as_ref()) {
+            };
+            if rt.host.deliveries.pending(rt.services.events.as_ref(), miss) {
                 self.defer(i);
                 return receipts;
             }
@@ -490,7 +572,7 @@ impl WakeReceiver {
             // Only watch this lane's notification bit during the bounded grace.
             if receipts - first > 1 {
                 for _ in 0..BURST_REARM_SPINS {
-                    if state.load(Ordering::Acquire) != ACTIVE {
+                    if state.load(Ordering::Acquire) & PENDING != 0 {
                         break;
                     }
                     core::hint::spin_loop();
@@ -499,7 +581,9 @@ impl WakeReceiver {
             // A publication racing disarm either marked this carrier or saw an
             // idle slot and submitted its successor. Both transitions use one word.
             if state
-                .compare_exchange(ACTIVE, 0, Ordering::AcqRel, Ordering::Acquire)
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    (v & PENDING == 0).then_some(0)
+                })
                 .is_ok()
             {
                 return receipts;
@@ -511,6 +595,38 @@ impl WakeReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_movable_successor_prefers_a_peer_without_changing_receiver_ownership() {
+        for cpus in 1..=WAKE_PARTITIONS {
+            for lane in 0..cpus {
+                assert_eq!(preferred_cpu(lane, None, cpus), lane as CpuId);
+                for cpu in 0..cpus as CpuId {
+                    let target = preferred_cpu(lane, Some(cpu), cpus);
+                    assert!(target < cpus as CpuId);
+                    if cpus > 1 {
+                        assert_ne!(target, cpu);
+                    }
+                    if lane != cpu as usize {
+                        assert_eq!(target, lane as CpuId);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_submission_visits_every_peer_before_the_publisher() {
+        for cpu in 0..WAKE_PARTITIONS {
+            let local = 1 << cpu;
+            let mut slots = u16::MAX;
+            for peer in (0..WAKE_PARTITIONS).filter(|&i| i != cpu) {
+                assert_eq!(next_receiver(&mut slots, local), peer);
+            }
+            assert_eq!(next_receiver(&mut slots, local), cpu);
+            assert_eq!(slots, 0);
+        }
+    }
 
     #[test]
     fn handoff_skips_a_consumed_notice_and_resubmits_a_waiting_mailbox_once() {

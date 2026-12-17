@@ -177,10 +177,7 @@ impl<L: Locked<ActivityState> + Send + Sync + 'static> Dispatcher<L> {
             let Some(d) = weak.upgrade() else {
                 return false;
             };
-            d.notification_driver_active.store(true, Ordering::Release);
-            let drained = d.flush_notifications();
-            d.notification_driver_active.store(false, Ordering::Release);
-            if let Err(error) = drained {
+            if let Err(error) = d.retry_notifications() {
                 report(alloc::format!("{error:?}"));
                 return true;
             }
@@ -191,7 +188,11 @@ impl<L: Locked<ActivityState> + Send + Sync + 'static> Dispatcher<L> {
             if let Err(error) = d.execute(&activity) {
                 report(error);
             }
-            true
+            // Returning already yields the stack. Do not enqueue it again
+            // just to observe an empty automatic queue on its next turn.
+            !d.simple.load(Ordering::Acquire)
+                || d.pools.as_ref().is_none_or(|(p, _)| p.has_automatic())
+                || d.notification_retry.load(Ordering::Acquire)
         });
         self.state.with(|s| s.dispatch = Some(driver.clone()));
         for row in &self.shards {
