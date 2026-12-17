@@ -1010,3 +1010,37 @@ print('done')
     assert_eq!(r.stdout, b"registered\n");
     assert!(r.writes.is_empty());
 }
+
+#[test]
+fn ranges_are_immutable_lazy_sequences_with_independent_iterators() {
+    let r = ok(run(r#"r=range(11,-3,-3)
+print(r,r.start,r.stop,r.step,list(r),list(reversed(r)))
+print(r[-2],r[2:4],list(r[::-2]),r.index(2),r.count(8),8.0 in r,False in r)
+print(range(4,5,9)==range(4,6,2),r==list(r),bool(range(0)),isinstance(r,range))
+a=iter(r)
+b=iter(r)
+print(next(a),next(a),next(b),list(a),list(a),next(a,999))
+for k in range(100):
+    for i in range(k,60000):
+        assert i==k
+        break
+print(sum(range(1,10,2)))
+"#));
+    assert_eq!(r.stdout,b"range(11, -3, -3) 11 -3 -3 [11, 8, 5, 2, -1] [-1, 2, 5, 8, 11]\n2 range(5, -1, -3) [-1, 5, 11] 3 1 True False\nTrue False False True\n11 8 11 [5, 2, -1] [] 999\n25\n");
+    for (src, err) in [
+        ("range(65537)", "MemoryError"),
+        ("range(0,2,0)", "ValueError"),
+        ("range(1,2,3,4)", "TypeError"),
+        ("range(0)[0]", "IndexError"),
+        ("range(0).append(1)", "AttributeError"),
+        ("range(2)[::0]", "ValueError"),
+    ] {
+        let r = run(src);
+        assert_eq!(r.status, 1, "{src}");
+        assert!(
+            r.stderr.starts_with(err.as_bytes()),
+            "{src}: {:?}",
+            String::from_utf8(r.stderr)
+        );
+    }
+}

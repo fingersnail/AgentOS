@@ -117,6 +117,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Fraction(..) => "Fraction",
         Decimal(_) => "Decimal",
         Delta(_) => "timedelta",
+        Range(_) => "range",
         Stamp(d) if d.is_day() => "date",
         Stamp(_) => "datetime",
         Nil => "NoneType",
@@ -128,6 +129,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
             CsvWriter(..) => "writer",
+            RangeIter(..) => "range_iterator",
             Iter(..) | Until(..) => "iterator",
             Enumerate(..) => "enumerate",
             Deque(_) => "deque",
@@ -352,6 +354,7 @@ impl Vm<'_> {
     }
     pub fn truth(&self, v: &V) -> bool {
         match v {
+            Range(r) => r.len != 0,
             Nil => false,
             I(x) | Fraction(x, _) => *x != 0,
             Decimal(x) => x.0 != 0,
@@ -387,6 +390,8 @@ impl Vm<'_> {
                 };
                 format!("{prefix}{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
             }
+            Range(r) if r.step == 1 => format!("range({}, {})", r.start, r.stop),
+            Range(r) => format!("range({}, {}, {})", r.start, r.stop, r.step),
             Stamp(d) if repr => d.representation(),
             Stamp(d) => d.isoformat(true)?,
             Builtin(k) if k == "datetime.timezone.utc" => {
@@ -516,6 +521,16 @@ impl Vm<'_> {
         Err(format!("NotImplementedError: format {fmt}"))
     }
     pub fn items(&self, v: &V) -> R<Vec<V>> {
+        if let Range(r) = v {
+            return Ok((0..r.len).filter_map(|i| r.at(i)).collect());
+        }
+        if let Obj(id) = v
+            && let RangeIter(r, pos) = &self.arena[*id]
+        {
+            return Ok((pos.replace(r.len)..r.len)
+                .filter_map(|i| r.at(i))
+                .collect());
+        }
         if let Some(a) = self.array(v) {
             return a.values();
         }
@@ -641,6 +656,14 @@ impl Vm<'_> {
         Ok(())
     }
     pub fn get(&mut self, v: V, k: V) -> R<V> {
+        if let Range(r) = v {
+            if let Slice(a, b, step) = k {
+                return Ok(Range(r.slice(a, b, step)?));
+            }
+            return r
+                .at(idx(k.int()?, r.len)?)
+                .ok_or_else(|| "IndexError: range index out of range".into());
+        }
         if matches!(&v,Builtin(s) if s=="numpy.ogrid") {
             return self.ogrid(k);
         }
@@ -891,11 +914,14 @@ impl Vm<'_> {
             return Ok(B(self.equal(&x, &y, 0)? ^ (op == "!=")));
         }
         if matches!(op, "in" | "not in") {
-            let yes = if let Obj(id) = y
+            let yes = if let Range(r) = y {
+                r.index(&x).is_some()
+            } else if let Obj(id) = y
                 && matches!(
                     self.arena[id],
-                    Generator(..) | Iter(..) | Until(_) | Enumerate(..)
-                ) {
+                    Generator(..) | Iter(..) | RangeIter(..) | Until(_) | Enumerate(..)
+                )
+            {
                 let mut values = self.iter_values(&y)?;
                 let mut found = false;
                 while let Some(v) = values.advance(self)? {
@@ -1017,6 +1043,15 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Range(r) = v {
+            return Ok(match name {
+                "start" => I(r.start),
+                "stop" => I(r.stop),
+                "step" => I(r.step),
+                "count" | "index" => Method(Box::new(v), name.into()),
+                _ => return Err(format!("AttributeError: range.{name}")),
+            });
+        }
         if name == "description"
             && let Obj(id) = v
             && matches!(self.arena[id], Cursor(_))
@@ -1262,6 +1297,19 @@ impl Vm<'_> {
         })
     }
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        if let Range(r) = v {
+            if a.len() != 1 || !kw.is_empty() {
+                return Err("TypeError: expected a single value".into());
+            }
+            let pos = r.index(&a[0]);
+            return match n {
+                "index" => pos
+                    .map(|i| I(i as i64))
+                    .ok_or_else(|| "ValueError: value is not in range".into()),
+                "count" => Ok(I(i64::from(pos.is_some()))),
+                _ => Err("AttributeError: unknown range method".into()),
+            };
+        }
         if matches!(v, Numeric(_)) {
             let mut args = a;
             args.insert(0, v);
@@ -1793,10 +1841,13 @@ impl Vm<'_> {
                 self.alloc(Until(Some(Box::new((a[0].clone(), a[1].clone())))))?
             }
             "iter" if a.len() == 1 => {
+                if let Range(r) = x()? {
+                    return self.alloc(RangeIter(*r, 0.into()));
+                }
                 if let Obj(i) = x()?
                     && matches!(
                         self.arena[*i],
-                        Until(_) | Iter(..) | Generator(..) | Enumerate(..)
+                        Until(_) | Iter(..) | RangeIter(..) | Generator(..) | Enumerate(..)
                     )
                 {
                     return Ok(x()?.clone());
@@ -1805,7 +1856,10 @@ impl Vm<'_> {
             }
             "next" if a.len() <= 2 => {
                 let id = x()?.id()?;
-                if matches!(self.arena[id], Generator(..) | Enumerate(..)) {
+                if matches!(
+                    self.arena[id],
+                    Generator(..) | RangeIter(..) | Enumerate(..)
+                ) {
                     return self
                         .iter_values(x()?)?
                         .advance(self)?
@@ -1906,6 +1960,7 @@ impl Vm<'_> {
                 _ => return Err("TypeError: ord() expected one character".into()),
             }),
             "len" => I(match x()? {
+                Range(r) => r.len,
                 S(s) => s.chars().count(),
                 Numeric(b) => b.array.borrow().len(),
                 Bytes(b) => b.len(),
@@ -1917,7 +1972,9 @@ impl Vm<'_> {
                     Map(v) => v.len(),
                     Deque(v) => v.len(),
 
-                    File { .. } | Iter(..) => return Err("TypeError: object has no len()".into()),
+                    File { .. } | Iter(..) | RangeIter(..) => {
+                        return Err("TypeError: object has no len()".into());
+                    }
                     _ => self.items(&Obj(*i))?.len(),
                 },
                 v => self.items(v)?.len(),
@@ -1993,24 +2050,10 @@ impl Vm<'_> {
                 }
                 d
             }
-            "range" => {
-                let mut i = if a.len() > 1 { x()?.int()? } else { 0 };
-                let stop = if a.len() > 1 {
-                    y()?.int()?
-                } else {
-                    x()?.int()?
-                };
-                let step = a.get(2).map(V::int).transpose()?.unwrap_or(1);
-                if step == 0 {
-                    return Err("ValueError: range() arg 3 must not be zero".into());
-                }
-                let mut v = vec![];
-                while if step > 0 { i < stop } else { i > stop } {
-                    limited(v.len() + 1, ITEMS)?;
-                    v.push(I(i));
-                    i = i.saturating_add(step)
-                }
-                self.list(v)?
+            "range" => Range(span::Span::from_args(&a)?),
+            "reversed" if a.len() == 1 && matches!(a[0], Range(_)) => {
+                let Range(r) = a[0] else { unreachable!() };
+                self.alloc(RangeIter(r.slice(None, None, -1)?, 0.into()))?
             }
             "enumerate" => {
                 let start = a

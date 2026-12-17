@@ -48,6 +48,9 @@ is safe Rust with no_std and alloc. No program stream is generated.
   heapq provides heapify, heappush and heappop on lists. enumerate retains
   iterator state and allocates result pairs only when the loop can keep
   them. Tuple dictionary keys use element equality across calls.
+* Range values are immutable and store only their endpoints and step.
+  Loops, iterators and slices fetch elements on demand. The 65,536 item
+  limit still applies. Conversion to a list allocates its elements.
 * The cell VM supports set union and lazy iter(callable, sentinel).
   A binary separator can join byte chunks from these iterators.
   Numeric vectors share mutations between aliases and release their storage

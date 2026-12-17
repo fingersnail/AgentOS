@@ -8,6 +8,7 @@ pub(crate) enum V {
     Numeric(Rc<array::Buffer>),
     Stamp(crate::data::Date),
     Delta(i64),
+    Range(span::Span),
     Nil,
     B(bool),
     I(i64),
@@ -72,6 +73,7 @@ pub(crate) struct Func {
 pub(crate) enum Object {
     CsvWriter(V, char),
     Until(Option<Box<(V, V)>>),
+    RangeIter(span::Span, core::cell::Cell<usize>),
     Iter(Vec<V>, core::cell::Cell<usize>),
     Enumerate(Option<tasks::Values>, Option<i64>),
     Hash(Box<sha2::Sha256>),

@@ -776,6 +776,8 @@ impl Vm<'_> {
 // short-circuit. A list iterator looks up the next value by index on each
 // step, even when the body has mutated the list in the meantime.
 pub(super) enum Values {
+    Span(span::Span, usize),
+    RangeIter(usize),
     Snapshot(alloc::vec::IntoIter<V>),
     Sequence(usize, usize),
     Until(usize),
@@ -808,6 +810,19 @@ impl Values {
     pub(super) fn advance(&mut self, vm: &mut Vm<'_>) -> R<Option<V>> {
         match self {
             Self::Snapshot(it) => Ok(it.next()),
+            Self::Span(span, pos) => {
+                let next = span.at(*pos);
+                *pos += usize::from(next.is_some());
+                Ok(next)
+            }
+            Self::RangeIter(id) => {
+                let Object::RangeIter(span, pos) = &vm.arena[*id] else {
+                    unreachable!()
+                };
+                let next = span.at(pos.get());
+                pos.set(pos.get() + usize::from(next.is_some()));
+                Ok(next)
+            }
             Self::Sequence(id, index) => {
                 let Object::Seq(_, xs) = &vm.arena[*id] else {
                     unreachable!()
@@ -874,6 +889,14 @@ impl Vm<'_> {
         Ok(None)
     }
     pub(super) fn iter_values(&mut self, v: &V) -> R<Values> {
+        if let Range(span) = v {
+            return Ok(Values::Span(*span, 0));
+        }
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::RangeIter(..))
+        {
+            return Ok(Values::RangeIter(*id));
+        }
         if let Obj(id) = v
             && matches!(self.arena[*id], Object::Until(_))
         {

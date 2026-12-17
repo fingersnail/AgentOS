@@ -45,6 +45,7 @@ mod paths;
 mod pattern;
 mod picture;
 mod schema;
+mod span;
 mod syntax;
 #[cfg(test)]
 mod tests;
