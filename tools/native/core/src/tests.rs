@@ -1,6 +1,36 @@
 use super::*;
 use serde_json::{Value, json};
 #[test]
+fn build_from_sparse_prerequisites_and_execute_only_checked_programs() {
+    for input in [-9, 15] {
+        let result = sh(&format!(
+            "cat >Makefile <<'EOF'\ncalc: calc.f90\n\tgfortran -o $@ $<\nEOF\ncat >calc.f90 <<'EOF'\nprogram calc\ninteger x\nread(*,*) x\nprint '(I0)',x*4\nend program\nEOF\nmake >/dev/null && echo {input} | ./calc"
+        ));
+        assert_eq!(
+            result["status"],
+            0,
+            "{:?}",
+            decode(result["stderr_b64"].as_str().unwrap())
+        );
+        assert_eq!(result["stdout_b64"], B64.encode(format!("{}\n", input * 4)));
+        assert_ne!(
+            result["writes"]["/w/calc"]["mode"].as_u64().unwrap() & 0o100,
+            0
+        );
+    }
+    let req = json!({"v":1,"cwd":"/w","argv":["bash","-c","./binary"],"files":{
+        "/w/binary":{"mode":493, "data_b64":B64.encode(b"\x7fELF\xff\x00")}}});
+    let result: Value =
+        serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap();
+    assert_eq!(result["status"], 126);
+}
+#[test]
+fn filters_and_codecs_share_command_lookup() {
+    let r = sh("echo '{\"name\":\"Zoe\"}' | jq -r .name | gzip -c | gunzip -c | base64");
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("Wm9lCg==\n"), "{r}");
+}
+#[test]
 fn data_package_processes_binary_pipes_and_edits() {
     let result = sh(
         "printf 'x\\nY\\nxy\\n' > values; sed -i 's/x/X/g' values; grep -n X values | tail -1 | tr a-z A-Z",

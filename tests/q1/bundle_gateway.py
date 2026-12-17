@@ -65,6 +65,20 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                 calls.append(
                     ["file_write", [op["arguments"]["path"], op["arguments"]["text"]]]
                 )
+            elif native_tools and "recorded_session" in op:
+                step = op["recorded_session"]
+                action = step["action"]
+                if action == "open":
+                    text = op["arguments"]["cmd"]
+                else:
+                    text = op["arguments"].get("chars", "")
+                    if action == "poll" and step.get("expected") not in ("running", None):
+                        action = "join"
+                if not job_lifetime_ms or action not in ("open", "poll", "join", "interrupt"):
+                    raise ValueError("native terminal requires a registered action and lifetime")
+                recorded_sessions[f"{i}/{len(calls)}"] = step
+                calls.append(["native_run", [text, workdir, f"{action}:{step['session']}",
+                                             step["wait_ms"], job_lifetime_ms]])
             elif native_tools and op["tool"] == "view_image":
                 import shlex
                 key = f"{i}/{len(calls)}"

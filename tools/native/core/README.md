@@ -48,6 +48,16 @@ file operations. Output becomes visible on completion. A missing package
 or unsupported syntax is an error. The shell does not execute machine code
 or consult the host.
 
+For a labelled job use `open:N`, where N is a positive integer local to the
+calling activity. Use an empty command with `poll:N` to wait for another
+foreground interval or `join:N` to wait until completion. Use a single Ctrl-C
+byte with `interrupt:N`. The original job retains its activity, lifetime and
+output cursor. A live interrupt reports cancelled and exit code 130. A job
+that has already exited reports its actual terminal state. No operation
+starts a replacement process. The terminal variant currently accepts polls
+and interrupts only. Run `node tools/native/core/tests/terminal.mjs PATH`
+under the same exclusive guest lease as the worker challenge below.
+
 The OS shell starts with PATH=/usr/bin:/bin. Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
@@ -79,5 +89,10 @@ is a subset and package installation reports an error.
 
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.
-The [data package](../data/README.md) provides filters, search and edits.
+For make and gfortran the shell asks the build parser for named prerequisites
+until the input set stops growing, limited to 16 passes and 1024 paths.
+After checking execute permission, a linked native Fortran program is passed
+to the build package's checked interpreter. ELF files are rejected.
+The [data package](../data/README.md) provides filters, search, edits, jq,
+CSV utilities, base64 and gzip.
 Each package owns its commands once. No fallback interpreter is invoked.

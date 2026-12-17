@@ -17,7 +17,7 @@ pub(super) const SPEC: CallSpec = CallSpec {
         (
             "session",
             Text,
-            "once, start, resume or end. Persistent sessions belong to this activity.",
+            "once, start, resume, end or open:N, poll:N, join:N, interrupt:N. N is a positive private job label. Poll and join require empty input. Interrupt takes Ctrl-C.",
         ),
         ("wait_ms", U64, "Foreground wait in milliseconds."),
         ("lifetime_ms", U64, "Maximum job lifetime in milliseconds."),

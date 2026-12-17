@@ -86,6 +86,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
   const first = history.find(item => item.role === 'assistant' && item.tool_calls?.length)?.tool_calls[0];
   let round = 0, pending = [], awaiting;
   const completedReads = [];
+  const terminals = new Map();
   const previews = [];
   if (first) {
     // A long earlier tool argument can fall out of the worker's context.
@@ -149,7 +150,29 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
             job = {...job,offset:0,next_offset:pageBytes.length,truncated:pageBytes.length < job.total_bytes};
           }
         }
-        if (screenProbe && shell) {
+        const event = plan.execution === 'native-tools' && plan.recorded_sessions?.[coordinate];
+        if (event) {
+          assert.equal(call.name,'native_run');
+          assert.match(job.activity,/^native-job_[0-9a-f]{32}$/);
+          assert.equal(job.output,job.activity.replace(/^native-job_/, 'native-output_'));
+          const previous = terminals.get(event.session);
+          if (event.action === 'open') assert(!previous && job.offset === 0);
+          if (previous) {
+            assert.equal(job.activity,previous.activity);
+            assert.equal(job.offset,previous.next_offset);
+          }
+          assert.equal(job.truncated,false,'terminal observation exceeds page');
+          assert.equal(shellPageBytes(job).length,job.next_offset-job.offset);
+          assert.equal(job.next_offset,job.total_bytes);
+          if (event.expected === 'running') {
+            assert(job.state === 'running' || (event.readonly_tail && job.state === 'completed'),
+              'early exit before a live terminal operation');
+          } else {
+            assert.equal(job.state,event.action === 'interrupt' ? 'cancelled' : 'completed');
+            if (event.expected != null) assert.equal(job.exit_code,Number(event.expected));
+          }
+          terminals.set(event.session, job);
+        } else if (screenProbe && shell) {
           assert(['completed','running'].includes(job.state) && typeof job.activity === 'string');
           screenActivity = job.activity;
         } else if (shell || call.name === 'file_write') {

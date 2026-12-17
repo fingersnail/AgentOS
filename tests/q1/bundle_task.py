@@ -151,9 +151,7 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
                         header, data = result[0]["image_url"].split(",", 1)
                         op["image"] = dict(format=header.removeprefix("data:image/").removesuffix(";base64").upper(),
                                            sha256=hashlib.sha256(base64.b64decode(data, validate=True)).hexdigest())
-                    if "recorded_session" in translated:
-                        raise ValueError("native-tools: interactive session not supported")
-                    for key in ("terminal_observation", "shell_preview", "recorded_exit"):
+                    for key in ("terminal_observation", "shell_preview", "recorded_exit", "recorded_session"):
                         if key in translated:
                             op[key] = translated[key]
                     if "recorded_exit" in op:

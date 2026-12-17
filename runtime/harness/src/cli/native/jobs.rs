@@ -21,6 +21,7 @@ struct Reader {
     offset: u64,
     limit: usize,
     foreground: bool,
+    keep: bool,
 }
 struct Completion {
     state: &'static str,
@@ -29,6 +30,8 @@ struct Completion {
 }
 pub(in crate::cli) struct Job {
     caller: CallContext,
+    label: Option<u64>,
+    consumed: u64,
     lifetime: Arc<dyn ReclamationResult>,
     command: Option<Command>,
     deadline: u64,
@@ -86,7 +89,6 @@ impl CommandLine {
             || life == 0
             || src.contains('\0')
             || src.len() > MAX_BYTES
-            || !matches!(mode, "start" | "resume" | "end" | "once")
             || cwd.len() > 4096
             || self.s.max_job_lifetime_ms.is_some_and(|max| life > max)
         {
@@ -101,7 +103,41 @@ impl CommandLine {
         let deadline = until(life)?;
         let wait_until = until(wait)?.min(deadline);
         let request = self.request_id()?;
-        let id = ObjectId::generate(TOKEN, self.s.entropy.as_ref()).map_err(error)?;
+        let (op, label) = match mode.split_once(':') {
+            Some((op, n)) if matches!(op, "open" | "poll" | "join" | "interrupt") => (
+                op,
+                Some(
+                    n.parse::<u64>()
+                        .ok()
+                        .filter(|v| *v != 0)
+                        .ok_or(CallError::InvalidArguments)?,
+                ),
+            ),
+            None if matches!(mode, "start" | "resume" | "end" | "once") => (mode, None),
+            _ => return Err(CallError::InvalidArguments),
+        };
+        let control = label.is_some() && op != "open";
+        let (id, offset) = if control {
+            if (op == "interrupt" && src != "\x03") || (op != "interrupt" && !src.is_empty()) {
+                return Err(CallError::InvalidArguments);
+            }
+            self.native_jobs
+                .with(|all| {
+                    all.iter()
+                        .find(|(_, j)| {
+                            j.label == label
+                                && j.caller.agent == c.agent
+                                && j.caller.activity == c.activity
+                        })
+                        .map(|(id, j)| (id.clone(), j.consumed))
+                })
+                .ok_or(CallError::InvalidArguments)?
+        } else {
+            (
+                ObjectId::generate(TOKEN, self.s.entropy.as_ref()).map_err(error)?,
+                0,
+            )
+        };
         let a = &self.s.activities;
         let lifetime = a
             .watch_reclamation(&c.activity)
@@ -129,6 +165,36 @@ impl CommandLine {
             }
             Ok(child)
         };
+        if control {
+            if op != "poll" || wait == 0 {
+                return self.native_page(c, &id, offset, op != "poll", op == "interrupt");
+            }
+            // A poll gets its own foreground alarm, but never a new worker or
+            // a new lifetime. Arm while holding the same lock as completion.
+            let timer = create(1)?;
+            let old = self.native_jobs.with(|all| {
+                let j = all.get_mut(&id)?;
+                if j.reader.is_some() || j.done.is_some() {
+                    return None;
+                }
+                j.wait_until = wait_until.min(j.deadline);
+                j.reader = Some(Reader {
+                    request: request.clone(),
+                    offset,
+                    limit: OUTPUT_CHUNK,
+                    foreground: true,
+                    keep: true,
+                });
+                Some(core::mem::replace(&mut j.alarm, timer.clone()))
+            });
+            if let Some(old) = old {
+                let _ = a.cancel(&old);
+                a.delegate_to_executor(&timer);
+                return Ok(CallOutcome::Pending(request));
+            }
+            let _ = a.cancel(&timer);
+            return self.read_native(c, &id, offset, false, false, true);
+        }
         let worker = create(0)?;
         let alarm = match create(1) {
             Ok(id) => id,
@@ -141,10 +207,12 @@ impl CommandLine {
             command: Some(Command {
                 src: src.into(),
                 cwd: cwd.into(),
-                mode: mode.into(),
+                mode: if label.is_some() { "once" } else { mode }.into(),
                 saved: None,
             }),
             caller: c.clone(),
+            label,
+            consumed: 0,
             lifetime,
             deadline,
             wait_until,
@@ -154,6 +222,7 @@ impl CommandLine {
                 offset: 0,
                 limit: OutputPage::PREVIEW.limit,
                 foreground: true,
+                keep: label.is_some(),
             }),
             interrupted: Arc::new(AtomicBool::new(false)),
             alarm: alarm.clone(),
@@ -162,7 +231,13 @@ impl CommandLine {
         };
         let inserted = self.native_jobs.with(|all| {
             all.retain(|_, j| j.lifetime.terminal().is_none());
-            if all.len() >= 1024 || all.contains_key(&id) {
+            if all.len() >= 1024
+                || all.contains_key(&id)
+                || (label.is_some()
+                    && all
+                        .values()
+                        .any(|j| j.caller.activity == c.activity && j.label == label))
+            {
                 return false;
             }
             all.insert(id.clone(), job);
@@ -190,6 +265,17 @@ impl CommandLine {
         wait: bool,
         cancel: bool,
     ) -> Result<CallOutcome, CallError> {
+        self.read_native(c, id, offset, wait, cancel, false)
+    }
+    fn read_native(
+        &self,
+        c: &CallContext,
+        id: &ObjectId,
+        offset: u64,
+        wait: bool,
+        cancel: bool,
+        keep: bool,
+    ) -> Result<CallOutcome, CallError> {
         let request = self.request_id()?;
         let mut wake = None;
         let (result, pending) = self.native_jobs.with(|all| {
@@ -199,7 +285,11 @@ impl CommandLine {
             }
             if let Some(done) = &j.done {
                 let done = done.clone();
-                if offset <= done.bytes.len() as u64
+                if keep {
+                    j.consumed = offset
+                        .saturating_add(OUTPUT_CHUNK as u64)
+                        .min(done.bytes.len() as u64);
+                } else if offset <= done.bytes.len() as u64
                     && offset.saturating_add(OUTPUT_CHUNK as u64) >= done.bytes.len() as u64
                 {
                     all.remove(id);
@@ -224,6 +314,7 @@ impl CommandLine {
                     offset,
                     limit: OUTPUT_CHUNK,
                     foreground: false,
+                    keep,
                 });
             }
             Ok((None, wait))
@@ -290,10 +381,9 @@ impl CommandLine {
                 j.command.take()?,
                 j.deadline,
                 j.interrupted.clone(),
-                j.alarm.clone(),
             ))
         });
-        let Some((caller, mut command, deadline, interrupted, timer)) = task else {
+        let Some((caller, mut command, deadline, interrupted)) = task else {
             return a
                 .finish(&activity.id, EndState::Completed(None))
                 .map_err(error);
@@ -334,10 +424,12 @@ impl CommandLine {
         let mut bytes = result.stdout;
         bytes.append(&mut result.stderr);
         let finished = self.s.clock.now_ns();
+        let mut stop_timer = None;
         // Deciding who owns the first reply and publishing the result are
         // one operation. A late alarm cannot send another running response.
         let ready = self.native_jobs.with(|all| {
             let j = all.get_mut(id)?;
+            stop_timer = Some(j.alarm.clone());
             let state = if finished >= deadline {
                 "timed_out"
             } else if interrupted.load(Ordering::Acquire) {
@@ -348,17 +440,29 @@ impl CommandLine {
             let done = Arc::new(Completion {
                 bytes,
                 state,
-                code: (state == "completed").then_some(result.status as i64),
+                code: if j.label.is_some() && state == "cancelled" {
+                    Some(130)
+                } else {
+                    (state == "completed").then_some(result.status as i64)
+                },
             });
             j.done = Some(done.clone());
             let r = j.reader.take()?;
             let late = r.foreground && finished >= j.wait_until && finished < deadline;
-            if !late && done.bytes.len() <= r.limit {
-                all.remove(id);
+            if !late {
+                j.consumed = r
+                    .offset
+                    .saturating_add(r.limit as u64)
+                    .min(done.bytes.len() as u64);
+                if !r.keep && j.consumed == done.bytes.len() as u64 {
+                    all.remove(id);
+                }
             }
             Some((r, (!late).then_some(done)))
         });
-        let _ = a.cancel(&timer);
+        if let Some(timer) = stop_timer {
+            let _ = a.cancel(&timer);
+        }
         if let Some((r, done)) = ready {
             self.send_native(
                 &caller.activity,

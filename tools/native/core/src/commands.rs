@@ -225,10 +225,13 @@ impl Context<'_> {
             return Ok(Output::error(126, format!("{name}: Permission denied")));
         }
         let bytes = self.read(&path)?;
-        let source = core::str::from_utf8(&bytes).map_err(|_| "not a text script")?;
-        if source.contains('\0') || source.starts_with("\x7fELF") {
+        if exec && wagent_native_build::is_executable(&bytes) {
+            return self.native_executable(path, bytes, args, stdin);
+        }
+        if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
             return Ok(Output::error(126, "binary execution prohibited"));
         }
+        let source = core::str::from_utf8(&bytes).map_err(|_| "not a text script")?;
         if exec
             && let Some(line) = source.strip_prefix("#!").and_then(|s| s.lines().next())
             && !matches!(
@@ -506,39 +509,67 @@ impl Context<'_> {
                 });
             }
             "cat" => {
-                let show = a.first().is_some_and(|x| x == "-A");
-                let numbered = a.first().is_some_and(|x| x == "-n");
+                let (mut show, mut numbered) = (false, false);
+                let mut files = a;
+                while let Some((flag, rest)) = files.split_first() {
+                    if flag == "--" {
+                        files = rest;
+                        break;
+                    }
+                    if !flag.starts_with('-') || flag == "-" {
+                        break;
+                    }
+                    for ch in flag[1..].chars() {
+                        match ch {
+                            'A' => show = true,
+                            'n' => numbered = true,
+                            _ => return Err("cat: unsupported option".into()),
+                        }
+                    }
+                    files = rest;
+                }
                 let mut line = 0;
-                let files = &a[usize::from(show || numbered)..];
+                let mut new_line = true;
+                let mut input = Some(stdin);
                 for f in files
                     .iter()
                     .map(String::as_str)
                     .chain(files.is_empty().then_some("-"))
                 {
                     let data = if f == "-" {
-                        stdin.to_vec()
+                        input.take().unwrap_or_default().to_vec()
                     } else {
                         self.read(&self.path(f)?)?
                     };
                     if data.len() + out.len() > MAX_BYTES {
                         return Err("output limit".into());
                     }
-                    if numbered {
-                        for row in data.split_inclusive(|b| *b == b'\n') {
-                            line += 1;
-                            out.extend(format!("{line:6}\t").bytes());
-                            out.extend(row);
+                    if numbered || show {
+                        for mut b in data {
+                            if numbered && new_line {
+                                line += 1;
+                                out.extend(format!("{line:6}\t").bytes());
+                            }
+                            new_line = b == b'\n';
+                            if !show {
+                                out.push(b)
+                            } else if new_line {
+                                out.extend(b"$\n")
+                            } else {
+                                // Show high-bit bytes as M- followed by the
+                                // visible form of the low seven bits.
+                                if b >= 128 {
+                                    out.extend(b"M-");
+                                    b &= 127;
+                                }
+                                match b {
+                                    0..=31 => out.extend([b'^', b + 64]),
+                                    127 => out.extend(b"^?"),
+                                    _ => out.push(b),
+                                }
+                            }
                             if out.len() > MAX_BYTES {
                                 return Err("output limit".into());
-                            }
-                        }
-                    } else if show {
-                        for b in data {
-                            match b {
-                                b'\n' => out.extend(b"$\n"),
-                                0..=31 => out.extend([b'^', b + 64]),
-                                127 => out.extend(b"^?"),
-                                _ => out.push(b),
                             }
                         }
                     } else {

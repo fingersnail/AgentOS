@@ -9,7 +9,7 @@ type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
 pub(super) fn package(name: &str) -> Option<Package> {
     match name {
         "python" | "python3" | "pip" | "pip3" => Some(wagent_native_language::invoke_with_cancel),
-        "coqc" | "coqchk" => Some(wagent_native_build::invoke_with_cancel),
+        name if wagent_native_build::owns(name) => Some(wagent_native_build::invoke_with_cancel),
         name if wagent_native_data::owns(name) => {
             Some(|request, _| wagent_native_data::invoke(request))
         }
@@ -22,13 +22,31 @@ impl Context<'_> {
         let Some(invoke) = package(argv[0].rsplit('/').next().unwrap()) else {
             return Ok(None);
         };
-        self.from_packages(&[invoke], argv, stdin)
+        self.from_packages(&[invoke], argv, stdin, None)
+    }
+    pub(super) fn native_executable(
+        &mut self,
+        path: String,
+        data: Vec<u8>,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<Output> {
+        let mut argv = vec![path.clone()];
+        argv.extend_from_slice(args);
+        self.from_packages(
+            &[wagent_native_build::invoke_with_cancel],
+            &argv,
+            stdin,
+            Some((path, data)),
+        )?
+        .ok_or_else(|| "invalid native executable".into())
     }
     pub(super) fn from_packages(
         &mut self,
         packages: &[Package],
         argv: &[String],
         stdin: &[u8],
+        executable: Option<(String, Vec<u8>)>,
     ) -> Result<Option<Output>> {
         if packages.is_empty() {
             return Ok(None);
@@ -45,11 +63,15 @@ impl Context<'_> {
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
         let name = argv[0].rsplit('/').next().unwrap();
-        let python = matches!(name, "python" | "python3");
+        let build = executable.is_none() && wagent_native_build::owns(name);
+        let python = executable.is_none() && matches!(name, "python" | "python3");
         let mut script = if python {
             self.python_inputs(argv, stdin, &mut paths)?
         } else {
-            None
+            if let Some((p, _)) = &executable {
+                paths.insert(p.clone());
+            }
+            executable
         };
         for (i, s) in argv.iter().enumerate().skip(1) {
             if python && matches!(argv[i - 1].as_str(), "-c" | "-m") {
@@ -64,54 +86,98 @@ impl Context<'_> {
                 paths.insert(p);
             }
         }
-        for p in paths {
+        // Ask the build parser for its actual prerequisites. A negative
+        // lookup is also final for this invocation. Avoid copying already
+        // staged source files or walking unrelated parts of the workspace.
+        let mut visited = BTreeSet::new();
+        let mut passes = 0;
+        let bytes = loop {
+            for p in core::mem::take(&mut paths) {
+                if !visited.insert(p.clone()) {
+                    continue;
+                }
+                if visited.len() > MAX_ARGS {
+                    return Err("package file limit".into());
+                }
+                if self.fs.cancelled() {
+                    return Ok(Some(Output::error(130, "cancelled")));
+                }
+                let mut dir = parent(&p);
+                while !req.dirs.contains_key(dir) {
+                    if req.dirs.len() >= 4096 {
+                        return Err("directory limit".into());
+                    }
+                    let d = self.info(dir)?;
+                    if !d.dir || d.mode & 0o100 == 0 {
+                        return Err(format!("{dir}: not searchable"));
+                    }
+                    req.dirs.insert(dir.into(), d.mode);
+                    if dir == "/" {
+                        break;
+                    }
+                    dir = parent(dir);
+                }
+                if let Some(st) = self.fs.stat(&p)? {
+                    if st.dir {
+                        req.dirs.insert(p, st.mode);
+                    } else if st.mode & 0o400 != 0 {
+                        size = size
+                            .checked_add(st.len)
+                            .filter(|n| *n <= MAX_BYTES)
+                            .ok_or("package input limit")?;
+                        let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
+                            B64.encode(script.take().unwrap().1)
+                        } else {
+                            B64.encode(self.read(&p)?)
+                        };
+                        req.files.insert(
+                            p,
+                            File {
+                                mode: st.mode,
+                                data_b64,
+                            },
+                        );
+                    } else {
+                        return Err(format!("{p}: Permission denied"));
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;
+            if bytes.len() > 3 * MAX_BYTES {
+                return Err("package input limit".into());
+            }
+            if !build || !matches!(name, "make" | "gfortran") {
+                break bytes;
+            }
             if self.fs.cancelled() {
                 return Ok(Some(Output::error(130, "cancelled")));
             }
-            let mut dir = parent(&p);
-            while !req.dirs.contains_key(dir) {
-                if req.dirs.len() >= 4096 {
-                    return Err("directory limit".into());
+            for hint in wagent_native_build::inputs(&bytes) {
+                if visited.contains(&hint) {
+                    continue;
                 }
-                let d = self.info(dir)?;
-                if !d.dir || d.mode & 0o100 == 0 {
-                    return Err(format!("{dir}: not searchable"));
+                for path in self.glob(&hint)? {
+                    if let Ok(p) = self.path(&path)
+                        && !visited.contains(&p)
+                    {
+                        paths.insert(p);
+                        if paths.len() > MAX_ARGS {
+                            return Err("package file limit".into());
+                        }
+                    }
                 }
-                req.dirs.insert(dir.into(), d.mode);
-                if dir == "/" {
-                    break;
-                }
-                dir = parent(dir);
-            }
-            if let Some(st) = self.fs.stat(&p)? {
-                if st.dir {
-                    req.dirs.insert(p, st.mode);
-                } else if st.mode & 0o400 != 0 {
-                    size = size
-                        .checked_add(st.len)
-                        .filter(|n| *n <= MAX_BYTES)
-                        .ok_or("package input limit")?;
-                    let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
-                        B64.encode(script.take().unwrap().1)
-                    } else {
-                        B64.encode(self.read(&p)?)
-                    };
-                    req.files.insert(
-                        p,
-                        File {
-                            mode: st.mode,
-                            data_b64,
-                        },
-                    );
-                } else {
-                    return Err(format!("{p}: Permission denied"));
+                if hint.contains(['*', '?']) {
+                    visited.insert(hint);
                 }
             }
-        }
-        let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;
-        if bytes.len() > 3 * MAX_BYTES {
-            return Err("package input limit".into());
-        }
+            if paths.is_empty() {
+                break bytes;
+            }
+            passes += 1;
+            if passes > 16 {
+                return Err("build dependency limit".into());
+            }
+        };
         drop(req);
         for invoke in packages {
             if let Some(reply) = invoke(&bytes, &|| self.fs.cancelled()) {
@@ -258,11 +324,11 @@ mod tests {
             delay: None,
         };
         assert!(
-            ctx.from_packages(&[fake], &["bad".into(), "x".into()], b"wrong")
+            ctx.from_packages(&[fake], &["bad".into(), "x".into()], b"wrong", None)
                 .is_err()
         );
         assert!(ctx.fs.stat("/d/y").unwrap().is_none());
-        ctx.from_packages(&[fake], &["ok".into(), "x".into()], b"payload")
+        ctx.from_packages(&[fake], &["ok".into(), "x".into()], b"payload", None)
             .unwrap()
             .unwrap();
         assert_eq!(ctx.fs.read("/d/y").unwrap(), b"payload");
