@@ -27,6 +27,12 @@ pub enum E {
     Comp(char, Ex, Vec<Clause>),
     Lambda(Vec<(String, Option<Ex>)>, Ex),
 }
+#[derive(Debug, Default)]
+pub struct Declaration {
+    pub name: String,
+    pub deferred: bool,
+    pub types: BTreeMap<String, Ex>,
+}
 #[derive(Debug)]
 pub enum Stmt {
     Eval(Ex),
@@ -34,7 +40,7 @@ pub enum Stmt {
     If(Ex, Block, Block),
     For(Ex, Ex, Block, Block),
     While(Ex, Block, Block),
-    Fn(String, Vec<(String, Option<Ex>)>, Block, bool),
+    Fn(Rc<Declaration>, Vec<(String, Option<Ex>)>, Block, bool),
     Return(Ex),
     Import(String, String, String),
     With(Vec<(Ex, Option<Ex>)>, Block, bool),
@@ -234,12 +240,14 @@ fn unquote(token: &str, raw: bool) -> R<String> {
     Ok(out)
 }
 struct P {
+    deferred: bool,
     t: Vec<String>,
     i: usize,
     depth: usize,
 }
 pub fn parse(s: &str) -> R<Block> {
     P {
+        deferred: false,
         t: lex(s)?,
         i: 0,
         depth: 0,
@@ -542,6 +550,7 @@ impl P {
             }
             let (src, fmt) = code.split_once(':').unwrap_or((&code, ""));
             let mut p = P {
+                deferred: self.deferred,
                 t: lex(src.trim().trim_end_matches("!r"))?,
                 i: 0,
                 depth: self.depth,
@@ -614,7 +623,11 @@ impl P {
             }
             let async_ = self.take("async");
             let st = if self.take("def") {
-                let id = self.id()?;
+                let mut decl = Declaration {
+                    name: self.id()?,
+                    deferred: self.deferred,
+                    ..Default::default()
+                };
                 self.need("(")?;
                 let mut args = vec![];
                 while !self.take(")") {
@@ -627,7 +640,7 @@ impl P {
                     };
                     let n = format!("{prefix}{}", self.id()?);
                     if self.take(":") {
-                        self.expr(0)?;
+                        decl.types.insert(n.clone(), self.expr(0)?);
                     }
                     let default = if self.take("=") {
                         Some(self.expr(0)?)
@@ -641,9 +654,9 @@ impl P {
                     }
                 }
                 if self.take("->") {
-                    self.expr(0)?;
+                    decl.types.insert("return".into(), self.expr(0)?);
                 }
-                Stmt::Fn(id, args, self.suite()?, async_)
+                Stmt::Fn(Rc::new(decl), args, self.suite()?, async_)
             } else if self.take("if") {
                 let mut arms = vec![(self.expr(0)?, self.suite()?)];
                 while self.take("elif") {
@@ -798,6 +811,9 @@ impl P {
                         } else {
                             String::new()
                         };
+                        if from == "__future__" && m == "annotations" {
+                            self.deferred = true;
+                        }
                         out.push(Stmt::Import(from.clone(), m, alias));
                         if !self.take(",") || self.cur() == ")" {
                             break;

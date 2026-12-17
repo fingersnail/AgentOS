@@ -570,3 +570,21 @@ fn dependent_comprehension_iterables_and_predicates() {
         0
     );
 }
+#[test]
+fn inspect_keeps_postponed_annotations_and_bound_defaults() {
+    let src = r#"from __future__ import annotations
+import inspect
+initial=3
+async def fetch(rows:list[tuple[int,str]], n:int=initial)->None:
+    return n
+initial=9
+print(inspect.signature(fetch))
+print(fetch.__name__,inspect.iscoroutinefunction(fetch),inspect.isfunction(fetch))
+"#;
+    assert_eq!(
+        success(src),
+        "(rows: 'list[tuple[int, str]]', n: 'int' = 3) -> 'None'\nfetch True True\n"
+    );
+    let v = run("import inspect\nprint(inspect.getsource)");
+    assert!(stream(&v, "stderr_b64").contains("AttributeError"));
+}

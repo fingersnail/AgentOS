@@ -18,6 +18,7 @@ fn exported(module: &str, name: &str) -> bool {
         "functools" => "reduce",
         "hashlib" => "pbkdf2_hmac sha256",
         "itertools" => "chain",
+        "inspect" => "signature isfunction iscoroutinefunction",
         "json" => "dump dumps load loads",
         "math" => "ceil cos exp fabs floor gcd isfinite isnan log sin sqrt",
         "numpy" => {
@@ -136,6 +137,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Seq(..) => "list",
             Map(_) => "dict",
             Function(_) => "function",
+            Signature(_) => "Signature",
             File { .. } => "TextIOWrapper",
         },
         Exc(e) => e.split(':').next().unwrap(),
@@ -260,6 +262,7 @@ impl Vm<'_> {
                 | "struct"
                 | "binascii"
                 | "itertools"
+                | "inspect"
                 | "functools"
                 | "sqlite3"
                 | "hashlib"
@@ -366,6 +369,13 @@ impl Vm<'_> {
             Obj(i) => {
                 let (l, r, pairs) = match &self.arena[*i] {
                     Grid(g) => return g.display(),
+                    Signature(s) => {
+                        return Ok(if repr {
+                            format!("<Signature {s}>")
+                        } else {
+                            s.clone()
+                        });
+                    }
                     Seq(k, v) => {
                         let lr = match k {
                             '(' => ("(", if v.len() == 1 { ",)" } else { ")" }),
@@ -785,6 +795,12 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Obj(i) = &v
+            && let Function(f) = &self.arena[*i]
+            && name == "__name__"
+        {
+            return Ok(V::text(&f.decl.name));
+        }
         if let Path(s) = &v
             && let Some(x) = paths::attribute(s, name)?
         {
@@ -1303,6 +1319,7 @@ impl Vm<'_> {
                 return self.path_call(n, a, kw);
             }
             "random" if kw.is_empty() => return self.random(n, &a),
+            "inspect" => return self.inspect(n, &a, &kw),
             "struct" | "binascii" if kw.is_empty() => return self.binary_struct(n, &a),
             "re" => return self.re_call(n, a, kw),
             "hashlib" => return self.hash_call(n, a, kw),

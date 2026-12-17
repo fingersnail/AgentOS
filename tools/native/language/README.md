@@ -170,3 +170,9 @@ errors and binary and text array files.
 
 Use tests/imports.py for package entry points, nested relative imports,
 comprehensions and missing exports.
+
+The inspect subset supports signature display for source functions with
+ordinary parameters, common type expressions, postponed annotations and
+definition-time defaults. It exposes isfunction and iscoroutinefunction.
+It does not recover the source of native operators or implement the full
+Signature API. Use tests/signature.py for CPython comparisons.

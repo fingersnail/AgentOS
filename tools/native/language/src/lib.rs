@@ -25,6 +25,7 @@ mod database;
 mod decimal;
 mod grid;
 mod hashing;
+mod inspect;
 mod json;
 mod least_squares;
 mod npy;

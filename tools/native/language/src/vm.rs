@@ -59,6 +59,7 @@ impl V {
 }
 #[derive(Clone)]
 pub(crate) struct Func {
+    pub decl: Rc<syntax::Declaration>,
     pub parent: usize,
     pub args: Vec<(String, Option<V>)>,
     pub body: Block,
@@ -80,6 +81,7 @@ pub(crate) enum Object {
     Seq(char, Vec<V>),
     Map(Vec<(V, V)>),
     Function(Func),
+    Signature(String),
     File {
         path: String,
         pos: core::cell::Cell<usize>,
@@ -507,18 +509,19 @@ impl<'a> Vm<'a> {
                 T::Return(x) => return Ok(Return(self.eval(x)?)),
                 T::Break => return Ok(Break),
                 T::Continue => return Ok(Continue),
-                T::Fn(n, args, b, async_) => {
+                T::Fn(decl, args, b, async_) => {
                     let mut params = vec![];
                     for (k, e) in args {
                         params.push((k.clone(), e.as_ref().map(|x| self.eval(x)).transpose()?))
                     }
                     let v = self.alloc(Function(Func {
+                        decl: decl.clone(),
                         args: params,
                         parent: self.at,
                         body: b.clone(),
                         async_: *async_,
                     }))?;
-                    self.define(n, v);
+                    self.define(&decl.name, v);
                     Next
                 }
                 T::Import(from, m, alias) => {
@@ -848,6 +851,10 @@ impl<'a> Vm<'a> {
                     args.push((k.clone(), e.as_ref().map(|e| self.eval(e)).transpose()?))
                 }
                 self.alloc(Function(Func {
+                    decl: Rc::new(syntax::Declaration {
+                        name: "<lambda>".into(),
+                        ..Default::default()
+                    }),
                     args,
                     parent: self.at,
                     body: vec![Stmt::Return(e.clone())].into(),
