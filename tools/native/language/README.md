@@ -9,7 +9,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
 ## Current scope
 
 * python and python3 read a script, -c source, standard input or a workspace
-  module (-m). The -B switch is accepted. Local source imports look up
+  module or regular package with __main__.py (-m). Absolute and relative
+  source imports support regular packages with __init__.py. Use -S to
+  skip the per-workspace install directory and -E to ignore PYTHONPATH.
+  The -B switch is accepted. Local source imports look up
   supplied files in the script directory, working directory and PYTHONPATH.
 * The interpreter parses logical lines and evaluates expressions, calls,
   lexical functions, comprehensions, conditionals, loops, exception handlers,
@@ -69,12 +72,15 @@ is safe Rust with no_std and alloc. No program stream is generated.
   argsort uses stable ordering even for ties.
 * Sequence sorting accepts tuple and list keys. Iterators, reduce, chain,
   rational arithmetic, compensated floating sums and calendar operations
-  cover common in-memory loops. Generator comprehensions currently evaluate
+  cover common in-memory loops. Comprehensions can use
+  multiple dependent iterables and filters. Generator comprehensions evaluate
   the source eagerly. Fractions use reduced signed 64-bit components.
   Date arithmetic supports naive Gregorian values to whole seconds.
 * UTF-8 regular expressions support captures and lookaround within the
   fancy-regex dialect and limits. Hashing supports SHA-256 and PBKDF2
-  with HMAC-SHA-256. Native SQLite works in memory or on a supplied
+  with HMAC-SHA-256. Native SQLite uses the
+  [shared GraphiteSQL port](../data/graphitesql/README.md) to keep parser
+  stack budgets local to each query. It works in memory or on a supplied
   SQLite file, with parameter binding, commit and rollback. The engine
   materializes a query before the VM checks the row count. Do not treat
   its SQL resource limits as a global allocator cap. Concurrent connections
@@ -143,7 +149,8 @@ shared VM toolchain, run the following from the repository root. Supply
 a new private output path outside the source tree. The wrapper takes an
 exclusive VM lease. Two independent workers use generated inputs and no
 tool volume. The worker test covers real pipes, files, permissions, array
-operations, a positive asynchronous wait, regular expressions and exit codes.
+operations, a positive asynchronous wait, regular expressions, binary fields,
+least squares, separate SQLite connections and exit codes.
 
 ```sh
 python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"
@@ -160,3 +167,6 @@ integers are unsupported.
 
 Use tests/linear.py with NumPy for least squares, norm selection, singular
 errors and binary and text array files.
+
+Use tests/imports.py for package entry points, nested relative imports,
+comprehensions and missing exports.

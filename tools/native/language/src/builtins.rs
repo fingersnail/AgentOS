@@ -2,6 +2,54 @@ use super::*;
 use Object::*;
 use V::*;
 use core::cmp::Ordering;
+// Module lookup must fail at import/attribute access, including probes
+// which check for an optional dependency without ever calling it.
+fn exported(module: &str, name: &str) -> bool {
+    let names = match module {
+        "asyncio" => "CancelledError Event Semaphore create_task gather run sleep",
+        "base64" => "b64encode b64decode",
+        "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
+        "collections" => "defaultdict",
+        "collections.abc" => "Awaitable Callable Iterable Iterator Mapping Sequence",
+        "csv" => "DictReader reader writer",
+        "datetime" => "date datetime timedelta",
+        "decimal" => "Decimal",
+        "fractions" => "Fraction",
+        "functools" => "reduce",
+        "hashlib" => "pbkdf2_hmac sha256",
+        "itertools" => "chain",
+        "json" => "dump dumps load loads",
+        "math" => "ceil cos exp fabs floor gcd isfinite isnan log sin sqrt",
+        "numpy" => {
+            "argsort array asarray copy dot empty exp eye isfinite load log max maximum mean min minimum ogrid ones ones_like reshape save savetxt sqrt sum unique zeros zeros_like"
+        }
+        "numpy.linalg" => "LinAlgError lstsq norm solve",
+        "os" => "chmod getcwd getenv makedirs mkdir remove rmdir unlink",
+        "os.path" => "abspath basename dirname exists isdir isfile join",
+        "pandas" => {
+            "DataFrame concat isna notna read_csv read_json read_parquet to_datetime to_numeric"
+        }
+        "pathlib" => "Path",
+        "PIL.Image" => "open",
+        "pyarrow" => "Table bool_ field float64 int64 schema string",
+        "pyarrow.parquet" => "ParquetFile read_table write_table",
+        "random" => "choice getrandbits randint random randrange seed",
+        "re" => "compile error findall fullmatch match search",
+        "shutil" => "rmtree",
+        "sqlite3" => "Error DatabaseError IntegrityError OperationalError ProgrammingError connect",
+        "struct" => "calcsize error pack unpack",
+        "sys" => "exit",
+        "sys.stdin" => "read readline",
+        "sys.stdout" | "sys.stderr" => "write",
+        "time" => "monotonic",
+        "typing" => {
+            "Any Awaitable Callable Dict Iterable Iterator List Mapping Optional Sequence Set Tuple Union"
+        }
+        "__future__" => "annotations",
+        _ => return false,
+    };
+    names.split_ascii_whitespace().any(|s| s == name)
+}
 pub(crate) fn builtin(n: &str) -> bool {
     matches!(
         n,
@@ -805,7 +853,7 @@ impl Vm<'_> {
                 "sqlite3.sqlite_version" => {
                     return Err("NotImplementedError: native SQLite engine version".into());
                 }
-                "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" => Module(n),
+                "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
                 "pandas.__version__" | "pyarrow.__version__" | "numpy.__version__" => {
                     V::text("native-subset")
                 }
@@ -832,7 +880,8 @@ impl Vm<'_> {
                     .iter()
                     .map(|(k, v)| (V::text(k), V::text(v)))
                     .collect()))?,
-                _ => Builtin(n),
+                _ if exported(&m, name) => Builtin(n),
+                _ => return Err(format!("AttributeError: {n}")),
             });
         }
         if let Builtin(k) = &v

@@ -107,6 +107,9 @@ pub(crate) struct Vm<'a> {
     pub factories: BTreeMap<usize, V>,
     pub patterns: BTreeMap<String, Rc<fancy_regex::Regex>>,
     pub argv: Vec<String>,
+    script_dir: Option<String>,
+    no_site: bool,
+    ignore_env: bool,
     pub search: Option<usize>,
     pub exc: String,
     pub left: usize,
@@ -141,6 +144,9 @@ impl<'a> Vm<'a> {
             patterns: BTreeMap::new(),
             search: None,
             argv: vec![],
+            script_dir: None,
+            no_site: false,
+            ignore_env: false,
             exc: String::new(),
             left: 5_000_000,
             depth: 0,
@@ -226,7 +232,15 @@ impl<'a> Vm<'a> {
         let mut i = 1;
         while let Some(opt) = argv.get(i) {
             match opt.as_str() {
-                "-B" | "-S" | "-u" | "-E" => i += 1,
+                "-B" | "-u" => i += 1,
+                "-S" => {
+                    self.no_site = true;
+                    i += 1;
+                }
+                "-E" => {
+                    self.ignore_env = true;
+                    i += 1;
+                }
                 "--" => {
                     i += 1;
                     break;
@@ -260,7 +274,18 @@ impl<'a> Vm<'a> {
                 if m == "py_compile" {
                     return Err("NotImplementedError: py_compile bytecode".into());
                 }
-                let path = self.module_path(m)?;
+                if let Some((base, _)) = m.rsplit_once('.') {
+                    self.import(base)?;
+                }
+                let mut path = self.module_path(m)?;
+                let package = if path.ends_with("/__init__.py") {
+                    self.import(m)?;
+                    path = self.module_path(&format!("{m}.__main__"))?;
+                    m.as_str()
+                } else {
+                    m.rsplit_once('.').map_or("", |(p, _)| p)
+                };
+                self.define("__package__", V::text(package));
                 self.argv.push(path.clone());
                 self.define("__file__", V::text(&path));
                 source(self.fs.read(&path)?)?
@@ -272,6 +297,7 @@ impl<'a> Vm<'a> {
             }
             Some(p) => {
                 let path = self.fs.path(p)?;
+                self.script_dir = Some(parent(&path).into());
                 self.argv.push(p.into());
                 self.define("__file__", V::text(&path));
                 match self.fs.read(&path) {
@@ -308,17 +334,28 @@ impl<'a> Vm<'a> {
         }
     }
     pub fn import_path(&self) -> Vec<&str> {
-        let mut paths = vec![self.fs.cwd.as_str()];
-        if let Some(first) = self.argv.first().filter(|x| x.contains('/')) {
-            paths.insert(0, parent(first))
+        let mut paths = vec![self.script_dir.as_deref().unwrap_or(&self.fs.cwd)];
+        if !self.ignore_env
+            && let Some(path) = self.fs.env.get("PYTHONPATH")
+        {
+            paths.extend(path.split(':').map(|p| {
+                if p.is_empty() {
+                    self.fs.cwd.as_str()
+                } else {
+                    p
+                }
+            }));
         }
-        if let Some(path) = self.fs.env.get("PYTHONPATH") {
-            paths.extend(path.split(':'))
+        if !self.no_site {
+            paths.push(wheel::SITE);
         }
-        paths.push(wheel::SITE);
         paths
     }
     fn module_path(&self, m: &str) -> R<String> {
+        if m.contains('/') || m.split('.').any(str::is_empty) {
+            return Err("ModuleNotFoundError: invalid module name".into());
+        }
+        limited(m.split('.').count(), 32)?;
         let rel = m.replace('.', "/");
         let paths = if let Some(i) = self.search
             && let Seq(_, xs) = &self.arena[i]
@@ -328,7 +365,7 @@ impl<'a> Vm<'a> {
             self.import_path()
         };
         for root in paths {
-            for end in [".py", "/__init__.py"] {
+            for end in ["/__init__.py", ".py"] {
                 let p = self.fs.path(&format!("{root}/{rel}{end}"))?;
                 if self.fs.files.contains_key(&p) {
                     return Ok(p);
@@ -336,6 +373,31 @@ impl<'a> Vm<'a> {
             }
         }
         Err(format!("ModuleNotFoundError: No module named '{m}'"))
+    }
+    fn absolute_module(&self, name: &str) -> R<String> {
+        let suffix = name.trim_start_matches('.');
+        let level = name.len() - suffix.len();
+        if level == 0 {
+            return Ok(name.into());
+        }
+        let Some(S(package)) = self.lookup("__package__") else {
+            return Err("ImportError: relative import without a package".into());
+        };
+        let mut base = package.as_ref();
+        for _ in 1..level {
+            base = base
+                .rsplit_once('.')
+                .ok_or("ImportError: beyond top-level package")?
+                .0;
+        }
+        if base.is_empty() {
+            return Err("ImportError: relative import without a package".into());
+        }
+        Ok(if suffix.is_empty() {
+            base.into()
+        } else {
+            format!("{base}.{suffix}")
+        })
     }
     pub fn import(&mut self, m: &str) -> R<V> {
         if self.modules.contains_key(m) {
@@ -345,12 +407,26 @@ impl<'a> Vm<'a> {
             return Ok(Module(m.into()));
         }
         let path = self.module_path(m)?;
+        let outer = m.rsplit_once('.');
+        if let Some((base, _)) = outer {
+            self.import(base)?;
+            // Importing the parent can already have loaded this child.
+            if self.modules.contains_key(m) {
+                return Ok(Module(m.into()));
+            }
+        }
         let block = syntax::parse(&source(self.fs.read(&path)?)?)?;
         let old = self.at;
         self.at = self.scopes.len();
         self.scopes.push(Scope::default());
         self.modules.insert(m.into(), self.at);
         self.define("__name__", V::text(m));
+        let package = if path.ends_with("/__init__.py") {
+            m
+        } else {
+            outer.map_or("", |(p, _)| p)
+        };
+        self.define("__package__", V::text(package));
         self.define("__file__", V::text(path));
         let res = self.run(&block);
         self.at = old;
@@ -358,6 +434,11 @@ impl<'a> Vm<'a> {
             self.modules.remove(m);
         }
         res?;
+        if let Some((base, attr)) = outer
+            && let Some(&id) = self.modules.get(base)
+        {
+            self.scopes[id].vars.insert(attr.into(), Module(m.into()));
+        }
         Ok(Module(m.into()))
     }
     fn run(&mut self, body: &Block) -> R<Flow> {
@@ -450,10 +531,25 @@ impl<'a> Vm<'a> {
                             (alias.as_str(), v)
                         }
                     } else {
-                        let module = self.import(from)?;
+                        let from = self.absolute_module(from)?;
+                        let module = self.import(&from)?;
+                        if let Some(&id) = self.modules.get(&from)
+                            && !self.scopes[id].vars.contains_key(m)
+                        {
+                            let child = format!("{from}.{m}");
+                            if self.module_path(&child).is_ok() {
+                                self.import(&child)?;
+                            }
+                        }
                         (
                             if alias.is_empty() { m } else { alias }.as_str(),
-                            self.getattr(module, m)?,
+                            self.getattr(module, m).map_err(|e| {
+                                if e.starts_with("AttributeError:") {
+                                    format!("ImportError: cannot import name '{m}' from '{from}'")
+                                } else {
+                                    e
+                                }
+                            })?,
                         )
                     };
                     self.define(name, v);
@@ -698,9 +794,11 @@ impl<'a> Vm<'a> {
                 }
                 self.collect(*k, v)
             }
-            E::Comp(k, item, var, seq, cond) => {
+            E::Comp(k, item, clauses) => {
                 self.charge(256)?;
-                let a = self.eval(seq)?;
+                // Evaluate the outermost iterable in the caller. All remaining
+                // clauses run in one local scope with the earlier targets bound.
+                let a = self.eval(&clauses[0].iterable)?;
                 let it = self.items(&a)?;
                 let mut out = vec![];
                 let old = self.at;
@@ -710,14 +808,28 @@ impl<'a> Vm<'a> {
                     ..Scope::default()
                 });
                 let result = (|| -> R<V> {
-                    for v in it {
-                        self.assign(var, v)?;
-                        if let Some(c) = cond {
-                            let ok = self.eval(c)?;
+                    let mut stack = vec![it.into_iter()];
+                    'advance: while let Some(i) = stack.len().checked_sub(1) {
+                        let Some(value) = stack[i].next() else {
+                            stack.pop();
+                            continue;
+                        };
+                        let clause = &clauses[i];
+                        self.assign(&clause.target, value)?;
+                        for cond in &clause.filters {
+                            let ok = self.eval(cond)?;
                             if !self.truth(&ok) {
-                                continue;
+                                continue 'advance;
                             }
                         }
+                        if let Some(next) = clauses.get(i + 1) {
+                            let values = self.eval(&next.iterable)?;
+                            let inner = self.items(&values)?;
+                            self.charge(inner.len() * core::mem::size_of::<V>())?;
+                            stack.push(inner.into_iter());
+                            continue;
+                        }
+                        limited(out.len() + if *k == '{' { 2 } else { 1 }, ITEMS)?;
                         let value = self.eval(item)?;
                         if *k == '{' {
                             out.extend(self.items(&value)?)

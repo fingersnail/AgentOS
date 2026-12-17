@@ -5,6 +5,12 @@ use super::*;
 pub type Ex = Rc<E>;
 pub type Block = Rc<[Stmt]>;
 #[derive(Debug)]
+pub struct Clause {
+    pub target: Ex,
+    pub iterable: Ex,
+    pub filters: Vec<Ex>,
+}
+#[derive(Debug)]
 pub enum E {
     Atom(String),
     Text(String),
@@ -18,7 +24,7 @@ pub enum E {
     Slice(Option<Ex>, Option<Ex>, Option<Ex>),
     Call(Ex, Vec<(String, Ex)>),
     Collect(char, Vec<Ex>),
-    Comp(char, Ex, Ex, Ex, Option<Ex>),
+    Comp(char, Ex, Vec<Clause>),
     Lambda(Vec<(String, Option<Ex>)>, Ex),
 }
 #[derive(Debug)]
@@ -557,15 +563,26 @@ impl P {
         Ok(E::Fmt(pieces))
     }
     fn comp(&mut self, mode: char, item: Ex) -> R<Ex> {
-        let var = self.comma(5)?;
-        self.need("in")?;
-        let seq = self.expr(1)?;
-        let cond = if self.take("if") {
-            Some(self.expr(1)?)
-        } else {
-            None
-        };
-        Ok(Rc::new(E::Comp(mode, item, var, seq, cond)))
+        let mut clauses = vec![];
+        loop {
+            limited(clauses.len() + 1, 16)?;
+            let target = self.comma(5)?;
+            self.need("in")?;
+            let iterable = self.expr(1)?;
+            let mut filters = vec![];
+            while self.take("if") {
+                filters.push(self.expr(1)?)
+            }
+            clauses.push(Clause {
+                target,
+                iterable,
+                filters,
+            });
+            if !self.take("for") {
+                break;
+            }
+        }
+        Ok(Rc::new(E::Comp(mode, item, clauses)))
     }
     fn suite(&mut self) -> R<Block> {
         self.need(":")?;
@@ -761,7 +778,14 @@ impl P {
                 }
                 "import" | "from" => {
                     let from = if self.take("from") {
-                        self.dotted()?
+                        let mut base = String::new();
+                        while self.take(".") {
+                            base.push('.');
+                        }
+                        if base.is_empty() || self.cur() != "import" {
+                            base.push_str(&self.dotted()?);
+                        }
+                        base
                     } else {
                         String::new()
                     };

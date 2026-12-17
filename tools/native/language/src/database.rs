@@ -7,7 +7,7 @@ use V::*;
 use graphitesql::{Connection, Params, Value, sql::ast::Statement as Sql};
 
 pub struct Db {
-    conn: Connection,
+    conn: Box<Connection>,
     path: Option<String>,
     writable: bool,
 }
@@ -45,6 +45,17 @@ fn python_value(v: Value) -> V {
         Value::Blob(b) => Bytes(b.into()),
     }
 }
+// Keep the connection and constructor temporaries out of the interpreter
+// frame before entering the recursive parser on a worker stack.
+#[inline(never)]
+fn open_db(bytes: &[u8]) -> R<Box<Connection>> {
+    let conn = if bytes.is_empty() {
+        Connection::open_memory()
+    } else {
+        Connection::deserialize(bytes)
+    };
+    conn.map(Box::new).map_err(problem)
+}
 impl Vm<'_> {
     pub fn connect(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         if n != "sqlite3.connect" || !kw.is_empty() || a.len() != 1 {
@@ -54,7 +65,7 @@ impl Vm<'_> {
         let mut writable = true;
         self.charge(MAX)?;
         let (path, conn) = if name == ":memory:" {
-            (None, Connection::open_memory())
+            (None, open_db(&[])?)
         } else {
             let path = self.fs.path(name)?;
             if self
@@ -69,16 +80,8 @@ impl Vm<'_> {
             }
             let b = self.fs.read(&path)?;
             writable = self.fs.files[&path].0 & 0o200 != 0;
-            (
-                Some(path),
-                if b.is_empty() {
-                    Connection::open_memory()
-                } else {
-                    Connection::deserialize(b)
-                },
-            )
+            (Some(path), open_db(b)?)
         };
-        let conn = conn.map_err(problem)?;
         for (limit, value) in [
             (0, MAX as i32),
             (1, 65536),

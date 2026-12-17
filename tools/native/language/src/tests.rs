@@ -515,3 +515,58 @@ fn npy_read_is_literal_only_and_checks_payload_before_use() {
         assert!(npy::load(&file).is_err());
     }
 }
+#[test]
+fn package_module_and_isolation_switches() {
+    let mut q = request(&["python3", "-m", "pkg", "7"]);
+    let mut files = serde_json::Map::new();
+    for (name, src) in [
+        ("pkg/__init__.py", "from .values import n\nprint('init')"),
+        ("pkg/values.py", "n=6"),
+        (
+            "pkg/__main__.py",
+            "import sys\nfrom . import values\nprint(__name__,__package__,values.n+int(sys.argv[1]))",
+        ),
+        ("preload/topic.py", "v=5"),
+        (".native/site-packages/installed.py", "v=4"),
+    ] {
+        files.insert(
+            format!("/app/{name}"),
+            json!({"mode":420,"data_b64":B64.encode(src)}),
+        );
+    }
+    q["files"] = Value::Object(files);
+    q["env"] = json!({"PYTHONPATH":"preload"});
+    let o = wire(q.clone());
+    assert_eq!(o["status"], 0, "{}", stream(&o, "stderr_b64"));
+    assert_eq!(stream(&o, "stdout_b64"), "init\n__main__ pkg 13\n");
+    q["argv"] = json!([
+        "python",
+        "-c",
+        "import topic, installed; print(topic.v,installed.v)"
+    ]);
+    assert_eq!(stream(&wire(q.clone()), "stdout_b64"), "5 4\n");
+    for (flag, module) in [("-S", "installed"), ("-E", "topic")] {
+        q["argv"] = json!(["python", flag, "-c", format!("import {module}")]);
+        assert!(stream(&wire(q.clone()), "stderr_b64").contains("ModuleNotFoundError"));
+    }
+}
+#[test]
+fn missing_exports_do_not_become_opaque_functions() {
+    assert_eq!(
+        success(
+            "import os\ntry:\n    x=os.missing\nexcept AttributeError:\n    print('absent')\ntry:\n    from numpy import nonexistent\nexcept ImportError:\n    print('unsupported')"
+        ),
+        "absent\nunsupported\n"
+    );
+}
+#[test]
+fn dependent_comprehension_iterables_and_predicates() {
+    assert_eq!(
+        success("x=4\nprint([(x,y) for x in range(x) if x>0 for y in range(x) if y<2 if x+y>2],x)"),
+        "[(2, 1), (3, 0), (3, 1)] 4\n"
+    );
+    assert_ne!(
+        run("print([j for i in range(257) for j in range(257)])")["status"],
+        0
+    );
+}

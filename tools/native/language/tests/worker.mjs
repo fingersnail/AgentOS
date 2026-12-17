@@ -17,7 +17,12 @@ function* check(cmd, text, exit = 0) {
   assert.equal(job.total_bytes, Buffer.byteLength(job.text));
 }
 
+function* sql(n) {
+  yield* check("python3 -c 'import sqlite3; c=sqlite3.connect(\":memory:\"); print(c.execute(\"select ? * ?\",("+n+",7)).fetchone()[0]); c.close()'", (n*7)+'\n');
+}
+
 function* files(n) {
+  yield* sql(n);
   yield* check("printf '%s\\n' 'import sys' 'open(\"answer\", \"w\").write(str(int(sys.argv[1])**2))' > square.py", '');
   yield* check('python3 square.py ' + n, '');
   yield* check("cat answer | python -c 'print(int(input())+3)'", (n*n+3)+'\n');
@@ -27,6 +32,9 @@ function* files(n) {
 }
 
 function* calls(n) {
+  yield* sql(n);
+  yield* check(`python -c 'import struct; print(struct.unpack(">I", struct.pack(">I", ${n}))[0])'`, n+'\n');
+  yield* check(`python3 -c 'import numpy as np; x,r,k,s=np.linalg.lstsq(np.array([[2.,4.],[1.,2.]]),np.ones(2),rcond=None); print(k,r.tolist())'`, '1 []\n');
   yield* check("python3 -c 'import numpy as np; print(np.array([1.0,"+n+".0]).sum())'", (1+n)+'.0\n');
   yield* check("python3 -c 'import asyncio\nasync def f():\n    await asyncio.sleep(0.01)\n    print(\"ready\")\nasyncio.run(f())'", 'ready\n');
   yield* check("python -c 'import re; print(re.search(\"[0-9]+\", \"v"+n+"\").group(0))'", n+'\n');
@@ -53,10 +61,10 @@ await runScenario('native-tools', {
   runSequence:boot => fixedBatch(boot, cases, {
     files:{},
     afterGateway:async (_guest, tasks) => {
-      assert.deepEqual(tasks.map(t => t.outcomes.length), [5,4]);
+      assert.deepEqual(tasks.map(t => t.outcomes.length), [6,7]);
       assert(tasks.every(t => t.outcomes.every(o => o.tool === 'native_run')));
     }
   })
 }, {hostPort, cwd:process.cwd(), runner:resolve('tools/run-qemu.sh'), kernel:resolve(process.argv[2]),
     timeoutMs:120000, onEvidence:() => {}});
-console.log('9 Python worker commands passed');
+console.log('13 native worker commands passed');

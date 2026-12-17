@@ -85,12 +85,14 @@ pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &str) -> bool {
                 "asyncio.CancelledError" => "CancelledError",
                 "numpy.linalg.LinAlgError" => "LinAlgError",
                 "re.error" => "error",
+                n if n.starts_with("sqlite3.") => &n["sqlite3.".len()..],
                 other => other,
             };
             x == kind
                 || x == "BaseException"
                 || x == "Exception"
                     && !matches!(kind, "SystemExit" | "KeyboardInterrupt" | "CancelledError")
+                || x == "ImportError" && kind == "ModuleNotFoundError"
                 || x == "OSError"
                     && matches!(
                         kind,
