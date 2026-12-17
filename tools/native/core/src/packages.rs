@@ -3,13 +3,22 @@
 //! every change. A package error never selects another implementation.
 use super::*;
 use alloc::collections::BTreeSet;
-pub type Package = fn(&[u8]) -> Option<Vec<u8>>;
+type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
 
-const PACKAGES: &[Package] = &[];
+// The shell, explicit paths and command -v see exactly the linked packages.
+pub(super) fn package(name: &str) -> Option<Package> {
+    match name {
+        "python" | "python3" | "pip" | "pip3" => Some(wagent_native_language::invoke_with_cancel),
+        _ => None,
+    }
+}
 
 impl Context<'_> {
     pub(super) fn external(&mut self, argv: &[String], stdin: &[u8]) -> Result<Option<Output>> {
-        self.from_packages(PACKAGES, argv, stdin)
+        let Some(invoke) = package(argv[0].rsplit('/').next().unwrap()) else {
+            return Ok(None);
+        };
+        self.from_packages(&[invoke], argv, stdin)
     }
     pub(super) fn from_packages(
         &mut self,
@@ -31,11 +40,23 @@ impl Context<'_> {
         let mut size = stdin.len();
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
-        for s in &argv[1..] {
+        let name = argv[0].rsplit('/').next().unwrap();
+        let python = matches!(name, "python" | "python3");
+        let mut script = if python {
+            self.python_inputs(argv, stdin, &mut paths)?
+        } else {
+            None
+        };
+        for (i, s) in argv.iter().enumerate().skip(1) {
+            if python && matches!(argv[i - 1].as_str(), "-c" | "-m") {
+                continue;
+            }
             if s == "-" || s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
             }
-            if let Ok(p) = self.path(s) {
+            if let Ok(p) = self.path(s)
+                && self.fs.stat(&p)?.is_some()
+            {
                 paths.insert(p);
             }
         }
@@ -66,7 +87,11 @@ impl Context<'_> {
                         .checked_add(st.len)
                         .filter(|n| *n <= MAX_BYTES)
                         .ok_or("package input limit")?;
-                    let data_b64 = B64.encode(self.read(&p)?);
+                    let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
+                        B64.encode(script.take().unwrap().1)
+                    } else {
+                        B64.encode(self.read(&p)?)
+                    };
                     req.files.insert(
                         p,
                         File {
@@ -85,7 +110,7 @@ impl Context<'_> {
         }
         drop(req);
         for invoke in packages {
-            if let Some(reply) = invoke(&bytes) {
+            if let Some(reply) = invoke(&bytes, &|| self.fs.cancelled()) {
                 if reply.len() > 3 * MAX_BYTES {
                     return Err("package reply limit".into());
                 }
@@ -190,7 +215,7 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fake(request: &[u8]) -> Option<Vec<u8>> {
+    fn fake(request: &[u8], _: &dyn Fn() -> bool) -> Option<Vec<u8>> {
         let r: Request = serde_json::from_slice(request).unwrap();
         assert_eq!(r.files.len(), 1);
         assert_eq!(r.files["/d/x"].data_b64, B64.encode("seed"));

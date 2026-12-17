@@ -16,6 +16,7 @@ mod commands;
 mod files;
 mod filters;
 mod image;
+mod inputs;
 mod packages;
 mod shell;
 pub use shell::{Script, Step};

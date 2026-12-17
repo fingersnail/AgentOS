@@ -1,6 +1,31 @@
 use super::*;
 use serde_json::{Value, json};
 #[test]
+fn language_package_runs_through_dispatch_and_shell() {
+    let src = "print(open('source').read().strip())";
+    let mut r = json!({"v":1,"cwd":"/w","argv":["python3","-B","-c",src],
+        "files":{"/w/source":{"data_b64":B64.encode("alpha\n"),"mode":420},
+        "/w/unrelated":{"data_b64":"","mode":0}}});
+    let bytes = serde_json::to_vec(&r).unwrap();
+    assert!(invoke(&bytes).is_none());
+    let reply = |v: &Value| {
+        serde_json::from_slice::<Value>(&dispatch(&serde_json::to_vec(v).unwrap())).unwrap()
+    };
+    let o = reply(&r);
+    assert_eq!(o["stdout_b64"], B64.encode("alpha\n"), "{o}");
+    r["argv"] = json!([
+        "bash",
+        "-c",
+        "command -v python3 && /usr/bin/python3 -c 'print(7*9)' > product; cat product"
+    ]);
+    assert_eq!(
+        reply(&r)["stdout_b64"],
+        B64.encode("/usr/bin/python3\n63\n")
+    );
+    r["argv"] = json!(["python", "-c", "import module_that_does_not_exist"]);
+    assert_ne!(reply(&r)["status"], 0);
+}
+#[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
     fs.load(&mut Request {

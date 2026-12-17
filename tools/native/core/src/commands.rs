@@ -26,7 +26,7 @@ fn builtin(s: &str) -> bool {
 // transfer tools in separate installation directories. PATH, explicit paths,
 // command -v and which all consult one catalog.
 fn installed(dir: &str, name: &str) -> bool {
-    if !owns(name) || name.contains('/') {
+    if name.contains('/') || (!owns(name) && packages::package(name).is_none()) {
         return false;
     }
     match name {
@@ -256,7 +256,7 @@ impl Context<'_> {
         let name = match cmd.rsplit_once('/') {
             Some((dir, base)) if installed(dir, base) => base,
             Some(_) => return self.script_file(cmd, a, stdin, true),
-            None if !builtin(cmd) && owns(cmd) => {
+            None if !builtin(cmd) => {
                 let path = self
                     .session
                     .env

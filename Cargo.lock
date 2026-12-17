@@ -1808,9 +1808,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "wagent-native-language",
  "zune-core",
  "zune-jpeg",
  "zune-png",
+]
+
+[[package]]
+name = "wagent-native-language"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

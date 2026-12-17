@@ -67,3 +67,12 @@ The private-worker challenge uses the scenario kernel, which includes
 model-harness/native-tools` and pass the printed ELF path to
 `python3 -B tests/native-tools/worker.py --kernel PATH --out SCRATCH` on
 the test machine. Production gateway runs use the regular kernel above.
+
+The dispatcher links the [language package](../language/README.md) for
+python, python3, pip and pip3. The interpreter gets an activity cancellation
+predicate, stdin, argument files and exact input candidates from literal
+file operations and module names. The v1 bridge checks search, owner permissions
+and byte limits, then validates deltas against the current workspace. It does
+not scan the directory tree. Dynamically constructed input paths and transitive
+imports absent from this sparse view can still fail. The Python implementation
+is a subset and package installation reports an error.
