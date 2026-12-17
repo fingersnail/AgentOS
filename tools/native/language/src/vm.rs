@@ -1,6 +1,7 @@
 use super::*;
 mod classes;
 mod console;
+mod recycle;
 use syntax::{Block, E, Ex, Stmt};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +72,7 @@ pub(crate) struct Func {
     pub async_: bool,
 }
 pub(crate) enum Object {
+    Vacant,
     CsvWriter(V, char),
     Until(Option<Box<(V, V)>>),
     RangeIter(span::Span, core::cell::Cell<usize>),
@@ -122,6 +124,7 @@ pub(crate) struct Vm<'a> {
     pub pid: Option<core::num::NonZeroU32>,
     pub tasks: tasks::Scheduler,
     pub arena: Vec<Object>,
+    recycler: recycle::Recycler,
     pub scopes: Vec<Scope>,
     pub at: usize,
     pub modules: BTreeMap<String, usize>,
@@ -162,6 +165,7 @@ impl<'a> Vm<'a> {
             pid: None,
             tasks: tasks::Scheduler::default(),
             arena: vec![],
+            recycler: Default::default(),
             scopes: vec![Scope::default()],
             at: 0,
             modules: BTreeMap::new(),
@@ -226,13 +230,12 @@ impl<'a> Vm<'a> {
             _ => 2,
         };
         limited(size, ITEMS * 2)?;
-        self.charge(128 + size * core::mem::size_of::<V>())?;
+        let charge = 128 + size * core::mem::size_of::<V>();
+        self.charge(charge)?;
         if let Function(f) = &o {
             self.scopes[f.parent].captured = true;
         }
-        let id = self.arena.len();
-        self.arena.push(o);
-        Ok(Obj(id))
+        Ok(Obj(self.recycler.insert(&mut self.arena, o, charge)))
     }
     pub fn list(&mut self, v: Vec<V>) -> R<V> {
         self.alloc(Seq('[', v))
@@ -563,8 +566,10 @@ impl<'a> Vm<'a> {
                     let seq = self.eval(s)?;
                     let mut values = self.iter_values(&seq)?;
                     let mut normal = true;
+                    let boundary = self.recycler.boundary();
                     while values.advance_into(self, a)? {
                         self.tick()?;
+                        self.recycle(boundary)?;
                         match self.run(b)? {
                             Break => {
                                 normal = false;
@@ -576,18 +581,22 @@ impl<'a> Vm<'a> {
                     }
                     if normal { self.run(other)? } else { Next }
                 }
-                T::While(c, b, other) => loop {
-                    self.tick()?;
-                    let t = self.eval(c)?;
-                    if !self.truth(&t) {
-                        break self.run(other)?;
+                T::While(c, b, other) => {
+                    let boundary = self.recycler.boundary();
+                    loop {
+                        self.tick()?;
+                        self.recycle(boundary)?;
+                        let t = self.eval(c)?;
+                        if !self.truth(&t) {
+                            break self.run(other)?;
+                        }
+                        match self.run(b)? {
+                            Break => break Next,
+                            Return(v) => return Ok(Return(v)),
+                            _ => {}
+                        }
                     }
-                    match self.run(b)? {
-                        Break => break Next,
-                        Return(v) => return Ok(Return(v)),
-                        _ => {}
-                    }
-                },
+                }
                 T::If(c, b, no) => {
                     let v = self.eval(c)?;
                     self.run(if self.truth(&v) { b } else { no })?

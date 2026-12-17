@@ -1066,3 +1066,55 @@ with open('blocks','wb') as f:
     assert_eq!(full.writes["/work/blocks"].data.len(), MAX);
     assert!(full.writes["/work/blocks"].data.iter().all(|&v| v == b'0'));
 }
+
+#[test]
+fn loop_reuses_dead_temporary_lists_but_preserves_escaping_values() {
+    let r = ok(run(r#"keep = []
+def rotate(n):
+    i = 0
+    while i < n:
+        batch = [i] * 16000
+        if i % 100 == 0:
+            keep.append(batch)
+        i += 1
+    return batch[-1]
+print(rotate(300))
+print([v[10] for v in keep])
+"#));
+    assert_eq!(r.stdout, b"299\n[0, 100, 200]\n");
+
+    let held = run("held=[]\nfor i in range(100):\n    held.append([i]*60000)\nprint(len(held))\n");
+    assert_eq!(held.status, 1);
+    assert!(held.stderr.starts_with(b"MemoryError: allocation budget"));
+}
+
+#[test]
+fn recycling_follows_cycles_methods_iterators_and_rust_call_arguments() {
+    let r = ok(run(r#"class Box:
+    def count(self):
+        return len(self.items)
+def select(first, last):
+    return first[0]+last
+def worker():
+    saved = {}
+    for i in range(240):
+        batch = [i] * 12000
+        cycle = []
+        cycle.append(cycle)
+        if i == 2:
+            a = Box()
+            a.items = [batch, cycle]
+            saved['method'] = a.count
+            saved['ring'] = cycle
+            saved['iter'] = iter([batch])
+            saved['append'] = batch.append
+            a = None
+    saved['append'](17)
+    print(saved['method'](),saved['ring'][0] is saved['ring'])
+    result=next(saved['iter'])
+    print(len(result),result[-1])
+    return result[1]
+print(select([10], worker()))
+"#));
+    assert_eq!(r.stdout, b"2 True\n12001 17\n12\n");
+}

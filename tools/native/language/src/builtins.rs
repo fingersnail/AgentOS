@@ -128,6 +128,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Path(_) => "PosixPath",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
+            Vacant => unreachable!("released arena slot"),
             CsvWriter(..) => "writer",
             RangeIter(..) => "range_iterator",
             Iter(..) | Until(..) => "iterator",

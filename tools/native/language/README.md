@@ -85,7 +85,11 @@ is safe Rust with no_std and alloc. No program stream is generated.
   Files total at most 2 MiB after writes. The outer workspace can impose a
   smaller limit. Owner permission bits govern input access and changes.
   Supply files referenced by a script as well as the script itself.
-  A native slot uses an arena for cyclic references, reclaimed on exit.
+  At synchronous loop boundaries the VM can reuse unreachable container
+  slots created inside the loop. It traces references from existing objects,
+  scopes and iterator state. Active generators, async tasks and opaque
+  backend objects inhibit this collection. It returns only a recycled slot's
+  original charge. Later growth is charged conservatively until exit.
   The interpreter allows five million execution steps and a 64 MiB logical
   allocation budget. It returns the binding charge on popping an uncaptured
   call frame. Logical allocation guards do not measure allocator overhead.
