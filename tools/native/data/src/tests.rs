@@ -422,3 +422,22 @@ fn rdf_distinct_and_repeated_variables() {
         assert_eq!(g.select(q).unwrap().rows.len(), n);
     }
 }
+
+#[test]
+fn deflate_multiple_output_blocks_and_limits() {
+    let mut seed = 83u32;
+    let mut input = vec![0; 95000];
+    for x in &mut input {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *x = (seed >> 24) as u8
+    }
+    for level in [0, 1, 6, 9] {
+        let data = codec::gzip(&input, level).unwrap();
+        assert!(data.len() > 65536);
+        assert_eq!(codec::gunzip(&data).unwrap(), input);
+    }
+    assert!(codec::gzip(&vec![b'a'; LIMIT + 1], 3).is_err());
+    let mut data = codec::gzip(&vec![b'a'; LIMIT], 6).unwrap();
+    data.extend(codec::gzip(&[1], 1).unwrap());
+    assert!(codec::gunzip(&data).is_err());
+}

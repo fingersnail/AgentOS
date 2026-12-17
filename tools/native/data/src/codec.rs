@@ -1,7 +1,9 @@
 //! Byte-oriented codecs. Gzip uses raw DEFLATE with validated RFC 1952 members.
 use super::*;
+use alloc::boxed::Box;
 use miniz_oxide::{
-    deflate::compress_to_vec,
+    DataFormat,
+    deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress},
     inflate::{
         TINFLStatus,
         core::{DecompressorOxide, decompress, inflate_flags},
@@ -30,7 +32,23 @@ pub fn gzip(bytes: &[u8], level: u8) -> Result<Vec<u8>> {
         },
         3,
     ];
-    extend(&mut b, &compress_to_vec(bytes, level))?;
+    // compress_to_vec places a 64 KiB LZ buffer in its stack frame.
+    // A release AgentOS carrier has 64 KiB for the entire call chain.
+    let mut encoder = Box::<CompressorOxide>::default();
+    encoder.set_format_and_level(DataFormat::Raw, level);
+    let mut rest = bytes;
+    let mut block = vec![0; 16384];
+    loop {
+        let (state, consumed, produced) =
+            compress(&mut encoder, rest, &mut block, TDEFLFlush::Finish);
+        extend(&mut b, &block[..produced])?;
+        rest = &rest[consumed..];
+        match state {
+            TDEFLStatus::Done if rest.is_empty() => break,
+            TDEFLStatus::Okay if consumed != 0 || produced != 0 => (),
+            _ => return Err("compression failed".into()),
+        }
+    }
     extend(&mut b, &crc32fast::hash(bytes).to_le_bytes())?;
     extend(&mut b, &(bytes.len() as u32).to_le_bytes())?;
     Ok(b)
@@ -76,7 +94,7 @@ pub fn gunzip(mut bytes: &[u8]) -> Result<Vec<u8>> {
                 return Err("header crc error".into());
             }
         }
-        let mut d = DecompressorOxide::default();
+        let mut d = Box::<DecompressorOxide>::default();
         let mut pos = 0;
         let mut data = vec![0; 4096.min(LIMIT - out.len() + 1)];
         loop {

@@ -105,3 +105,13 @@ python3 -B tools/native/data/tests/differential.py "$SCRATCH/data/probe.elf"
 Each request boots the real no_std adapter under the harness VM lease.
 The test compares streams, status and mutations, checks permission denial
 and uses independent SQLite, RDF, CSV and gzip implementations as readers.
+
+For the full AgentOS path build the scenario kernel with
+`python3 -B tests/guest-probes/build.py --features model-harness/native-tools`.
+Use a private Cargo target and scratch disk directory. Pass the resulting ELF
+to `python3 -B tools/native/data/tests/worker.py PATH` on a KVM host.
+The launcher reserves two local physical cores or the remote VM lease. The
+test opens three private worker assignments via the gateway, checks pipeline
+bytes and status, then reopens a SQLite file across commands. A release carrier
+has a 64 KiB stack. The compression path allocates codec state on the heap so
+the LZ buffer does not consume the entire stack on entry.
