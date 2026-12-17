@@ -42,6 +42,9 @@ function* join() {
   return 'joined';
 }
 function* input() {
+  completed(yield run('IFS=:; x=":one::two:"; printf "<%s>\\n" $x'),0,'<>\n<one>\n<>\n<two>\n');
+  completed(yield run('d="two words"; mkdir "$d"; touch "$d/a" "$d/b"; printf "%s\\n" "$d"/*'),0,'two words/a\ntwo words/b\n');
+  completed(yield run('v=`printf value; exit 7`; echo "$?:$v"'),0,'7:value\n');
   const open = yield run('printf "prompt> "; read -r a && echo "got $a"; cat; echo closed', 'open:71',150);
   assert.equal(open.state,'running');
   const first = yield run('a b','send:71',50);
@@ -204,7 +207,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,16,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,19,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

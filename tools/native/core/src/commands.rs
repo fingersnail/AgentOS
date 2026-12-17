@@ -229,6 +229,13 @@ impl Context<'_> {
         let mut child = Session::new(&self.session.cwd)?;
         child.umask = self.session.umask;
         child.env = self.session.env.clone();
+        // Shell startup resets inherited separators. Sourced scripts and
+        // command substitutions keep their caller's field splitting rules.
+        if let Some(ifs) = child.env.get_mut("IFS") {
+            *ifs = " \t\n".into();
+        } else {
+            child.locals.insert("IFS".into(), " \t\n".into());
+        }
         child.positional = vec![zero.into()];
         child.positional.extend_from_slice(args);
         opts.apply(&mut child);

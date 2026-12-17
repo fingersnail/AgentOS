@@ -768,6 +768,25 @@ fn local_bindings_are_private_to_the_current_shell() {
     assert_eq!(r["writes"], json!({}));
 }
 #[test]
+fn expansion_limits_and_quoting_errors_are_explicit() {
+    for cmd in [
+        "echo before >unexpected; echo `not-closed",
+        "IFS=α; x=aαb; echo $x >unexpected",
+        "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo depth))))))))) >unexpected",
+    ] {
+        let r = sh(cmd);
+        assert_ne!(r["status"], 0, "{cmd}");
+        assert_eq!(r["writes"], json!({}));
+    }
+    let src = format!(
+        "IFS=:; x='{}'; printf '%s' $x >unexpected",
+        ":".repeat(MAX_ARGS + 1)
+    );
+    let r = sh(&src);
+    assert_ne!(r["status"], 0);
+    assert_eq!(r["writes"], json!({}));
+}
+#[test]
 fn descriptors_and_pipe_status() {
     let r = sh("echo notice >&2; cat nope 2>&1 >tmp; cat tmp");
     assert_eq!(r["stderr_b64"], B64.encode("notice\n"));

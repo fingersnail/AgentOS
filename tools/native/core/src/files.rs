@@ -41,14 +41,18 @@ pub(super) fn sort_names(env: &BTreeMap<String, String>, names: &mut [String]) {
     }
 }
 fn matches(pattern: &str, name: &str) -> bool {
+    matches_quoted(pattern, name, &[])
+}
+fn matches_quoted(pattern: &str, name: &str, quoted: &[u8]) -> bool {
     let (p, s) = (pattern.as_bytes(), name.as_bytes());
     let (mut i, mut j, mut star, mut start) = (0, 0, None, 0);
+    let active = |k: usize| quoted.get(k) != Some(&1);
     while j < s.len() {
-        if p.get(i) == Some(&b'*') {
+        if p.get(i) == Some(&b'*') && active(i) {
             i += 1;
             star = Some(i);
             start = j;
-        } else if p.get(i) == Some(&s[j]) || p.get(i) == Some(&b'?') {
+        } else if p.get(i) == Some(&s[j]) || (p.get(i) == Some(&b'?') && active(i)) {
             i += 1;
             j += 1
         } else if let Some(next) = star {
@@ -59,7 +63,7 @@ fn matches(pattern: &str, name: &str) -> bool {
             return false;
         }
     }
-    p[i..].iter().all(|c| *c == b'*')
+    (i..p.len()).all(|k| p[k] == b'*' && active(k))
 }
 struct Node {
     display: String,
@@ -277,10 +281,18 @@ impl Context<'_> {
         Ok(())
     }
     pub(super) fn glob(&self, p: &str) -> Result<Vec<String>> {
+        self.glob_quoted(p, &[])
+    }
+    pub(super) fn glob_quoted(&self, p: &str, quoted: &[u8]) -> Result<Vec<String>> {
         let (prefix, pattern) = p
             .rsplit_once('/')
             .map_or(("", p), |(d, s)| (&p[..d.len() + 1], s));
-        if !pattern.contains(['*', '?']) {
+        let quoted = quoted.get(prefix.len()..).unwrap_or_default();
+        if !pattern
+            .bytes()
+            .enumerate()
+            .any(|(i, b)| matches!(b, b'*' | b'?') && quoted.get(i) != Some(&1))
+        {
             return Ok(vec![p.into()]);
         }
         let parent = self.path(if prefix.is_empty() { "." } else { prefix })?;
@@ -290,7 +302,9 @@ impl Context<'_> {
         let mut paths = vec![];
         let mut size = 0;
         for name in self.fs.list(&parent)? {
-            if (pattern.starts_with('.') || !name.starts_with('.')) && matches(pattern, &name) {
+            if (pattern.starts_with('.') || !name.starts_with('.'))
+                && matches_quoted(pattern, &name, quoted)
+            {
                 size += name.len() + prefix.len();
                 if paths.len() >= MAX_ARGS || size > MAX_BYTES {
                     return Err("wildcard limit".into());

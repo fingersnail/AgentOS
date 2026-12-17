@@ -337,8 +337,12 @@ fn lex(src: &str, mut physical: u32) -> Result<Vec<Token>> {
             rest = &rest[1..];
             continue;
         }
-        if rest.starts_with("$(") && quote != Some('\'') {
-            let i = close(&rest[2..])? + 3;
+        if quote != Some('\'') && (rest.starts_with("$(") || ch == '`') {
+            let i = if ch == '`' {
+                backtick_end(&rest[1..])? + 2
+            } else {
+                close(&rest[2..])? + 3
+            };
             physical += rest[..i].matches('\n').count() as u32;
             word.push_str(&rest[..i]);
             rest = &rest[i..];
@@ -385,37 +389,63 @@ fn lex(src: &str, mut physical: u32) -> Result<Vec<Token>> {
     }
     Ok(tokens)
 }
-fn close(s: &str) -> Result<usize> {
-    let mut q = None;
-    let mut count = 1;
-    let mut escape = false;
-    for (i, c) in s.char_indices() {
-        if escape {
-            escape = false;
-            continue;
+fn backtick_end(s: &str) -> Result<usize> {
+    let mut escaped = false;
+    for (i, b) in s.bytes().enumerate() {
+        if escaped {
+            escaped = false
+        } else if b == b'\\' {
+            escaped = true
+        } else if b == b'`' {
+            return Ok(i);
         }
-        if c == '\\' && q != Some('\'') {
-            escape = true;
+    }
+    Err("unclosed backtick substitution".into())
+}
+
+fn close(s: &str) -> Result<usize> {
+    // A nested substitution has its own quotes. Bound this scan independently
+    // of the execution budget, including branches that will never run.
+    let mut quotes = [None; 8];
+    let mut depth = 0;
+    let mut count = [1usize; 8];
+    let mut i = 0;
+    while i < s.len() {
+        let c = s.as_bytes()[i];
+        let q = quotes[depth];
+        if c == b'\\' && q != Some(b'\'') {
+            i += 2;
             continue;
         }
         if q == Some(c) {
-            q = None;
-            continue;
-        }
-        if q.is_some() {
-            continue;
-        }
-        match c {
-            '\'' | '"' => q = Some(c),
-            '(' => count += 1,
-            ')' => {
-                count -= 1;
-                if count == 0 {
-                    return Ok(i);
-                }
+            quotes[depth] = None;
+        } else if q != Some(b'\'') && c == b'`' {
+            i += backtick_end(&s[i + 1..])? + 1;
+        } else if q != Some(b'\'') && c == b'$' && s.as_bytes().get(i + 1) == Some(&b'(') {
+            depth += 1;
+            if depth == quotes.len() {
+                return Err("substitution depth".into());
             }
-            _ => {}
+            count[depth] = 1;
+            quotes[depth] = None;
+            i += 1;
+        } else if q.is_none() {
+            match c {
+                b'\'' | b'"' => quotes[depth] = Some(c),
+                b'(' => count[depth] += 1,
+                b')' => {
+                    count[depth] -= 1;
+                    if count[depth] == 0 {
+                        if depth == 0 {
+                            return Ok(i);
+                        }
+                        depth -= 1;
+                    }
+                }
+                _ => {}
+            }
         }
+        i += 1;
     }
     Err("unclosed substitution".into())
 }

@@ -41,9 +41,12 @@ the program stream interfaces.
 Run `cargo test --locked -p wagent-native-core` for working examples. The
 shell subset is under development. Recursive script entry, pipelines, basic
 redirection, status tests and permission changes use the same command API.
-The shell splits unquoted expansions on spaces, tabs and newlines, keeps
-quoted empty arguments and passes positional parameters through script files
-and `sh -c`. Use `set --` and `shift` to change them. Command substitutions
+The shell splits unquoted expansions on spaces, tabs and newlines by default.
+An ASCII `IFS` up to 1,024 bytes can disable splitting or introduce explicit
+delimiters. A new shell resets inherited separators. Quoted wildcards remain
+literal even when adjacent to an active `*` or `?` in the final path component.
+The shell keeps quoted empty arguments and passes positional parameters through script files
+and `sh -c`. Use `set --` and `shift` to change them. Both `$(...)` and backtick substitutions
 preserve diagnostics and supply the status for an assignment. A child shell
 has its own directory and variables. Sourced scripts share the caller's
 state. Child interpreters and packages receive exported variables and
@@ -64,8 +67,8 @@ A finite input has one read position across successive reads, sourced
 scripts and plain cat. Redirects give the command its own descriptor.
 Package calls consume a whole input buffer. Data filters with only named
 data files leave stdin in place. Partial consumption inside an external
-package cannot be reported through v1. Custom IFS in word expansion,
-backticks, arithmetic expansion and general job control
+package cannot be reported through v1. Multi-byte separators, wildcard directory
+components, arithmetic expansion and general job control
 are outside this subset.
 
 ## Guest entry
