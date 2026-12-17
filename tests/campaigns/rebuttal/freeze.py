@@ -78,19 +78,26 @@ def verify(record):
     hashes = [record[k] for k in IDENTITY[1:]]
     if hashes[0] == hashes[1] or any(not re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
         raise ValueError("stock and probe require distinct ELF digests")
-    return {k: record[k] for k in IDENTITY}
+    identity = {k: record[k] for k in IDENTITY}
+    execution = record.get("execution", "legacy")
+    if execution == "native-tools":
+        identity["execution"] = execution
+    elif execution != "legacy":
+        raise ValueError("unknown kernel execution mode")
+    return identity
 
 
 def identify(stock, probe, manifest, *, native_tools=False):
     record = json.loads(manifest.read_bytes())
     identity = verify(record)
-    if record.get("execution", "legacy") != ("native-tools" if native_tools else "legacy"):
+    if ("execution" in identity) != native_tools:
         raise ValueError("kernel execution mode does not match campaign")
-    if native_tools:
-        stock_command, probe_command = build_commands(True)
-        if record.get("stock_command") != stock_command or record.get("probe_command", [])[1:] != probe_command[1:]:
-            raise ValueError("both kernel builds must select native tools")
-        identity["execution"] = "native-tools"
+    if native_tools or "stock_command" in record or "probe_command" in record:
+        stock_command, probe_command = build_commands(native_tools)
+        probe_argv = record.get("probe_command")
+        if (record.get("stock_command") != stock_command or not isinstance(probe_argv, list)
+                or probe_argv[1:] != probe_command[1:]):
+            raise ValueError("kernel build commands differ from execution mode")
     for role, path in (("stock", stock), ("probe", probe)):
         if digest(path) != identity[role + "_elf_sha256"]:
             raise ValueError(f"{role} ELF differs from the frozen build")
@@ -107,7 +114,8 @@ def image_role(experiment, key):
 
 def cell_identity(build, experiment, key):
     role = image_role(experiment, key)
-    return dict(build, image_role=role, elf_sha256=build.get(role + "_elf_sha256"))
+    return dict({k: build[k] for k in (*IDENTITY, "execution") if k in build},
+                image_role=role, elf_sha256=build.get(role + "_elf_sha256"))
 
 
 if __name__ == "__main__":

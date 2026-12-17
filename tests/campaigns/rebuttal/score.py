@@ -39,10 +39,14 @@ def run_cell(cell):
         os.environ.update(TMPDIR=str(work.parent), REBUTTAL_PHASE="grade")
         os.environ.pop("AGENT_OS_VM_RESERVED", None)
         os.environ.pop("REBUTTAL_CAPTURE_OWNER", None)
-        if campaign and reg.get("execution") != plan["identity"].get("execution"):
-            raise ValueError("capture execution mode differs from registration")
         if campaign:
             from campaign import execute_cell, prepare_home
+            from freeze import verify
+            # Original single-ELF registrations predate the stock/probe manifest.
+            identity = plan["identity"]
+            frozen = "kernel_build_sha256" in reg or "execution" in reg or "execution" in identity
+            if frozen and verify(reg) != verify(identity):
+                raise ValueError("capture kernel identity differs from registration")
             a.smoke = reg["smoke"]
             exp, key = plan["experiment"], plan["key"]
             if (cell.relative_to(root).parts != (exp, key)

@@ -178,6 +178,8 @@ def campaign_tables(root, reg, stage, snapshots=None):
                 or reg.get("elf_sha256") != build["stock_elf_sha256"]):
             raise ValueError("campaign and frozen build identities differ")
     fields = [*IDENTITY, "image_role", "elf_sha256"]
+    if build and "execution" in build:
+        fields.append("execution")
     waiting = reg.get("waiting_memory", {})
     if waiting != waiting_memory.registration(reg["jobs"]):
         raise ValueError("E5 waiting-memory contract differs from registered arms")

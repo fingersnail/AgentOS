@@ -186,7 +186,8 @@ def run_pair(args):
                                           "tests/q1/fixed_gateway.py", "tools/linux-ext/host_fixture.py",
                                           "tools/linux-ext/cohort.py", "tools/linux-ext/guest.py",
                                           SERIES_ADAPTER)})
-    if getattr(args, "native_tools", False):
+    native_tools = getattr(args, "native_tools", False)
+    if native_tools:
         provider["execution"] = "native-tools"
     if arm_set in SUPPLEMENTS:
         verify_supplement_provider(root / "provider.json", provider, arm_set)
@@ -201,7 +202,7 @@ def run_pair(args):
     gw = [sys.executable, "-Bm", "q1.bundle_gateway", "--bundle", str(args.bundle),
           "--sha256", args.sha256, "--kernel", str(args.kernel), "--width", str(args.width),
           "--out", str(root/"gateway"), "--delay", args.delay, "--guest-memory-mib", str(memory_mib), *volume]
-    if getattr(args, "native_tools", False):
+    if native_tools:
         if toolbox:
             raise ValueError("native collection cannot boot a toolbox")
         gw.extend(["--native-tools", "--native-isolation"])

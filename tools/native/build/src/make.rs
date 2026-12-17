@@ -86,7 +86,7 @@ fn words(s: &str) -> R<Vec<String>> {
     Ok(out)
 }
 impl Make {
-    fn parse(fs: &NativeRequest, args: &[String]) -> R<Self> {
+    fn parse(fs: &NativeRequest, args: &[String], hints: Option<&mut Set<String>>) -> R<Self> {
         let mut g = Self::default();
         g.vars.insert("FC".into(), "f77".into());
         g.vars.extend(fs.env.clone());
@@ -109,13 +109,24 @@ impl Make {
                 }
             }
         }
-        let file = file
-            .or_else(|| {
-                ["GNUmakefile", "makefile", "Makefile"]
-                    .into_iter()
-                    .find(|f| fs.path(f).is_ok_and(|p| fs.files.contains_key(&p)))
-            })
-            .ok_or("no makefile found")?;
+        if let Some(name) = file {
+            if let Some(hints) = hints {
+                hints.insert(fs.path(name)?);
+            }
+        } else {
+            let mut hints = hints;
+            for name in ["GNUmakefile", "makefile", "Makefile"] {
+                let path = fs.path(name)?;
+                if fs.files.contains_key(&path) {
+                    file = Some(name);
+                    break;
+                }
+                if let Some(out) = hints.as_deref_mut() {
+                    out.insert(path);
+                }
+            }
+        }
+        let file = file.ok_or("no makefile found")?;
         let source = fs.text(file)?;
         check(source.len() <= 65536, "makefile size")?;
         let mut left = LIMIT;
@@ -323,7 +334,7 @@ fn recipe(fs: &mut Fs, argv: &[String], audit: &mut dyn FnMut(RecipeEvent)) -> R
     }
 }
 pub(super) fn run(fs: &mut Fs, args: &[String], audit: &mut dyn FnMut(RecipeEvent)) -> R<()> {
-    let mut g = Make::parse(fs, args)?;
+    let mut g = Make::parse(fs, args, None)?;
     let mut done = Set::new();
     let mut budget = LIMIT;
     for k in g.goals.clone() {
@@ -331,24 +342,8 @@ pub(super) fn run(fs: &mut Fs, args: &[String], audit: &mut dyn FnMut(RecipeEven
     }
     Ok(())
 }
-pub(super) fn inputs(
-    fs: &NativeRequest,
-    args: &[String],
-    out: &mut Set<String>,
-    search: &mut Set<String>,
-) -> R<()> {
-    if !args.iter().any(|s| s == "-f" || s == "--file") {
-        for name in ["GNUmakefile", "makefile", "Makefile"] {
-            out.insert(fs.path(name)?);
-        }
-    } else {
-        for pair in args.windows(2) {
-            if matches!(pair[0].as_str(), "-f" | "--file") {
-                out.insert(fs.path(&pair[1])?);
-            }
-        }
-    }
-    let mut g = Make::parse(fs, args)?;
+pub(super) fn inputs(fs: &NativeRequest, args: &[String], out: &mut Set<String>) -> R<()> {
+    let mut g = Make::parse(fs, args, Some(out))?;
     let mut stack = g.goals;
     let mut seen = Set::new();
     let mut budget = LIMIT;
@@ -368,7 +363,7 @@ pub(super) fn inputs(
                 let args = words(&cmd)?;
                 if let Some((name, rest)) = args.split_first() {
                     if name == "gfortran" {
-                        compiler_inputs(fs, rest, out, search)
+                        fortran::inputs(fs, rest, out)
                     } else if matches!(name.as_str(), "rm" | "coqc") {
                         for p in rest.iter().filter(|s| !s.starts_with('-')) {
                             out.insert(fs.path(p)?);

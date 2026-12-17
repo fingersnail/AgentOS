@@ -17,7 +17,8 @@ from freeze import cell_identity, identify
 from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
 from benchmarks.core import measurement_gap
-from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs, require_native_arms
+from schedule import (EXPERIMENTS, distinct_jobs, qualified_points, quality_roster,
+                      require_native_arms, required_inputs, schedule, terminal_cell)
 from model_pair import DEFAULT_CELL_TIMEOUT, replay_pair_result
 from slots import HELPERS, capture_lease, pinned, timing_cpus
 from worker_scratch import workspace
@@ -40,12 +41,13 @@ def main(a):
         raise ValueError("deploy the campaign on gpusrv62")
     if a.run_id in ("", ".", "..") or Path(a.run_id).name != a.run_id:
         raise ValueError("run-id must be one directory name")
-    missing = sorted("--" + name.replace("_", "-") for name in required_inputs(a) if not getattr(a, name))
+    required = required_inputs(a)
+    missing = sorted("--" + name.replace("_", "-") for name in required if not getattr(a, name))
     if missing:
         raise ValueError("the selected measurements require " + ", ".join(missing))
     os.sched_setaffinity(0, HELPERS)
     manifest = a.kernel_build or a.kernel.with_name("kernel-build.json")
-    build = identify(a.kernel, a.probe_kernel, manifest, native_tools=getattr(a, "native_tools", False))
+    build = identify(a.kernel, a.probe_kernel, manifest, native_tools=a.native_tools)
     revision = source_revision(ROOT)
     if build.get("execution") == "native-tools" and build["kernel_commit"] != revision:
         raise ValueError("native kernel and capture adapter differ")
@@ -58,8 +60,9 @@ def main(a):
     if SUITE_ROOT != ROOT:
         identity["suite_commit"] = source_revision(SUITE_ROOT)
     a.deployment = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    points = qualified_points(a)
-    jobs = [(e,k,[(s,list(map(str,cmd))) for s,cmd in arms]) for e,k,arms in schedule(a, points)]
+    points = qualified_points(a, required)
+    jobs = [(e,k,[(s,list(map(str,cmd))) for s,cmd in arms])
+            for e,k,arms in schedule(a, points, identity=identity)]
     jobs, aliases = distinct_jobs(jobs)
     out.mkdir(mode=0o700, exist_ok=False)
     shutil.copyfile(manifest, out / "kernel-build.json")
@@ -100,7 +103,7 @@ def main(a):
                 plan = dict(kind="campaign", experiment=exp, key=key, arms=arms, sides=[s for s,_ in arms],
                             assets=assets, identity=identity, slot=a.slot, smoke=a.smoke, timeout=a.timeout,
                             idle_timeout=a.idle_timeout, registration_sha256=digest_file(out / "registration.json"))
-                phased = bool(arms) and (exp in ("E1", "E2") or exp == "E6" and key.startswith(("model-io-","native-")))
+                phased = bool(arms) and (terminal_cell(exp, key) or exp == "E2")
                 with (collection(dest, a.slot) if phased else capture_lease(a.slot)) as lease_env:
                     started = time.monotonic_ns()
                     passed = execute_cell(a, group, plan, home, work, "capture" if phased else "all", lease_env)
@@ -152,9 +155,12 @@ def prepare_trace_plan(group, command):
 
 def execute_cell(a, group, plan, home, work, phase, lease_env):
     identity = plan["identity"]
-    build = {k: identity[k] for k in ("kernel_commit","stock_elf_sha256","probe_elf_sha256")}
     exp, key, arms = plan["experiment"], plan["key"], plan["arms"]
-    if identity.get("execution") == "native-tools":
+    # Grade reopens a sealed plan in another process. Capture uses the
+    # schedule validated at registration, without re-interpreting its argv.
+    native_grade = (phase == "grade" and identity.get("execution") == "native-tools"
+                    and terminal_cell(exp, key))
+    if native_grade:
         require_native_arms(exp, key, arms)
     grade_deadline = time.monotonic() + a.timeout if exp == "E6" and phase == "grade" else None
     python_paths = dict.fromkeys([ROOT / "tests", SUITE_ROOT / "tests", SUITE_ROOT / "tests/campaigns/rebuttal"])
@@ -162,7 +168,7 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
     if not launcher.is_file():
         launcher = SUITE_ROOT / "tests/campaigns/rebuttal/launch.py"
     receipts = []
-    cell = cell_identity(build, exp, key)
+    cell = cell_identity(identity, exp, key)
     selected = a.probe_kernel if cell["image_role"] == "probe" else a.kernel
     for side,cmd in arms:
         if cell["elf_sha256"] and digest_file(selected) != cell["elf_sha256"]:
@@ -170,6 +176,9 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
         folder = group / side
         folder.mkdir(exist_ok=phase == "grade")
         data = folder / "data"
+        if native_grade:
+            from q1.native_launch import read_capture
+            read_capture(data / "gateway" if exp == "E1" else data, native=True, elf=cell["elf_sha256"])
         argv = [str(data) if arg=="{output}" else arg for arg in cmd]
         trace_plan = group/"paired-trace.json"
         if exp == "E3" and trace_plan.is_file():

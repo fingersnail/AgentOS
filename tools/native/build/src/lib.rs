@@ -474,13 +474,12 @@ fn discover(fs: &NativeRequest) -> Vec<String> {
         return Vec::new();
     };
     let mut paths = Set::new();
-    let mut search = Set::new();
     match base(cmd) {
         "vim" | "nvim" => vim::inputs(fs, a, &mut paths),
         "make" => {
-            let _ = make::inputs(fs, a, &mut paths, &mut search);
+            let _ = make::inputs(fs, a, &mut paths);
         }
-        "gfortran" => compiler_inputs(fs, a, &mut paths, &mut search),
+        "gfortran" => fortran::inputs(fs, a, &mut paths),
         _ if cmd.contains('/') => {
             if let Ok(p) = fs.path(cmd) {
                 paths.insert(p);
@@ -488,71 +487,7 @@ fn discover(fs: &NativeRequest) -> Vec<String> {
         }
         _ => {}
     }
-    if !matches!(base(cmd), "gfortran" | "make") {
-        return missing(fs, paths);
-    }
-    let mut modules = Set::new();
-    'sources: for p in &paths {
-        if p.as_bytes()
-            .last_chunk::<4>()
-            .is_some_and(|s| s.eq_ignore_ascii_case(b".f90"))
-            && let Ok(src) = fs.text(p)
-        {
-            for line in src.lines() {
-                let mut words = line.split_whitespace();
-                if words.next().is_some_and(|s| s.eq_ignore_ascii_case("use"))
-                    && let Some(n) = words.next()
-                    && n.len() <= 255
-                {
-                    let name = format!("{}.mod", n.to_ascii_lowercase());
-                    if let Ok(p) = fs.path(&name)
-                        && !fs.files.contains_key(&p)
-                    {
-                        modules.insert(p);
-                        for d in &search {
-                            if let Ok(p) = fs.path(&format!("{d}/{name}")) {
-                                modules.insert(p);
-                            }
-                            if modules.len() >= 1024 {
-                                break 'sources;
-                            }
-                        }
-                    }
-                    if modules.len() >= 1024 {
-                        break 'sources;
-                    }
-                }
-            }
-        }
-    }
-    paths.append(&mut modules);
     missing(fs, paths)
-}
-fn compiler_inputs(
-    fs: &NativeRequest,
-    args: &[String],
-    paths: &mut Set<String>,
-    search: &mut Set<String>,
-) {
-    let mut iter = args.iter();
-    while let Some(s) = iter.next() {
-        match s.as_str() {
-            "-I" => {
-                if let Some(d) = iter.next() {
-                    search.insert(d.clone());
-                }
-            }
-            x if x.starts_with("-I") => {
-                search.insert(x[2..].into());
-            }
-            x if !x.starts_with('-') => {
-                if let Ok(p) = fs.path(x) {
-                    paths.insert(p);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 fn missing(fs: &NativeRequest, paths: Set<String>) -> Vec<String> {
     paths

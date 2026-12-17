@@ -106,6 +106,54 @@ class NativeCampaign(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "launch evidence"):
             grade_capture(args, task)
 
+    def test_isolated_grade_requires_explicit_native_capture(self):
+        from types import SimpleNamespace
+        from q1.bundle_gateway import grade_capture
+        args = SimpleNamespace(out=self.root, native_tools=True, native_isolation=True)
+        (self.root / "logical-plans.json").write_text('{"t":{"execution":"native-tools"}}')
+        for record in ({}, {"execution": "other"}, {"execution": "native-tools"}):
+            (self.root / "capture.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "execution|launch evidence"):
+                grade_capture(args, SimpleNamespace(name="t"))
+
+    def test_native_e2_cannot_bypass_validation_with_explicit_points(self):
+        args = campaign.parse_args([*self.args, "--native-tools", "--experiment", "E2"])
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            list(schedule(args, self.points))
+
+    def test_frozen_identity_controls_retry_after_cli_changes(self):
+        args = campaign.parse_args([*self.args, "--native-tools", "--experiment", "E1"])
+        identity = dict(execution="native-tools", kernel_commit="1"*40,
+                        stock_elf_sha256="2"*64, probe_elf_sha256="3"*64)
+        expected = list(schedule(args, self.points, identity=identity))
+        args.native_tools = False
+        self.assertEqual(list(schedule(args, self.points, identity=identity)), expected)
+        self.assertTrue(all("--native-tools" in cmd for _, _, arms in expected for _, cmd in arms))
+        self.assertEqual(freeze.cell_identity(identity, "E1", "test")["execution"], "native-tools")
+        with self.assertRaises(ValueError):
+            freeze.verify(dict(identity, execution="fallback"))
+
+    def test_external_grader_binds_captured_mode_launch_and_elf(self):
+        from q1.native_launch import read_capture
+        launch = self.root / "native-launch.json"
+        launch.write_text(json.dumps(dict(native=True, elf_sha256="stock")))
+        (self.root / "logical-plans.json").write_text('{"task":{"execution":"native-tools","sha256":"s"}}')
+        capture = self.root / "capture.json"
+        record = dict(execution="native-tools", script_sha256="s", launch_sha256=freeze.digest(launch),
+                      elf_sha256="stock")
+        capture.write_text(json.dumps(record))
+        read_capture(self.root, native=True, elf="stock")
+        with self.assertRaises(ValueError):
+            read_capture(self.root, native=True, elf="probe")
+        for k in record:
+            capture.write_text(json.dumps({key: v for key, v in record.items() if key != k}))
+            with self.assertRaises(ValueError):
+                read_capture(self.root, native=True, elf="stock")
+        capture.write_text(json.dumps(record))
+        launch.write_text("{}")
+        with self.assertRaises(ValueError):
+            read_capture(self.root, native=True, elf="stock")
+
     def test_live_quality_is_never_scheduled(self):
         with self.assertRaisesRegex(ValueError, "frozen"):
             required_inputs(campaign.parse_args([*self.args, "--native-tools", "--experiment", "E2"]))

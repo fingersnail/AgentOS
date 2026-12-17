@@ -252,3 +252,58 @@ fn no_recipe_events_on_pre_execution_failure() {
         130
     );
 }
+
+#[test]
+fn compiler_operands_and_search_paths_are_local_to_the_recipe() {
+    let rules = "all:\n\tgfortran -c -I left -o dest.f90 a.f90\n\tgfortran -c -Iright b.f90";
+    let mut i = request(
+        "make",
+        &[
+            ("Makefile", rules),
+            ("a.f90", "program a\nuse first\nend"),
+            ("b.f90", "program b\nuse second\nend"),
+            ("dest.f90", "use unrelated"),
+        ],
+    );
+    let hints = inputs_native(&i);
+    assert!(hints.contains(&"/w/left/first.mod".into()));
+    assert!(hints.contains(&"/w/right/second.mod".into()));
+    assert!(!hints.iter().any(|p| p.ends_with("unrelated.mod")
+        || p.ends_with("left/second.mod")
+        || p.ends_with("right/first.mod")));
+    i.argv = "gfortran -c -o dest.f90 a.f90"
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    i.files.get_mut("/w/a.f90").unwrap().data = b"program a\nend".to_vec();
+    i.files.remove("/w/dest.f90");
+    assert_eq!(inputs_native(&i), ["/w/dest.f90"]);
+    // Load existing output metadata for the write permission check.
+    i.files.insert(
+        "/w/dest.f90".into(),
+        NativeFile {
+            mode: 0o444,
+            data: b"use unrelated".to_vec(),
+        },
+    );
+    assert!(inputs_native(&i).is_empty());
+    let r = run(i);
+    assert_eq!(r.status, 1);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("Permission denied"));
+}
+#[test]
+fn compiler_rejects_invalid_options_before_reading_operands() {
+    for argv in [
+        "gfortran -o",
+        "gfortran -I",
+        "gfortran -c -o out a.f90 b.f90",
+        "gfortran -fake secret.f90",
+        "gfortran -I dir",
+    ] {
+        let i = request(argv, &[]);
+        assert!(inputs_native(&i).is_empty(), "{argv}");
+        assert_eq!(run(i).status, 1);
+    }
+    let i = request("make -f old -f final", &[]);
+    assert_eq!(inputs_native(&i), ["/w/final"]);
+}

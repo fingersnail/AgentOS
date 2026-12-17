@@ -66,8 +66,8 @@ def required_inputs(a):
     return required
 
 
-def qualified_points(a):
-    if "inventory" not in required_inputs(a):
+def qualified_points(a, required):
+    if "inventory" not in required:
         return []
     config = dict(modes=["A", "B"], sources=["reference_solution", "recorded"])
     targeted = bool(getattr(a, "cell", None) or getattr(a, "profile_suite", False))
@@ -83,14 +83,17 @@ def quality_roster(tasks, smoke):
     return sorted(qualified_tasks() if not smoke and len(tasks) < 37 else tasks)
 
 
-def schedule(a, points=None):
+def schedule(a, points=None, *, identity=None):
+    # Only standalone schedule previews have no verified kernel identity.
+    native = (getattr(a, "native_tools", False) if identity is None
+              else identity.get("execution") == "native-tools")
     if points is None:
-        points = qualified_points(a)
+        points = qualified_points(a, required_inputs(a))
     cell = getattr(a, "cell", None)
     found = False
     profile = getattr(a, "profile_suite", False)
     pending = {(exp, key) for exp, keys in CPLUS_CELLS.items() for key in keys} if profile else set()
-    for exp, key, arms in registered_jobs(a, points):
+    for exp, key, arms in registered_jobs(a, points, native):
         if profile:
             if (exp, key) not in pending:
                 continue
@@ -108,7 +111,7 @@ def schedule(a, points=None):
         for _, command in arms:
             if command[:len(BENCH)] == BENCH and command[len(BENCH)].startswith(("q2-", "q3-", "q4-", "q5-")):
                 command.append("--require-complete")
-        if getattr(a, "native_tools", False) and terminal_cell(exp, key):
+        if native and terminal_cell(exp, key):
             for _, command in arms:
                 command.append("--native-tools")
                 if exp == "E6":
@@ -142,7 +145,7 @@ def distinct_jobs(entries):
     return jobs, aliases
 
 
-def registered_jobs(a, points):
+def registered_jobs(a, points, native):
     inputs = {(task, mode):(bundle, sha, volume) for task, _, mode, bundle, sha, volume in points}
     tasks = sorted({task for task, _ in inputs})
     spec = lambda name: read(ROOT / "tests/experiments/register" / (name + ".json"))
@@ -185,7 +188,7 @@ def registered_jobs(a, points):
                             if (task,mode) not in inputs:
                                 # A native inventory may have no B recording for this task.
                                 # Explicit requests and missing A inputs still fail closed.
-                                if (getattr(a, "native_tools", False) and not getattr(a, "cell", None)
+                                if (native and not getattr(a, "cell", None)
                                         and mode == "B" and (task, "A") in inputs):
                                     continue
                                 yield experiment, key, []
@@ -202,6 +205,8 @@ def registered_jobs(a, points):
                             for n in range(1,count+1):
                                 yield experiment, f"{key}-{n}", [("pair",[*cmd,"--pair",str(n)])]
         elif experiment == "E2":
+            if native:
+                raise ValueError("native E2 uses frozen inputs only, live recording disabled")
             selected = quality_roster(tasks, a.smoke)
             if a.smoke:
                 selected = [t for t in ("hello-world", "log-summary") if (t, "A") in inputs][:1]

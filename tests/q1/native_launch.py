@@ -27,6 +27,29 @@ def launch_spec(root, kernel, cpus, memory_mib):
                                receipt=str(root / "native-launch.json"), cpus=cpus, memory_mib=memory_mib))
 
 
+def read_capture(root, *, native, elf=None):
+    """Bind the sealed plan to the requested route before either grader runs."""
+    capture = json.loads((root / "capture.json").read_bytes())
+    ((task, plan),) = json.loads((root / "logical-plans.json").read_bytes()).items()
+    if (plan.get("execution") != ("native-tools" if native else None)
+            or capture.get("execution") != plan.get("execution")):
+        raise ValueError("gateway execution mode differs from captured plan")
+    if native:
+        path = root / "native-launch.json"
+        if not capture.get("launch_sha256"):
+            raise ValueError("missing native launch evidence")
+        raw = path.read_bytes()
+        if capture["launch_sha256"] != hashlib.sha256(raw).hexdigest():
+            raise ValueError("native launch evidence changed before grading")
+        launch = json.loads(raw)
+        if (launch.get("native") is not True or not capture.get("elf_sha256")
+                or launch.get("elf_sha256") != capture["elf_sha256"]
+                or (elf is not None and elf != capture["elf_sha256"])
+                or capture.get("native_evidence_error") or capture.get("script_sha256") != plan["sha256"]):
+            raise ValueError("wrong native execution receipt")
+    return task, plan, capture
+
+
 def verify_events(plan, rows, physical=()):
     expected = [name for turn in plan["guest"] for name, _ in turn]
     allowed = {"native_run", "work.compute", "work.run_file", "work.declare_delivery", "file_write"}

@@ -762,13 +762,10 @@ def write_capture(root, result, width):
 def grade_capture(args, task):
     from .deferred import grade_files
     root = args.out.resolve()
-    result = json.loads((root / "capture.json").read_bytes())
-    plan = json.loads((root / "logical-plans.json").read_bytes())[task.name]
-    if getattr(args, "native_tools", False) != (plan.get("execution") == "native-tools"):
-        raise ValueError("gateway execution mode differs from captured plan")
-    if result.get("execution") == "native-tools":
-        if not args.native_tools or result["launch_sha256"] != digest_file(root / "native-launch.json"):
-            raise ValueError("native capture route or launch evidence changed before grading")
+    from .native_launch import read_capture
+    name, plan, result = read_capture(root, native=getattr(args, "native_tools", False))
+    if name != task.name:
+        raise ValueError("gateway task changed before grading")
     if (result["bundle_sha256"] != args.sha256 or result["script_sha256"] != plan["sha256"]
             or result["elf_sha256"] != digest_file(args.kernel)
             or result["delay_sha256"] != digest_file(root / "delay.jsonl")):

@@ -840,12 +840,23 @@ fn link(units: &[Unit]) -> R<(&Code, Map<String, &Code>)> {
     }
     Ok((main.ok_or("missing main program")?, symbols))
 }
-pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
+// A discovery pass borrows a sparse snapshot. A later execution may see
+// changed recipes or files, so neither paths nor commands are cached across it.
+struct Options<'a> {
+    only: bool,
+    omp: bool,
+    opt: bool,
+    output: Option<&'a str>,
+    search: Vec<&'a str>,
+    sources: Vec<&'a str>,
+}
+
+fn options(args: &[String]) -> R<Options<'_>> {
     let mut only = false;
     let mut omp = false;
     let mut opt = false;
     let mut output = None;
-    let mut search = vec![".".to_string()];
+    let mut search = vec!["."];
     let mut sources = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -854,11 +865,11 @@ pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
             "-fopenmp" => omp = true,
             "-O0" => opt = false,
             "-O2" => opt = true,
-            "-o" => output = Some(it.next().ok_or("missing -o")?.clone()),
-            "-I" => search.push(it.next().ok_or("missing -I")?.clone()),
-            s if s.starts_with("-I") => search.push(s[2..].into()),
+            "-o" => output = Some(it.next().ok_or("missing -o")?.as_str()),
+            "-I" => search.push(it.next().ok_or("missing -I")?.as_str()),
+            s if s.starts_with("-I") => search.push(&s[2..]),
             s if s.starts_with('-') => return Err(format!("unrecognized option {a}")),
-            _ => sources.push(a),
+            _ => sources.push(a.as_str()),
         }
     }
     check(
@@ -867,9 +878,94 @@ pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
             && (!only || sources.len() == 1 || output.is_none()),
         "invalid compiler arguments",
     )?;
+    Ok(Options {
+        only,
+        omp,
+        opt,
+        output,
+        search,
+        sources,
+    })
+}
+
+fn object_name(p: &str, output: Option<&str>) -> String {
+    output
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}.o", &base(p)[..base(p).len() - 4]))
+}
+
+pub(super) fn inputs(fs: &NativeRequest, args: &[String], paths: &mut Set<String>) {
+    // Report option errors only from execution, including ignored make failures.
+    let Ok(opts) = options(args) else { return };
+    // Existing destinations affect write permission and size accounting. Never
+    // interpret their old contents as source, even if named *.f90.
+    if !opts.only
+        && let Ok(p) = fs.path(opts.output.unwrap_or("a.out"))
+    {
+        paths.insert(p);
+    }
+    for source in opts.sources {
+        let Ok(path) = fs.path(source) else { continue };
+        paths.insert(path.clone());
+        if !source
+            .as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".f90"))
+        {
+            continue;
+        }
+        if opts.only
+            && let Ok(p) = fs.path(&object_name(source, opts.output))
+        {
+            paths.insert(p);
+        }
+        let Ok(src) = fs.text(&path) else { continue };
+        for line in src.lines() {
+            let mut words = line
+                .split('!')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace();
+            let (Some(op), Some(name)) = (words.next(), words.next()) else {
+                continue;
+            };
+            if name.len() > 255 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                continue;
+            }
+            if op.eq_ignore_ascii_case("use") {
+                let name = name.to_ascii_lowercase();
+                for dir in &opts.search {
+                    if paths.len() >= 1024 {
+                        return;
+                    }
+                    if let Ok(p) = fs.path(&format!("{dir}/{name}.mod")) {
+                        if fs.files.contains_key(&p) {
+                            break;
+                        }
+                        paths.insert(p);
+                    }
+                }
+            } else if op.eq_ignore_ascii_case("module")
+                && let Ok(p) = fs.path(&format!("{}.mod", name.to_ascii_lowercase()))
+            {
+                paths.insert(p);
+            }
+        }
+    }
+}
+
+pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
+    let Options {
+        only,
+        omp,
+        opt,
+        output,
+        search,
+        sources,
+    } = options(args)?;
     let mut units = Vec::new();
     if !only {
-        let dest = fs.path(output.as_deref().unwrap_or("a.out"))?;
+        let dest = fs.path(output.unwrap_or("a.out"))?;
         for p in &sources {
             check(fs.path(p)? != dest, "output aliases input")?;
         }
@@ -912,9 +1008,7 @@ pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
             fs.write(&format!("{n}.mod"), pack(MOD, &unit.api()?)?, 0o644)?
         }
         if only {
-            let name = output
-                .clone()
-                .unwrap_or_else(|| format!("{}.o", &base(p)[..base(p).len() - 4]));
+            let name = object_name(p, output);
             check(fs.path(&name)? != fs.path(p)?, "output is source")?;
             fs.write(&name, pack(OBJ, &unit)?, 0o644)?
         } else {
@@ -923,7 +1017,7 @@ pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
     }
     if !only {
         link(&units)?;
-        let out = output.as_deref().unwrap_or("a.out");
+        let out = output.unwrap_or("a.out");
         fs.write(out, pack(EXE, &units)?, 0o755)?
     }
     Ok(())
