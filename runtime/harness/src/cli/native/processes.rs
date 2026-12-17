@@ -178,8 +178,12 @@ impl Group {
             self.complete(pid, Output::error(125, "child assignment unavailable"));
             return;
         };
+        let observer = cli.dispatch_observer.with(|slot| slot.clone());
+        let mut log = observer
+            .as_ref()
+            .and_then(|_| wagent_native_core::DispatchLog::child(pid));
         let mut view = View {
-            audit: None,
+            audit: log.as_mut(),
             cli,
             caller,
             start: &owner.start,
@@ -210,19 +214,28 @@ impl Group {
                 }
             }
         };
-        self.complete(pid, result);
+        if let Some(code) = self.complete(pid, result)
+            && let (Some(log), Some(observer)) = (log, observer)
+        {
+            let mut record = log.close(code);
+            record["activity"] = json!(self.job.to_string());
+            record["child_pid"] = json!(pid);
+            observer(record);
+        }
     }
-    fn complete(&self, pid: u32, mut result: Output) {
-        self.table.with(|t| {
-            if let Some(child) = t.children.get_mut(&pid) {
-                let sig = child.signal.load(Ordering::Acquire);
-                if sig != 0 {
-                    result.status = 128 + i32::from(sig);
-                }
-                child.completed = Some(result);
+    fn complete(&self, pid: u32, mut result: Output) -> Option<i32> {
+        let status = self.table.with(|t| {
+            let child = t.children.get_mut(&pid)?;
+            let sig = child.signal.load(Ordering::Acquire);
+            if sig != 0 {
+                result.status = 128 + i32::from(sig);
             }
+            let code = result.status;
+            child.completed = Some(result);
+            Some(code)
         });
         self.changed.signal();
+        status
     }
 }
 

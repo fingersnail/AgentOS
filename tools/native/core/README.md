@@ -318,8 +318,11 @@ the original command. Enter and return records identify the parent call,
 resolved package, tool and exit status. They omit argument vectors, input,
 environment and file contents. The root counts towards the 256-call limit.
 An unresolved command has no route. Missing returns and statuses 126 and
-127 receive no implementation credit. The log marks overflow, unfinished
-stacks and untracked background work incomplete. The worker publishes its
+127 receive no implementation credit. The log marks overflow and unfinished
+stacks incomplete. Each of the first 16 spawned children has its own
+stack bound by job ticket and child PID. Starting a child leaves tracing
+of later foreground commands active. A child whose owner has already
+closed the group can lack a terminal record. The worker publishes its
 result and cancels the alarm before serializing the log. Auditing is opt-in
 and does not extend deadlines or grant filesystem access.
 

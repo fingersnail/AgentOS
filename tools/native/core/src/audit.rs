@@ -50,7 +50,8 @@ struct Call {
 }
 
 pub struct DispatchLog {
-    source: String,
+    source: Option<String>,
+    children: Vec<u32>,
     calls: Vec<Call>,
     stack: Vec<usize>,
     // Keep actual return positions, including sibling calls in pipelines.
@@ -60,7 +61,21 @@ pub struct DispatchLog {
 
 impl DispatchLog {
     pub fn new(source: &str) -> Self {
-        Self::root(source, "bash", "core")
+        Self::root(Some(source), "bash", "core")
+    }
+    /// Background scripts resume from tokens. The parent ticket and PID
+    /// bind their observations without reconstructing source bytes.
+    pub fn child(pid: u32) -> Option<Self> {
+        (2..18)
+            .contains(&pid)
+            .then(|| Self::root(None, "child", "workspace"))
+    }
+    pub(crate) fn spawned(&mut self, pid: u32) {
+        if self.children.len() < 16 {
+            self.children.push(pid);
+        } else {
+            self.incomplete();
+        }
     }
     /// Control requests act on a live worker ticket. They have their own
     /// input digest and do not execute another shell.
@@ -73,11 +88,12 @@ impl DispatchLog {
             "eof" => "terminal.eof",
             _ => return None,
         };
-        Some(Self::root(source, name, "workspace"))
+        Some(Self::root(Some(source), name, "workspace"))
     }
-    fn root(source: &str, name: &str, route: &'static str) -> Self {
+    fn root(source: Option<&str>, name: &str, route: &'static str) -> Self {
         let mut log = Self {
-            source: format!("{:x}", Sha256::digest(source.as_bytes())),
+            source: source.map(|s| format!("{:x}", Sha256::digest(s.as_bytes()))),
+            children: Vec::new(),
             calls: Vec::new(),
             stack: Vec::new(),
             events: Vec::new(),
@@ -138,8 +154,15 @@ impl DispatchLog {
                 "implemented":!call.route.is_empty() && !matches!(call.status, Some(126 | 127) | None),
             }));
         }
-        json!({"command_sha256": self.source, "events": events,
-            "complete": self.complete && self.stack.is_empty()})
+        let mut result =
+            json!({"events":events, "complete":self.complete && self.stack.is_empty()});
+        if let Some(digest) = self.source {
+            result["command_sha256"] = digest.into();
+        }
+        if !self.children.is_empty() {
+            result["child_pids"] = json!(self.children);
+        }
+        result
     }
 }
 
@@ -158,6 +181,26 @@ mod tests {
             panic!("unexpected suspension")
         };
         fs.log.take().unwrap().close(output.status)
+    }
+
+    #[test]
+    fn a_child_has_a_separate_stack_without_a_synthetic_source_digest() {
+        let mut parent = DispatchLog::new("true & wait");
+        parent.spawned(2);
+        parent.enter();
+        parent.resolve("wait", "core");
+        let mut child = DispatchLog::child(2).unwrap();
+        child.enter();
+        child.resolve("true", "core");
+        child.finish(0);
+        let trace = child.close(0);
+        assert_eq!(trace["events"][1]["tool"], "true");
+        assert!(trace.get("command_sha256").is_none());
+        assert!(DispatchLog::child(18).is_none());
+        parent.finish(0);
+        let trace = parent.close(0);
+        assert_eq!(trace["child_pids"], json!([2]));
+        assert_eq!(trace["events"][1]["tool"], "wait");
     }
 
     #[test]

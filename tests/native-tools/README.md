@@ -189,8 +189,10 @@ unresolved call cannot certify the corresponding execution. Terminal
 operations reuse the original ticket with a separate control number and
 input digest. The terminal handler's status describes acceptance of the
 request. A pending control does not imply a successful process exit.
-Inspect the reply's process state and exit code separately. A background
-task can still lack a complete single-stack trace. Denial
+Inspect the reply's process state and exit code separately. Independent
+background stacks are retained in `native_children` under the ticket
+and PID. Missing or repeated children invalidate the group. Concurrent
+execution never earns credit from the linear stack check. Denial
 adapters are retained separately and contribute no command coverage.
 These events cover the shell's direct dispatches and executed native make
 recipes. Imports and other calls inside a package require separate evidence.

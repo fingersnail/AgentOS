@@ -51,12 +51,18 @@ function auditEvent(r, ordinal) {
 // Preserve observed ordering separately for each concurrently running input.
 export function toolAudit(records, message, complete) {
   const ordinal = labels(), sequences = new Map();
-  const tickets = new Map(), jobs = [];
+  const tickets = new Map(), children = new Map(), jobs = [];
   let valid = complete;
   for (const r of records) {
     // A worker can finish after its polling response. Join by the OS
     // ticket, independent of other lanes and the serial flush order.
     if (r.kind === 'native-dispatch') {
+      if (r.child_pid !== undefined) {
+        if (!children.has(r.activity)) children.set(r.activity, new Map());
+        const group = children.get(r.activity);
+        group.set(r.child_pid, group.has(r.child_pid) ? null : r);
+        continue;
+      }
       if (!tickets.has(r.activity)) tickets.set(r.activity, new Map());
       const entries = tickets.get(r.activity);
       const number = r.control_number ?? 0;
@@ -72,15 +78,29 @@ export function toolAudit(records, message, complete) {
   }
   const audit = {serial_complete: complete, inputs: [...sequences.values()]};
   if (tickets.size && jobs.length) {
-    const traces = [], seen = new Map();
+    const traces = [], seen = new Map(), groups = [];
     for (const reply of jobs) {
       const ticket = reply.native_activity;
       const number = seen.get(ticket) ?? 0;
       seen.set(ticket, number + 1);
       const r = tickets.get(ticket)?.get(number);
-      if (!r || !reply.native_coordinate || !reply.success || !r.complete) {
+      if (!r || !reply.native_coordinate || !reply.success) {
         valid = false;
         continue;
+      }
+      if (!r.complete) valid = false;
+      if (!number && (r.child_pids || children.has(ticket))) {
+        // Concurrent lives cannot be flattened into one call stack. Retain
+        // the independent trees and keep the linear-only check conservative.
+        valid = false;
+        const group = children.get(ticket) ?? new Map();
+        const pids = r.child_pids ?? [];
+        const observed = pids.map(pid => group.get(pid));
+        const complete = r.complete && group.size === pids.length &&
+          new Set(pids).size === pids.length && observed.every(c => c?.complete);
+        groups.push({activity:ticket, coordinate:reply.native_coordinate,
+          complete, pids, children:observed.filter(Boolean).map(c =>
+            ({pid:c.child_pid, events:c.events, complete:c.complete}))});
       }
       traces.push({coordinate:reply.native_coordinate, activity:r.activity,
         ...(number ? {control_number:number, control_pending:r.control_pending,
@@ -91,6 +111,7 @@ export function toolAudit(records, message, complete) {
       if (tickets.get(ticket)?.size !== n) valid = false;
     }
     audit.native_dispatch = {complete:valid, jobs:traces};
+    if (groups.length) audit.native_children = groups;
   }
   return audit;
 }

@@ -186,6 +186,20 @@ test('native dispatch orders terminal controls on one ticket before and after co
   }
 });
 
+test('native dispatch retains distinct child stacks without granting linear coverage', () => {
+  const job = {kind:'native-dispatch', activity:'pidtest', command_sha256:'src', events:[], complete:true};
+  const reply = {kind:'tool', input:'x', message:'m', tool:'native_run', success:true,
+    native_activity:'pidtest', native_coordinate:[4,0]};
+  const child = {...job, child_pid:2, events:[{id:1}]};
+  const read = rows => toolAudit([reply,...rows,{...job,child_pids:[2]}], 'm', true);
+  assert.equal(read([child]).native_dispatch.complete,false);
+  assert.deepEqual(read([child]).native_children,[{activity:'pidtest',coordinate:[4,0],complete:true,
+    pids:[2],children:[{pid:2,events:[{id:1}],complete:true}]}]);
+  for (const rows of [[],[child,child],[{...child,activity:'other'}],[{...child,complete:false}]]) {
+    assert.equal(read(rows).native_children[0].complete,false);
+  }
+});
+
 test('quality tool receipts retain safe argument lengths and process results', () => {
   const common = {message: 'a', input: 'b', tool: 'shell_run'};
   const events = [{...common, kind: 'tool-call', arguments: [['text', 18]]},

@@ -929,11 +929,10 @@ impl Context<'_> {
                         combined: self.combined,
                         async_list: list,
                     };
-                    self.session.last_pid = Some(self.fs.spawn(name, child)?);
+                    let pid = self.fs.spawn(name, child)?;
+                    self.session.last_pid = Some(pid);
                     if let Some(log) = self.fs.dispatch_log() {
-                        // Concurrent children cannot be represented by one
-                        // synchronous call stack. Keep the gap observable.
-                        log.incomplete();
+                        log.spawned(pid);
                     }
                     self.session.status = 0;
                     out.status = 0;
