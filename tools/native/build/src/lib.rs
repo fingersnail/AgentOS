@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 mod fortran;
 mod make;
 mod proof;
+mod vim;
 type R<T> = Result<T, String>;
 const LIMIT: usize = 1 << 20;
 #[derive(Deserialize)]
@@ -223,7 +224,11 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
         return Some(error(2, "empty argv"));
     };
     let name = base(cmd);
-    if !matches!(name, "coqc" | "coqchk" | "gfortran" | "make") && !cmd.contains('/') {
+    if !matches!(
+        name,
+        "coqc" | "coqchk" | "gfortran" | "make" | "vim" | "nvim"
+    ) && !cmd.contains('/')
+    {
         return None;
     }
     let mut fs = match Fs::init(i, cancelled) {
@@ -235,6 +240,7 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
     }
     let result = match name {
         "coqc" | "coqchk" => proof::run(&mut fs, name, &args[1..]),
+        "vim" | "nvim" => vim::run(&mut fs, name, &args[1..]),
         "make" => make::run(&mut fs, &args[1..]),
         "gfortran" => fortran::compile(&mut fs, &args[1..]),
         _ => {
@@ -336,7 +342,10 @@ mod tests {
 /// Native command ownership. A workspace executable is selected separately by
 /// its type header, never by the filename of an application.
 pub fn owns(name: &str) -> bool {
-    matches!(name, "coqc" | "coqchk" | "make" | "gfortran")
+    matches!(
+        name,
+        "coqc" | "coqchk" | "gfortran" | "make" | "vim" | "nvim"
+    )
 }
 pub fn is_executable(data: &[u8]) -> bool {
     data.starts_with(fortran::EXE)
@@ -356,6 +365,7 @@ pub fn inputs(request: &[u8]) -> Vec<String> {
     };
     let mut paths = Set::new();
     match base(cmd) {
+        "vim" | "nvim" => vim::inputs(&fs, a, &mut paths),
         "make" => {
             let _ = make::inputs(&fs, a, &mut paths);
         }

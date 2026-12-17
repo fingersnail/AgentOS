@@ -54,3 +54,33 @@ For sparse dispatch, call `inputs` with a partial v1 request, add existing
 readable files it names and repeat until stable. Expand extension patterns
 only in the containing directory. Pass the executable itself for a path
 command after checking `is_executable`. `owns` identifies tool names.
+
+## Ex and Vimscript
+
+The vim and nvim names select an AgentOS batch editor. Version probes identify
+the implementation. It accepts -N, -u NONE (including -Nu NONE), -i NONE, -n,
+-es, -Es, -S, -c and -V with a numeric level and filename. It supports literal
+whole-buffer substitutions, buffer writes, user commands, expression evaluation,
+lists and dictionaries, functions and recursion, if/else, while, for, options,
+sourcing, file output, tabs, window splits, layout queries and navigation.
+Vi compatibility with -u NONE disables backslash continuation unless -N is
+given. Errors remain visible even in batch mode. Logs, help and version banners
+are native. This is not a full Vim installation or a Neovim runtime.
+
+Specific limits include a 64 KiB script, 64 windows, 24 function frames and
+40 nested Ex blocks. Screen positions assume an 80 by 24 terminal with
+approximate equal splits. Normal mode only accepts a line and column motion.
+Regex editing, interactive UI, plugins requiring runtime files, arbitrary
+options, general redirection, script-local namespace isolation across sourced
+files, full error recovery and all option interactions are outside this subset.
+The inputs helper discovers literal source paths. Dynamically computed input
+paths must already be present in the supplied view.
+
+## Verification
+
+Use the package tests with an offline toolchain and the existing isolated
+native-tools probe in a fresh private scratch directory. The latter accepts
+--package build with --case recipe, --case compile-run, --case compile-error,
+--case proof, --case proof-error and --case vim-edit. Verify core dispatch
+separately for an integrated shell and sparse workspace. Neither mode needs
+a host executable or a compatibility image in the guest.
