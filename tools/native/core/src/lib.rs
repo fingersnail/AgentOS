@@ -18,8 +18,9 @@ mod image;
 mod inputs;
 mod packages;
 mod shell;
+pub use commands::owns;
+pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages};
 pub use shell::{Script, Step};
-pub use wagent_native_data::sql::Pages;
 pub use wagent_native_language::Timer;
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
@@ -312,13 +313,50 @@ impl Context<'_> {
     }
 }
 #[derive(Default)]
-struct Memory {
-    files: BTreeMap<String, (u16, Vec<u8>)>,
+struct Memory<'a> {
+    caps: protocol::Context<'a>,
+    files: BTreeMap<String, NativeFile>,
+    // Updated when a file is replaced, extended, removed or displaced.
+    // Charging one redirect must not walk all other inputs in the view.
+    used: usize,
     dirs: BTreeMap<String, u16>,
     dirty: alloc::collections::BTreeSet<String>,
 }
-impl Workspace for Memory {
+impl Timer for Memory<'_> {
+    fn now_ns(&self) -> u64 {
+        self.caps.timer.unwrap().now_ns()
+    }
+    fn unix_seconds(&self) -> Option<i64> {
+        self.caps.timer.unwrap().unix_seconds()
+    }
+    fn wait_until_ns(&self, deadline: u64) {
+        self.caps.timer.unwrap().wait_until_ns(deadline)
+    }
+}
+impl Workspace for Memory<'_> {
+    fn timer(&self) -> Option<&dyn Timer> {
+        self.caps.timer.map(|_| self as &dyn Timer)
+    }
+    fn process_id(&self) -> Option<core::num::NonZeroU32> {
+        self.caps.pid
+    }
+    fn cancelled(&self) -> bool {
+        (self.caps.cancelled)()
+    }
+    fn unix_time(&self) -> Option<u64> {
+        self.caps.timer?.unix_seconds()?.try_into().ok()
+    }
+    fn snapshot(&self, p: &str) -> Result<Option<alloc::rc::Rc<dyn Pages>>> {
+        Ok(self.pinned(p).map(|f| f.pages.clone()))
+    }
     fn stat(&self, p: &str) -> Result<Option<Stat>> {
+        if let Some(f) = self.pinned(p) {
+            return Ok(Some(Stat {
+                mode: f.mode,
+                dir: false,
+                len: usize::try_from(f.pages.size()).map_err(|_| "file limit")?,
+            }));
+        }
         Ok(self
             .dirs
             .get(p)
@@ -328,17 +366,28 @@ impl Workspace for Memory {
                 len: 0,
             })
             .or_else(|| {
-                self.files.get(p).map(|(m, b)| Stat {
-                    mode: *m,
+                self.files.get(p).map(|f| Stat {
+                    mode: f.mode,
                     dir: false,
-                    len: b.len(),
+                    len: f.data.len(),
                 })
             }))
     }
     fn read(&self, p: &str) -> Result<Vec<u8>> {
+        if let Some(f) = self.pinned(p) {
+            if f.mode & 0o400 == 0 {
+                return Err(format!("{p}: Permission denied"));
+            }
+            if f.pages.size() > MAX_BYTES as u64 {
+                return Err("file limit".into());
+            }
+            let mut bytes = vec![0; f.pages.size() as usize];
+            f.pages.read_exact_at(0, &mut bytes)?;
+            return Ok(bytes);
+        }
         self.files
             .get(p)
-            .map(|(_, d)| d.clone())
+            .map(|f| f.data.clone())
             .ok_or_else(|| "missing file".into())
     }
     fn list(&self, p: &str) -> Result<Vec<String>> {
@@ -346,6 +395,7 @@ impl Workspace for Memory {
             .files
             .keys()
             .chain(self.dirs.keys())
+            .chain(self.caps.snapshot.iter().map(|s| &s.path))
             .filter(|s| s.as_str() != "/" && parent(s) == p)
             .map(|s| s.rsplit('/').next().unwrap().into())
             .collect())
@@ -354,38 +404,36 @@ impl Workspace for Memory {
         self.write_owned(p, d.to_vec(), mode)
     }
     fn write_owned(&mut self, p: &str, d: Vec<u8>, mode: u16) -> Result<()> {
-        let used: usize = self
-            .files
-            .iter()
-            .filter(|(k, _)| k.as_str() != p)
-            .map(|(_, v)| v.1.len())
-            .sum();
+        self.mutable(p)?;
+        let used = self.used - self.files.get(p).map_or(0, |f| f.data.len());
         if used + d.len() > 2 * MAX_BYTES || self.dirty.len() >= 4096 {
             return Err("workspace limit".into());
         }
-        self.files.insert(p.into(), (mode, d));
+        self.used = used + d.len();
+        self.files.insert(p.into(), NativeFile { mode, data: d });
         self.dirty.insert(p.into());
         Ok(())
     }
     fn append(&mut self, p: &str, data: &[u8], mode: u16) -> Result<()> {
-        let Some((_, bytes)) = self.files.get(p) else {
+        let Some(file) = self.files.get_mut(p) else {
             return self.write(p, data, mode);
         };
         if data.is_empty() {
             return Ok(());
         }
-        let used: usize = self.files.values().map(|(_, b)| b.len()).sum();
-        if bytes.len() + data.len() > MAX_BYTES
-            || used + data.len() > 2 * MAX_BYTES
+        if file.data.len() + data.len() > MAX_BYTES
+            || self.used + data.len() > 2 * MAX_BYTES
             || self.dirty.len() >= 4096
         {
             return Err("workspace limit".into());
         }
-        self.files.get_mut(p).unwrap().1.extend_from_slice(data);
+        file.data.extend_from_slice(data);
+        self.used += data.len();
         self.dirty.insert(p.into());
         Ok(())
     }
     fn mkdir(&mut self, p: &str, m: u16) -> Result<()> {
+        self.mutable(p)?;
         if self.dirty.len() >= 4096 {
             return Err("directory limit".into());
         }
@@ -394,8 +442,9 @@ impl Workspace for Memory {
         Ok(())
     }
     fn chmod(&mut self, p: &str, m: u16) -> Result<()> {
-        if let Some((mode, _)) = self.files.get_mut(p) {
-            *mode = m
+        self.mutable(p)?;
+        if let Some(file) = self.files.get_mut(p) {
+            file.mode = m
         } else if let Some(mode) = self.dirs.get_mut(p) {
             *mode = m
         } else {
@@ -405,18 +454,25 @@ impl Workspace for Memory {
         Ok(())
     }
     fn rename(&mut self, src: &str, dest: &str) -> Result<()> {
+        self.mutable(src)?;
+        self.mutable(dest)?;
         if self.dirs.contains_key(dest) {
             return Err("destination is directory".into());
         }
         let file = self.files.remove(src).ok_or("expected regular file")?;
-        self.files.insert(dest.into(), file);
+        if let Some(old) = self.files.insert(dest.into(), file) {
+            self.used -= old.data.len();
+        }
         self.dirty.insert(src.into());
         self.dirty.insert(dest.into());
         Ok(())
     }
     fn remove(&mut self, p: &str) -> Result<()> {
+        self.mutable(p)?;
         self.dirs.remove(p);
-        self.files.remove(p);
+        if let Some(old) = self.files.remove(p) {
+            self.used -= old.data.len();
+        }
         self.dirty.insert(p.into());
         Ok(())
     }
@@ -424,12 +480,22 @@ impl Workspace for Memory {
 fn decode(s: &str) -> Result<Vec<u8>> {
     protocol::decode(s, 2 * MAX_BYTES).map_err(|_| "invalid base64".into())
 }
-impl Memory {
-    fn load(&mut self, r: &mut Request) -> Result<()> {
+impl Memory<'_> {
+    fn pinned(&self, path: &str) -> Option<&protocol::Snapshot> {
+        self.caps.snapshot.as_ref().filter(|s| s.path == path)
+    }
+    fn mutable(&self, path: &str) -> Result<()> {
+        if self.pinned(path).is_some() {
+            Err("immutable snapshot".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn load(&mut self, r: &mut NativeRequest) -> Result<()> {
         self.dirs = core::mem::take(&mut r.dirs);
         self.dirs.entry("/".into()).or_insert(0o755);
         self.dirs.entry(r.cwd.clone()).or_insert(0o755);
-        if self.dirs.len() + r.files.len() > 4096 {
+        if self.dirs.len() + r.files.len() + usize::from(self.caps.snapshot.is_some()) > 4096 {
             return Err("workspace limit".into());
         }
         for (p, &mode) in &self.dirs {
@@ -438,23 +504,41 @@ impl Memory {
                 return Err("invalid mode".into());
             }
         }
-        for (p, f) in core::mem::take(&mut r.files) {
-            check_path(&p)?;
-            if !protocol::valid_mode(f.mode) || self.dirs.contains_key(&p) {
+        if let Some(pin) = &self.caps.snapshot {
+            check_path(&pin.path)?;
+            if self.dirs.contains_key(&pin.path)
+                || r.files.contains_key(&pin.path)
+                || !protocol::valid_mode(pin.mode)
+                || pin.mode & 0o400 == 0
+            {
+                return Err("invalid snapshot".into());
+            }
+        }
+        let mut used = 0usize;
+        for (p, f) in &r.files {
+            check_path(p)?;
+            if !protocol::valid_mode(f.mode) || self.dirs.contains_key(p) {
                 return Err("invalid file".into());
             }
-            self.files.insert(p, (f.mode, decode(&f.data_b64)?));
+            used = used
+                .checked_add(f.data.len())
+                .filter(|n| *n <= 2 * MAX_BYTES)
+                .ok_or("workspace limit")?;
         }
+        self.files = core::mem::take(&mut r.files);
+        self.used = used;
         for key in self
             .files
             .keys()
             .chain(self.dirs.keys())
+            .chain(self.caps.snapshot.iter().map(|s| &s.path))
             .cloned()
             .collect::<Vec<_>>()
         {
             let mut p = parent(&key);
             while !self.dirs.contains_key(p) {
-                if self.files.contains_key(p) || self.dirs.len() >= 4096 {
+                if self.files.contains_key(p) || self.pinned(p).is_some() || self.dirs.len() >= 4096
+                {
                     return Err("invalid parent".into());
                 }
                 self.dirs.insert(p.into(), 0o755);
@@ -463,32 +547,56 @@ impl Memory {
         }
         Ok(())
     }
-    fn finish(mut self, out: Output) -> Vec<u8> {
-        let mut r = Response {
-            v: 1,
+    fn finish(mut self, out: Output) -> NativeResponse {
+        let mut r = NativeResponse {
+            v: protocol::VERSION,
             status: out.status,
-            stdout_b64: B64.encode(out.stdout),
-            stderr_b64: B64.encode(out.stderr),
-            ..Response::default()
+            stdout: out.stdout,
+            stderr: out.stderr,
+            ..Default::default()
         };
         for p in self.dirty {
-            if let Some((mode, d)) = self.files.remove(&p) {
-                r.writes.insert(
-                    p,
-                    File {
-                        mode,
-                        data_b64: B64.encode(d),
-                    },
-                );
+            if let Some(file) = self.files.remove(&p) {
+                r.writes.insert(p, file);
             } else if let Some(m) = self.dirs.remove(&p) {
                 r.mkdirs.insert(p, m);
             } else {
                 r.removes.push(p)
             }
         }
-        serde_json::to_vec(&r).unwrap()
+        r
     }
 }
+
+/// Inner byte API. All capabilities belong to the caller's activity. No
+/// context can be requested through argv, stdin, env or a path spelling.
+pub fn invoke_native(r: NativeRequest, ctx: protocol::Context<'_>) -> Option<NativeResponse> {
+    if r.v == protocol::VERSION && r.argv.first().is_some_and(|cmd| !owns(cmd)) {
+        return None;
+    }
+    Some(dispatch_native(r, ctx))
+}
+
+/// Final byte dispatcher. OS workers use Session directly on their live
+/// Workspace. Only the sparse adapter materializes a temporary file map.
+pub fn dispatch_native(mut r: NativeRequest, ctx: protocol::Context<'_>) -> NativeResponse {
+    let mut fs = Memory {
+        caps: ctx,
+        ..Default::default()
+    };
+    if r.v != protocol::VERSION || r.argv.is_empty() {
+        return fs.finish(Output::error(2, "invalid v1 request"));
+    }
+    let result = (|| {
+        let mut s = Session::new(&r.cwd)?;
+        fs.load(&mut r)?;
+        s.env = r.env;
+        Ok::<_, String>(s.run(&mut fs, &r.argv, &r.stdin))
+    })()
+    .unwrap_or_else(|e| Output::error(2, e));
+    fs.finish(result)
+}
+
 /// Unknown top-level commands are left for the other packages.
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     wire(request, false)
@@ -497,23 +605,65 @@ pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
 pub fn dispatch(request: &[u8]) -> Vec<u8> {
     wire(request, true).unwrap()
 }
-fn wire(request: &[u8], all: bool) -> Option<Vec<u8>> {
-    let mut fs = Memory::default();
-    let parsed = protocol::parse_request(request, 2 * MAX_BYTES).ok();
-    let Some(mut r) = parsed.filter(|r| !r.argv.is_empty()) else {
-        return Some(fs.finish(Output::error(2, "invalid v1 request")));
+fn from_wire(r: Request) -> Result<NativeRequest> {
+    let files = r
+        .files
+        .into_iter()
+        .map(|(p, f)| {
+            Ok((
+                p,
+                NativeFile {
+                    mode: f.mode,
+                    data: decode(&f.data_b64)?,
+                },
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok(NativeRequest {
+        v: r.v,
+        argv: r.argv,
+        cwd: r.cwd,
+        env: r.env,
+        stdin: decode(&r.stdin_b64)?,
+        files,
+        dirs: r.dirs,
+    })
+}
+fn to_wire(r: NativeResponse) -> Vec<u8> {
+    let out = Response {
+        v: r.v,
+        status: r.status,
+        stdout_b64: B64.encode(r.stdout),
+        stderr_b64: B64.encode(r.stderr),
+        writes: r
+            .writes
+            .into_iter()
+            .map(|(p, f)| {
+                (
+                    p,
+                    File {
+                        mode: f.mode,
+                        data_b64: B64.encode(f.data),
+                    },
+                )
+            })
+            .collect(),
+        mkdirs: r.mkdirs,
+        removes: r.removes,
     };
-    if !all && !commands::owns(&r.argv[0]) {
-        return None;
-    }
-    let result = (|| {
-        let mut s = Session::new(&r.cwd)?;
-        fs.load(&mut r)?;
-        s.env = r.env;
-        Ok::<_, String>(s.run(&mut fs, &r.argv, &decode(&r.stdin_b64)?))
-    })()
-    .unwrap_or_else(|e| Output::error(2, e));
-    Some(fs.finish(result))
+    serde_json::to_vec(&out).unwrap()
+}
+fn wire(request: &[u8], all: bool) -> Option<Vec<u8>> {
+    let parsed = protocol::parse_request(request, 2 * MAX_BYTES).ok();
+    let r = match parsed.filter(|r| !r.argv.is_empty()) {
+        Some(r) if !all && !owns(&r.argv[0]) => return None,
+        Some(r) => from_wire(r),
+        None => Err("invalid v1 request".into()),
+    };
+    Some(to_wire(match r {
+        Ok(r) => dispatch_native(r, protocol::Context::default()),
+        Err(e) => Memory::default().finish(Output::error(2, e)),
+    }))
 }
 #[cfg(all(test, target_os = "linux"))]
 mod differential;

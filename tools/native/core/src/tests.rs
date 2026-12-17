@@ -26,14 +26,77 @@ fn handing_off_an_owned_buffer_retains_the_allocation_and_the_limits() {
     let bytes = vec![42; MAX_BYTES];
     let address = bytes.as_ptr();
     fs.write_owned("/item", bytes, 0o600).unwrap();
-    assert_eq!(fs.files["/item"].1.as_ptr(), address);
+    assert_eq!(fs.files["/item"].data.as_ptr(), address);
     assert!(fs.append_owned("/item", vec![0], 0o600).is_err());
     assert!(
         fs.write_owned("/other", vec![0; MAX_BYTES + 1], 0o600)
             .is_err()
     );
-    assert_eq!(fs.files["/item"].1.len(), MAX_BYTES);
-    assert_eq!(fs.files["/item"].0, 0o600);
+    assert_eq!(fs.files["/item"].data.len(), MAX_BYTES);
+    assert_eq!(fs.files["/item"].mode, 0o600);
+    fs.write_owned("/other", vec![1; MAX_BYTES], 0o700).unwrap();
+    assert!(fs.write("/over", b"x", 0o644).is_err());
+    assert_eq!(fs.used, 2 * MAX_BYTES);
+    fs.rename("/other", "/item").unwrap();
+    assert_eq!(fs.used, MAX_BYTES);
+    fs.write("/item", b"u", 0o644).unwrap();
+    fs.append("/item", b"v", 0o644).unwrap();
+    assert_eq!(fs.used, 2);
+    fs.remove("/item").unwrap();
+    assert_eq!(fs.used, 0);
+}
+
+#[test]
+fn native_bytes_preserve_ownership_modes_and_cancellation() {
+    let mut req = NativeRequest {
+        v: 1,
+        cwd: "/job".into(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "chmod 640 raw && cat raw".into(),
+        ],
+        ..Default::default()
+    };
+    let bytes = vec![0xff, 0, 42, 10];
+    let address = bytes.as_ptr();
+    req.files.insert(
+        "/job/raw".into(),
+        NativeFile {
+            mode: 0o600,
+            data: bytes,
+        },
+    );
+    let encoded = to_wire(invoke_native(req.clone(), Default::default()).unwrap());
+    let expected = dispatch(
+        serde_json::to_vec(&json!({
+            "v":1,"cwd":"/job","argv":req.argv,
+            "files":{"/job/raw":{"mode":384,"data_b64":B64.encode([255,0,42,10])}}
+        }))
+        .unwrap()
+        .as_slice(),
+    );
+    assert_eq!(encoded, expected);
+    let stopped = invoke_native(
+        req.clone(),
+        protocol::Context {
+            cancelled: &|| true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stopped.status, 130);
+    assert!(stopped.writes.is_empty());
+    let mut other = req.clone();
+    other.argv = vec!["sed".into()];
+    assert!(invoke_native(other.clone(), Default::default()).is_none());
+    other.v = 2;
+    assert_eq!(invoke_native(other, Default::default()).unwrap().status, 2);
+    let r = invoke_native(req, Default::default()).unwrap();
+    assert_eq!(r.status, 0);
+    assert_eq!(r.stdout, [255, 0, 42, 10]);
+    assert_eq!(r.writes["/job/raw"].mode, 0o640);
+    assert_eq!(r.writes["/job/raw"].data.as_ptr(), address);
 }
 
 #[test]
@@ -114,6 +177,34 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
     );
     assert_eq!(result.stdout, b"42\n", "{result:?}");
     assert!((1..MAX_BYTES).contains(&fs.0.count.get()));
+    fs.0.count.set(0);
+    let req = |cmd: &str| NativeRequest {
+        v: 1,
+        cwd: "/work".into(),
+        argv: vec!["sh".into(), "-c".into(), cmd.into()],
+        ..Default::default()
+    };
+    let pin = || protocol::Context {
+        snapshot: Some(protocol::Snapshot {
+            path: "/work/catalog".into(),
+            mode: 0o600,
+            pages: fs.0.clone(),
+        }),
+        ..Default::default()
+    };
+    let q = invoke_native(req("sqlite3 catalog 'select id from t'"), pin()).unwrap();
+    assert_eq!(q.stdout, b"42\n");
+    assert!((1..MAX_BYTES).contains(&fs.0.count.get()));
+    for cmd in [
+        "echo wrong >catalog",
+        "rm catalog",
+        "chmod 777 catalog",
+        "mv catalog changed",
+    ] {
+        let r = invoke_native(req(cmd), pin()).unwrap();
+        assert_ne!(r.status, 0, "{cmd}");
+        assert!(r.writes.is_empty() && r.removes.is_empty());
+    }
     let denied = session.run(
         &mut fs,
         &["sqlite3".into(), "catalog".into(), "delete from t".into()],
@@ -398,7 +489,7 @@ fn nested_timer_handles_early_wake_interrupt_and_overflow() {
 #[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
-    fs.load(&mut Request {
+    fs.load(&mut NativeRequest {
         cwd: "/w".into(),
         ..Default::default()
     })
@@ -437,7 +528,7 @@ fn scheduler_parks_before_side_effects_and_resumes_once() {
 #[test]
 fn guest_merges_at_command_boundaries_but_preserves_captures_and_redirections() {
     let mut fs = Memory::default();
-    fs.load(&mut Request {
+    fs.load(&mut NativeRequest {
         cwd: "/w".into(),
         ..Default::default()
     })
@@ -465,7 +556,7 @@ fn guest_merges_at_command_boundaries_but_preserves_captures_and_redirections() 
 #[test]
 fn sleep_releases_each_output_chunk_once() {
     let mut fs = Memory::default();
-    fs.load(&mut Request {
+    fs.load(&mut NativeRequest {
         cwd: "/w".into(),
         ..Default::default()
     })

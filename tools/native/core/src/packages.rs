@@ -3,10 +3,9 @@
 //! every change. A package error never selects another implementation.
 use super::*;
 use alloc::collections::BTreeSet;
-use alloc::rc::Rc;
 mod operands;
 mod pages;
-use protocol::{NativeFile, NativeRequest, NativeResponse};
+use protocol::{NativeFile, NativeRequest, NativeResponse, Snapshot};
 
 pub(super) enum Package {
     Build,
@@ -16,11 +15,6 @@ pub(super) enum Package {
     Test(fn(NativeRequest) -> NativeResponse),
 }
 
-struct Database {
-    path: String,
-    mode: u16,
-    pages: Rc<dyn Pages>,
-}
 // Only a package without an owned-byte interface needs the wire adapter.
 // The worker never serializes its Workspace or an activity capability.
 fn encode_request(r: NativeRequest) -> Request {
@@ -71,60 +65,6 @@ fn decode_response(r: Response) -> Result<NativeResponse> {
     })
 }
 
-fn execute_data(req: Request, db: Option<Database>) -> Result<Response> {
-    use wagent_native_data as data;
-    // Move the sparse side files into the typed request. In particular
-    // there is no wire encoding or second buffer for the database.
-    let req = data::Request {
-        v: req.v,
-        argv: req.argv,
-        cwd: req.cwd,
-        env: req.env,
-        stdin_b64: req.stdin_b64,
-        dirs: req.dirs,
-        files: req
-            .files
-            .into_iter()
-            .map(|(name, f)| {
-                (
-                    name,
-                    data::File {
-                        mode: f.mode,
-                        data_b64: f.data_b64,
-                    },
-                )
-            })
-            .collect(),
-    };
-    // The native SQL port accounts for recursion within each parser and
-    // generator. Independent workers do not contend on a global engine lock.
-    let reply = match db {
-        Some(d) => data::sql::execute_snapshot(&req, &d.path, d.mode, d.pages),
-        None => data::execute(&req).ok_or("data command unavailable")?,
-    };
-    Ok(Response {
-        v: reply.v,
-        status: reply.status,
-        stdout_b64: reply.stdout_b64,
-        stderr_b64: reply.stderr_b64,
-        mkdirs: reply.mkdirs,
-        removes: reply.removes,
-        writes: reply
-            .writes
-            .into_iter()
-            .map(|(name, f)| {
-                (
-                    name,
-                    File {
-                        mode: f.mode,
-                        data_b64: f.data_b64,
-                    },
-                )
-            })
-            .collect(),
-    })
-}
-
 fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()> {
     for line in text.lines() {
         let Some(rest) = line
@@ -161,7 +101,7 @@ impl Context<'_> {
         args: &[String],
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
-    ) -> Result<Option<Database>> {
+    ) -> Result<Option<Snapshot>> {
         let mut it = args.iter();
         let mut readonly = false;
         let mut db = None;
@@ -200,7 +140,7 @@ impl Context<'_> {
                             if pages.size() != st.len as u64 {
                                 return Err("database length changed".into());
                             }
-                            db = Some(Database {
+                            db = Some(Snapshot {
                                 path: p,
                                 mode: st.mode,
                                 pages,
@@ -329,7 +269,7 @@ impl Context<'_> {
                 if visited.len() > MAX_ARGS {
                     return Err("package file limit".into());
                 }
-                if self.fs.cancelled() {
+                if self.fs.cancelled() || self.fs.interrupted() {
                     return Ok(Some(Output::error(130, "cancelled")));
                 }
                 let mut dir = parent(&p);
@@ -390,7 +330,7 @@ impl Context<'_> {
             if !build || !matches!(name, "make" | "gfortran" | "vim" | "nvim") {
                 break;
             }
-            if self.fs.cancelled() {
+            if self.fs.cancelled() || self.fs.interrupted() {
                 return Ok(Some(Output::error(130, "cancelled")));
             }
             for hint in wagent_native_build::inputs_native(&req) {
@@ -423,16 +363,15 @@ impl Context<'_> {
         if cancel() {
             return Ok(Some(Output::error(130, "cancelled")));
         }
+        let capabilities = protocol::Context {
+            cancelled: &cancel,
+            pid: self.fs.process_id(),
+            snapshot: db,
+            ..Default::default()
+        };
         let result = match owner {
-            Package::Build => wagent_native_build::invoke_native(
-                req,
-                protocol::Context {
-                    cancelled: &cancel,
-                    pid: self.fs.process_id(),
-                    ..Default::default()
-                },
-            ),
-            Package::Data => Some(decode_response(execute_data(encode_request(req), db)?)?),
+            Package::Build => wagent_native_build::invoke_native(req, capabilities),
+            Package::Data => wagent_native_data::invoke_native(req, capabilities),
             Package::Language => {
                 let bytes = serde_json::to_vec(&encode_request(req))
                     .map_err(|_| "invalid package input")?;
@@ -530,7 +469,12 @@ impl Context<'_> {
         for p in &r.removes {
             self.info(p)?;
         }
-        if self.fs.cancelled() {
+        if self.fs.cancelled() || self.fs.interrupted() {
+            // A package can supply a more precise cancellation diagnostic.
+            // Drop all pending effects, including those staged before SIGINT.
+            if output.status == 130 {
+                return Ok(output);
+            }
             return Ok(Output::error(130, "cancelled"));
         }
         for (p, m) in &r.mkdirs {
@@ -571,7 +515,7 @@ mod tests {
     #[test]
     fn only_named_files_and_validate_first() {
         let mut fs = Memory::default();
-        fs.load(&mut Request {
+        fs.load(&mut NativeRequest {
             cwd: "/d".into(),
             ..Default::default()
         })

@@ -1,11 +1,11 @@
 //! Single-operand filters can consume a pinned revision. Pulling chunks
 //! lazily keeps -q and -m from reading the remainder of a large file.
 use super::*;
-use wagent_native_data::{Counts, grep_stream};
+use wagent_native_data::{Counts, grep_stream_with_cancel};
 
 const BLOCK: usize = 32 * 1024;
 
-fn count(pages: &dyn Pages, flag: &str) -> Result<u64> {
+fn count(pages: &dyn Pages, flag: &str, stop: &dyn Fn() -> bool) -> Result<u64> {
     if flag == "-c" {
         return Ok(pages.size());
     }
@@ -13,6 +13,9 @@ fn count(pages: &dyn Pages, flag: &str) -> Result<u64> {
     let mut bytes = vec![0; BLOCK];
     let mut pos = 0;
     while pos < pages.size() {
+        if stop() {
+            return Err("cancelled".into());
+        }
         let n = (pages.size() - pos).min(BLOCK as u64) as usize;
         pages.read_exact_at(pos, &mut bytes[..n])?;
         counts.update(&bytes[..n])?;
@@ -27,11 +30,11 @@ fn count(pages: &dyn Pages, flag: &str) -> Result<u64> {
     })
 }
 
-fn grep(pages: &dyn Pages, argv: &[&str]) -> Result<Output> {
+fn grep(pages: &dyn Pages, argv: &[&str], stop: &dyn Fn() -> bool) -> Result<Output> {
     let mut pos = 0;
     let mut fault = None;
     let chunks = core::iter::from_fn(|| {
-        if fault.is_some() || pos >= pages.size() {
+        if fault.is_some() || pos >= pages.size() || stop() {
             return None;
         }
         let n = (pages.size() - pos).min(BLOCK as u64) as usize;
@@ -44,13 +47,18 @@ fn grep(pages: &dyn Pages, argv: &[&str]) -> Result<Output> {
         Some(chunk)
     });
     let mut stdout = Vec::new();
-    let result = grep_stream(argv, chunks, |part| {
-        if part.len() > MAX_BYTES - stdout.len() {
-            return Err("output limit".into());
-        }
-        stdout.extend_from_slice(part);
-        Ok(())
-    });
+    let result = grep_stream_with_cancel(
+        argv,
+        chunks,
+        |part| {
+            if part.len() > MAX_BYTES - stdout.len() {
+                return Err("output limit".into());
+            }
+            stdout.extend_from_slice(part);
+            Ok(())
+        },
+        stop,
+    );
     // A read fault must not turn a partial final line into a successful match.
     if let Some(e) = fault {
         return Err(e);
@@ -112,15 +120,16 @@ impl Context<'_> {
         if pages.size() != st.len as u64 {
             return Err("file length changed".into());
         }
+        let stop = || self.fs.cancelled() || self.fs.interrupted();
         let result = if cmd == "wc" {
-            count(pages.as_ref(), &options[0])
+            count(pages.as_ref(), &options[0], &stop)
                 .map(|n| Output::bytes(format!("{n} {file}\n").into_bytes()))
         } else {
             let mut argv = vec![cmd];
             argv.extend(options.iter().map(String::as_str));
-            grep(pages.as_ref(), &argv)
+            grep(pages.as_ref(), &argv, &stop)
         };
-        if self.fs.cancelled() {
+        if stop() {
             return Ok(Some(Output::error(130, "cancelled")));
         }
         result.map(Some)
@@ -142,5 +151,8 @@ fn partial_filter_input_fault_is_not_eof() {
             Ok(())
         }
     }
-    assert_eq!(grep(&Fault, &["grep", "-q", "a"]).unwrap_err(), "cancelled");
+    assert_eq!(
+        grep(&Fault, &["grep", "-q", "a"], &|| false).unwrap_err(),
+        "cancelled"
+    );
 }

@@ -41,7 +41,7 @@ fn installed(dir: &str, name: &str) -> bool {
         _ => matches!(dir, "/usr/bin" | "/bin"),
     }
 }
-pub(super) fn owns(cmd: &str) -> bool {
+pub fn owns(cmd: &str) -> bool {
     matches!(
         cmd.rsplit('/').next().unwrap(),
         "sh" | "bash"

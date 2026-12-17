@@ -7,6 +7,15 @@ the program stream interfaces.
 * Package entry point `invoke(&[u8]) -> Option<Vec<u8>>` returns None only
   for an unowned command. The final dispatcher `dispatch(&[u8]) -> Vec<u8>`
   reports status 127 for an unknown command.
+* In-process callers use `invoke_native(NativeRequest, protocol::Context)`
+  for the same ownership boundary or `dispatch_native` for final dispatch.
+  Both consume sparse byte inputs and return owned byte deltas. `owns`
+  reports whether a command belongs to core. The optional activity clock,
+  process identity, cancellation callback and one immutable file revision
+  are outside the JSON schema. A revision cannot shadow a supplied path.
+  Reads check its mode, writes and removals are rejected. The byte adapter
+  retains the 1 MiB command and 2 MiB sparse workspace limits. A move or
+  replacement releases the displaced file's charge.
 * A UTF-8 JSON request contains v (1), argv (including command name), cwd
   (absolute), env (string map), stdin_b64, files (absolute paths mapped to
   mode and data_b64), and dirs (absolute paths mapped to integer modes).
@@ -190,7 +199,10 @@ to the build package's checked interpreter. ELF files are rejected.
 The [data package](../data/README.md) provides filters, search, edits, jq,
 CSV utilities, base64, gzip, AWK, SQLite and SPARQL.
 Each package owns its commands once. No fallback interpreter is invoked.
-The dispatcher moves sparse fields into the data package's typed API.
+The dispatcher transfers raw sparse buffers to the data package. SQL,
+single-revision filters and ordinary data invocations receive the worker's
+cancellation signal. The complete returned delta is checked before writing,
+including a final cancellation check after all destination lookups.
 It distinguishes expressions, values and option arguments from paths, including
 attached pattern or script files. A literal pattern never authorizes a file read.
 
