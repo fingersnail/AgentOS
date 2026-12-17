@@ -160,3 +160,134 @@ fn csv_quoted_records() {
     assert_eq!(pipe(&["csvjson"],csv),b"[{\"id\": \"17\", \"comment\": \"ok,\\n\\\"done\\\"\", \"shift\": \"3\"}, {\"id\": \"18\", \"comment\": \"\", \"shift\": \"4\"}]\n");
     assert_ne!(run(&["csvcut", "-c", "absent"], csv, &[]).status, 0)
 }
+
+// GraphiteSQL's no_std stack guard stores the entry stack pointer globally,
+// including between calls. Exercise the same single-stack contract as a
+// native-tools guest, without enabling a host-only std engine.
+#[test]
+fn sqlite_guest_session() {
+    sql_cross_invocation_window_and_transaction();
+    sql_script_and_errors();
+    sql_snapshot_does_not_copy_the_payload();
+}
+fn sql_cross_invocation_window_and_transaction() {
+    let create = "CREATE TABLE scores(k TEXT,b INTEGER); CREATE INDEX idx ON scores(k,b);INSERT INTO scores VALUES('x',17),('x',8),('z',2);";
+    let r = run(&["sqlite3", "state", create], b"", &[]);
+    assert_eq!(r.status, 0);
+    let bytes = decode(&r.writes["/work/state"].data_b64).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    let files = [("/work/state", 0o644, bytes.as_slice())];
+    let query = "WITH ranked AS (SELECT k,b, row_number() OVER(PARTITION BY k ORDER BY b DESC) AS n FROM scores) SELECT k,b FROM ranked WHERE n=1 ORDER BY k;";
+    assert_eq!(
+        out(run(&["sqlite3", "state", query], b"", &files)),
+        b"x|17\nz|2\n"
+    );
+    assert_eq!(
+        out(run(&["sqlite3", "state", ".indexes scores"], b"", &files)),
+        b"idx\n"
+    );
+    let plan = out(run(
+        &[
+            "sqlite3",
+            "state",
+            "EXPLAIN QUERY PLAN SELECT b FROM scores WHERE k='x'",
+        ],
+        b"",
+        &files,
+    ));
+    assert!(core::str::from_utf8(&plan).unwrap().contains("idx"));
+    let sql=b"UPDATE scores SET b=21 WHERE b=17;BEGIN;DELETE FROM scores;ROLLBACK;\nSELECT SUM(b) FROM scores;\n";
+    let r = run(&["sqlite3", "state"], sql, &files);
+    assert_eq!(decode(&r.stdout_b64).unwrap(), b"31\n");
+    let saved = decode(&r.writes["/work/state"].data_b64).unwrap();
+    let files = [("/work/state", 0o444, saved.as_slice())];
+    assert_eq!(
+        out(run(
+            &["sqlite3", "state", "SELECT sum(b) FROM scores;"],
+            b"",
+            &files
+        )),
+        b"31\n"
+    );
+    let r = run(&["sqlite3", "state", "drop table scores"], b"", &files);
+    assert_ne!(r.status, 0);
+    assert!(r.writes.is_empty());
+    assert_ne!(
+        run(&["sqlite3", "state", "PRAGMA user_version=4"], b"", &files).status,
+        0
+    );
+    assert_eq!(
+        out(run(
+            &[
+                "sqlite3",
+                "state",
+                "BEGIN;SELECT count(*) FROM scores;COMMIT;"
+            ],
+            b"",
+            &files
+        )),
+        b"3\n"
+    );
+}
+fn sql_script_and_errors() {
+    let r = run(
+        &["sqlite3", "-header", ":memory:", ".read q"],
+        b"",
+        &[("/work/q", 0o400, b"select 'xy;z' as s, 11 as n;")],
+    );
+    assert_eq!(out(r), b"s|n\nxy;z|11\n");
+    for s in [
+        "select * from nowhere",
+        ".shell ls",
+        ".read missing",
+        "attach 'another' as t",
+        "vacuum into 'another'",
+        "invalid",
+    ] {
+        let r = run(&["sqlite3", ":memory:", s], b"", &[]);
+        assert_ne!(r.status, 0);
+        assert!(r.writes.is_empty())
+    }
+    let r = run(
+        &["sqlite3", "bad", "SELECT * FROM t"],
+        b"",
+        &[("/work/bad", 0o644, b"broken")],
+    );
+    assert_ne!(r.status, 0);
+    assert!(r.writes.is_empty())
+}
+fn sql_snapshot_does_not_copy_the_payload() {
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+    struct Source {
+        bytes: Vec<u8>,
+        read: Cell<usize>,
+    }
+    impl sql::Pages for Source {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_exact_at(&self, o: u64, d: &mut [u8]) -> Result<()> {
+            self.read.set(self.read.get() + d.len());
+            d.copy_from_slice(&self.bytes[o as usize..][..d.len()]);
+            Ok(())
+        }
+    }
+    let mut db = sql::Connection::open_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(k INTEGER PRIMARY KEY, p BLOB);INSERT INTO t VALUES(17,zeroblob(1050000));",
+    )
+    .unwrap();
+    let src = Rc::new(Source {
+        bytes: db.serialize().unwrap(),
+        read: Cell::new(0),
+    });
+    assert!(src.bytes.len() > LIMIT);
+    let mut snapshot = sql::open_snapshot(src.clone()).unwrap();
+    assert_eq!(
+        snapshot.query("SELECT k FROM t").unwrap().rows[0][0],
+        sql::Value::Integer(17)
+    );
+    assert!(src.read.get() < src.bytes.len() / 4);
+    assert!(snapshot.execute("DELETE FROM t").is_err())
+}

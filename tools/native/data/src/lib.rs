@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub mod codec;
 mod jq;
 mod search;
+pub mod sql;
 mod text;
 pub const LIMIT: usize = 1024 * 1024;
 pub type Result<T> = core::result::Result<T, String>;
@@ -273,6 +274,7 @@ pub fn owns(cmd: &str) -> bool {
             | "zcat"
             | "csvcut"
             | "csvjson"
+            | "sqlite3"
             | "jq"
             | "grep"
             | "fgrep"
@@ -305,6 +307,7 @@ pub fn execute(r: &Request) -> Option<Reply> {
             "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => {
                 codec::run(&mut c, cmd, &args)
             }
+            "sqlite3" => sql::run(&mut c, &args),
             "jq" => jq::run(&mut c, &args),
             "grep" | "fgrep" | "egrep" | "rg" => search::grep(&mut c, cmd, &args),
             "sed" => search::sed(&mut c, &args),

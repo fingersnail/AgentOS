@@ -39,3 +39,22 @@ CRC and uncompressed size. Compression uses deterministic metadata. csvcut
 projects columns by name or one-based index. csvjson emits string-valued
 objects without automatic type inference. Both use csv-core for quote and
 line ending handling. base64 uses the standard padded alphabet.
+
+## SQLite
+
+The sqlite3 command uses GraphiteSQL 0.2 (blessing license) built without
+default features. It accepts SQL from argv, stdin and .read, handles multiple
+statements, transactions, joins, CTEs, windows, indexes and schema inspection.
+The v1 adapter deserializes a checkpointed single-file database in memory and
+returns modified SQLite bytes on close. It rolls back open transactions.
+Separate WAL or journal files, attachment, VACUUM INTO, extension loading,
+host access and most interactive dot commands are unavailable. Planner text,
+diagnostics and some SQLite extensions differ from upstream SQLite.
+
+For larger read-only inputs, implement sql::Pages on an authorized pinned
+revision and pass it to sql::open_snapshot. Use the returned Connection
+to query pages in place. This path requires direct caller integration outside
+the bounded JSON adapter. GraphiteSQL 0.2's no_std stack accounting assumes a
+single execution stack per engine image. Keep SQL work on one worker, including
+between invocations. A caller must budget the engine's result materialization
+and VM execution in addition to the adapter's byte and statement limits.
