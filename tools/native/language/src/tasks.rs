@@ -33,7 +33,8 @@ pub(crate) struct Scheduler {
     results: Vec<Option<R<V>>>,
     cancel: Vec<bool>,
 }
-struct Task {
+pub(crate) struct Task {
+    yielded: Option<V>,
     scope: usize,
     exc: String,
     stack: Vec<Op>,
@@ -55,7 +56,7 @@ enum Dest {
 }
 enum Op {
     Block(Block, usize),
-    Loop(Block, usize, Option<alloc::vec::IntoIter<V>>),
+    Loop(Block, usize, Option<Values>),
     Restore(usize, Dest),
     Release(usize),
     Close(V),
@@ -91,7 +92,10 @@ pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &str) -> bool {
             x == kind
                 || x == "BaseException"
                 || x == "Exception"
-                    && !matches!(kind, "SystemExit" | "KeyboardInterrupt" | "CancelledError")
+                    && !matches!(
+                        kind,
+                        "SystemExit" | "KeyboardInterrupt" | "CancelledError" | "GeneratorExit"
+                    )
                 || x == "ImportError" && kind == "ModuleNotFoundError"
                 || x == "OSError"
                     && matches!(
@@ -123,6 +127,7 @@ impl Vm<'_> {
         let (scope, b) = self.coroutine(i)?;
         self.tasks.order.push_back(id);
         self.tasks.jobs.push(Some(Task {
+            yielded: None,
             scope,
             exc: String::new(),
             stack: vec![Op::Block(b, 0)],
@@ -381,7 +386,7 @@ impl Vm<'_> {
                 self.tick()?;
                 let (more, body, other) = match &b[i] {
                     S::For(target, _, block, other) => {
-                        let x = iter.as_mut().unwrap().next();
+                        let x = iter.as_mut().unwrap().advance(self)?;
                         if let Some(v) = &x {
                             self.assign(target, v.clone())?
                         }
@@ -407,6 +412,7 @@ impl Vm<'_> {
                 self.tick()?;
                 t.stack.push(Op::Block(b.clone(), i + 1));
                 match &b[i] {
+                    S::Yield(expr) => t.yielded = Some(self.eval(expr)?),
                     S::If(c, y, n) => {
                         let v = self.eval(c)?;
                         t.stack
@@ -449,9 +455,8 @@ impl Vm<'_> {
                     }
                     S::For(_, seq, _, _) => {
                         let v = self.eval(seq)?;
-                        let it = self.items(&v)?;
-                        self.charge(it.len() * core::mem::size_of::<V>())?;
-                        t.stack.push(Op::Loop(b.clone(), i, Some(it.into_iter())))
+                        let it = self.iter_values(&v)?;
+                        t.stack.push(Op::Loop(b.clone(), i, Some(it)))
                     }
                     S::While(..) => t.stack.push(Op::Loop(b.clone(), i, None)),
                     S::Eval(e) | S::Return(e) | S::Set(_, _, e) if matches!(e.as_ref(),E::Unary(op,_) if op=="await") =>
@@ -518,7 +523,7 @@ impl Vm<'_> {
             if let Err(e) = self.step(t, op) {
                 t.flow = Err(e)
             }
-            if t.wait.is_some() {
+            if t.wait.is_some() || t.yielded.is_some() {
                 break;
             }
             if self.left == 0 {
@@ -605,6 +610,110 @@ impl Vm<'_> {
                     .checked_sub(1)
                     .ok_or("TimeoutError: instruction limit")?;
             }
+        }
+    }
+}
+
+// Iteration over a suspended generator must not consume past a break or a
+// short-circuit. Only ordinary collections produce a snapshot here.
+pub(super) enum Values {
+    Snapshot(alloc::vec::IntoIter<V>),
+    Suspended(usize),
+    Iter(usize),
+}
+impl Values {
+    pub(super) fn advance(&mut self, vm: &mut Vm<'_>) -> R<Option<V>> {
+        match self {
+            Self::Snapshot(it) => Ok(it.next()),
+            Self::Iter(id) => {
+                let Object::Iter(xs, at) = &vm.arena[*id] else {
+                    unreachable!()
+                };
+                let x = xs.get(at.get()).cloned();
+                if x.is_some() {
+                    at.set(at.get() + 1)
+                }
+                Ok(x)
+            }
+            Self::Suspended(id) => vm.resume_generator(*id, false),
+        }
+    }
+}
+impl Vm<'_> {
+    pub(super) fn iter_values(&mut self, v: &V) -> R<Values> {
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Generator(..))
+        {
+            return Ok(Values::Suspended(*id));
+        }
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Iter(..))
+        {
+            return Ok(Values::Iter(*id));
+        }
+        let items = self.items(v)?;
+        self.charge(items.len() * core::mem::size_of::<V>())?;
+        Ok(Values::Snapshot(items.into_iter()))
+    }
+    pub(super) fn generator(&mut self, scope: usize, body: Block) -> R<V> {
+        self.charge(512)?;
+        let frame = Task {
+            scope,
+            exc: String::new(),
+            stack: vec![Op::Block(body, 0)],
+            flow: Ok(Next),
+            wait: None,
+            yielded: None,
+        };
+        self.alloc(Object::Generator(Some(Box::new(frame)), false))
+    }
+    pub(super) fn resume_generator(&mut self, id: usize, close: bool) -> R<Option<V>> {
+        let Object::Generator(slot, closed) = &mut self.arena[id] else {
+            return Err("TypeError: expected generator".into());
+        };
+        if *closed {
+            return Ok(None);
+        }
+        if self.depth >= 40 {
+            return Err("RecursionError: generator nesting".into());
+        }
+        let mut task = slot
+            .take()
+            .ok_or("ValueError: generator already executing")?;
+        let caller = core::mem::replace(&mut self.at, task.scope);
+        core::mem::swap(&mut self.exc, &mut task.exc);
+        if close {
+            task.flow = Err("GeneratorExit".into());
+        }
+        self.depth += 1;
+        let result = self.poll(&mut task, false);
+        self.depth -= 1;
+        core::mem::swap(&mut self.exc, &mut task.exc);
+        if result.is_ok()
+            && !close
+            && let Some(val) = task.yielded.take()
+        {
+            self.at = caller;
+            self.arena[id] = Object::Generator(Some(task), false);
+            return Ok(Some(val));
+        }
+        self.leave_local(caller);
+        self.arena[id] = Object::Generator(None, true);
+        result?;
+        if task.wait.is_some() {
+            return Err("SyntaxError: await in generator".into());
+        }
+        if task.yielded.is_some() {
+            return Err("RuntimeError: generator ignored GeneratorExit".into());
+        }
+        match task.flow {
+            Err(e) if close && e == "GeneratorExit" => Ok(None),
+            Err(e) if e == "StopIteration" => {
+                Err("RuntimeError: generator raised StopIteration".into())
+            }
+            Err(e) => Err(e),
+            Ok(Next | Return(_)) => Ok(None),
+            _ => Err("SyntaxError: unexpected loop control".into()),
         }
     }
 }

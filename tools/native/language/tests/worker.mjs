@@ -28,6 +28,14 @@ function* files(n) {
   yield* check("cat answer | python -c 'print(int(input())+3)'", (n*n+3)+'\n');
   yield* check("chmod 400 answer && python -c 'open(\"answer\", \"w\")'", /PermissionError/, 1);
   yield* check("cat answer", String(n*n));
+  yield* check(`python3 -c 'import inspect
+from collections import deque
+def pop_all(n: int):
+    q=deque([n,n+1])
+    while q:
+        yield q.popleft()
+print(inspect.signature(pop_all))
+print(sum(pop_all(${n})))'`, '(n: int)\n' + (n+n+1) + '\n');
   return 'files-ok';
 }
 
@@ -61,10 +69,10 @@ await runScenario('native-tools', {
   runSequence:boot => fixedBatch(boot, cases, {
     files:{},
     afterGateway:async (_guest, tasks) => {
-      assert.deepEqual(tasks.map(t => t.outcomes.length), [6,7]);
+      assert.deepEqual(tasks.map(t => t.outcomes.length), [7,7]);
       assert(tasks.every(t => t.outcomes.every(o => o.tool === 'native_run')));
     }
   })
 }, {hostPort, cwd:process.cwd(), runner:resolve('tools/run-qemu.sh'), kernel:resolve(process.argv[2]),
     timeoutMs:120000, onEvidence:() => {}});
-console.log('13 native worker commands passed');
+console.log('14 native worker commands passed');

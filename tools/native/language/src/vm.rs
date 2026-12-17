@@ -82,6 +82,8 @@ pub(crate) enum Object {
     Map(Vec<(V, V)>),
     Function(Func),
     Signature(String),
+    Generator(Option<Box<tasks::Task>>, bool),
+    Deque(alloc::collections::VecDeque<V>),
     File {
         path: String,
         pos: core::cell::Cell<usize>,
@@ -207,7 +209,7 @@ impl<'a> Vm<'a> {
     }
     // A suspended coroutine, imported module or closure may keep a scope.
     // Only recycle an uncaptured synchronous frame at the top of the stack.
-    fn leave_local(&mut self, caller: usize) {
+    pub(super) fn leave_local(&mut self, caller: usize) {
         if self.at + 1 == self.scopes.len() && !self.scopes[self.at].captured {
             self.scopes.pop();
         }
@@ -474,9 +476,9 @@ impl<'a> Vm<'a> {
                 }
                 T::For(a, s, b, other) => {
                     let seq = self.eval(s)?;
-                    let values = self.items(&seq)?;
+                    let mut values = self.iter_values(&seq)?;
                     let mut normal = true;
-                    for item in values {
+                    while let Some(item) = values.advance(self)? {
                         self.tick()?;
                         self.assign(a, item)?;
                         match self.run(b)? {
@@ -506,6 +508,7 @@ impl<'a> Vm<'a> {
                     let v = self.eval(c)?;
                     self.run(if self.truth(&v) { b } else { no })?
                 }
+                T::Yield(_) => return Err("SyntaxError: unexpected yield".into()),
                 T::Return(x) => return Ok(Return(self.eval(x)?)),
                 T::Break => return Ok(Break),
                 T::Continue => return Ok(Continue),
@@ -802,7 +805,7 @@ impl<'a> Vm<'a> {
                 // Evaluate the outermost iterable in the caller. All remaining
                 // clauses run in one local scope with the earlier targets bound.
                 let a = self.eval(&clauses[0].iterable)?;
-                let it = self.items(&a)?;
+                let it = self.iter_values(&a)?;
                 let mut out = vec![];
                 let old = self.at;
                 self.at = self.scopes.len();
@@ -811,9 +814,9 @@ impl<'a> Vm<'a> {
                     ..Scope::default()
                 });
                 let result = (|| -> R<V> {
-                    let mut stack = vec![it.into_iter()];
+                    let mut stack = vec![it];
                     'advance: while let Some(i) = stack.len().checked_sub(1) {
-                        let Some(value) = stack[i].next() else {
+                        let Some(value) = stack[i].advance(self)? else {
                             stack.pop();
                             continue;
                         };
@@ -827,9 +830,7 @@ impl<'a> Vm<'a> {
                         }
                         if let Some(next) = clauses.get(i + 1) {
                             let values = self.eval(&next.iterable)?;
-                            let inner = self.items(&values)?;
-                            self.charge(inner.len() * core::mem::size_of::<V>())?;
-                            stack.push(inner.into_iter());
+                            stack.push(self.iter_values(&values)?);
                             continue;
                         }
                         limited(out.len() + if *k == '{' { 2 } else { 1 }, ITEMS)?;
@@ -932,6 +933,11 @@ impl<'a> Vm<'a> {
                 let old = self.at;
                 self.at = self.scopes.len();
                 self.scopes.push(scope);
+                if fun.decl.generator {
+                    let scope = self.at;
+                    self.at = old;
+                    return self.generator(scope, fun.body);
+                }
                 if fun.async_ {
                     let scope = self.at;
                     self.at = old;

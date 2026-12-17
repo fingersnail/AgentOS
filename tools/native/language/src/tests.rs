@@ -588,3 +588,48 @@ print(fetch.__name__,inspect.iscoroutinefunction(fetch),inspect.isfunction(fetch
     let v = run("import inspect\nprint(inspect.getsource)");
     assert!(stream(&v, "stderr_b64").contains("AttributeError"));
 }
+#[test]
+fn generator_suspends_retains_bindings_and_runs_finally() {
+    let src = r#"events=[]
+def seq(n):
+    try:
+        for i in range(n):
+            events.append(i)
+            yield i*i
+    finally:
+        events.append('done')
+a=seq(6)
+assert not events
+print(any(a),next(a))
+a.close()
+print(next(a,'closed'),events)
+"#;
+    assert_eq!(success(src), "True 4\nclosed [0, 1, 2, 'done']\n");
+    assert!(stream(&run("yield 5"), "stderr_b64").contains("SyntaxError"));
+    assert!(
+        stream(
+            &run("def f():\n    yield next(g)\ng=f()\nnext(g)"),
+            "stderr_b64"
+        )
+        .contains("ValueError")
+    );
+}
+#[test]
+fn queues_and_generators_keep_sequences_in_order() {
+    let src = r#"from collections import deque
+def children(n):
+    yield 2*n
+    yield 2*n+1
+def visit():
+    todo=deque([1])
+    while todo:
+        node=todo.popleft()
+        yield node
+        if node<4:
+            for v in children(node):
+                todo.append(v)
+g=visit()
+print(next(g),[i for i in g if i>2],next(g,None))
+"#;
+    assert_eq!(success(src), "1 [3, 4, 5, 6, 7] None\n");
+}

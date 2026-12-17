@@ -9,7 +9,7 @@ fn exported(module: &str, name: &str) -> bool {
         "asyncio" => "CancelledError Event Semaphore create_task gather run sleep",
         "base64" => "b64encode b64decode",
         "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
-        "collections" => "defaultdict",
+        "collections" => "defaultdict deque",
         "collections.abc" => "Awaitable Callable Iterable Iterator Mapping Sequence",
         "csv" => "DictReader reader writer",
         "datetime" => "date datetime timedelta",
@@ -123,6 +123,8 @@ fn typename(vm: &Vm, x: &V) -> String {
         Obj(i) => match &vm.arena[*i] {
             CsvWriter(..) => "writer",
             Iter(..) => "iterator",
+            Deque(_) => "deque",
+            Generator(..) => "generator",
             Hash(_) => "HASH",
             Pattern(_) => "Pattern",
             Groups(_) => "Match",
@@ -303,6 +305,7 @@ impl Vm<'_> {
             Bytes(b) => !b.is_empty(),
             Obj(i) => match &self.arena[*i] {
                 Seq(_, v) => !v.is_empty(),
+                Deque(v) => !v.is_empty(),
                 Map(v) => !v.is_empty(),
                 _ => true,
             },
@@ -472,6 +475,7 @@ impl Vm<'_> {
                 Grid(g) => return g.items(),
                 Array(a) => return a.values(),
                 Seq(_, a) => return Ok(a.clone()),
+                Deque(a) => return Ok(a.iter().cloned().collect()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
                 _ => {}
             },
@@ -687,7 +691,19 @@ impl Vm<'_> {
             return Ok(B(same ^ matches!(op, "!=" | "is not")));
         }
         if matches!(op, "in" | "not in") {
-            let yes = if let S(s) = y {
+            let yes = if let Obj(id) = y
+                && matches!(self.arena[id], Generator(..) | Iter(..))
+            {
+                let mut values = self.iter_values(&y)?;
+                let mut found = false;
+                while let Some(v) = values.advance(self)? {
+                    if self.equal(&x, &v, 0)? {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else if let S(s) = y {
                 s.contains(x.string()?)
             } else {
                 if let Obj(i) = &y
@@ -1006,6 +1022,41 @@ impl Vm<'_> {
         }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                Generator(..) if n == "close" && a.is_empty() && kw.is_empty() => {
+                    self.resume_generator(*i, true)?;
+                    return Ok(Nil);
+                }
+                Deque(q) if kw.is_empty() => {
+                    if matches!(n, "append" | "appendleft") && a.len() == 1 {
+                        limited(q.len() + 1, ITEMS)?;
+                        self.charge(core::mem::size_of::<V>())?;
+                        let Deque(q) = &mut self.arena[*i] else {
+                            unreachable!()
+                        };
+                        if n == "appendleft" {
+                            q.push_front(a[0].clone())
+                        } else {
+                            q.push_back(a[0].clone())
+                        }
+                        return Ok(Nil);
+                    }
+                    if a.is_empty() {
+                        let Deque(q) = &mut self.arena[*i] else {
+                            unreachable!()
+                        };
+                        let item = match n {
+                            "pop" => q.pop_back(),
+                            "popleft" => q.pop_front(),
+                            "clear" => {
+                                q.clear();
+                                return Ok(Nil);
+                            }
+                            _ => return Err(format!("NotImplementedError: deque.{n}")),
+                        };
+                        return item.ok_or_else(|| "IndexError: pop from an empty deque".into());
+                    }
+                    return Err("TypeError: deque method arguments".into());
+                }
                 CsvWriter(file, sep) if n == "writerow" && a.len() == 1 => {
                     return self.csv_row(file.clone(), *sep, &a[0]);
                 }
@@ -1110,6 +1161,12 @@ impl Vm<'_> {
                 Seq(kind, s) => match n {
                     "copy" if *kind != '(' && a.is_empty() => {
                         return self.alloc(Seq(*kind, s.clone()));
+                    }
+                    "reverse" if *kind == '[' && a.is_empty() => {
+                        if let Seq(_, values) = &mut self.arena[*i] {
+                            values.reverse()
+                        }
+                        return Ok(Nil);
                     }
                     "insert" if *kind == '[' && a.len() == 2 => {
                         let count = s.len() as i64;
@@ -1342,6 +1399,18 @@ impl Vm<'_> {
             return Err(format!("TypeError: unsupported keyword for {n}"));
         }
         let value = match n {
+            "collections.deque" if a.len() <= 1 => {
+                let mut q = alloc::collections::VecDeque::new();
+                if let Some(v) = a.first() {
+                    let mut values = self.iter_values(v)?;
+                    while let Some(item) = values.advance(self)? {
+                        limited(q.len() + 1, ITEMS)?;
+                        q.push_back(item)
+                    }
+                }
+                self.charge(q.len() * core::mem::size_of::<V>())?;
+                self.alloc(Deque(q))?
+            }
             "collections.defaultdict" if a.len() <= 1 => {
                 let map = self.alloc(Map(vec![]))?;
                 if let Some(factory) = a.first()
@@ -1362,14 +1431,21 @@ impl Vm<'_> {
             "fractions.Fraction" => return numbers::construct(&a),
             "iter" if a.len() == 1 => {
                 if let Obj(i) = x()?
-                    && matches!(self.arena[*i], Iter(..))
+                    && matches!(self.arena[*i], Iter(..) | Generator(..))
                 {
                     return Ok(x()?.clone());
                 }
                 self.alloc(Iter(self.items(x()?)?, core::cell::Cell::new(0)))?
             }
             "next" if a.len() <= 2 => {
-                let Iter(values, pos) = &self.arena[x()?.id()?] else {
+                let id = x()?.id()?;
+                if matches!(self.arena[id], Generator(..)) {
+                    return self
+                        .resume_generator(id, false)?
+                        .or_else(|| a.get(1).cloned())
+                        .ok_or_else(|| "StopIteration".into());
+                }
+                let Iter(values, pos) = &self.arena[id] else {
                     return Err("TypeError: expected iterator".into());
                 };
                 if let Some(v) = values.get(pos.get()) {
@@ -1437,6 +1513,7 @@ impl Vm<'_> {
                 Obj(i) => match &self.arena[*i] {
                     Seq(_, v) => v.len(),
                     Map(v) => v.len(),
+                    Deque(v) => v.len(),
                     Array(a) => a.len(),
                     File { .. } | Iter(..) => return Err("TypeError: object has no len()".into()),
                     _ => self.items(&Obj(*i))?.len(),
@@ -1477,7 +1554,16 @@ impl Vm<'_> {
             "list" | "tuple" | "set" => {
                 let mut v = vec![];
                 if let Some(x) = a.first() {
-                    v = self.items(x)?
+                    if let Obj(id) = x
+                        && matches!(self.arena[*id], Generator(..))
+                    {
+                        while let Some(item) = self.resume_generator(*id, false)? {
+                            limited(v.len() + 1, ITEMS)?;
+                            v.push(item);
+                        }
+                    } else {
+                        v = self.items(x)?
+                    }
                 }
                 self.collect(
                     match n {
@@ -1556,7 +1642,8 @@ impl Vm<'_> {
                 // Python 3.12 accumulates the low-order remainder for
                 // heterogeneous int/float sequences after promotion.
                 let mut low = 0.;
-                for v in self.items(x()?)? {
+                let mut items = self.iter_values(x()?)?;
+                while let Some(v) = items.advance(self)? {
                     self.tick()?;
                     if matches!((&s, &v), (F(_), I(_) | F(_)) | (I(_), F(_))) {
                         let (x, y) = (s.num()?, v.num()?);
@@ -1582,12 +1669,14 @@ impl Vm<'_> {
                 }
             }
             "any" | "all" => {
-                let items = self.items(x()?)?;
-                B(if n == "all" {
-                    items.iter().all(|x| self.truth(x))
-                } else {
-                    items.iter().any(|x| self.truth(x))
-                })
+                let mut items = self.iter_values(x()?)?;
+                let default = n == "all";
+                while let Some(v) = items.advance(self)? {
+                    if self.truth(&v) != default {
+                        return Ok(B(!default));
+                    }
+                }
+                B(default)
             }
             "max" | "min" | "sorted" => {
                 let v = if a.len() > 1 {

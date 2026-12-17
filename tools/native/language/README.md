@@ -74,7 +74,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
   rational arithmetic, compensated floating sums and calendar operations
   cover common in-memory loops. Comprehensions can use
   multiple dependent iterables and filters. Generator comprehensions evaluate
-  the source eagerly. Fractions use reduced signed 64-bit components.
+  the source eagerly. Functions with yield statements suspend and resume
+  on demand. next, for, explicit close, nested loops and finally handlers
+  share the interpreter's continuation stack. Supported deque operations
+  include append, appendleft, pop, popleft and clear. The interpreter
+  does not implement send, throw, yield from, automatic generator
+  finalization or async generators. Fractions use reduced signed 64-bit components.
   Date arithmetic supports naive Gregorian values to whole seconds.
 * UTF-8 regular expressions support captures and lookaround within the
   fancy-regex dialect and limits. Hashing supports SHA-256 and PBKDF2
@@ -176,3 +181,6 @@ ordinary parameters, common type expressions, postponed annotations and
 definition-time defaults. It exposes isfunction and iscoroutinefunction.
 It does not recover the source of native operators or implement the full
 Signature API. Use tests/signature.py for CPython comparisons.
+
+Run tests/iteration.py to compare partial consumption, generator cleanup,
+exceptions and deque traversal.

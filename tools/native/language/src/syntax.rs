@@ -29,6 +29,7 @@ pub enum E {
 }
 #[derive(Debug, Default)]
 pub struct Declaration {
+    pub generator: bool,
     pub name: String,
     pub deferred: bool,
     pub types: BTreeMap<String, Ex>,
@@ -42,6 +43,7 @@ pub enum Stmt {
     While(Ex, Block, Block),
     Fn(Rc<Declaration>, Vec<(String, Option<Ex>)>, Block, bool),
     Return(Ex),
+    Yield(Ex),
     Import(String, String, String),
     With(Vec<(Ex, Option<Ex>)>, Block, bool),
     Break,
@@ -240,6 +242,7 @@ fn unquote(token: &str, raw: bool) -> R<String> {
     Ok(out)
 }
 struct P {
+    generator: Option<bool>,
     deferred: bool,
     t: Vec<String>,
     i: usize,
@@ -247,6 +250,7 @@ struct P {
 }
 pub fn parse(s: &str) -> R<Block> {
     P {
+        generator: None,
         deferred: false,
         t: lex(s)?,
         i: 0,
@@ -550,6 +554,7 @@ impl P {
             }
             let (src, fmt) = code.split_once(':').unwrap_or((&code, ""));
             let mut p = P {
+                generator: None,
                 deferred: self.deferred,
                 t: lex(src.trim().trim_end_matches("!r"))?,
                 i: 0,
@@ -656,7 +661,14 @@ impl P {
                 if self.take("->") {
                     decl.types.insert("return".into(), self.expr(0)?);
                 }
-                Stmt::Fn(Rc::new(decl), args, self.suite()?, async_)
+                let outer = self.generator.replace(false);
+                let body = self.suite()?;
+                decl.generator = self.generator == Some(true);
+                self.generator = outer;
+                if decl.generator && async_ {
+                    return Err("NotImplementedError: async generators".into());
+                }
+                Stmt::Fn(Rc::new(decl), args, body, async_)
             } else if self.take("if") {
                 let mut arms = vec![(self.expr(0)?, self.suite()?)];
                 while self.take("elif") {
@@ -751,6 +763,21 @@ impl P {
                 "continue" => {
                     self.next()?;
                     Stmt::Continue
+                }
+                "yield" => {
+                    self.next()?;
+                    *self
+                        .generator
+                        .as_mut()
+                        .ok_or("SyntaxError: yield outside function")? = true;
+                    if self.cur() == "from" {
+                        return Err("NotImplementedError: yield from".into());
+                    }
+                    Stmt::Yield(if self.end() {
+                        atom("None")
+                    } else {
+                        self.comma(0)?
+                    })
                 }
                 "return" => {
                     self.next()?;
