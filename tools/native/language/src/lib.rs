@@ -14,6 +14,8 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 mod array;
+mod tasks;
+pub use tasks::Timer;
 mod builtins;
 mod codec;
 mod data;
@@ -237,7 +239,7 @@ impl Fs {
         self.removed.remove(p);
         Ok(())
     }
-    fn finish(mut self, result: R<i32>) -> Vec<u8> {
+    fn finish(&mut self, result: R<i32>) -> Vec<u8> {
         let status = match result {
             Ok(n) => n,
             Err(e) => {
@@ -247,15 +249,14 @@ impl Fs {
                 1
             }
         };
-        let writes = self
-            .dirty
+        let writes = core::mem::take(&mut self.dirty)
             .into_iter()
             .filter_map(|p| {
-                self.files.remove(&p).map(|(mode, b)| {
+                self.files.get(&p).map(|(mode, b)| {
                     (
                         p,
                         WireFile {
-                            mode,
+                            mode: *mode,
                             data_b64: B64.encode(b),
                         },
                     )
@@ -265,11 +266,11 @@ impl Fs {
         serde_json::to_vec(&Response {
             v: 1,
             status,
-            stdout_b64: B64.encode(self.out),
-            stderr_b64: B64.encode(self.err),
+            stdout_b64: B64.encode(core::mem::take(&mut self.out)),
+            stderr_b64: B64.encode(core::mem::take(&mut self.err)),
             writes,
-            mkdirs: self.new_dirs,
-            removes: self.removed.into_iter().collect(),
+            mkdirs: core::mem::take(&mut self.new_dirs),
+            removes: core::mem::take(&mut self.removed).into_iter().collect(),
         })
         .unwrap_or_default()
     }
@@ -279,6 +280,14 @@ pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)
 }
 pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    invoke_timed(request, cancelled, None)
+}
+/// A timer belongs to the calling activity. No clock is invented when it is absent.
+pub fn invoke_timed(
+    request: &[u8],
+    cancelled: &dyn Fn() -> bool,
+    timer: Option<&dyn Timer>,
+) -> Option<Vec<u8>> {
     let mut fs = Fs::default();
     let parsed = (request.len() <= MAX * 2)
         .then(|| serde_json::from_slice::<Request>(request).ok())
@@ -291,9 +300,15 @@ pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Optio
     if !matches!(cmd, "python" | "python3" | "pip" | "pip3") {
         return None;
     }
-    let result = fs
-        .init(r)
-        .and_then(|()| Vm::new(&mut fs, cancelled).main(&argv));
+    let mut vm = Vm::new(fs, cancelled);
+    vm.timer = timer;
+    let result = vm.fs.init(r).and_then(|_| vm.main(&argv));
+    let result = if vm.interrupted && result.as_ref().ok() != Some(&130) {
+        Err("KeyboardInterrupt".into())
+    } else {
+        result
+    };
+    let mut fs = vm.fs;
     let result = if result.as_ref().err().map(String::as_str) == Some("KeyboardInterrupt") {
         let _ = push(&mut fs.err, b"KeyboardInterrupt\n");
         Ok(130)
@@ -301,4 +316,82 @@ pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Optio
         result
     };
     Some(fs.finish(result))
+}
+
+/// An explicitly owned interactive interpreter. The embedding workspace holds
+/// this handle across input cells. A fresh handle has no access to earlier
+/// sessions. File changes are retained, but only new deltas are emitted.
+pub struct Interpreter<'a> {
+    vm: Vm<'a>,
+    closed: bool,
+}
+impl<'a> Interpreter<'a> {
+    /// Open with the v1 workspace and a single python or python3 argv entry.
+    pub fn new(
+        request: &[u8],
+        cancelled: &'a dyn Fn() -> bool,
+        timer: Option<&'a dyn Timer>,
+    ) -> Result<Self, String> {
+        limited(request.len(), MAX * 2)?;
+        let r: Request = serde_json::from_slice(request).map_err(|_| "invalid v1 request")?;
+        if r.argv.len() != 1 || !matches!(r.argv[0].rsplit('/').next(), Some("python" | "python3"))
+        {
+            return Err("expected a Python session".into());
+        }
+        let mut vm = Vm::new(Fs::default(), cancelled);
+        vm.fs.init(r)?;
+        vm.timer = timer;
+        vm.argv.push(String::new());
+        vm.define("__name__", V::text("__main__"));
+        Ok(Self { vm, closed: false })
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    /// Run a complete cell, echoing top-level expression results. stdin is
+    /// appended to any unread input. The instruction and arena budgets cover
+    /// the entire session, including parsed code retained by functions.
+    pub fn execute(&mut self, code: &str, stdin: &[u8]) -> Vec<u8> {
+        let vm = &mut self.vm;
+        let result = (|| -> R<i32> {
+            if self.closed {
+                return Err("RuntimeError: session closed".into());
+            }
+            limited(vm.fs.input.len().saturating_add(stdin.len()), MAX)?;
+            vm.charge(code.len().saturating_mul(8).saturating_add(stdin.len()))?;
+            vm.fs.input.extend_from_slice(stdin);
+            vm.tick()?;
+            let block = syntax::parse(code)?;
+            for st in block.iter() {
+                if let syntax::Stmt::Eval(e) = st {
+                    let v = vm.eval(e)?;
+                    if v != V::Nil {
+                        let text = vm.show(&v, true)?;
+                        push(&mut vm.fs.out, text.as_bytes())?;
+                        push(&mut vm.fs.out, b"\n")?;
+                        vm.define("_", v);
+                    }
+                } else if !matches!(vm.block(core::slice::from_ref(st))?, Flow::Next) {
+                    return Err("SyntaxError: unexpected flow".into());
+                }
+            }
+            Ok(0)
+        })();
+        let result = match result {
+            _ if vm.interrupted => {
+                self.closed = true;
+                let _ = push(&mut vm.fs.err, b"KeyboardInterrupt\n");
+                Ok(130)
+            }
+            Err(e) if e.starts_with("SystemExit: ") => {
+                self.closed = true;
+                e[12..]
+                    .parse::<i32>()
+                    .map(|v| v & 255)
+                    .map_err(|_| e[12..].into())
+            }
+            other => other,
+        };
+        vm.fs.finish(result)
+    }
 }

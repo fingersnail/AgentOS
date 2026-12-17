@@ -68,6 +68,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         S(_) => "str",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
+            Async(_) => "awaitable",
             Data(t) => t.name(),
             Array(_) => "ndarray",
             Seq('(', _) => "tuple",
@@ -115,7 +116,11 @@ impl Vm<'_> {
     pub fn native_module(&self, n: &str) -> bool {
         matches!(
             n,
-            "pyarrow"
+            "asyncio"
+                | "time"
+                | "collections"
+                | "collections.abc"
+                | "pyarrow"
                 | "pyarrow.parquet"
                 | "json"
                 | "base64"
@@ -633,6 +638,7 @@ impl Vm<'_> {
         }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                Async(_) => return self.async_method(*i, n, a),
                 Data(_) => return self.data_method(*i, n, a, kw),
                 Array(_) => {
                     return self.numpy(
@@ -869,6 +875,7 @@ impl Vm<'_> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
         match n.split('.').next().unwrap_or("") {
+            "asyncio" | "time" => return self.async_call(n, a, kw),
             "pyarrow" => return self.arrow(n, a, kw),
             "pandas" if n == "pandas.read_parquet" => return self.arrow(n, a, kw),
             "pandas" | "datetime" => return self.data_call(n, a, kw),

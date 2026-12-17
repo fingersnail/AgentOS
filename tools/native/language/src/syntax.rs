@@ -19,7 +19,7 @@ pub enum E {
     Call(Ex, Vec<(String, Ex)>),
     Collect(char, Vec<Ex>),
     Comp(char, Ex, Ex, Ex, Option<Ex>),
-    Lambda(Vec<String>, Ex),
+    Lambda(Vec<(String, Option<Ex>)>, Ex),
 }
 #[derive(Debug)]
 pub enum Stmt {
@@ -31,7 +31,7 @@ pub enum Stmt {
     Fn(String, Vec<(String, Option<Ex>)>, Block, bool),
     Return(Ex),
     Import(String, String, String),
-    With(Vec<(Ex, Option<Ex>)>, Block),
+    With(Vec<(Ex, Option<Ex>)>, Block, bool),
     Break,
     Continue,
     Raise(Option<Ex>),
@@ -420,7 +420,13 @@ impl P {
             "lambda" => {
                 let mut args = vec![];
                 while self.cur() != ":" {
-                    args.push(self.id()?);
+                    let name = self.id()?;
+                    let default = if self.take("=") {
+                        Some(self.expr(0)?)
+                    } else {
+                        None
+                    };
+                    args.push((name, default));
                     if !self.take(",") {
                         break;
                     }
@@ -653,7 +659,7 @@ impl P {
                         break;
                     }
                 }
-                Stmt::With(items, self.suite()?)
+                Stmt::With(items, self.suite()?, async_)
             } else if self.take("try") {
                 let b = self.suite()?;
                 let mut catches = vec![];

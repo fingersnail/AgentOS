@@ -56,6 +56,7 @@ pub(crate) struct Func {
     pub async_: bool,
 }
 pub(crate) enum Object {
+    Async(tasks::Awaitable),
     Data(crate::data::Data),
     Array(crate::array::Array),
     Seq(char, Vec<V>),
@@ -76,7 +77,9 @@ pub(crate) struct Scope {
     bindings: BTreeMap<String, usize>,
 }
 pub(crate) struct Vm<'a> {
-    pub fs: &'a mut Fs,
+    pub fs: Fs,
+    pub timer: Option<&'a dyn tasks::Timer>,
+    pub tasks: tasks::Scheduler,
     pub arena: Vec<Object>,
     pub scopes: Vec<Scope>,
     pub at: usize,
@@ -86,7 +89,8 @@ pub(crate) struct Vm<'a> {
     pub left: usize,
     pub depth: usize,
     pub budget: usize,
-    cancelled: &'a dyn Fn() -> bool,
+    pub interrupted: bool,
+    pub cancelled: &'a dyn Fn() -> bool,
 }
 pub type Kw = BTreeMap<String, V>;
 pub enum Flow {
@@ -98,10 +102,13 @@ pub enum Flow {
 use Flow::*;
 
 impl<'a> Vm<'a> {
-    pub fn new(fs: &'a mut Fs, cancelled: &'a dyn Fn() -> bool) -> Self {
+    pub fn new(fs: Fs, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             fs,
             cancelled,
+            interrupted: false,
+            timer: None,
+            tasks: tasks::Scheduler::default(),
             arena: vec![],
             scopes: vec![Scope::default()],
             at: 0,
@@ -114,7 +121,9 @@ impl<'a> Vm<'a> {
         }
     }
     pub fn tick(&mut self) -> R<()> {
-        if (self.cancelled)() {
+        if !self.interrupted && (self.cancelled)() {
+            self.interrupted = true;
+            self.left = self.left.min(65536);
             return Err("KeyboardInterrupt".into());
         }
         self.left = self
@@ -306,7 +315,7 @@ impl<'a> Vm<'a> {
         self.depth -= 1;
         result
     }
-    fn block(&mut self, body: &Block) -> R<Flow> {
+    pub fn block(&mut self, body: &[Stmt]) -> R<Flow> {
         use Stmt as T;
         for st in body.iter() {
             self.tick()?;
@@ -407,7 +416,10 @@ impl<'a> Vm<'a> {
                     self.scopes[self.at].bindings.insert(n.clone(), j);
                     Next
                 }
-                T::With(items, b) => {
+                T::With(_, _, true) => {
+                    return Err("SyntaxError: async with outside coroutine".into());
+                }
+                T::With(items, b, false) => {
                     let mut resources = vec![];
                     for (e, name) in items {
                         let val = self.eval(e)?;
@@ -451,31 +463,12 @@ impl<'a> Vm<'a> {
                 T::Try(b, catches, other, fin) => {
                     let mut res = self.run(b);
                     if let Err(e) = res.as_ref() {
-                        let kind = e.split(':').next().unwrap();
                         if self.left == 0 || self.budget == 0 {
                             return res;
                         }
-                        if let Some((_, n, handler)) = catches.iter().find(|(v, _, _)| {
-                            v.is_empty()
-                                || v.iter().any(|x| {
-                                    x == kind
-                                        || x == "BaseException"
-                                        || x == "Exception"
-                                            && !matches!(
-                                                kind,
-                                                "SystemExit"
-                                                    | "KeyboardInterrupt"
-                                                    | "CancelledError"
-                                            )
-                                        || x == "OSError"
-                                            && matches!(
-                                                kind,
-                                                "FileNotFoundError"
-                                                    | "PermissionError"
-                                                    | "FileExistsError"
-                                            )
-                                })
-                        }) {
+                        if let Some((_, n, handler)) =
+                            catches.iter().find(|(v, _, _)| tasks::catches(v, e))
+                        {
                             if !n.is_empty() {
                                 self.define(n, Exc(e.clone()))
                             }
@@ -499,7 +492,7 @@ impl<'a> Vm<'a> {
         }
         Ok(Next)
     }
-    fn assign(&mut self, a: &Ex, val: V) -> R<()> {
+    pub fn assign(&mut self, a: &Ex, val: V) -> R<()> {
         match a.as_ref() {
             E::Atom(n) => {
                 self.define(n, val);
@@ -668,12 +661,18 @@ impl<'a> Vm<'a> {
                 self.at = old;
                 result
             }
-            E::Lambda(params, e) => self.alloc(Function(Func {
-                args: params.iter().map(|n| (n.clone(), None)).collect(),
-                parent: self.at,
-                body: vec![Stmt::Return(e.clone())].into(),
-                async_: false,
-            })),
+            E::Lambda(params, e) => {
+                let mut args = vec![];
+                for (k, e) in params {
+                    args.push((k.clone(), e.as_ref().map(|e| self.eval(e)).transpose()?))
+                }
+                self.alloc(Function(Func {
+                    args,
+                    parent: self.at,
+                    body: vec![Stmt::Return(e.clone())].into(),
+                    async_: false,
+                }))
+            }
             E::Call(func, args) => {
                 let f = self.eval(func)?;
                 let mut values = vec![];
@@ -710,9 +709,7 @@ impl<'a> Vm<'a> {
                     unreachable!()
                 };
                 let fun = fun.clone();
-                if fun.async_ {
-                    return Err("NotImplementedError: coroutine".into());
-                }
+
                 let mut scope = Scope {
                     parent: Some(fun.parent),
                     ..Scope::default()
@@ -747,6 +744,11 @@ impl<'a> Vm<'a> {
                 let old = self.at;
                 self.at = self.scopes.len();
                 self.scopes.push(scope);
+                if fun.async_ {
+                    let scope = self.at;
+                    self.at = old;
+                    return self.alloc(Async(tasks::Awaitable::Coro(Some((scope, fun.body)))));
+                }
                 let res = self.run(&fun.body);
                 self.at = old;
                 match res? {

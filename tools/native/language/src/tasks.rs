@@ -1,0 +1,590 @@
+//! Cooperative execution. Await points suspend a continuation owned by the
+//! interpreter. Blocking time comes only from the embedding activity's clock.
+use super::*;
+use Flow::*;
+use Object::Async;
+use V::*;
+use syntax::{Block, E, Ex, Stmt};
+
+pub trait Timer {
+    fn now_ns(&self) -> u64;
+    /// Park until the deadline or an interruption. Early wakeups are allowed.
+    fn wait_until_ns(&self, deadline: u64);
+}
+
+const NO_TIMER: &str = "NotImplementedError: monotonic timer required";
+const CANCEL: &str = "CancelledError";
+
+pub(crate) enum Awaitable {
+    Coro(Option<(usize, Block)>),
+    Task(usize),
+    Gather(Vec<usize>, bool),
+    Sleep(u64),
+    Event(bool, u64),
+    Wait(usize),
+    Semaphore(usize),
+}
+
+#[derive(Default)]
+pub(crate) struct Scheduler {
+    running: bool,
+    jobs: Vec<Option<Task>>,
+    order: alloc::collections::VecDeque<usize>,
+    results: Vec<Option<R<V>>>,
+    cancel: Vec<bool>,
+}
+struct Task {
+    scope: usize,
+    exc: String,
+    stack: Vec<Op>,
+    flow: R<Flow>,
+    wait: Option<(Wait, Dest)>,
+}
+enum Wait {
+    Yield,
+    Until(u64),
+    Event(usize, u64),
+    Acquire(usize),
+    Future(usize),
+    Drain(usize),
+}
+enum Dest {
+    Ignore,
+    Set(Vec<Ex>),
+    Return,
+}
+enum Op {
+    Block(Block, usize),
+    Loop(Block, usize, Option<alloc::vec::IntoIter<V>>),
+    Restore(usize, Dest),
+    Release(usize),
+    Close(V),
+    Try(Block, usize),
+    RestoreExc(String),
+    Finally(Block),
+    Resume(R<Flow>),
+}
+
+pub(super) fn catches(names: &[String], error: &str) -> bool {
+    let kind = error.split(':').next().unwrap();
+    names.is_empty()
+        || names.iter().any(|name| {
+            let x = name.strip_prefix("asyncio.").unwrap_or(name);
+            x == kind
+                || x == "BaseException"
+                || x == "Exception"
+                    && !matches!(kind, "SystemExit" | "KeyboardInterrupt" | "CancelledError")
+                || x == "OSError"
+                    && matches!(
+                        kind,
+                        "FileNotFoundError" | "PermissionError" | "FileExistsError"
+                    )
+        })
+}
+fn value(flow: R<Flow>) -> R<V> {
+    match flow? {
+        Return(v) => Ok(v),
+        Next => Ok(Nil),
+        _ => Err("SyntaxError: loop control outside loop".into()),
+    }
+}
+impl Vm<'_> {
+    fn coroutine(&mut self, i: usize) -> R<(usize, Block)> {
+        match &mut self.arena[i] {
+            Async(Awaitable::Coro(c)) => c
+                .take()
+                .ok_or_else(|| "RuntimeError: cannot reuse already awaited coroutine".into()),
+            _ => Err("TypeError: a coroutine was expected".into()),
+        }
+    }
+    fn spawn(&mut self, i: usize) -> R<usize> {
+        self.charge(512)?;
+        let id = self.tasks.jobs.len();
+        limited(id + 1, 4096)?;
+        let (scope, b) = self.coroutine(i)?;
+        self.tasks.order.push_back(id);
+        self.tasks.jobs.push(Some(Task {
+            scope,
+            exc: String::new(),
+            stack: vec![Op::Block(b, 0)],
+            flow: Ok(Next),
+            wait: None,
+        }));
+        self.tasks.results.push(None);
+        self.tasks.cancel.push(false);
+        Ok(id)
+    }
+    pub fn async_call(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        use Awaitable as A;
+        if !kw.is_empty() && (n != "asyncio.gather" || kw.keys().any(|k| k != "return_exceptions"))
+        {
+            return Err(format!("TypeError: unsupported keyword for {n}"));
+        }
+        let arg = || a.first().ok_or("TypeError: missing argument");
+        let future = match n {
+            "asyncio.run" if a.len() == 1 => return self.event_loop(arg()?.id()?),
+            "asyncio.Event" if a.is_empty() => A::Event(false, 0),
+            "asyncio.Semaphore" if a.len() <= 1 => A::Semaphore(
+                usize::try_from(a.first().map(V::int).transpose()?.unwrap_or(1))
+                    .map_err(|_| "ValueError: negative initial value")?,
+            ),
+            "asyncio.sleep" if a.len() == 1 => {
+                let delay = arg()?.num()?;
+                if !delay.is_finite() {
+                    return Err("ValueError: invalid sleep duration".into());
+                }
+                A::Sleep(libm::ceil(delay.max(0.) * 1e9) as u64)
+            }
+            "asyncio.create_task" if a.len() == 1 && self.tasks.running => {
+                A::Task(self.spawn(arg()?.id()?)?)
+            }
+            "asyncio.gather" if self.tasks.running => {
+                let mut ids = Vec::new();
+                let mut known = BTreeMap::new();
+                for f in a {
+                    let i = f.id()?;
+                    let id = match self.arena[i] {
+                        Async(A::Task(id)) => id,
+                        _ => {
+                            if let Some(id) = known.get(&i) {
+                                *id
+                            } else {
+                                let id = self.spawn(i)?;
+                                known.insert(i, id);
+                                id
+                            }
+                        }
+                    };
+                    ids.push(id)
+                }
+                A::Gather(
+                    ids,
+                    kw.get("return_exceptions").is_some_and(|v| self.truth(v)),
+                )
+            }
+            "time.monotonic" if a.is_empty() => {
+                return Ok(F(self.timer.ok_or(NO_TIMER)?.now_ns() as f64 / 1e9));
+            }
+            _ => return Err(format!("NotImplementedError: {n} or its arguments")),
+        };
+        self.alloc(Async(future))
+    }
+    pub fn async_method(&mut self, i: usize, n: &str, a: Vec<V>) -> R<V> {
+        use Awaitable as A;
+        if !a.is_empty() {
+            return Err("TypeError: unexpected arguments".into());
+        }
+        match (&mut self.arena[i], n) {
+            (Async(A::Event(x, epoch)), "set" | "clear") => {
+                *x = n == "set";
+                if *x {
+                    *epoch += 1
+                }
+                Ok(Nil)
+            }
+            (Async(A::Event(x, _)), "is_set") => Ok(B(*x)),
+            (Async(A::Event(..)), "wait") => self.alloc(Async(A::Wait(i))),
+            (Async(A::Task(id)), "cancel") => {
+                let active = self.tasks.results[*id].is_none();
+                self.tasks.cancel[*id] = active;
+                Ok(B(active))
+            }
+            (Async(A::Task(id)), "done") => Ok(B(self.tasks.results[*id].is_some())),
+            (Async(A::Task(id)), "cancelled") => Ok(B(
+                matches!(&self.tasks.results[*id],Some(Err(e)) if e==CANCEL),
+            )),
+            (Async(A::Task(id)), "result") => self.tasks.results[*id]
+                .clone()
+                .ok_or("InvalidStateError: result is not set")?,
+            _ => Err(format!("AttributeError: {n}")),
+        }
+    }
+    fn ready(&mut self, w: &Wait) -> R<Option<V>> {
+        use Awaitable as A;
+        Ok(match w {
+            Wait::Yield => Some(Nil),
+            Wait::Until(t) => (self.timer.ok_or(NO_TIMER)?.now_ns() >= *t).then_some(Nil),
+            Wait::Event(i, epoch) => {
+                matches!(self.arena[*i],Async(A::Event(set,x)) if set || x!=*epoch)
+                    .then_some(B(true))
+            }
+            Wait::Acquire(i) => {
+                let Async(A::Semaphore(count)) = &mut self.arena[*i] else {
+                    unreachable!()
+                };
+                if *count == 0 {
+                    None
+                } else {
+                    *count -= 1;
+                    Some(Nil)
+                }
+            }
+            Wait::Drain(i) => {
+                let done = match &self.arena[*i] {
+                    Async(A::Task(id)) => self.tasks.results[*id].is_some(),
+                    Async(A::Gather(ids, _)) => {
+                        ids.iter().all(|id| self.tasks.results[*id].is_some())
+                    }
+                    _ => unreachable!(),
+                };
+                if done {
+                    return Err(CANCEL.into());
+                } else {
+                    None
+                }
+            }
+            Wait::Future(i) => match &self.arena[*i] {
+                Async(A::Task(id)) => self.tasks.results[*id].clone().transpose()?,
+                Async(A::Gather(ids, catch)) => {
+                    let mut pending = false;
+                    for id in ids {
+                        match &self.tasks.results[*id] {
+                            None => pending = true,
+                            Some(Err(e)) if !catch => return Err(e.clone()),
+                            _ => {}
+                        }
+                    }
+                    if pending {
+                        None
+                    } else {
+                        let values = ids
+                            .iter()
+                            .map(|id| self.tasks.results[*id].clone().unwrap().unwrap_or_else(Exc))
+                            .collect();
+                        Some(self.list(values)?)
+                    }
+                }
+                _ => unreachable!(),
+            },
+        })
+    }
+    fn store_await(&mut self, d: Dest, v: V) -> R<Flow> {
+        match d {
+            Dest::Return => return Ok(Return(v)),
+            Dest::Set(vars) => {
+                for a in vars {
+                    self.assign(&a, v.clone())?
+                }
+            }
+            Dest::Ignore => {}
+        }
+        Ok(Next)
+    }
+    fn suspend(&mut self, t: &mut Task, e: &Ex, d: Dest) -> R<Flow> {
+        use Awaitable as A;
+        let i = self.eval(e)?.id()?;
+        let w = match &self.arena[i] {
+            Async(A::Coro(_)) => {
+                let (scope, b) = self.coroutine(i)?;
+                t.stack.push(Op::Restore(self.at, d));
+                t.stack.push(Op::Block(b, 0));
+                self.at = scope;
+                return Ok(Next);
+            }
+            Async(A::Sleep(0)) => Wait::Yield,
+            Async(A::Sleep(ns)) => {
+                Wait::Until(self.timer.ok_or(NO_TIMER)?.now_ns().saturating_add(*ns))
+            }
+            Async(A::Wait(j)) => {
+                let Async(A::Event(_, epoch)) = self.arena[*j] else {
+                    unreachable!()
+                };
+                Wait::Event(*j, epoch)
+            }
+            Async(A::Task(_) | A::Gather(..)) => Wait::Future(i),
+            _ => return Err("TypeError: object cannot be awaited".into()),
+        };
+        if !matches!(w, Wait::Yield)
+            && let Some(v) = self.ready(&w)?
+        {
+            return self.store_await(d, v);
+        }
+        t.wait = Some((w, d));
+        Ok(Next)
+    }
+    fn step(&mut self, t: &mut Task, op: Op) -> R<()> {
+        use Stmt as S;
+        match op {
+            Op::Restore(scope, d) => {
+                self.at = scope;
+                let v = value(core::mem::replace(&mut t.flow, Ok(Next)))?;
+                t.flow = self.store_await(d, v)
+            }
+            Op::Release(i) => {
+                if let Async(Awaitable::Semaphore(n)) = &mut self.arena[i] {
+                    *n += 1
+                }
+            }
+            Op::Close(v) => self.close(v)?,
+            Op::RestoreExc(e) => self.exc = e,
+            Op::Try(b, i) => {
+                let S::Try(_, handlers, other, _) = &b[i] else {
+                    unreachable!()
+                };
+                match &t.flow {
+                    Err(e) => {
+                        if let Some((_, name, block)) =
+                            handlers.iter().find(|(types, _, _)| catches(types, e))
+                        {
+                            if !name.is_empty() {
+                                self.define(name, Exc(e.clone()))
+                            }
+                            t.stack
+                                .push(Op::RestoreExc(core::mem::replace(&mut self.exc, e.clone())));
+                            t.stack.push(Op::Block(block.clone(), 0));
+                            t.flow = Ok(Next);
+                        }
+                    }
+                    Ok(Next) => t.stack.push(Op::Block(other.clone(), 0)),
+                    _ => {}
+                }
+            }
+            Op::Finally(block) => {
+                t.stack
+                    .push(Op::Resume(core::mem::replace(&mut t.flow, Ok(Next))));
+                t.stack.push(Op::Block(block, 0))
+            }
+            Op::Resume(f) => {
+                if matches!(t.flow, Ok(Next)) {
+                    t.flow = f
+                }
+            }
+            Op::Loop(b, i, mut iter) => {
+                match t.flow {
+                    Ok(Break) => {
+                        t.flow = Ok(Next);
+                        return Ok(());
+                    }
+                    Ok(Continue | Next) => t.flow = Ok(Next),
+                    _ => return Ok(()),
+                }
+                self.tick()?;
+                let (more, body, other) = match &b[i] {
+                    S::For(target, _, block, other) => {
+                        let x = iter.as_mut().unwrap().next();
+                        if let Some(v) = &x {
+                            self.assign(target, v.clone())?
+                        }
+                        (x.is_some(), block, other)
+                    }
+                    S::While(c, block, other) => {
+                        let v = self.eval(c)?;
+                        (self.truth(&v), block, other)
+                    }
+                    _ => unreachable!(),
+                };
+                if more {
+                    t.stack.push(Op::Loop(b.clone(), i, iter));
+                    t.stack.push(Op::Block(body.clone(), 0))
+                } else {
+                    t.stack.push(Op::Block(other.clone(), 0))
+                }
+            }
+            Op::Block(b, i) => {
+                if i >= b.len() || !matches!(t.flow, Ok(Next)) {
+                    return Ok(());
+                }
+                self.tick()?;
+                t.stack.push(Op::Block(b.clone(), i + 1));
+                match &b[i] {
+                    S::If(c, y, n) => {
+                        let v = self.eval(c)?;
+                        t.stack
+                            .push(Op::Block(if self.truth(&v) { y } else { n }.clone(), 0))
+                    }
+                    S::Try(body, _, _, fin) => {
+                        if !fin.is_empty() {
+                            t.stack.push(Op::Finally(fin.clone()))
+                        }
+                        t.stack.push(Op::Try(b.clone(), i));
+                        t.stack.push(Op::Block(body.clone(), 0))
+                    }
+                    S::With(items, body, true) => {
+                        if items.len() != 1 || items[0].1.is_some() {
+                            return Err("NotImplementedError: async context manager".into());
+                        }
+                        let id = self.eval(&items[0].0)?.id()?;
+                        if !matches!(self.arena[id], Async(Awaitable::Semaphore(_))) {
+                            return Err("TypeError: expected asynchronous semaphore".into());
+                        }
+                        let w = Wait::Acquire(id);
+                        t.stack.push(Op::Block(body.clone(), 0));
+                        if self.ready(&w)?.is_some() {
+                            let pos = t.stack.len() - 1;
+                            t.stack.insert(pos, Op::Release(id))
+                        } else {
+                            t.wait = Some((w, Dest::Ignore))
+                        }
+                    }
+                    S::With(items, body, false) => {
+                        for (e, name) in items {
+                            let v = self.eval(e)?;
+                            self.enter(&v)?;
+                            t.stack.push(Op::Close(v.clone()));
+                            if let Some(dst) = name {
+                                self.assign(dst, v)?
+                            }
+                        }
+                        t.stack.push(Op::Block(body.clone(), 0))
+                    }
+                    S::For(_, seq, _, _) => {
+                        let v = self.eval(seq)?;
+                        let it = self.items(&v)?;
+                        self.charge(it.len() * core::mem::size_of::<V>())?;
+                        t.stack.push(Op::Loop(b.clone(), i, Some(it.into_iter())))
+                    }
+                    S::While(..) => t.stack.push(Op::Loop(b.clone(), i, None)),
+                    S::Eval(e) | S::Return(e) | S::Set(_, _, e) if matches!(e.as_ref(),E::Unary(op,_) if op=="await") =>
+                    {
+                        let E::Unary(_, expr) = e.as_ref() else {
+                            unreachable!()
+                        };
+                        let dst = match &b[i] {
+                            S::Return(_) => Dest::Return,
+                            S::Set(names, op, _) if op == "=" => Dest::Set(names.clone()),
+                            S::Eval(_) => Dest::Ignore,
+                            _ => {
+                                return Err(
+                                    "NotImplementedError: augmented await assignment".into()
+                                );
+                            }
+                        };
+                        t.flow = self.suspend(t, expr, dst)
+                    }
+                    _ => t.flow = self.block(&b[i..=i]),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn poll(&mut self, t: &mut Task, cancel: bool) -> R<bool> {
+        if cancel {
+            if let Some((Wait::Future(i) | Wait::Drain(i), _)) = t.wait.take() {
+                match &self.arena[i] {
+                    Async(Awaitable::Task(id)) => self.tasks.cancel[*id] = true,
+                    Async(Awaitable::Gather(ids, _)) => {
+                        for id in ids {
+                            self.tasks.cancel[*id] = true
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                // Cancellation of a waiting parent must not overtake its
+                // children's asynchronous finally handlers.
+                t.wait = Some((Wait::Drain(i), Dest::Ignore));
+                return Ok(true);
+            }
+            t.flow = Err(CANCEL.into());
+        } else if let Some((w, d)) = t.wait.take() {
+            match self.ready(&w) {
+                Ok(None) => {
+                    t.wait = Some((w, d));
+                    return Ok(false);
+                }
+                Err(e) => t.flow = Err(e),
+                Ok(Some(v)) => {
+                    if let Wait::Acquire(id) = w {
+                        let pos = t.stack.len() - 1;
+                        t.stack.insert(pos, Op::Release(id))
+                    }
+                    t.flow = self.store_await(d, v)
+                }
+            }
+        }
+        while let Some(op) = t.stack.pop() {
+            if t.stack.len() > 1024 {
+                return Err("RecursionError: coroutine stack".into());
+            }
+            if let Err(e) = self.step(t, op) {
+                t.flow = Err(e)
+            }
+            if t.wait.is_some() {
+                break;
+            }
+            if self.left == 0 {
+                return Err("TimeoutError: instruction limit".into());
+            }
+        }
+        Ok(true)
+    }
+    fn event_loop(&mut self, i: usize) -> R<V> {
+        if self.tasks.running {
+            return Err("RuntimeError: event loop is running".into());
+        }
+        let main = self.spawn(i)?;
+        self.tasks.running = true;
+        let result = self.drive(main);
+        self.tasks.running = false;
+        self.tasks.order.clear();
+        if result.is_err() {
+            for id in main..self.tasks.jobs.len() {
+                if self.tasks.jobs[id].take().is_some() {
+                    self.tasks.results[id] = Some(Err(CANCEL.into()))
+                }
+            }
+        }
+        result
+    }
+    fn drive(&mut self, main: usize) -> R<V> {
+        let mut shutdown = false;
+        loop {
+            let mut active = false;
+            let mut progress = false;
+            let mut wake = None::<u64>;
+            if !self.interrupted && (self.cancelled)() {
+                self.interrupted = true;
+                self.left = self.left.min(65536);
+                self.tasks.cancel[main] = true
+            }
+            // Snapshot the number of runnable tasks. Creation before a
+            // sleep(0) queues the new child ahead of the yielding parent.
+            for _ in 0..self.tasks.order.len() {
+                let id = self.tasks.order.pop_front().unwrap();
+                self.left = self
+                    .left
+                    .checked_sub(1)
+                    .ok_or("TimeoutError: scheduling limit")?;
+                let Some(mut t) = self.tasks.jobs[id].take() else {
+                    continue;
+                };
+                core::mem::swap(&mut self.at, &mut t.scope);
+                core::mem::swap(&mut self.exc, &mut t.exc);
+                let cancel = core::mem::take(&mut self.tasks.cancel[id]);
+                let outcome = self.poll(&mut t, cancel);
+                core::mem::swap(&mut self.at, &mut t.scope);
+                core::mem::swap(&mut self.exc, &mut t.exc);
+                progress |= outcome?;
+                if let Some((w, _)) = &t.wait {
+                    if let Wait::Until(at) = w {
+                        wake = Some(wake.map_or(*at, |n| n.min(*at)))
+                    }
+                    active = true;
+                    self.tasks.order.push_back(id);
+                    self.tasks.jobs[id] = Some(t)
+                } else {
+                    self.tasks.results[id] = Some(value(t.flow))
+                }
+            }
+            if !shutdown && self.tasks.results[main].is_some() {
+                shutdown = true;
+                self.tasks.cancel[main + 1..].fill(true);
+                progress = true;
+            }
+            if !active && self.tasks.order.is_empty() {
+                if self.interrupted {
+                    return Err("KeyboardInterrupt".into());
+                }
+                return self.tasks.results[main].clone().unwrap();
+            }
+            if !progress {
+                let deadline = wake.ok_or("RuntimeError: coroutine deadlock")?;
+                let timer = self.timer.ok_or(NO_TIMER)?;
+                timer.wait_until_ns(deadline.min(timer.now_ns().saturating_add(10_000_000)));
+                self.left = self
+                    .left
+                    .checked_sub(1)
+                    .ok_or("TimeoutError: instruction limit")?;
+            }
+        }
+    }
+}

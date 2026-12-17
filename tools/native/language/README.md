@@ -37,9 +37,21 @@ is safe Rust with no_std and alloc. No program stream is generated.
   writer emits uncompressed V1 columns with an explicit schema. Nested
   schemas, extension dtypes, full pandas indices, arbitrary formats and
   compression selection are unsupported.
+* An embedding application can own an Interpreter across complete input
+  cells. Names, modules and workspace files persist. Each execute call
+  returns only that cell's outputs and changes. Budgets apply across cells.
+  Ordinary v1 invocations remain separate processes.
+* Coroutines support async def, await as a statement or direct assignment
+  or return, asyncio.run, create_task, gather, sleep, Event and Semaphore,
+  task cancellation, exception propagation and asynchronous cleanup.
+  The default entry supports cooperative yields with sleep(0). Positive
+  waits and time.monotonic need invoke_timed or a session with a Timer
+  supplied by the embedding activity. Without it the request fails.
+  A deadlocked event loop is reported as an error. There is no support
+  for socket event loops, OS signals or general asynchronous iterators.
 * Unsupported packages and offline installation currently fail explicitly.
-  This package does not yet provide the full standard library, full data libraries,
-  general coroutine scheduler or a CPython-compatible interactive console.
+  This package does not yet provide the full standard library, full data libraries
+  or a CPython-compatible terminal console.
 
 The interpreter and operators are original implementations. Dependencies
 include libm (MIT), base64 (MIT or Apache-2.0), serde and serde_json
@@ -64,5 +76,6 @@ the package ABI independently of the shell and worker.
 
 For table cases run tests/tables.py from this package using the same command
 line and a reference environment with pandas and PyArrow as well as NumPy.
-The test reads output with an independent Parquet reader. It compares values,
+Use tests/async_cases.py for cooperative cancellation and scheduling.
+The table test reads output with an independent Parquet reader. It compares values,
 field order, types and nullability. Encodings need not be byte-identical.

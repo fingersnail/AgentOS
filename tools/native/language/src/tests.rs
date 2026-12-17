@@ -175,3 +175,104 @@ print(base64.b64decode('AQI='))
         "7\nb'\\x01\\x02'\n"
     )
 }
+
+#[test]
+fn owned_interactive_cells_preserve_state_and_report_only_changes() {
+    let req = serde_json::to_vec(&request(&["python3"])).unwrap();
+    let mut repl = Interpreter::new(&req, &|| false, None).unwrap();
+    let mut other = Interpreter::new(&req, &|| false, None).unwrap();
+    let cell = |r: &mut Interpreter, s: &str, b: &[u8]| -> Value {
+        serde_json::from_slice(&r.execute(s, b)).unwrap()
+    };
+    let a = cell(
+        &mut repl,
+        "tag=input()\ndef name(x): return tag+x\nwith open('memo','w') as f: f.write(name('!'))\nname('?')",
+        b"blue\n",
+    );
+    assert_eq!(stream(&a, "stdout_b64"), "'blue?'\n");
+    assert_eq!(a["writes"]["/app/memo"]["mode"], 420);
+    assert_eq!(cell(&mut repl, "1 / 0", b"")["status"], 1);
+    let b = cell(
+        &mut repl,
+        "print(_,open('memo').read(),name(input()))",
+        b"2\n",
+    );
+    assert_eq!(b["writes"], json!({}));
+    assert_eq!(stream(&b, "stdout_b64"), "blue? blue! blue2\n");
+    assert_eq!(cell(&mut other, "print(tag)", b"")["status"], 1);
+    assert_eq!(cell(&mut repl, "import sys; sys.exit(3)", b"")["status"], 3);
+    assert!(repl.is_closed());
+    assert_eq!(cell(&mut repl, "2", b"")["status"], 1);
+}
+
+#[test]
+fn coroutine_order_cleanup_and_absent_timer() {
+    let code = r#"import asyncio
+async def child(gate):
+    try:
+        print('entered')
+        await gate.wait()
+    finally:
+        await asyncio.sleep(0)
+        print('released')
+async def main():
+    t=asyncio.create_task(child(asyncio.Event()))
+    await asyncio.sleep(0)
+    print(t.cancel())
+    try:
+        await t
+    except asyncio.CancelledError:
+        print('cancelled',t.done(),t.cancelled())
+asyncio.run(main())"#;
+    assert_eq!(
+        success(code),
+        "entered\nTrue\nreleased\ncancelled True True\n"
+    );
+    let missing = run("import asyncio\nasync def f(): await asyncio.sleep(1)\nasyncio.run(f())");
+    assert_eq!(missing["status"], 1);
+    assert!(stream(&missing, "stderr_b64").contains("timer required"));
+    assert_ne!(
+        run("import asyncio\nasync def f(): await asyncio.Event().wait()\nasyncio.run(f())")["status"],
+        0
+    );
+}
+#[test]
+fn deadlines_across_semaphores_and_external_cancellation() {
+    use core::cell::Cell;
+    struct TestClock(Cell<u64>);
+    impl Timer for TestClock {
+        fn now_ns(&self) -> u64 {
+            self.0.get()
+        }
+        fn wait_until_ns(&self, n: u64) {
+            self.0.set(n)
+        }
+    }
+    let code = r#"import asyncio
+async def worker(i,s):
+    async with s:
+        try:
+            await asyncio.sleep(0.125)
+            return i*2
+        finally:
+            print(i)
+async def main():
+    s=asyncio.Semaphore(2)
+    jobs=[asyncio.create_task(worker(i,s)) for i in range(5)]
+    values=await asyncio.gather(*jobs)
+    print(values)
+asyncio.run(main())"#;
+    let c = TestClock(Cell::new(0));
+    let data = serde_json::to_vec(&request(&["python3", "-c", code])).unwrap();
+    let execute = |cancel: &dyn Fn() -> bool| -> Value {
+        serde_json::from_slice(&invoke_timed(&data, cancel, Some(&c)).unwrap()).unwrap()
+    };
+    let a = execute(&|| false);
+    assert_eq!(a["status"], 0, "{}", stream(&a, "stderr_b64"));
+    assert_eq!(stream(&a, "stdout_b64"), "0\n1\n2\n3\n4\n[0, 2, 4, 6, 8]\n");
+    assert_eq!(c.now_ns(), 375000000);
+    c.0.set(0);
+    let b = execute(&|| c.now_ns() > 25000000);
+    assert_eq!(b["status"], 130);
+    assert_eq!(stream(&b, "stdout_b64"), "0\n1\n");
+}
