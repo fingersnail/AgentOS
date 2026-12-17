@@ -48,6 +48,18 @@ fn shell_writes_and_reads() {
     assert_eq!(r["writes"]["/w/my file"]["mode"], 420);
 }
 #[test]
+fn path_and_explicit_invocation_agree() {
+    assert_eq!(sh("PATH=/empty; cat start")["status"], 127);
+    let r = sh(
+        "PATH=/bin; command -v file || /native/bin/file start; PATH=/native/bin:/bin; which file",
+    );
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("start: Bourne-Again shell script, ASCII text executable\n/native/bin/file\n")
+    );
+    assert_eq!(r["status"], 0);
+}
+#[test]
 fn executable_permission() {
     let r = sh("./start; echo $?; chmod +x start && ./start");
     assert_eq!(r["stdout_b64"], B64.encode("126\ntwo words\n"));

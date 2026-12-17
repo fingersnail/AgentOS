@@ -39,8 +39,16 @@ The default build and replay path keep the existing launcher.
 assignment. Use `once` for an independent shell or `start`, `resume`, `end`
 on one worker activity for a stateful sequence. Reads pin a revision and
 use its committed length. Binary writes share the file service and its
-permission, copy-on-write and quota checks. The foreground implementation
-supports positive waits and checks lifetime and parent cancellation between
-commands and at file operations. It cannot yet yield a partial interactive
-job at the wait boundary. A missing package or unsupported syntax is an
-error. The shell does not execute machine code or consult the host.
+permission, copy-on-write and quota checks. A worker activity executes the
+command. An independent timer releases the foreground waiter. A zero wait
+returns a ticket immediately. The same caller can use shell_output to poll
+or wait for the final bytes, or shell_cancel to request interruption.
+Cancellation and lifetime checks are cooperative between commands and at
+file operations. Output becomes visible on completion. A missing package
+or unsupported syntax is an error. The shell does not execute machine code
+or consult the host.
+
+The OS shell starts with PATH=/usr/bin:/bin. Native inspection and transfer
+commands (file, write_file, view_image) live under /native/bin. The standalone
+wire session includes this directory in its default PATH. Explicit paths and
+command discovery use the same installation directories.

@@ -1,4 +1,42 @@
 use super::*;
+const DEFAULT_PATH: &str = "/usr/bin:/bin:/native/bin";
+fn builtin(s: &str) -> bool {
+    matches!(
+        s,
+        "echo"
+            | "printf"
+            | "test"
+            | "true"
+            | "false"
+            | "pwd"
+            | "["
+            | "umask"
+            | "cd"
+            | "export"
+            | "set"
+            | "unset"
+            | "exit"
+            | "."
+            | "source"
+            | "command"
+            | ":"
+    )
+}
+// Keep the minimal system tools and the optional native inspection and
+// transfer tools in separate installation directories. PATH, explicit paths,
+// command -v and which all consult one catalog.
+fn installed(dir: &str, name: &str) -> bool {
+    if !owns(name) || name.contains('/') {
+        return false;
+    }
+    match name {
+        "file" | "write_file" | "view_image" => dir == "/native/bin",
+        "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command" | ":" => {
+            false
+        }
+        _ => matches!(dir, "/usr/bin" | "/bin"),
+    }
+}
 pub(super) fn owns(cmd: &str) -> bool {
     matches!(
         cmd.rsplit('/').next().unwrap(),
@@ -13,6 +51,9 @@ pub(super) fn owns(cmd: &str) -> bool {
             | ":"
             | "exit"
             | "cat"
+            | "tr"
+            | "head"
+            | "sed"
             | "chmod"
             | "ls"
             | "mkdir"
@@ -211,10 +252,41 @@ impl Context<'_> {
     pub(super) fn command(&mut self, argv: &[String], stdin: &[u8]) -> Result<Output> {
         let cmd = &argv[0];
         let a = &argv[1..];
-        let name = cmd
-            .strip_prefix("/bin/")
-            .or_else(|| cmd.strip_prefix("/usr/bin/"))
-            .unwrap_or(cmd);
+        let name = match cmd.rsplit_once('/') {
+            Some((dir, base)) if installed(dir, base) => base,
+            Some(_) => return self.script_file(cmd, a, stdin, true),
+            None if !builtin(cmd) && owns(cmd) => {
+                let path = self
+                    .session
+                    .env
+                    .get("PATH")
+                    .map_or(DEFAULT_PATH, String::as_str);
+                let mut present = false;
+                for dir in path.split(':') {
+                    if installed(dir, cmd) {
+                        present = true;
+                        break;
+                    }
+                    let p = resolve(
+                        &self.session.cwd,
+                        &format!("{}/{cmd}", if dir.is_empty() { "." } else { dir }),
+                    )?;
+                    if self.path(&p).is_ok()
+                        && self
+                            .fs
+                            .stat(&p)?
+                            .is_some_and(|s| !s.dir && s.mode & 0o100 != 0)
+                    {
+                        return self.script_file(&p, a, stdin, true);
+                    }
+                }
+                if !present {
+                    return Ok(Output::error(127, format!("{cmd}: command not found")));
+                }
+                cmd.as_str()
+            }
+            None => cmd.as_str(),
+        };
         let mut out = vec![];
         match name {
             "sh" | "bash" => match a {
@@ -288,27 +360,7 @@ impl Context<'_> {
                 };
                 let mut status = 0;
                 for tool in names {
-                    let builtin = matches!(
-                        tool.as_str(),
-                        "echo"
-                            | "printf"
-                            | "test"
-                            | "true"
-                            | "false"
-                            | "pwd"
-                            | "["
-                            | "umask"
-                            | "cd"
-                            | "export"
-                            | "set"
-                            | "unset"
-                            | "exit"
-                            | "."
-                            | "source"
-                            | "command"
-                            | ":"
-                    );
-                    if name == "command" && builtin {
+                    if name == "command" && builtin(tool) {
                         out.extend(format!("{tool}\n").bytes());
                         continue;
                     }
@@ -316,7 +368,7 @@ impl Context<'_> {
                         .session
                         .env
                         .get("PATH")
-                        .map_or("/usr/bin:/bin", String::as_str);
+                        .map_or(DEFAULT_PATH, String::as_str);
                     let mut found = false;
                     for dir in dirs.split(':') {
                         let p = if tool.contains('/') {
@@ -327,13 +379,7 @@ impl Context<'_> {
                                 &format!("{}/{tool}", if dir.is_empty() { "." } else { dir }),
                             )?
                         };
-                        if matches!(parent(&p), "/bin" | "/usr/bin")
-                            && owns(tool)
-                            && (!builtin
-                                || matches!(
-                                    tool.as_str(),
-                                    "echo" | "printf" | "pwd" | "[" | "true" | "false" | "test"
-                                ))
+                        if installed(parent(&p), p.rsplit('/').next().unwrap())
                             || self.path(&p).is_ok()
                                 && self
                                     .fs
@@ -493,6 +539,7 @@ impl Context<'_> {
                     }
                 }
             }
+            "head" | "tr" | "sed" => return self.filter(name, a, stdin),
             "write_file" => {
                 let [path, text] = a else {
                     return Err("expected path and text".into());
@@ -615,7 +662,6 @@ impl Context<'_> {
                     out.extend(format!("{f}: {kind}\n").bytes())
                 }
             }
-            _ if name.contains('/') => return self.script_file(cmd, a, stdin, true),
             _ => {
                 return Ok(self
                     .external(argv, stdin)?

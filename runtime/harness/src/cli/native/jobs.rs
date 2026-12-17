@@ -1,0 +1,355 @@
+//! A native job and its foreground alarm run on independent scheduler turns.
+//! Only the consumer holding the ticket can poll or interrupt. The alarm can
+//! release a waiter, but only the running job can publish final bytes.
+use super::*;
+use iface_activity::{Activity, ReleaseWhen, ResumeState};
+use wagent_native_core::Output;
+
+pub(in crate::cli) const TOKEN: &str = "native-job";
+struct Command {
+    src: String,
+    cwd: String,
+    mode: String,
+}
+struct Reader {
+    request: ObjectId,
+    offset: u64,
+    limit: usize,
+    foreground: bool,
+}
+struct Completion {
+    state: &'static str,
+    code: Option<i64>,
+    bytes: Vec<u8>,
+}
+pub(in crate::cli) struct Job {
+    caller: CallContext,
+    lifetime: Arc<dyn ReclamationResult>,
+    command: Option<Command>,
+    deadline: u64,
+    wait_until: u64,
+    reader: Option<Reader>,
+    interrupted: Arc<AtomicBool>,
+    alarm: ObjectId,
+    worker: ObjectId,
+    done: Option<Arc<Completion>>,
+}
+
+fn response(
+    id: &ObjectId,
+    result: Option<&Completion>,
+    offset: u64,
+    limit: usize,
+) -> Result<CallOutcome, CallError> {
+    let start = usize::try_from(offset).map_err(error)?;
+    let mut value = if let Some(r) = result {
+        let end = page_end(start, r.bytes.len(), limit)?;
+        file::reply(r.state, r.code, start, r.bytes.len(), &r.bytes[start..end])
+    } else {
+        if offset != 0 {
+            return Err(CallError::InvalidArguments);
+        }
+        file::reply("running", None, 0, 0, &[])
+    };
+    value["activity"] = json!(id.to_string());
+    // A private job owns one in-memory output buffer. Its two revisions
+    // are the initial empty stream and the sealed completion.
+    value["output"] = json!(
+        ObjectId {
+            kind: "native-output".into(),
+            random: id.random
+        }
+        .to_string()
+    );
+    value["version"] = json!(u64::from(result.is_some()));
+    Ok(answer(value))
+}
+
+impl CommandLine {
+    pub(in crate::cli) fn native_run(
+        &self,
+        c: &CallContext,
+        start: &Start,
+        src: &str,
+        cwd: &str,
+        mode: &str,
+        wait: u64,
+        life: u64,
+    ) -> Result<CallOutcome, CallError> {
+        if !self.s.workspaces.owns_view(start)?
+            || life == 0
+            || src.contains('\0')
+            || src.len() > MAX_BYTES
+            || !matches!(mode, "start" | "resume" | "end" | "once")
+            || cwd.len() > 4096
+            || self.s.max_job_lifetime_ms.is_some_and(|max| life > max)
+        {
+            return Err(CallError::InvalidArguments);
+        }
+        let now = self.s.clock.now_ns();
+        let until = |ms: u64| {
+            ms.checked_mul(1_000_000)
+                .and_then(|t| now.checked_add(t))
+                .ok_or(CallError::InvalidArguments)
+        };
+        let deadline = until(life)?;
+        let wait_until = until(wait)?.min(deadline);
+        let request = self.request_id()?;
+        let id = ObjectId::generate(TOKEN, self.s.entropy.as_ref()).map_err(error)?;
+        let a = &self.s.activities;
+        let lifetime = a
+            .watch_reclamation(&c.activity)
+            .map_err(error)?
+            .ok_or(CallError::InvalidArguments)?
+            .result;
+        let create = |step| -> Result<ObjectId, CallError> {
+            let child = a
+                .create(Start {
+                    agent: c.agent.clone(),
+                    program: self.s.monitor_program.clone(),
+                    environment: start.environment.clone(),
+                    input: Some(id.clone()),
+                    cause: None,
+                    parent: Some(c.activity.clone()),
+                    resume: ResumeState::System {
+                        step,
+                        saved: vec![],
+                    },
+                })
+                .map_err(error)?;
+            if let Err(e) = a.release(&child, ReleaseWhen::Now) {
+                let _ = a.cancel(&child);
+                return Err(error(e));
+            }
+            Ok(child)
+        };
+        let worker = create(0)?;
+        let alarm = match create(1) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = a.cancel(&worker);
+                return Err(e);
+            }
+        };
+        let job = Job {
+            command: Some(Command {
+                src: src.into(),
+                cwd: cwd.into(),
+                mode: mode.into(),
+            }),
+            caller: c.clone(),
+            lifetime,
+            deadline,
+            wait_until,
+            reader: (wait != 0).then(|| Reader {
+                request: request.clone(),
+                offset: 0,
+                limit: OutputPage::PREVIEW.limit,
+                foreground: true,
+            }),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            alarm: alarm.clone(),
+            worker: worker.clone(),
+            done: None,
+        };
+        let inserted = self.native_jobs.with(|all| {
+            all.retain(|_, j| j.lifetime.terminal().is_none());
+            if all.len() >= 1024 || all.contains_key(&id) {
+                return false;
+            }
+            all.insert(id.clone(), job);
+            true
+        });
+        if !inserted {
+            let _ = a.cancel(&alarm);
+            let _ = a.cancel(&worker);
+            return Err(error("native job limit"));
+        }
+        a.delegate_to_executor(&alarm);
+        a.delegate_to_executor(&worker);
+        if wait == 0 {
+            response(&id, None, 0, 0)
+        } else {
+            Ok(CallOutcome::Pending(request))
+        }
+    }
+
+    pub(in crate::cli) fn native_page(
+        &self,
+        c: &CallContext,
+        id: &ObjectId,
+        offset: u64,
+        wait: bool,
+        cancel: bool,
+    ) -> Result<CallOutcome, CallError> {
+        let request = self.request_id()?;
+        let (result, pending) = self.native_jobs.with(|all| {
+            let j = all.get_mut(id).ok_or(CallError::InvalidArguments)?;
+            if j.caller.agent != c.agent || j.caller.activity != c.activity {
+                return Err(CallError::InvalidArguments);
+            }
+            if let Some(done) = &j.done {
+                let done = done.clone();
+                if offset <= done.bytes.len() as u64
+                    && offset.saturating_add(OUTPUT_CHUNK as u64) >= done.bytes.len() as u64
+                {
+                    all.remove(id);
+                }
+                return Ok((Some(done), false));
+            }
+            if offset != 0 {
+                return Err(CallError::InvalidArguments);
+            }
+            if wait && j.reader.is_some() {
+                return Err(CallError::InvalidArguments);
+            }
+            if cancel {
+                j.interrupted.store(true, Ordering::Release);
+            }
+            if wait {
+                j.reader = Some(Reader {
+                    request: request.clone(),
+                    offset,
+                    limit: OUTPUT_CHUNK,
+                    foreground: false,
+                });
+            }
+            Ok((None, wait))
+        })?;
+        if pending {
+            Ok(CallOutcome::Pending(request))
+        } else {
+            response(id, result.as_deref(), offset, OUTPUT_CHUNK)
+        }
+    }
+
+    pub(in crate::cli) fn advance_native(&self, activity: &Activity) -> Result<(), CallError> {
+        let id = activity
+            .start
+            .input
+            .as_ref()
+            .ok_or(CallError::InvalidArguments)?;
+        let a = &self.s.activities;
+        let now = self.s.clock.now_ns();
+        let alarm = self.native_jobs.with(|all| {
+            let j = all.get_mut(id)?;
+            if activity.id != j.alarm {
+                return None;
+            }
+            let reader = if now >= j.wait_until
+                && j.done.is_none()
+                && j.reader.as_ref().is_some_and(|r| r.foreground)
+            {
+                j.reader.take()
+            } else {
+                None
+            };
+            Some((j.caller.activity.clone(), j.wait_until, reader))
+        });
+        if let Some((owner, until, reader)) = alarm {
+            if now < until {
+                return a
+                    .wait(
+                        &activity.id,
+                        activity.resume.clone(),
+                        WaitCondition::Timer { deadline_ns: until },
+                    )
+                    .map_err(error);
+            }
+            if let Some(r) = reader {
+                self.send_native(&owner, r.request, response(id, None, 0, 0))?;
+            }
+            return a
+                .finish(&activity.id, EndState::Completed(None))
+                .map_err(error);
+        }
+        let task = self.native_jobs.with(|all| {
+            let j = all.get_mut(id)?;
+            if j.worker != activity.id {
+                return None;
+            }
+            Some((
+                j.caller.clone(),
+                j.command.take()?,
+                j.deadline,
+                j.interrupted.clone(),
+                j.alarm.clone(),
+            ))
+        });
+        let Some((caller, command, deadline, interrupted, timer)) = task else {
+            return a
+                .finish(&activity.id, EndState::Completed(None))
+                .map_err(error);
+        };
+        let mut result = match a.get_shared(&caller.activity) {
+            Ok(parent) if !matches!(parent.state, State::Ended(_)) => self
+                .execute_native(
+                    &caller,
+                    &parent.start,
+                    &command.src,
+                    &command.cwd,
+                    &command.mode,
+                    deadline,
+                    &interrupted,
+                )
+                .unwrap_or_else(|e| Output::error(125, reason(e))),
+            _ => Output::error(130, "owner ended"),
+        };
+        let mut bytes = result.stdout;
+        bytes.append(&mut result.stderr);
+        let finished = self.s.clock.now_ns();
+        // Deciding who owns the first reply and publishing the result are
+        // one operation. A late alarm cannot send another running response.
+        let ready = self.native_jobs.with(|all| {
+            let j = all.get_mut(id)?;
+            let state = if finished >= deadline {
+                "timed_out"
+            } else if interrupted.load(Ordering::Acquire) {
+                "cancelled"
+            } else {
+                "completed"
+            };
+            let done = Arc::new(Completion {
+                bytes,
+                state,
+                code: (state == "completed").then_some(result.status as i64),
+            });
+            j.done = Some(done.clone());
+            let r = j.reader.take()?;
+            let late = r.foreground && finished >= j.wait_until && finished < deadline;
+            if !late && done.bytes.len() <= r.limit {
+                all.remove(id);
+            }
+            Some((r, (!late).then_some(done)))
+        });
+        let _ = a.cancel(&timer);
+        if let Some((r, done)) = ready {
+            self.send_native(
+                &caller.activity,
+                r.request,
+                response(id, done.as_deref(), r.offset, r.limit),
+            )?;
+        }
+        a.finish(&activity.id, EndState::Completed(None))
+            .map_err(error)
+    }
+    fn send_native(
+        &self,
+        owner: &ObjectId,
+        request: ObjectId,
+        result: Result<CallOutcome, CallError>,
+    ) -> Result<(), CallError> {
+        if !self
+            .s
+            .activities
+            .get_shared(owner)
+            .is_ok_and(|a| !matches!(a.state, State::Ended(_)))
+        {
+            return Ok(());
+        }
+        self.s
+            .host
+            .deliver_reply(owner, Reply::Interface { request, result })
+            .map_err(CallError::Failed)
+    }
+}

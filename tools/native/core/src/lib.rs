@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 mod clock;
 mod commands;
 mod files;
+mod filters;
 mod packages;
 mod shell;
 pub const MAX_BYTES: usize = 1024 * 1024;

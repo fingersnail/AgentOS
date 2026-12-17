@@ -137,7 +137,8 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
           sourceJob = JSON.parse(item.content);
           job = sourceJob;
           if (control || (job.state === 'running' && shell && plan.terminal_observations?.includes(coordinate))) {
-            call.read = shellPage(call.read,job,item.tool_call_id);
+            call.read = shellPage(call.read,job,item.tool_call_id,
+              plan.execution === 'native-tools' && call.name === 'native_run');
             awaiting = null;
             if (job.state === 'running' || job.truncated) continue;
             const {prefix,...page} = call.read;

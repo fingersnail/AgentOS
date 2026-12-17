@@ -32,9 +32,15 @@ export function shellPageBytes(job) {
   return bytes;
 }
 
-export function shellPage(previous, job, source) {
-  assert.match(job.activity,/^activity_[0-9a-f]{32}$/);
-  assert.match(job.output,/^environment-region_[0-9a-f]{32}$/);
+export function shellPage(previous, job, source, native = false) {
+  if (native) {
+    assert.match(job.activity,/^native-job_[0-9a-f]{32}$/);
+    assert.equal(job.output,job.activity.replace(/^native-job_/, 'native-output_'));
+    assert.equal(job.version, job.state === 'running' ? 0 : 1);
+  } else {
+    assert.match(job.activity,/^activity_[0-9a-f]{32}$/);
+    assert.match(job.output,/^environment-region_[0-9a-f]{32}$/);
+  }
   assert.equal(job.stream,'stdout+stderr');
   for (const key of ['offset','next_offset','total_bytes','version'])
     assert(Number.isSafeInteger(job[key]) && job[key] >= 0,'invalid shell page '+key);

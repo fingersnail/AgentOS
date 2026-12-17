@@ -263,6 +263,8 @@ pub struct CommandLine {
     file_tickets: ThreadLock<BTreeMap<ObjectId, file::Ticket>>,
     #[cfg(feature = "native-tools")]
     native_sessions: ThreadLock<BTreeMap<ObjectId, native::Shell>>,
+    #[cfg(feature = "native-tools")]
+    native_jobs: ThreadLock<BTreeMap<ObjectId, native::Job>>,
 }
 
 impl CommandLine {
@@ -289,6 +291,8 @@ impl CommandLine {
             file_tickets: ThreadLock::new(BTreeMap::new()),
             #[cfg(feature = "native-tools")]
             native_sessions: ThreadLock::new(BTreeMap::new()),
+            #[cfg(feature = "native-tools")]
+            native_jobs: ThreadLock::new(BTreeMap::new()),
         });
         service.register_monitor()?;
         for spec in SPECS {
@@ -885,6 +889,14 @@ impl KernelInterface for CommandLine {
             #[cfg(feature = "native-tools")]
             ("native_run", [Value::Text(cmd), Value::Text(cwd), Value::Text(mode), Value::U64(wait), Value::U64(lifetime)]) => {
                 self.native_run(c, &a.start, cmd, cwd, mode, *wait, *lifetime)
+            }
+            #[cfg(feature = "native-tools")]
+            ("shell_output", [Value::Object(id), Value::U64(offset), Value::Bool(wait)]) if id.kind == native::TOKEN => {
+                self.native_page(c,id,*offset,*wait,false)
+            }
+            #[cfg(feature = "native-tools")]
+            ("shell_cancel", [Value::Object(id)]) if id.kind == native::TOKEN => {
+                self.native_page(c,id,0,true,true)
             }
             ("shell_run", [Value::Text(cmd), Value::U64(wait), Value::U64(lifetime), Value::Bool(closed)]) => {
                 self.start(c, env, cmd, *wait, *lifetime, *closed)

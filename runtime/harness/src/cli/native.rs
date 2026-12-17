@@ -1,8 +1,11 @@
 //! Foreground native commands use the worker's current activity and bound
 //! regions. Never hold the session lock while dispatching or accessing a file.
 use super::*;
+mod jobs;
+use core::sync::atomic::{AtomicBool, Ordering};
 use iface_activity::{ReclamationResult, Start};
 use iface_harness::FileResult;
+pub(super) use jobs::{Job, TOKEN};
 use wagent_native_core::{MAX_BYTES, Result as CmdResult, Session, Stat, Workspace};
 
 pub(super) const SPEC: CallSpec = CallSpec {
@@ -32,6 +35,7 @@ struct View<'a> {
     caller: &'a CallContext,
     start: &'a Start,
     deadline: u64,
+    interrupted: &'a AtomicBool,
 }
 fn reason(e: impl core::fmt::Debug) -> String {
     format!("{e:?}")
@@ -64,7 +68,8 @@ impl View<'_> {
 
 impl Workspace for View<'_> {
     fn cancelled(&self) -> bool {
-        self.cli.s.clock.now_ns() >= self.deadline
+        self.interrupted.load(Ordering::Acquire)
+            || self.cli.s.clock.now_ns() >= self.deadline
             || !self
                 .cli
                 .s
@@ -204,34 +209,22 @@ impl Workspace for View<'_> {
 }
 
 impl CommandLine {
-    pub(super) fn native_run(
+    fn execute_native(
         &self,
         c: &CallContext,
         start: &Start,
         src: &str,
         cwd: &str,
         mode: &str,
-        wait: u64,
-        life: u64,
-    ) -> Result<CallOutcome, CallError> {
-        if !self.s.workspaces.owns_view(start)?
-            || life == 0
-            || wait == 0
-            || src.contains('\0')
-            || src.len() > MAX_BYTES
-            || self.s.max_job_lifetime_ms.is_some_and(|max| life > max)
-        {
-            return Err(CallError::InvalidArguments);
-        }
-        let deadline = life
-            .checked_mul(1_000_000)
-            .and_then(|n| self.s.clock.now_ns().checked_add(n))
-            .ok_or(CallError::InvalidArguments)?;
+        deadline: u64,
+        interrupted: &AtomicBool,
+    ) -> Result<wagent_native_core::Output, CallError> {
         let mut view = View {
             cli: self,
             caller: c,
             start,
             deadline,
+            interrupted,
         };
         let mut shell = match mode {
             "once" | "start" => {
@@ -241,13 +234,7 @@ impl CommandLine {
                     .map_err(error)?
                     .is_some_and(|s| s.dir && s.mode & 0o100 != 0)
                 {
-                    return Ok(answer(file::reply(
-                        "completed",
-                        Some(1),
-                        0,
-                        20,
-                        b"invalid working dir\n",
-                    )));
+                    return Ok(wagent_native_core::Output::error(1, "invalid working dir"));
                 }
                 session.env.insert("HOME".into(), "/tmp".into());
                 session.env.insert("PATH".into(), "/usr/bin:/bin".into());
@@ -282,7 +269,7 @@ impl CommandLine {
                 .ok_or(CallError::InvalidArguments)?,
             _ => return Err(CallError::InvalidArguments),
         };
-        let mut result = shell.run(&mut view, &["bash".into(), "-c".into(), src.into()], &[]);
+        let result = shell.run(&mut view, &["bash".into(), "-c".into(), src.into()], &[]);
         let cancelled = view.cancelled();
         if mode != "once" {
             self.native_sessions.with(|all| {
@@ -293,21 +280,6 @@ impl CommandLine {
                 }
             });
         }
-        let mut bytes = result.stdout;
-        bytes.append(&mut result.stderr);
-        let state = if self.s.clock.now_ns() >= deadline {
-            "timed_out"
-        } else if cancelled {
-            "cancelled"
-        } else {
-            "completed"
-        };
-        Ok(answer(file::reply(
-            state,
-            (!cancelled).then_some(result.status as i64),
-            0,
-            bytes.len(),
-            &bytes[..bytes.len().min(OutputPage::PREVIEW.limit)],
-        )))
+        Ok(result)
     }
 }

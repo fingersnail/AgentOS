@@ -166,6 +166,42 @@ fn shell_run_checks_both_deadlines_before_dispatch() {
     }
 }
 
+#[cfg(feature = "native-tools")]
+#[test]
+fn native_job_tickets_are_private_and_waits_do_not_restart_the_command() {
+    use crate::tests::{test_registry, wake_start};
+    let r = test_registry();
+    let mut services = shell_services(&r);
+    services.max_job_lifetime_ms = Some(30000);
+    let activities = services.activities.clone();
+    activities.set_manual_claims(true);
+    let env = services.env.create().unwrap();
+    let start = wake_start(&env);
+    let caller = CallContext {
+        agent: start.agent.clone(),
+        activity: activities.create(start.clone()).unwrap(),
+    };
+    let cli = CommandLine::install(services).unwrap();
+    let run = |wait, life| cli.native_run(&caller, &start, "echo hello", "/", "once", wait, life);
+    for (wait, life) in [(0, 0), (0, 30001), (u64::MAX, 1)] {
+        assert_eq!(run(wait, life), Err(CallError::InvalidArguments));
+    }
+    let CallOutcome::Returned(reply) = run(0, 30000).unwrap() else { panic!() };
+    let Value::Text(text) = &reply[0] else { panic!() };
+    let v: Json = serde_json::from_str(text).unwrap();
+    assert_eq!(v["state"], "running");
+    assert_eq!(v["version"], 0);
+    let id = ObjectId::parse(v["activity"].as_str().unwrap()).unwrap();
+    let mut other = caller.clone();
+    other.activity.random ^= 1;
+    assert_eq!(cli.native_page(&other, &id, 0, true, true), Err(CallError::InvalidArguments));
+    assert_eq!(cli.native_page(&caller, &id, 1, false, false), Err(CallError::InvalidArguments));
+    assert_eq!(cli.native_page(&caller, &id, 0, false, false), Ok(CallOutcome::Returned(reply)));
+    assert!(matches!(cli.native_page(&caller, &id, 0, true, true), Ok(CallOutcome::Pending(_))));
+    assert_eq!(cli.native_page(&caller, &id, 0, true, false), Err(CallError::InvalidArguments));
+    assert!(matches!(run(10, 30000), Ok(CallOutcome::Pending(_))));
+}
+
 fn check_shell_launch(
     install: impl FnOnce(ShellServices) -> Result<Arc<CommandLine>, CallError>,
     expected_path: &'static str,

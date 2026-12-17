@@ -12,6 +12,10 @@ struct Monitor(Weak<CommandLine>);
 impl EntryExecutor for Monitor {
     fn execute(&self, activity: &Activity) -> Result<(), String> {
         let cli = self.0.upgrade().ok_or("shell service closed")?;
+        #[cfg(feature = "native-tools")]
+        if activity.start.input.as_ref().is_some_and(|i| i.kind == super::native::TOKEN) {
+            return cli.advance_native(activity).map_err(|e| format!("{e:?}"));
+        }
         cli.advance_monitor(activity).map_err(|e| format!("{e:?}"))
     }
 }
