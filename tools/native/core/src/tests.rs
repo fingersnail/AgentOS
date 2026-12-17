@@ -21,6 +21,22 @@ fn independent_sql_workers_have_private_connections_and_stack_budgets() {
     });
 }
 #[test]
+fn handing_off_an_owned_buffer_retains_the_allocation_and_the_limits() {
+    let mut fs = Memory::default();
+    let bytes = vec![42; MAX_BYTES];
+    let address = bytes.as_ptr();
+    fs.write_owned("/item", bytes, 0o600).unwrap();
+    assert_eq!(fs.files["/item"].1.as_ptr(), address);
+    assert!(fs.append_owned("/item", vec![0], 0o600).is_err());
+    assert!(
+        fs.write_owned("/other", vec![0; MAX_BYTES + 1], 0o600)
+            .is_err()
+    );
+    assert_eq!(fs.files["/item"].1.len(), MAX_BYTES);
+    assert_eq!(fs.files["/item"].0, 0o600);
+}
+
+#[test]
 fn pinned_revisions_for_sql_and_streaming_filters() {
     use alloc::rc::Rc;
     use core::cell::Cell;

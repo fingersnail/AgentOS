@@ -495,6 +495,12 @@ fn worker_publishes_the_committed_modes_and_empty_directories() {
     let (worker, mut trial) = f.trial(&message);
     let view = trial.view.clone();
     assert_eq!(desk.env.file_mode(&view, "/work/run").unwrap(), Some(0o644));
+    if model_harness::cli::NATIVE_TOOLS && desk.toolbox.is_none() {
+        for path in ["/new", "/work/new", "/tmp/new"] {
+            let policy = desk.env.local_directory(&view, path).unwrap().unwrap();
+            assert_eq!(policy.quota_bytes, desk.workspace_quota);
+        }
+    }
     assert_eq!(
         desk.env.lookup_file(&view, "/work/private").unwrap(),
         FileEntry::Directory

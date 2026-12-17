@@ -20,6 +20,11 @@ the program stream interfaces.
   Command names, arguments, input and results have bounded sizes. Workspaces
   signal cancellation through cancelled(). The wire adapter holds no global
   session or file state.
+  Workspaces may consume a producer buffer via `write_owned` or
+  `append_owned`. Borrowed adapters remain supported. On native-only workers
+  the assignment root inherits the workspace byte quota for local files.
+  An empty redirect can grow beyond the initial page. More specific quota
+  declarations take precedence. The command size and output limits still apply.
 
 Run `cargo test --locked -p wagent-native-core` for working examples. The
 shell subset is under development. Recursive script entry, pipelines, basic

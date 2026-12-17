@@ -72,6 +72,14 @@ pub trait Workspace {
     }
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn write(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()>;
+    /// A producer may hand its allocation to a workspace that owns the file
+    /// operation. Borrowing adapters need no extra allocation.
+    fn write_owned(&mut self, path: &str, data: Vec<u8>, mode: u16) -> Result<()> {
+        self.write(path, &data, mode)
+    }
+    fn append_owned(&mut self, path: &str, data: Vec<u8>, mode: u16) -> Result<()> {
+        self.append(path, &data, mode)
+    }
     /// Concurrent workspaces implement this at their own serialized EOF.
     /// The fallback is for single-writer adapters with readable files.
     fn append(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()> {
@@ -84,7 +92,7 @@ pub trait Workspace {
             return Err("file limit".into());
         }
         bytes.extend_from_slice(data);
-        self.write(path, &bytes, mode)
+        self.write_owned(path, bytes, mode)
     }
     fn mkdir(&mut self, path: &str, mode: u16) -> Result<()>;
     fn chmod(&mut self, path: &str, mode: u16) -> Result<()>;
@@ -267,7 +275,7 @@ impl Context<'_> {
         }
         Ok(())
     }
-    fn write(&mut self, p: &str, data: &[u8], append: bool) -> Result<()> {
+    fn write(&mut self, p: &str, data: impl Into<Vec<u8>>, append: bool) -> Result<()> {
         let mode = match self.fs.stat(p)? {
             Some(s) if !s.dir && s.mode & 0o200 != 0 => s.mode,
             Some(_) => return Err(format!("{p}: Permission denied")),
@@ -276,13 +284,14 @@ impl Context<'_> {
                 0o666 & !self.session.umask
             }
         };
+        let data = data.into();
         if data.len() > MAX_BYTES {
             return Err("file limit".into());
         }
         if append {
-            self.fs.append(p, data, mode)
+            self.fs.append_owned(p, data, mode)
         } else {
-            self.fs.write(p, data, mode)
+            self.fs.write_owned(p, data, mode)
         }
     }
     fn run(&mut self, argv: &[String], stdin: &[u8]) -> Output {
@@ -380,6 +389,9 @@ impl Workspace for Memory {
             .collect())
     }
     fn write(&mut self, p: &str, d: &[u8], mode: u16) -> Result<()> {
+        self.write_owned(p, d.to_vec(), mode)
+    }
+    fn write_owned(&mut self, p: &str, d: Vec<u8>, mode: u16) -> Result<()> {
         let used: usize = self
             .files
             .iter()
@@ -389,7 +401,7 @@ impl Workspace for Memory {
         if used + d.len() > 2 * MAX_BYTES || self.dirty.len() >= 4096 {
             return Err("workspace limit".into());
         }
-        self.files.insert(p.into(), (mode, d.to_vec()));
+        self.files.insert(p.into(), (mode, d));
         self.dirty.insert(p.into());
         Ok(())
     }

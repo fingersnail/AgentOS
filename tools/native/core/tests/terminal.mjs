@@ -103,6 +103,8 @@ function* packages() {
   completed(yield run("touch needle; chmod 000 needle; printf 'one\\nneedle\\n' > rows; grep -n needle rows && wc -c rows && wc -l rows"),0,'2:needle\n11 rows\n2 rows\n');
   completed(yield run("echo 's/needle/new/' > filter; sed -ffilter rows"),0,'one\nnew\n');
   completed(yield run("printf 'x=12\\nx+1\\n_*2\\n' | python3 -iq 2>prompts"),0,'13\n26\n');
+  completed(yield run("umask 027; python3 -c \"print('u'*131071)\" > original && cp original copy && printf '\\000\\377' >> copy && gzip -c copy > data.gz && gunzip -c data.gz > unpacked && wc -c original && wc -c unpacked && tail -c 2 unpacked | base64"),0,'131072 original\n131074 unpacked\nAP8=\n');
+  completed(yield run("find . -name unpacked -perm 0640 -print"),0,'./unpacked\n');
   completed(yield run("echo 'Goal 6 = 6. Proof. reflexivity. Qed.' > t.v; coqc t.v && coqchk t.vo"),0,'');
   completed(yield run("echo seed > a; python3 -c \"print(open('a').read().strip())\""),0,'seed\n');
   completed(yield run("mkdir calc; echo 'value=8' > calc/__init__.py; echo 'from . import more' > calc/__main__.py; echo 'from . import value' > calc/more.py; echo 'print(value+5)' >>calc/more.py; python3 -m calc"),0,'13\n');
@@ -172,7 +174,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,12,16,13,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,12,18,13,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

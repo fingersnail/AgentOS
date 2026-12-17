@@ -486,7 +486,7 @@ impl Context<'_> {
             self.fs.mkdir(p, *m)?;
         }
         for (p, data, mode) in writes {
-            self.fs.write(p, &data, mode)?;
+            self.fs.write_owned(p, data, mode)?;
         }
         for p in &r.removes {
             self.fs.remove(p)?;

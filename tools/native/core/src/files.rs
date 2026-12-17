@@ -344,7 +344,7 @@ impl Context<'_> {
                         } else {
                             old.map_or(info.mode & 0o777 & !self.session.umask, |s| s.mode)
                         };
-                        self.fs.write(&target, &data, mode)?;
+                        self.fs.write_owned(&target, data, mode)?;
                     }
                 }
             }

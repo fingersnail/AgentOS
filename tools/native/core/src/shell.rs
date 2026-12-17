@@ -518,7 +518,7 @@ impl Context<'_> {
                 Sink::Stdout => output.stdout.append(&mut data),
                 Sink::Stderr => output.stderr.append(&mut data),
                 Sink::File(p, append) if p != "/dev/null" && !data.is_empty() => {
-                    self.write(&p, &data, append || written.as_ref() == Some(&p))?;
+                    self.write(&p, data, append || written.as_ref() == Some(&p))?;
                     written = Some(p);
                 }
                 _ => {}

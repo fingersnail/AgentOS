@@ -452,13 +452,12 @@ impl Desk {
             if tmp == FileEntry::Absent {
                 self.env.mkdir(&trial.view, "/tmp", 0o700).map_err(err)?;
             }
-            // A redirect opens an empty file before its producer runs. Use
-            // the same quota-backed growable files as the attached workspace.
-            // A plain missing binding would fix the capacity at the first page.
-            if !matches!(tmp, FileEntry::File(_))
-                && self.env.local_directory(&trial.view, "/tmp").map_err(err)?.is_none()
-            {
-                self.env.set_local_directory(&trial.view, "/tmp", Some(iface_environment::LocalDirectory {
+            // A redirect opens an empty file before its producer runs. A
+            // missing binding filled at that point would fix its capacity at
+            // one page. Cover the worker's cwd and implicit parents too.
+            // More specific declarations retain their own quota.
+            if self.env.local_directory(&trial.view, "/").map_err(err)?.is_none() {
+                self.env.set_local_directory(&trial.view, "/", Some(iface_environment::LocalDirectory {
                     quota_bytes: self.workspace_quota,
                 })).map_err(err)?;
             }

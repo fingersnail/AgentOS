@@ -311,9 +311,12 @@ impl Workspace for View<'_> {
         Ok(names)
     }
     fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
+        self.write_owned(p, data.to_vec(), mode)
+    }
+    fn write_owned(&mut self, p: &str, bytes: Vec<u8>, mode: u16) -> CmdResult<()> {
         let previous = self.stat(p)?;
         let op = FileOperation::WriteWithMode {
-            bytes: data.to_vec(),
+            bytes,
             create_mode: mode,
         };
         match self.file(p, op)? {
@@ -326,8 +329,11 @@ impl Workspace for View<'_> {
         }
     }
     fn append(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
+        self.append_owned(p, data.to_vec(), mode)
+    }
+    fn append_owned(&mut self, p: &str, bytes: Vec<u8>, mode: u16) -> CmdResult<()> {
         let op = FileOperation::Append {
-            bytes: data.to_vec(),
+            bytes,
             create_mode: mode,
             max_len: MAX_BYTES as u64,
         };
