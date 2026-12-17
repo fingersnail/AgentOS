@@ -204,6 +204,11 @@ Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
 command discovery use the same installation directories.
+The `file` command recognizes empty files, ASCII, Bash scripts with a
+`#!/bin/bash` first line, and PNG headers. It checks the IHDR checksum,
+dimensions, bit depth, color type and interlace method. This identifies the
+format without decoding pixels. Use `view_image` to validate the image.
+Other binary data is reported as `data`.
 
 Top-level shell jobs use `Script::advance`. Sleep suspends the activity on
 the OS timer, saving the instruction position, branches, output and remaining

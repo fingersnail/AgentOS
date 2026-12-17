@@ -32,6 +32,8 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        "echo 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAFCAYAAABirU3bAAAADElEQVR4nGNgoAEAAABVAAHMDny0AAAAAElFTkSuQmCC' | base64 -d >blob; file blob >dest; cat dest",
+        r#"printf '#!/bin/bash\necho ok\n' >example.sh; file example.sh; head -50 example.sh >dest; name=dest; cat "$name""#,
         "mkdir -p one/sub/../../two/ && test -d one/sub && test -d two/ && echo done >dest; test ! -e dest/ && test ! -e missing/../dest && cat ./one/../dest",
         "echo first >dest; test ! -e dest/. && test ! -e dest/../dest && test ! -e absent/dir && echo second >>dest; cat dest",
         r#"n=7; set -- 23 -3; printf '%d\n' "$(($1 + $2 * n))" "$((0x10 + 031))" "$((2 * (9 - n)))" >dest; cat dest"#,

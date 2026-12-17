@@ -754,7 +754,10 @@ impl Context<'_> {
                 }
                 for f in a {
                     let d = self.read(&self.path(f)?)?;
-                    let kind = if d.starts_with(b"#!/bin/bash\n") {
+                    let png = image::png_description(&d);
+                    let kind = if let Some(label) = png.as_deref() {
+                        label
+                    } else if d.starts_with(b"#!/bin/bash\n") {
                         "Bourne-Again shell script, ASCII text executable"
                     } else if d.is_empty() {
                         "empty"

@@ -143,6 +143,15 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  completed(yield run("echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAC0lEQVR4nGNggAAAAAgAAbdYc5UAAAAASUVORK5CYII=' | base64 -d > picture; /native/bin/file picture"),0,'picture: PNG image data, 1 x 2, 8-bit/color RGB, non-interlaced\n');
+  completed(yield run("printf '#!/bin/bash\\necho ok\\n' > demo.sh && /native/bin/file demo.sh && head -50 demo.sh"),0,'demo.sh: Bourne-Again shell script, ASCII text executable\n#!/bin/bash\necho ok\n');
+  completed(yield run('name=demo.sh; cat "$name"'),0,'#!/bin/bash\necho ok\n');
+  const listing = yield run("chmod 750 demo.sh; chmod 640 picture; ls -la picture demo.sh");
+  assert.equal(listing.exit_code,0);
+  assert.match(listing.text,/^-rwxr-x--- .* demo\.sh\n-rw-r----- .* picture\n$/);
+  const deniedImage = yield run("chmod 000 picture; /native/bin/file picture");
+  assert.notEqual(deniedImage.exit_code,0);
+  assert.match(deniedImage.text,/Permission denied/);
   // Exercise the full shell -> worker -> interpreter -> SQL stack.
   completed(yield run(`cat >group.py <<'PY'
 import duckdb, pandas as pd
@@ -304,7 +313,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,32,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,37,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});
