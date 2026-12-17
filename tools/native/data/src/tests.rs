@@ -353,3 +353,72 @@ fn awk_patterns_state_and_error_paths() {
         assert!(r.writes.is_empty());
     }
 }
+
+#[test]
+fn rdf_projection_join_and_terms() {
+    let ttl = r#"
+        @prefix v: <urn:sample:> .
+        # Duplicate statements describe one triple.
+        v:a a v:City ; v:name "Brighton"@en, "Brighton"@fr ; v:zone v:w .
+        v:b a v:City ; v:name 'East' ; v:zone v:e .
+        v:c a v:City ; v:name "Saint, West" ; v:zone v:w .
+        v:w v:code "X\u0031" ; v:pop 15 .
+        v:e v:code "Q0" ; v:pop 7 .
+        v:e v:pop 7 .
+    "#;
+    let q = r#"PREFIX v: <urn:sample:>
+        SELECT DISTINCT ?name ?code WHERE {
+        ?place a v:City ; v:name ?name ; v:zone ?z .
+        ?z v:code ?code .
+        FILTER(CONTAINS(STR(?code),"X"))
+        FILTER(LANG(?name) != "fr")
+        } ORDER BY ?name"#;
+    let g = rdf::Graph::parse(ttl).unwrap();
+    assert_eq!(g.triples().count(), 14);
+    assert_eq!(g.select(q).unwrap().rows.len(), 2);
+    let result=g.select("PREFIX v:<urn:sample:> SELECT ?s WHERE { ?s v:pop ?pop . FILTER(?pop > 5) } ORDER BY DESC(?pop) OFFSET 1 LIMIT 1").unwrap();
+    assert_eq!(result.rows[0][0].as_ref().unwrap().value(), "urn:sample:e");
+    let r = run(
+        &[
+            "sparql",
+            "--data",
+            "g",
+            "--query",
+            "query",
+            "--results",
+            "csv",
+        ],
+        b"",
+        &[
+            ("/work/g", 0o440, ttl.as_bytes()),
+            ("/work/query", 0o640, q.as_bytes()),
+        ],
+    );
+    assert_eq!(
+        out(r),
+        b"name,code\r\nBrighton,X1\r\n\"Saint, West\",X1\r\n"
+    );
+    assert_eq!(
+        pipe(&["sparql", &q.replace("\"X\"", "\"Q\"")], ttl.as_bytes()),
+        b"?name\t?code\n\"East\"\t\"Q0\"\n"
+    );
+    assert!(g.select("SELECT ?a WHERE {?a v:code ?k}").is_err());
+    assert!(
+        g.select("SELECT ?a WHERE {SERVICE <urn:other> {?a ?b ?c}}")
+            .is_err()
+    );
+    assert!(rdf::Graph::parse("<urn:a> <urn:p> \"missing").is_err());
+    assert!(rdf::Graph::parse("<urn:a> <urn:p> ?v .").is_err());
+}
+#[test]
+fn rdf_distinct_and_repeated_variables() {
+    let g =
+        rdf::Graph::parse("<urn:a> <urn:p> <urn:a>, <urn:b> . <urn:b> <urn:p> <urn:b> .").unwrap();
+    for (q, n) in [
+        ("SELECT * WHERE {?x ?p ?x}", 2),
+        ("SELECT ?p WHERE {?x ?p ?z}", 3),
+        ("SELECT DISTINCT ?p WHERE {?x ?p ?z}", 1),
+    ] {
+        assert_eq!(g.select(q).unwrap().rows.len(), n);
+    }
+}

@@ -74,3 +74,34 @@ diff compares file or stdin bytes. Normal and unified hunks distinguish an
 unterminated final line. Use -L for labels. Without labels v1 has paths but
 no timestamps. The middle region after common ends is limited to 8 Mi cells
 in the edit matrix. Ambiguous shortest edits can differ from GNU diff.
+
+## RDF
+
+Use rdf::Graph::parse(ttl), graph.triples() and graph.select(query) for
+typed results. The sparql command accepts --data FILE (default stdin),
+--query FILE or a SELECT expression, and --results tsv or csv. The graph
+deduplicates triples. The query engine joins repeated variables, preserves
+solution multiplicity, then applies group filters, ordering, projection,
+DISTINCT, OFFSET and LIMIT. It supports explicit prefixes, predicate and object lists,
+escaped strings, language tags, typed literals, STR, CONTAINS, boolean
+comparisons and string operations. Supply absolute IRIs. BASE, nested blank
+node lists, collections, inference, OPTIONAL, UNION, aggregate expressions,
+property paths, updates and remote endpoints are outside this subset.
+No Python bindings are installed by this crate.
+
+## Verification
+
+Run the Rust library tests and build a fresh data probe as documented in
+[the native-tools harness](../../../tests/native-tools/README.md).
+Run the following as an unprivileged user with a private TMPDIR, Python
+3.11+ with SQLite serialize/deserialize and RDFLib 7, GNU text tools,
+awk, rg, jq, gzip and QEMU. The Python program uses only synthetic data.
+Reference tools run in the test process outside the guest.
+
+```sh
+python3 -B tools/native/data/tests/differential.py "$SCRATCH/data/probe.elf"
+```
+
+Each request boots the real no_std adapter under the harness VM lease.
+The test compares streams, status and mutations, checks permission denial
+and uses independent SQLite, RDF, CSV and gzip implementations as readers.

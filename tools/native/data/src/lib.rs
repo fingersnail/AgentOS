@@ -15,6 +15,7 @@ mod awk;
 pub mod codec;
 mod diff;
 mod jq;
+pub mod rdf;
 mod search;
 pub mod sql;
 mod text;
@@ -278,6 +279,7 @@ pub fn owns(cmd: &str) -> bool {
             | "csvjson"
             | "awk"
             | "diff"
+            | "sparql"
             | "sqlite3"
             | "jq"
             | "grep"
@@ -313,6 +315,7 @@ pub fn execute(r: &Request) -> Option<Reply> {
             }
             "awk" => awk::run(&mut c, &args),
             "diff" => diff::run(&mut c, &args),
+            "sparql" => rdf::run(&mut c, &args),
             "sqlite3" => sql::run(&mut c, &args),
             "jq" => jq::run(&mut c, &args),
             "grep" | "fgrep" | "egrep" | "rg" => search::grep(&mut c, cmd, &args),
