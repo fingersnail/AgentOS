@@ -615,9 +615,11 @@ impl Vm<'_> {
 }
 
 // Iteration over a suspended generator must not consume past a break or a
-// short-circuit. Only ordinary collections produce a snapshot here.
+// short-circuit. A list iterator looks up the next value by index on each
+// step, even when the body has mutated the list in the meantime.
 pub(super) enum Values {
     Snapshot(alloc::vec::IntoIter<V>),
+    Sequence(usize, usize),
     Suspended(usize),
     Iter(usize),
 }
@@ -625,6 +627,14 @@ impl Values {
     pub(super) fn advance(&mut self, vm: &mut Vm<'_>) -> R<Option<V>> {
         match self {
             Self::Snapshot(it) => Ok(it.next()),
+            Self::Sequence(id, index) => {
+                let Object::Seq(_, xs) = &vm.arena[*id] else {
+                    unreachable!()
+                };
+                let value = xs.get(*index).cloned();
+                *index += usize::from(value.is_some());
+                Ok(value)
+            }
             Self::Iter(id) => {
                 let Object::Iter(xs, at) = &vm.arena[*id] else {
                     unreachable!()
@@ -651,16 +661,37 @@ impl Vm<'_> {
         {
             return Ok(Values::Iter(*id));
         }
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Seq('[' | '(', _))
+        {
+            return Ok(Values::Sequence(*id, 0));
+        }
         let items = self.items(v)?;
         self.charge(items.len() * core::mem::size_of::<V>())?;
         Ok(Values::Snapshot(items.into_iter()))
     }
-    pub(super) fn generator(&mut self, scope: usize, body: Block) -> R<V> {
+    pub(super) fn consume(&mut self, v: &V) -> R<Vec<V>> {
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Generator(..))
+        {
+            let mut out = vec![];
+            while let Some(x) = self.resume_generator(*id, false)? {
+                limited(out.len() + 1, ITEMS)?;
+                out.push(x);
+            }
+            return Ok(out);
+        }
+        self.items(v)
+    }
+    pub(super) fn generator(&mut self, scope: usize, body: Block, first: Option<Values>) -> R<V> {
         self.charge(512)?;
         let frame = Task {
             scope,
             exc: String::new(),
-            stack: vec![Op::Block(body, 0)],
+            stack: vec![match first {
+                Some(it) => Op::Loop(body, 0, Some(it)),
+                None => Op::Block(body, 0),
+            }],
             flow: Ok(Next),
             wait: None,
             yielded: None,

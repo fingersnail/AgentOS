@@ -36,7 +36,14 @@ is safe Rust with no_std and alloc. No program stream is generated.
   smaller limit. Owner permission bits govern input access and changes.
   Supply files referenced by a script as well as the script itself.
   A native slot uses an arena for cyclic references, reclaimed on exit.
-  Logical allocation guards do not measure total allocator overhead.
+  The interpreter allows five million execution steps and a 64 MiB logical
+  allocation budget. It returns the binding charge on popping an uncaptured
+  call frame. Logical allocation guards do not measure allocator overhead.
+* Assignments to workspace module attributes update the imported module.
+  Built-in modules are read-only. Percent formatting accepts plain s, r and
+  integer d, f and e with optional precision, and doubled percent signs.
+  base64.b64decode accepts wrapped input by default and rejects non-alphabet
+  characters with validate=True. Wire base64 always uses strict decoding.
 * Native CSV, JSON, base64, calendar and frame operators include timestamp
   parsing, normalization, inner joins, filtering, nullable conversions,
   grouping, column mapping and record conversion. The flat Parquet reader
@@ -73,9 +80,9 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * Sequence sorting accepts tuple and list keys. Iterators, reduce, chain,
   rational arithmetic, compensated floating sums and calendar operations
   cover common in-memory loops. Comprehensions can use
-  multiple dependent iterables and filters. Generator comprehensions evaluate
-  the source eagerly. Functions with yield statements suspend and resume
-  on demand. next, for, explicit close, nested loops and finally handlers
+  multiple dependent iterables and filters. Generator expressions bind the outer iterator immediately and
+  evaluate filters, nested iterables and results on demand. Functions
+  with yield statements also suspend and resume on demand. next, for, explicit close, nested loops and finally handlers
   share the interpreter's continuation stack. Supported deque operations
   include append, appendleft, pop, popleft and clear. The interpreter
   does not implement send, throw, yield from, automatic generator
@@ -184,3 +191,6 @@ Signature API. Use tests/signature.py for CPython comparisons.
 
 Run tests/iteration.py to compare partial consumption, generator cleanup,
 exceptions and deque traversal.
+
+Use tests/formatting.py for module attribute updates, percent formatting,
+lazy short-circuiting, arithmetic evaluation order and base64 validation.

@@ -98,6 +98,7 @@ pub(crate) struct Scope {
     parent: Option<usize>,
     bindings: BTreeMap<String, usize>,
     captured: bool,
+    frame_charge: usize,
 }
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
@@ -211,7 +212,10 @@ impl<'a> Vm<'a> {
     // Only recycle an uncaptured synchronous frame at the top of the stack.
     pub(super) fn leave_local(&mut self, caller: usize) {
         if self.at + 1 == self.scopes.len() && !self.scopes[self.at].captured {
-            self.scopes.pop();
+            // Release only the charge for the dropped bindings. The values
+            // they reference may still be in the arena or held by the caller.
+            let frame = self.scopes.pop().unwrap();
+            self.budget += frame.frame_charge;
         }
         self.at = caller;
     }
@@ -655,13 +659,27 @@ impl<'a> Vm<'a> {
                 Ok(())
             }
             E::Collect('(' | '[', v) => {
-                let items = self.items(&val)?;
+                let items = self.consume(&val)?;
                 if v.len() != items.len() {
                     return Err("ValueError: unpacking length".into());
                 }
                 for (k, x) in v.iter().zip(items) {
                     self.assign(k, x)?
                 }
+                Ok(())
+            }
+            E::Dot(a, attr) => {
+                let Module(name) = self.eval(a)? else {
+                    return Err("AttributeError: assignment requires a source module".into());
+                };
+                let id = *self
+                    .modules
+                    .get(&name)
+                    .ok_or("AttributeError: read-only native module")?;
+                if !self.scopes[id].vars.contains_key(attr) {
+                    self.charge(128 + attr.len())?
+                }
+                self.scopes[id].vars.insert(attr.clone(), val);
                 Ok(())
             }
             E::Index(a, b) => {
@@ -681,6 +699,20 @@ impl<'a> Vm<'a> {
         let res = self.expr(e);
         self.depth -= 1;
         res
+    }
+    fn load_name(&self, n: &str) -> R<V> {
+        self.lookup(n)
+            .or_else(|| builtin(n).then(|| Builtin(n.into())))
+            .ok_or_else(|| format!("NameError: name '{n}' is not defined"))
+    }
+    fn operand(&mut self, operand: &syntax::Operand) -> R<V> {
+        use syntax::Operand::*;
+        match operand {
+            Name(n) => self.load_name(n),
+            Integer(n) => Ok(I(*n)),
+            Float(f) => Ok(F(*f)),
+            Expr(e) => self.eval(e),
+        }
     }
     fn expr(&mut self, e: &Ex) -> R<V> {
         match e.as_ref() {
@@ -720,10 +752,7 @@ impl<'a> Vm<'a> {
                             .map_err(|_| "OverflowError: integer literal".into())
                     }
                 }
-                _ => self
-                    .lookup(n)
-                    .or_else(|| builtin(n).then(|| Builtin(n.clone())))
-                    .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
+                _ => self.load_name(n),
             },
             E::Text(s) => {
                 self.charge(s.len())?;
@@ -755,6 +784,11 @@ impl<'a> Vm<'a> {
             E::Choice(c, a, b) => {
                 let v = self.eval(c)?;
                 self.eval(if self.truth(&v) { a } else { b })
+            }
+            E::Arithmetic(op, a, b) => {
+                let x = self.operand(a)?;
+                let y = self.operand(b)?;
+                self.bin(op, x, y)
             }
             E::Binary(op, a, b) => {
                 if matches!(op.as_str(), "==" | "!=" | "<" | ">" | ">=" | "<=")
@@ -799,6 +833,21 @@ impl<'a> Vm<'a> {
                     v.push(self.eval(x)?)
                 }
                 self.collect(*k, v)
+            }
+            E::Generator(body) => {
+                let Stmt::For(_, first, _, _) = &body[0] else {
+                    unreachable!()
+                };
+                let outer = self.eval(first)?;
+                let iter = self.iter_values(&outer)?;
+                self.charge(256)?;
+                let scope = self.scopes.len();
+                self.scopes.push(Scope {
+                    parent: Some(self.at),
+                    frame_charge: 256,
+                    ..Scope::default()
+                });
+                self.generator(scope, body.clone(), Some(iter))
             }
             E::Comp(k, item, clauses) => {
                 self.charge(256)?;
@@ -870,7 +919,7 @@ impl<'a> Vm<'a> {
                     let v = self.eval(x)?;
                     match k.as_str() {
                         "" => values.push(v),
-                        "*" => values.extend(self.items(&v)?),
+                        "*" => values.extend(self.consume(&v)?),
                         "**" => {
                             for (key, v) in self.pairs(&v)? {
                                 kwargs.insert(key.string()?.into(), v);
@@ -929,14 +978,15 @@ impl<'a> Vm<'a> {
                 if it.next().is_some() || !kw.is_empty() {
                     return Err("TypeError: unexpected argument".into());
                 }
-                self.charge(128 + scope.vars.len() * 128)?;
+                scope.frame_charge = 128 + scope.vars.len() * 128;
+                self.charge(scope.frame_charge)?;
                 let old = self.at;
                 self.at = self.scopes.len();
                 self.scopes.push(scope);
                 if fun.decl.generator {
                     let scope = self.at;
                     self.at = old;
-                    return self.generator(scope, fun.body);
+                    return self.generator(scope, fun.body, None);
                 }
                 if fun.async_ {
                     let scope = self.at;

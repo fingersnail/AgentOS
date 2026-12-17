@@ -633,3 +633,103 @@ print(next(g),[i for i in g if i>2],next(g,None))
 "#;
     assert_eq!(success(src), "1 [3, 4, 5, 6, 7] None\n");
 }
+
+#[test]
+fn generators_bind_outer_iterator_early_and_short_circuit_each_level() {
+    assert_eq!(
+        success(
+            r#"seen=[]
+def note(i):
+    seen.append(i)
+    return i
+nums=[1,2,3]
+g=(note(x+y) for x in nums if x>1 for y in range(offset))
+nums=[]
+offset=2
+print(seen)
+print(next(g),any(g),list(g),seen)
+print(all(any(j==i for j in range(4)) for i in range(6)))
+print(any(1/x for x in [2,0]),all(x and 1/x for x in [0,2]))
+"#
+        ),
+        "[]\n2 True [3, 4] [2, 3, 3, 4]\nFalse\nTrue False\n"
+    );
+}
+
+#[test]
+fn frame_accounting_excludes_popped_frames_but_keeps_captures_and_returned_objects() {
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    vm.main(&[
+        "python".into(),
+        "-c".into(),
+        "def step(x): return x*2.0+1\ndef keep(x): return lambda: x\ndef wrap(x): return [x]"
+            .into(),
+    ])
+    .unwrap();
+    let start = vm.budget;
+    let step = vm.lookup("step").unwrap();
+    for i in 0..1000 {
+        assert_eq!(
+            vm.call(step.clone(), vec![V::I(i)], Kw::new()).unwrap(),
+            V::F((i * 2 + 1) as f64)
+        );
+    }
+    assert_eq!(vm.budget, start);
+    let closure = vm
+        .call(vm.lookup("keep").unwrap(), vec![V::I(15)], Kw::new())
+        .unwrap();
+    let kept = vm.budget;
+    assert!(kept < start);
+    let output = vm
+        .call(vm.lookup("wrap").unwrap(), vec![closure], Kw::new())
+        .unwrap();
+    assert!(vm.budget < kept);
+    let inner = vm.items(&output).unwrap().remove(0);
+    assert_eq!(vm.call(inner, vec![], Kw::new()).unwrap(), V::I(15));
+}
+
+#[test]
+fn source_module_assignment_and_percent_formatting() {
+    let mut req = request(&[
+        "python3",
+        "-c",
+        r#"import sample
+f=sample.f
+sample.f=lambda x: 3*x
+sample.tag='ok'
+print('%s %d %.2e %.1f %%' % (sample.tag,f(5),sample.go(5),3.1))
+print(True&False,True|False,True^True)
+"#,
+    ]);
+    req["files"] = json!({"/app/sample.py":{"mode":420,"data_b64":B64.encode("def f(x): return x+1\ndef go(x): return f(x)\n")}});
+    let r = wire(req);
+    assert_eq!(
+        stream(&r, "stdout_b64"),
+        "ok 6 1.50e+01 3.1 %\nFalse True False\n"
+    );
+    assert_eq!(r["status"], 0);
+    assert_eq!(run("import math\nmath.sin=0")["status"], 1);
+    assert_eq!(run("print('%s' % (1,2))")["status"], 1);
+}
+
+#[test]
+fn base64_data_and_wire_have_separate_validators() {
+    assert_eq!(
+        success("import base64\nprint(base64.b64decode('Y! W\\nJj\\n').decode())"),
+        "abc\n"
+    );
+    for code in [
+        "'Y WJj',validate=True",
+        "'YQ==q',validate=True",
+        "'YQ='",
+        "'表'",
+    ] {
+        assert_eq!(
+            run(&format!("import base64\nbase64.b64decode({code})"))["status"],
+            1
+        );
+    }
+    let mut req = request(&["python3", "-"]);
+    req["stdin_b64"] = "Y WJj".into();
+    assert_ne!(wire(req)["status"], 0);
+}

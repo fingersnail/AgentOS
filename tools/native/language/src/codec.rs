@@ -4,6 +4,57 @@ use super::*;
 use crate::builtins::arg;
 use Object::*;
 use V::*;
+
+// Python ignores non-alphabet bytes by default. The v1 transport keeps
+// its independent, strict base64 decoder.
+fn python_base64(input: &[u8], strict: bool) -> R<Vec<u8>> {
+    const INVALID: &str = "binascii.Error: invalid base64";
+    let mut result = Vec::with_capacity(input.len() / 4 * 3);
+    let (mut offset, mut previous, mut pads) = (0, 0u8, 0);
+    for (i, &c) in input.iter().enumerate() {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                if offset < 2 {
+                    if strict {
+                        return Err(INVALID.into());
+                    }
+                    continue;
+                }
+                pads += 1;
+                if offset + pads == 4 {
+                    if strict && i + 1 < input.len() {
+                        return Err(INVALID.into());
+                    }
+                    return Ok(result);
+                }
+                continue;
+            }
+            _ if strict => return Err(INVALID.into()),
+            _ => continue,
+        };
+        if strict && pads > 0 {
+            return Err(INVALID.into());
+        }
+        pads = 0;
+        match offset {
+            1 => result.push(previous << 2 | digit >> 4),
+            2 => result.push(previous << 4 | digit >> 2),
+            3 => result.push(previous << 6 | digit),
+            _ => {}
+        }
+        previous = digit;
+        offset = (offset + 1) % 4;
+    }
+    if offset != 0 {
+        return Err(INVALID.into());
+    }
+    Ok(result)
+}
 pub fn csv_rows(text: &str, sep: char) -> R<Vec<Vec<String>>> {
     let mut rows = vec![];
     let mut row = vec![];
@@ -171,6 +222,7 @@ impl Vm<'_> {
                     "json.dump" | "json.dumps",
                     "indent" | "ensure_ascii" | "sort_keys" | "separators" | "default"
                 ) | ("csv.writer" | "csv.reader" | "csv.DictReader", "delimiter")
+                    | ("base64.b64decode", "validate")
             ) {
                 return Err(format!("NotImplementedError: {n} {key}"));
             }
@@ -209,7 +261,12 @@ impl Vm<'_> {
                 let Bytes(b) = x else {
                     return Err("TypeError: bytes required".into());
                 };
-                limited(b.len() * 4 / 3, MAX)?;
+                if a.len() != 1 {
+                    return Err("NotImplementedError: base64 altchars".into());
+                }
+                let size = b.len().div_ceil(3) * 4;
+                limited(size, MAX)?;
+                self.charge(size)?;
                 Ok(Bytes(B64.encode(b).into_bytes().into()))
             }
             "base64.b64decode" => {
@@ -218,11 +275,15 @@ impl Vm<'_> {
                 } else {
                     x.string()?.as_bytes()
                 };
-                Ok(Bytes(
-                    B64.decode(input)
-                        .map_err(|_| "Error: invalid base64")?
-                        .into(),
-                ))
+                if a.len() != 1 {
+                    return Err("NotImplementedError: base64 altchars".into());
+                }
+                if matches!(x, S(_)) && !input.is_ascii() {
+                    return Err("ValueError: string must be ASCII".into());
+                }
+                let strict = kw.get("validate").is_some_and(|v| self.truth(v));
+                self.charge(input.len() / 4 * 3)?;
+                Ok(Bytes(python_base64(input, strict)?.into()))
             }
             "csv.writer" | "csv.reader" | "csv.DictReader" => {
                 let sep = kw

@@ -10,8 +10,39 @@ pub struct Clause {
     pub iterable: Ex,
     pub filters: Vec<Ex>,
 }
+// Arithmetic instructions can read a binding directly or carry a literal.
+// Compound arguments still run in source order, including any side effects.
+#[derive(Debug)]
+pub enum Operand {
+    Name(String),
+    Integer(i64),
+    Float(f64),
+    Expr(Ex),
+}
+impl From<Ex> for Operand {
+    fn from(expr: Ex) -> Self {
+        if let E::Atom(s) = &*expr {
+            if name(s) && !matches!(s.as_str(), "True" | "False" | "None") {
+                return Self::Name(s.clone());
+            }
+            if let Ok(n) = s.parse() {
+                return Self::Integer(n);
+            }
+            if s.contains(['.', 'E', 'e'])
+                && let Ok(x) = s.parse()
+            {
+                return Self::Float(x);
+            }
+        }
+        // Keep unrecognized literals on the normal path, where errors are
+        // raised only if this instruction is reached.
+        Self::Expr(expr)
+    }
+}
+
 #[derive(Debug)]
 pub enum E {
+    Arithmetic(String, Operand, Operand),
     Atom(String),
     Text(String),
     Fmt(Vec<(Ex, String)>),
@@ -25,6 +56,7 @@ pub enum E {
     Call(Ex, Vec<(String, Ex)>),
     Collect(char, Vec<Ex>),
     Comp(char, Ex, Vec<Clause>),
+    Generator(Block),
     Lambda(Vec<(String, Option<Ex>)>, Ex),
 }
 #[derive(Debug, Default)]
@@ -424,7 +456,11 @@ impl P {
                 op += " not"
             }
             let b = self.expr(if prec == 12 { prec } else { prec + 1 })?;
-            a = Rc::new(E::Binary(op, a, b))
+            a = Rc::new(if matches!(op.as_str(), "+" | "-" | "*" | "/") {
+                E::Arithmetic(op, a.into(), b.into())
+            } else {
+                E::Binary(op, a, b)
+            })
         }
         self.depth -= 1;
         Ok(a)
@@ -595,6 +631,25 @@ impl P {
             if !self.take("for") {
                 break;
             }
+        }
+        if mode == 'g' {
+            // Lower once into the same suspended loops as a function with yield.
+            // The caller binds only the outermost iterator at construction.
+            let mut body: Block = vec![Stmt::Yield(item)].into();
+            let empty: Block = Rc::from([]);
+            for clause in clauses.into_iter().rev() {
+                for filter in clause.filters.into_iter().rev() {
+                    body = vec![Stmt::If(filter, body, empty.clone())].into();
+                }
+                body = vec![Stmt::For(
+                    clause.target,
+                    clause.iterable,
+                    body,
+                    empty.clone(),
+                )]
+                .into();
+            }
+            return Ok(Rc::new(E::Generator(body)));
         }
         Ok(Rc::new(E::Comp(mode, item, clauses)))
     }

@@ -500,9 +500,6 @@ impl Vm<'_> {
         Err("TypeError: expected mapping".into())
     }
     pub fn collect(&mut self, k: char, mut v: Vec<V>) -> R<V> {
-        if k == 'g' {
-            return self.alloc(Iter(v, core::cell::Cell::new(0)));
-        }
         if k == '{' {
             let d = self.alloc(Map(vec![]))?;
             for pair in v.chunks_exact(2) {
@@ -640,7 +637,75 @@ impl Vm<'_> {
         let a = self.items(&v)?;
         Ok(a[idx(i, a.len())?].clone())
     }
+    fn interpolate(&mut self, template: &str, args: &V) -> R<V> {
+        let values = if let Obj(i) = args
+            && let Seq('(', v) = &self.arena[*i]
+        {
+            v.as_slice()
+        } else {
+            core::slice::from_ref(args)
+        };
+        let mut values = values.iter();
+        let mut chars = template.chars().peekable();
+        let mut s = String::new();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                s.push(c);
+                continue;
+            }
+            if chars.next_if_eq(&'%').is_some() {
+                s.push('%');
+                continue;
+            }
+            let v = values
+                .next()
+                .ok_or("TypeError: not enough arguments for format string")?;
+            let mut spec = String::new();
+            if chars.next_if_eq(&'.').is_some() {
+                spec.push('.');
+                while let Some(x) = chars.next_if(char::is_ascii_digit) {
+                    spec.push(x);
+                }
+                limited(spec.len(), 4)?;
+            }
+            let part = match chars.next().ok_or("ValueError: incomplete format")? {
+                'r' if spec.is_empty() => self.show(v, true)?,
+                's' if spec.is_empty() => self.show(v, false)?,
+                'd' if spec.is_empty() => v.int()?.to_string(),
+                c @ ('f' | 'e') => {
+                    if spec.is_empty() {
+                        spec.push_str(".6")
+                    }
+                    spec.push(c);
+                    self.format(v, &spec)?
+                }
+                _ => return Err("NotImplementedError: percent format".into()),
+            };
+            limited(s.len() + part.len(), MAX)?;
+            s += &part;
+        }
+        if values.next().is_some() {
+            return Err("TypeError: not all arguments converted".into());
+        }
+        limited(s.len(), MAX)?;
+        self.charge(s.len())?;
+        Ok(S(s.into()))
+    }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if op == "%"
+            && let S(template) = &x
+        {
+            return self.interpolate(template, &y);
+        }
+        if let (B(l), B(r)) = (&x, &y)
+            && matches!(op, "&" | "|" | "^")
+        {
+            return Ok(B(match op {
+                "&" => l & r,
+                "|" => l | r,
+                _ => l ^ r,
+            }));
+        }
         if op == "/" && (matches!(&x, Path(_)) || matches!(&y, Path(_))) {
             return paths::joined(&x, &y);
         }
@@ -1340,7 +1405,7 @@ impl Vm<'_> {
                     }
                     "join" => {
                         let mut buf = String::new();
-                        for (i, x) in self.items(x()?)?.iter().enumerate() {
+                        for (i, x) in self.consume(x()?)?.iter().enumerate() {
                             if i != 0 {
                                 buf += s
                             }
@@ -1456,7 +1521,7 @@ impl Vm<'_> {
                 }
             }
             "functools.reduce" if (2..=3).contains(&a.len()) => {
-                let mut vals = self.items(y()?)?.into_iter();
+                let mut vals = self.consume(y()?)?.into_iter();
                 let mut value = a
                     .get(2)
                     .cloned()
@@ -1470,7 +1535,7 @@ impl Vm<'_> {
             "itertools.chain" => {
                 let mut out = vec![];
                 for arg in &a {
-                    out.extend(self.items(arg)?);
+                    out.extend(self.consume(arg)?);
                     limited(out.len(), ITEMS)?
                 }
                 self.alloc(Iter(out, core::cell::Cell::new(0)))?
@@ -1554,16 +1619,7 @@ impl Vm<'_> {
             "list" | "tuple" | "set" => {
                 let mut v = vec![];
                 if let Some(x) = a.first() {
-                    if let Obj(id) = x
-                        && matches!(self.arena[*id], Generator(..))
-                    {
-                        while let Some(item) = self.resume_generator(*id, false)? {
-                            limited(v.len() + 1, ITEMS)?;
-                            v.push(item);
-                        }
-                    } else {
-                        v = self.items(x)?
-                    }
+                    v = self.consume(x)?
                 }
                 self.collect(
                     match n {
@@ -1612,7 +1668,7 @@ impl Vm<'_> {
                     .transpose()?
                     .unwrap_or(0);
                 let mut v = vec![];
-                for (i, x) in self.items(x()?)?.into_iter().enumerate() {
+                for (i, x) in self.consume(x()?)?.into_iter().enumerate() {
                     v.push(self.alloc(Seq(
                         '(',
                         vec![I(start.checked_add(i as i64).ok_or("OverflowError")?), x],
@@ -1625,7 +1681,7 @@ impl Vm<'_> {
                 let items = a
                     .iter()
                     .skip(usize::from(n == "map"))
-                    .map(|x| self.items(x))
+                    .map(|x| self.consume(x))
                     .collect::<R<Vec<_>>>()?;
                 for i in 0..items.iter().map(Vec::len).min().unwrap_or(0) {
                     let row = items.iter().map(|s| s[i].clone()).collect();
@@ -1682,7 +1738,7 @@ impl Vm<'_> {
                 let v = if a.len() > 1 {
                     a.clone()
                 } else {
-                    self.items(x()?)?
+                    self.consume(x()?)?
                 };
                 let mut keyed = vec![];
                 for z in v {
