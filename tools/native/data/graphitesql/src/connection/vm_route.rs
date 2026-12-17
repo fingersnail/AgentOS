@@ -877,8 +877,9 @@ impl Connection {
             None => VdbeExec::new(prog),
         };
         let mut rows = Vec::new();
+        let mut progress = crate::vm::vdbe::exec::Progress::new(cancelled);
         let r = loop {
-            match exec.step_interruptible(&mut env, cancelled) {
+            match exec.step_interruptible(&mut env, &mut progress) {
                 Ok(StepResult::Row) => {
                     rows.push(exec.result_row().iter().map(mem_to_value).collect());
                 }
@@ -1102,6 +1103,7 @@ impl Connection {
             exec.hook.pre_update = Some(Vec::new());
         }
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
+        let mut progress = crate::vm::vdbe::exec::Progress::new(cancelled);
         let r = loop {
             let step = {
                 let Backend::Write(w) = &mut self.backend else {
@@ -1115,7 +1117,7 @@ impl Connection {
                     row_changes: record.then_some(&mut changes),
                     aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
                 };
-                exec.step_interruptible(&mut env, cancelled)
+                exec.step_interruptible(&mut env, &mut progress)
             };
             // A function registered with a connection argument: the
             // program is suspended on its OP_Function; call it with the

@@ -823,3 +823,15 @@ fn stable_merges_across_files_and_strict_v1() {
         );
     }
 }
+
+#[test]
+fn returning_a_row_does_not_reset_the_instruction_budget() {
+    let db = sql::Connection::open_memory().unwrap();
+    let polls = core::cell::Cell::new(0usize);
+    let rows=db.query_params_interruptible("WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<1024) SELECT i FROM s ORDER BY i DESC",&sql::Params::default(),&||{polls.set(polls.get()+1);false}).unwrap().rows;
+    assert_eq!(rows.len(), 1024);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], sql::Value::Integer(1024 - i as i64));
+    }
+    assert!(polls.get() > 1 && polls.get() < rows.len());
+}

@@ -29,7 +29,6 @@ impl Sorter {
     ) -> crate::Result<()> {
         self.pos = 0;
         let mut scratch: Vec<Mem> = Vec::new();
-        let recs = core::mem::take(&mut self.recs);
         let data = &self.data;
         let desc0 = ki.a_sort_flags.first().copied().unwrap_or(0) != 0;
         let multi = ki.n_key_field > 1;
@@ -46,18 +45,18 @@ impl Sorter {
         // first-field comparison would (the same calls, the same results,
         // only cheaper); equal prefixes fall through to it.
         let keyed = mask & (SORTER_TYPE_INTEGER | SORTER_TYPE_TEXT) != 0;
-        let items = recs
-            .iter()
-            .map(|&(o, l)| {
-                progress.tick()?;
-                let key = if keyed {
-                    first_field_key(&data[o..o + l], mask & SORTER_TYPE_INTEGER != 0)
-                } else {
-                    0
-                };
-                Ok((key, o, l))
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
+        // Fallible collect loses the exact size hint. Reserve once and
+        // reuse the original record vector when restoring sorted offsets.
+        let mut items = Vec::with_capacity(self.recs.len());
+        for &(o, l) in &self.recs {
+            progress.tick()?;
+            let key = if keyed {
+                first_field_key(&data[o..o + l], mask & SORTER_TYPE_INTEGER != 0)
+            } else {
+                0
+            };
+            items.push((key, o, l));
+        }
         let sorted = crate::util::sorter::try_sqlite_sort_by(
             items,
             |&(ak, ao, al), &(bk, bo, bl)| {
@@ -85,13 +84,10 @@ impl Sorter {
             },
             || progress.tick(),
         )?;
-        self.recs = sorted
-            .into_iter()
-            .map(|(_, o, l)| {
-                progress.tick()?;
-                Ok((o, l))
-            })
-            .collect::<crate::Result<_>>()?;
+        for (record, (_, o, l)) in self.recs.iter_mut().zip(sorted) {
+            progress.tick()?;
+            *record = (o, l);
+        }
         Ok(())
     }
 }

@@ -418,6 +418,7 @@ impl Connection {
         // `execute_pragma`: the result rows are kept.
         let capture = self.vm_pragma.borrow().captured.is_some();
         let mut rows = Vec::new();
+        let mut progress = crate::vm::vdbe::exec::Progress::new(cancelled);
         let r = loop {
             let step = {
                 let main = match &mut self.backend {
@@ -432,7 +433,7 @@ impl Connection {
                     row_changes: None,
                     aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
                 };
-                exec.step_interruptible(&mut env, cancelled)
+                exec.step_interruptible(&mut env, &mut progress)
             };
             // A statement the program prepares (pragma_quick_check,
             // sqlite_check_type): it sees the schema the program's

@@ -734,18 +734,18 @@ impl<'v> VdbeExec<'v> {
 
     /// `sqlite3VdbeExec`: run until the next result row or halt.
     pub fn step(&mut self, env: &mut VdbeEnv) -> Result<StepResult> {
-        self.step_interruptible(env, &|| false)
+        self.step_interruptible(env, &mut Progress::new(&|| false))
     }
 
     pub(crate) fn step_interruptible(
         &mut self,
         env: &mut VdbeEnv,
-        cancelled: &dyn Fn() -> bool,
+        progress: &mut Progress,
     ) -> Result<StepResult> {
         if self.halted {
             return Ok(StepResult::Done);
         }
-        match self.exec(env, cancelled) {
+        match self.exec(env, progress) {
             Ok(r) => Ok(r),
             Err(Error::Unsupported(UDF_SUSPEND)) => {
                 // Resumed on the same OP_Function (see UDF_SUSPEND).
@@ -869,15 +869,14 @@ impl<'v> VdbeExec<'v> {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    fn exec(&mut self, env: &mut VdbeEnv, cancelled: &dyn Fn() -> bool) -> Result<StepResult> {
-        let mut progress = Progress::new(cancelled);
+    fn exec(&mut self, env: &mut VdbeEnv, progress: &mut Progress) -> Result<StepResult> {
         let mut a_op: &'v [VdbeOp] = self.cur_ops();
         loop {
             progress.tick()?;
             // The row-loop opcodes run in the inner loop (exec_hot), which
             // returns here for any other opcode.
             if self.eph_dups.is_empty()
-                && let Some(r) = self.exec_hot(a_op, env, &mut progress)?
+                && let Some(r) = self.exec_hot(a_op, env, progress)?
             {
                 return Ok(r);
             }
@@ -1617,7 +1616,7 @@ impl<'v> VdbeExec<'v> {
                     let empty = if c.e_cur_type == CURTYPE_SORTER {
                         let ki = c.key_info.clone().ok_or_else(corrupt)?;
                         let s = c.sorter.as_mut().ok_or_else(corrupt)?;
-                        s.sort_interruptible(&ki, &mut progress)?;
+                        s.sort_interruptible(&ki, progress)?;
                         s.is_empty()
                     } else {
                         let pg = cur_pg(&c.eph, env.db(c.i_db));
@@ -2891,13 +2890,13 @@ mod program;
 mod hot;
 
 /// Both dispatch loops and the in-memory merge share the same budget.
-/// A fresh step also polls before returning another row to the caller.
-pub(super) struct Progress<'a> {
+/// The budget spans rows but never survives statement reuse.
+pub(crate) struct Progress<'a> {
     cancelled: &'a dyn Fn() -> bool,
     remaining: u8,
 }
 impl<'a> Progress<'a> {
-    pub(super) fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+    pub(crate) fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             cancelled,
             remaining: 0,

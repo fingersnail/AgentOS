@@ -24,7 +24,7 @@ control to the caller, which still checks before applying changes. The
 predicate cannot identify a particular signal or distinguish its source.
 The legacy entry points without a predicate run to completion.
 
-* SQLite polls on entry to VM steps and at most every 256 dispatch or
+* SQLite polls on entry to each VM program and at most every 256 dispatch or
   sorter work units. Snapshot SELECT also polls before fetching pages,
   including inside COUNT. Pass a pinned database via Context.snapshot
   with only side files in the request. Cancellation drops the private
