@@ -36,6 +36,18 @@ def pop_all(n: int):
         yield q.popleft()
 print(inspect.signature(pop_all))
 print(sum(pop_all(${n})))'`, '(n: int)\n' + (n+n+1) + '\n');
+  yield* check("printf 'n="+n+"\\nn+1\\n_*2\\n' | python3 -iq 2>prompts", (n+1)+'\n'+(n*2+2)+'\n');
+  yield* check('cat prompts', '>>> >>> >>> >>> \n');
+  yield* check(`python3 -c 'import heapq
+class Job:
+    def __init__(self, priority):
+        self.priority=priority
+    def __lt__(self, other):
+        return self.priority<other.priority
+q=[]
+for i,x in enumerate([7,1,2]):
+    heapq.heappush(q, Job(x+i))
+print([heapq.heappop(q).priority for i in range(3)])'`, '[2, 4, 7]\n');
   return 'files-ok';
 }
 

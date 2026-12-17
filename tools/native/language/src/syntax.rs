@@ -91,6 +91,9 @@ fn atom(x: &str) -> Ex {
     Rc::new(E::Atom(x.into()))
 }
 fn lex(s: &str) -> R<Vec<String>> {
+    scan(s, false)?.ok_or_else(|| "SyntaxError: incomplete input".into())
+}
+fn scan(s: &str, partial: bool) -> R<Option<Vec<String>>> {
     limited(s.len(), MAX / 2)?;
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
     let b = s.as_bytes();
@@ -147,6 +150,9 @@ fn lex(s: &str) -> R<Vec<String>> {
             }
             b'\\' if b.get(i + 1) == Some(&10) => {
                 i += 2;
+                if partial && i == b.len() {
+                    return Ok(None);
+                }
                 new = false;
                 continue;
             }
@@ -168,6 +174,9 @@ fn lex(s: &str) -> R<Vec<String>> {
                 i += w;
                 loop {
                     if i >= b.len() || (!triple && b[i] == 10) {
+                        if partial && triple && i >= b.len() {
+                            return Ok(None);
+                        }
                         return Err("SyntaxError: unterminated string literal".into());
                     }
                     if b[i] == q && b.get(i..i + w) == b.get(start..start + w) {
@@ -212,6 +221,9 @@ fn lex(s: &str) -> R<Vec<String>> {
         t.push(s[start..i].into());
     }
     if nesting != 0 {
+        if partial {
+            return Ok(None);
+        }
         return Err("SyntaxError: unclosed delimiter".into());
     }
     if !new {
@@ -220,7 +232,7 @@ fn lex(s: &str) -> R<Vec<String>> {
     for _ in 1..indent.len() {
         t.push("<dedent>".into())
     }
-    Ok(t)
+    Ok(Some(t))
 }
 fn unquote(token: &str, raw: bool) -> R<String> {
     let n = if token.starts_with("\"\"\"") || token.starts_with("'''") {
@@ -282,10 +294,33 @@ struct P {
     depth: usize,
 }
 pub fn parse(s: &str) -> R<Block> {
+    parse_tokens(lex(s)?)
+}
+
+pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Block>> {
+    let Some(tokens) = scan(s, !eof)? else {
+        return Ok(None);
+    };
+    // An empty physical line terminates an interactive compound statement.
+    // Quoted strings, comments and open brackets are handled by the lexer.
+    if !eof
+        && !*suite
+        && matches!(
+            tokens.first().map(String::as_str),
+            Some("if" | "while" | "for" | "try" | "class" | "def" | "with" | "async")
+        )
+    {
+        *suite = true;
+        return Ok(None);
+    }
+    parse_tokens(tokens).map(Some)
+}
+
+fn parse_tokens(t: Vec<String>) -> R<Block> {
     P {
         generator: None,
         deferred: false,
-        t: lex(s)?,
+        t,
         i: 0,
         depth: 0,
     }

@@ -13,7 +13,7 @@ from probe import boot
 def encode(b):
     return base64.b64encode(b).decode()
 
-def exercise(image, args, files=None, data=b'', failure=None):
+def exercise(image, args, files=None, data=b'', failure=None, *, interactive=False):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         original = {}
@@ -30,6 +30,8 @@ def exercise(image, args, files=None, data=b'', failure=None):
         assert got['status']==expected.returncode and out==expected.stdout, (got['status'],expected.returncode,err[:100],out[:150],expected.stdout[:150])
         if failure:
             assert failure in err and failure in expected.stderr,(failure,err)
+        elif interactive:
+            assert err.startswith(b'>>> ') and err==expected.stderr,(err,expected.stderr[:150])
         else:
             assert err==expected.stderr==b'',(err,expected.stderr[:150])
         assert got['v']==1 and not got['mkdirs'] and not got['removes']

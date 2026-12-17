@@ -998,3 +998,16 @@ print(len(a),a[(4,(3,))])"#
         "True 1 1\n1 5\n"
     );
 }
+
+#[test]
+fn interactive_transcript_preserves_state_after_failures_and_stops_at_exit() {
+    let mut req = request(&["python3", "-qi", "-c", "x=4"]);
+    req["stdin_b64"] = B64
+        .encode("x\nraise ValueError('bad')\n_ + 1\nexit(12)\nopen('unexpected','w')\n")
+        .into();
+    let reply = wire(req);
+    assert_eq!(reply["status"], 12);
+    assert_eq!(stream(&reply, "stdout_b64"), "4\n5\n");
+    assert!(stream(&reply, "stderr_b64").contains("ValueError"));
+    assert_eq!(reply["writes"], json!({}));
+}

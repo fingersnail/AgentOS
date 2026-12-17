@@ -66,7 +66,13 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * An embedding application can own an Interpreter across complete input
   cells. Names, modules and workspace files persist. Each execute call
   returns only that cell's outputs and changes. Budgets apply across cells.
-  Ordinary v1 invocations remain separate processes.
+  Ordinary v1 invocations remain separate processes. With -i, a finite
+  stdin transcript continues in the namespace of the startup script or
+  -c command. Use -iq to omit the banner. Prompts use stderr, expression
+  results use stdout, and an empty physical line ends a compound suite.
+  Exceptions are reported without CPython traceback frames. An exhausted
+  budget or an external cancellation ends the session. The v1 transcript
+  owns stdin and provides no live terminal or line editor.
 * Coroutines support async def, await as a statement or direct assignment
   or return, asyncio.run, create_task, gather, sleep, Event and Semaphore,
   task cancellation, exception propagation and asynchronous cleanup.
@@ -233,3 +239,6 @@ the same dependency features as the full kernel.
 
 Use tests/classes.py for module-defined classes, heap ties, interrupted
 comparisons, iteration and dictionary keys.
+
+Run tests/console.py for prompt streams, continuation lines, expressions,
+script state, errors, writes and exit status in interactive mode.

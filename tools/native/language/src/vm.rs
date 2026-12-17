@@ -1,5 +1,6 @@
 use super::*;
 mod classes;
+mod console;
 use syntax::{Block, E, Ex, Stmt};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +129,7 @@ pub(crate) struct Vm<'a> {
     pub depth: usize,
     pub budget: usize,
     pub interrupted: bool,
+    console_echo: bool,
     pub cancelled: &'a dyn Fn() -> bool,
 }
 pub type Kw = BTreeMap<String, V>;
@@ -146,6 +148,7 @@ impl<'a> Vm<'a> {
             rng: None,
             cancelled,
             interrupted: false,
+            console_echo: false,
             timer: None,
             pid: None,
             tasks: tasks::Scheduler::default(),
@@ -263,15 +266,18 @@ impl<'a> Vm<'a> {
             return self.pip(&argv[1..]);
         }
         let mut i = 1;
+        let mut interactive = false;
+        let mut quiet = false;
         while let Some(opt) = argv.get(i) {
             match opt.as_str() {
-                "-B" | "-u" => i += 1,
-                "-S" => {
-                    self.no_site = true;
-                    i += 1;
-                }
-                "-E" => {
-                    self.ignore_env = true;
+                s if s.starts_with('-')
+                    && s.len() > 1
+                    && s[1..].chars().all(|ch| "BuSEiq".contains(ch)) =>
+                {
+                    self.no_site |= s.contains('S');
+                    self.ignore_env |= s.contains('E');
+                    interactive |= s.contains('i');
+                    quiet |= s.contains('q');
                     i += 1;
                 }
                 "--" => {
@@ -292,6 +298,14 @@ impl<'a> Vm<'a> {
                 }
                 _ => break,
             }
+        }
+        if interactive && matches!(argv.get(i).map(String::as_str), None | Some("-")) {
+            self.argv.extend(argv[i..].iter().cloned());
+            if self.argv.is_empty() {
+                self.argv.push(String::new());
+            }
+            self.define("__name__", V::text("__main__"));
+            return self.console(!quiet);
         }
         let mut args = argv.iter().skip(i);
         let src = match args.next().map(String::as_str) {
@@ -347,8 +361,16 @@ impl<'a> Vm<'a> {
         };
         self.argv.extend(args.cloned());
         self.define("__name__", V::text("__main__"));
-        let block = syntax::parse(&src)?;
-        match self.run(&block) {
+        let result = syntax::parse(&src).and_then(|block| self.run(&block));
+        if interactive {
+            match result {
+                Ok(Next) => {}
+                Ok(_) => self.console_error("SyntaxError: flow outside block".into())?,
+                Err(e) => self.console_error(e)?,
+            }
+            return self.console(false);
+        }
+        match result {
             Ok(Next) => Ok(0),
             Ok(_) => Err("SyntaxError: flow outside block".into()),
             Err(e) if e.starts_with("SystemExit: ") => {
@@ -489,7 +511,10 @@ impl<'a> Vm<'a> {
             self.tick()?;
             let f = match st {
                 T::Eval(e) => {
-                    self.eval(e)?;
+                    let value = self.eval(e)?;
+                    if self.console_echo && self.at == 0 {
+                        self.display_result(value)?;
+                    }
                     Next
                 }
                 T::Set(vars, op, e) => {

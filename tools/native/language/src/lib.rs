@@ -402,12 +402,7 @@ impl<'a> Interpreter<'a> {
             for st in block.iter() {
                 if let syntax::Stmt::Eval(e) = st {
                     let v = vm.eval(e)?;
-                    if v != V::Nil {
-                        let text = vm.show(&v, true)?;
-                        push(&mut vm.fs.out, text.as_bytes())?;
-                        push(&mut vm.fs.out, b"\n")?;
-                        vm.define("_", v);
-                    }
+                    vm.display_result(v)?;
                 } else if !matches!(vm.block(core::slice::from_ref(st))?, Flow::Next) {
                     return Err("SyntaxError: unexpected flow".into());
                 }
