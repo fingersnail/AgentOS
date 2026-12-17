@@ -816,3 +816,77 @@ asyncio.run(main())
     );
     assert_eq!(v["writes"], json!({}));
 }
+
+#[test]
+fn utc_is_a_distinct_clock_and_is_never_inferred_from_a_deadline() {
+    struct Clock;
+    impl Timer for Clock {
+        fn now_ns(&self) -> u64 {
+            125_000_000
+        }
+        fn wait_until_ns(&self, _: u64) {
+            panic!("unexpected wait")
+        }
+        fn unix_seconds(&self) -> Option<i64> {
+            Some(951782400)
+        }
+    }
+    let source = r#"import time
+from datetime import datetime, timezone
+print(time.time(), time.monotonic())
+d=datetime.now(timezone.utc)
+print(d.isoformat(),d.strftime('%Y-%m-%dT%H:%M:%SZ'),d.timestamp())
+print(d==datetime.fromisoformat('2000-02-29T00:00:00Z'))
+"#;
+    let reply = invoke_timed(
+        &serde_json::to_vec(&request(&["python", "-c", source])).unwrap(),
+        &|| false,
+        Some(&Clock),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["status"], 0, "{}", stream(&v, "stderr_b64"));
+    assert_eq!(
+        stream(&v, "stdout_b64"),
+        "951782400.0 0.125\n2000-02-29T00:00:00+00:00 2000-02-29T00:00:00Z 951782400.0\nTrue\n"
+    );
+    let v = run("from datetime import datetime,timezone\nprint(datetime.now(timezone.utc))");
+    assert!(stream(&v, "stderr_b64").contains("wall clock required"));
+    assert_eq!(
+        run("from datetime import datetime; datetime.fromisoformat('2023-04-01T03:40:01+02:00')")["status"],
+        1
+    );
+}
+#[test]
+fn dict_equality_recurses_and_ignores_key_order() {
+    assert_eq!(
+        success(
+            r#"import json
+a=json.loads('{"a":[1,{"b":true}],"c":3}')
+b={'c':3,'a':[1,{'b':True}]}
+print(a==b, a is b, {1:'v'}=={1.0:'v'})
+b['a'][1]['b']=False
+print(a!=b,{}=={}, {'x':12}=={'y':12})"#
+        ),
+        "True False True\nTrue True False\n"
+    );
+}
+
+#[test]
+fn json_numbers_and_user_keys_survive_unified_features() {
+    let code = r#"import json
+x = json.loads('[2.5,1e-3,{"$serde_json::private::Number":"3.5"}]')
+print(x[0]==2.5, x[1]==0.001, x[2]=={"$serde_json::private::Number":"3.5"})
+print(json.loads('{"b":0,"a":0,"b":1.5}'))
+print(json.loads('{"a":[true,-0.0,null]}'))
+"#;
+    assert_eq!(
+        success(code),
+        "True True True\n{'b': 1.5, 'a': 0}\n{'a': [True, -0.0, None]}\n"
+    );
+    for invalid in ["1.", "001", "1 []", "[1,]", "1e+"] {
+        let r = run(&format!("import json\njson.loads('{invalid}')"));
+        assert_eq!(r["status"], 1);
+        assert!(stream(&r, "stderr_b64").contains("JSONDecodeError"));
+    }
+}

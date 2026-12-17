@@ -8,6 +8,11 @@ use syntax::{Block, E, Ex, Stmt};
 
 pub trait Timer {
     fn now_ns(&self) -> u64;
+    /// Optional wall clock in whole Unix seconds. The monotonic time used
+    /// for deadlines has a different origin and cannot substitute for it.
+    fn unix_seconds(&self) -> Option<i64> {
+        None
+    }
     /// Park until the deadline or an interruption. Early wakeups are allowed.
     fn wait_until_ns(&self, deadline: u64);
 }
@@ -235,6 +240,9 @@ impl Vm<'_> {
                     ids,
                     kw.get("return_exceptions").is_some_and(|v| self.truth(v)),
                 )
+            }
+            "time.time" if a.is_empty() => {
+                return Ok(F(self.wall_seconds()? as f64));
             }
             "time.monotonic" if a.is_empty() => {
                 return Ok(F(self.timer.ok_or(NO_TIMER)?.now_ns() as f64 / 1e9));

@@ -10,7 +10,21 @@ impl<'de> DeserializeSeed<'de> for Seed<'_, '_> {
         if self.1 > 24 {
             return Err(D::Error::custom("JSON depth"));
         }
-        d.deserialize_any(self)
+        // The kernel can enable serde_json's arbitrary_precision through a
+        // different crate. Its deserialize_any then presents decimals as
+        // synthetic maps, indistinguishable from a legitimate Python dict.
+        // Branch on the validated, borrowed token, never on a user key.
+        let token = <&serde_json::value::RawValue>::deserialize(d)?.get();
+        if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            return if token.contains(['.', 'e', 'E']) {
+                token.parse::<f64>().map(F).map_err(D::Error::custom)
+            } else {
+                token.parse::<i64>().map(I).map_err(D::Error::custom)
+            };
+        }
+        serde_json::Deserializer::from_str(token)
+            .deserialize_any(self)
+            .map_err(D::Error::custom)
     }
 }
 impl<'de> Visitor<'de> for Seed<'_, '_> {
@@ -23,17 +37,6 @@ impl<'de> Visitor<'de> for Seed<'_, '_> {
     }
     fn visit_bool<E: Error>(self, x: bool) -> Result<V, E> {
         Ok(B(x))
-    }
-    fn visit_i64<E: Error>(self, x: i64) -> Result<V, E> {
-        Ok(I(x))
-    }
-    fn visit_u64<E: Error>(self, x: u64) -> Result<V, E> {
-        Ok(I(x
-            .try_into()
-            .map_err(|_| E::custom("integer out of range"))?))
-    }
-    fn visit_f64<E: Error>(self, x: f64) -> Result<V, E> {
-        Ok(F(x))
     }
     fn visit_str<E: Error>(self, x: &str) -> Result<V, E> {
         self.0.charge(x.len()).map_err(E::custom)?;

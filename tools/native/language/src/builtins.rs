@@ -12,7 +12,7 @@ fn exported(module: &str, name: &str) -> bool {
         "collections" => "defaultdict deque",
         "collections.abc" => "Awaitable Callable Iterable Iterator Mapping Sequence",
         "csv" => "DictReader reader writer",
-        "datetime" => "date datetime timedelta",
+        "datetime" => "date datetime timedelta timezone",
         "decimal" => "Decimal",
         "fractions" => "Fraction",
         "functools" => "reduce",
@@ -43,7 +43,7 @@ fn exported(module: &str, name: &str) -> bool {
         "sys" => "exit",
         "sys.stdin" => "read readline",
         "sys.stdout" | "sys.stderr" => "write",
-        "time" => "monotonic",
+        "time" => "monotonic time",
         "typing" => {
             "Any Awaitable Callable Dict Iterable Iterator List Mapping Optional Sequence Set Tuple Union"
         }
@@ -113,6 +113,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Fraction(..) => "Fraction",
         Decimal(_) => "Decimal",
         Delta(_) => "timedelta",
+        Stamp(d) if d.is_day() => "date",
         Stamp(_) => "datetime",
         Nil => "NoneType",
         B(_) => "bool",
@@ -173,7 +174,7 @@ pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
         return numbers::compare(a, b);
     }
     if let (Stamp(x), Stamp(y)) = (a, b) {
-        return Ok(x.cmp(y));
+        return x.compare(y);
     }
     if let (Path(x), Path(y)) = (a, b) {
         Ok(x.split('/').cmp(y.split('/')))
@@ -227,6 +228,38 @@ impl Vm<'_> {
         }
         Ok(match (x, y) {
             (Obj(a), Obj(b)) => match (&self.arena[*a], &self.arena[*b]) {
+                (Map(u), Map(v)) if u.len() == v.len() => {
+                    // JSON keys are strings. Index them once so that reversed
+                    // insertion order need not turn into a quadratic scan.
+                    if u.iter().chain(v).all(|(k, _)| matches!(k, S(_))) {
+                        let mut indexed = BTreeMap::new();
+                        for (k, b) in v {
+                            indexed.insert(k.string()?, b);
+                        }
+                        for (key, a) in u {
+                            let Some(b) = indexed.get(key.string()?) else {
+                                return Ok(false);
+                            };
+                            if !self.equal(a, b, depth + 1)? {
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        limited(u.len().saturating_mul(v.len()), MAX)?;
+                        'entry: for (key, a) in u {
+                            for (other, b) in v {
+                                if self.equal(key, other, depth + 1)? {
+                                    if !self.equal(a, b, depth + 1)? {
+                                        return Ok(false);
+                                    }
+                                    continue 'entry;
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
                 (Seq(l, u), Seq(r, v)) if l == r && u.len() == v.len() => {
                     for (a, b) in u.iter().zip(v) {
                         if !self.equal(a, b, depth + 1)? {
@@ -332,7 +365,15 @@ impl Vm<'_> {
                 };
                 format!("{prefix}{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
             }
-            Stamp(d) => d.format("%Y-%m-%d %H:%M:%S")?,
+            Stamp(d) if repr => d.representation(),
+            Stamp(d) => d.isoformat(true)?,
+            Builtin(k) if k == "datetime.timezone.utc" => {
+                if repr {
+                    k.clone()
+                } else {
+                    "UTC".into()
+                }
+            }
             Nil => "None".into(),
             B(b) => if *b { "True" } else { "False" }.into(),
             Decimal(x) if repr => format!("Decimal('{}')", x.decimal_string()),
@@ -714,9 +755,19 @@ impl Vm<'_> {
         match (&x, op, &y) {
             (Stamp(dt), "+", Delta(s)) | (Delta(s), "+", Stamp(dt)) => return dt.shift(*s),
             (Stamp(dt), "-", Delta(s)) => {
-                return dt.shift(s.checked_neg().ok_or("OverflowError: duration")?);
+                let offset = if dt.is_day() {
+                    s.div_euclid(86400)
+                        .checked_mul(86400)
+                        .ok_or("OverflowError: duration")?
+                } else {
+                    *s
+                };
+                return dt.shift(offset.checked_neg().ok_or("OverflowError: duration")?);
             }
-            (Stamp(l), "-", Stamp(r)) => return Ok(Delta(l.seconds() - r.seconds())),
+            (Stamp(l), "-", Stamp(r)) => {
+                l.compatible(r)?;
+                return Ok(Delta(l.seconds() - r.seconds()));
+            }
             _ => {}
         }
         if self.tensor(&x).is_some() || self.tensor(&y).is_some() {
@@ -922,6 +973,12 @@ impl Vm<'_> {
             return self.data_attr(i, name);
         }
         if let Builtin(ref n) = v
+            && n == "datetime.timezone"
+            && name == "utc"
+        {
+            return Ok(Builtin("datetime.timezone.utc".into()));
+        }
+        if let Builtin(ref n) = v
             && matches!(
                 n.as_str(),
                 "bytes" | "datetime.datetime" | "datetime.date" | "pyarrow.Table"
@@ -944,6 +1001,7 @@ impl Vm<'_> {
             }
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
+                "datetime.UTC" => Builtin("datetime.timezone.utc".into()),
                 "signal.SIGINT" => I(2),
                 "re.MULTILINE" | "re.M" => I(8),
                 "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" => V::text(name),
@@ -1070,6 +1128,15 @@ impl Vm<'_> {
         if let Stamp(d) = &v
             && a.is_empty()
         {
+            if n == "timestamp" && kw.is_empty() {
+                return d.timestamp();
+            }
+            if n == "isoformat" && kw.is_empty() {
+                return Ok(V::text(d.isoformat(false)?));
+            }
+            if n == "date" && kw.is_empty() && !d.is_day() {
+                return Ok(Stamp(d.as_day()));
+            }
             if n == "weekday" && kw.is_empty() {
                 return Ok(I(d.seconds() / 86400 % 7));
             }
@@ -1618,6 +1685,12 @@ impl Vm<'_> {
             }),
             "type" => Builtin(typename(self, x()?)),
             "isinstance" => B(match y()? {
+                Builtin(t) if matches!(x()?, Stamp(_)) && t == "datetime.date" => true,
+                Builtin(t)
+                    if matches!(x()?,Stamp(d) if !d.is_day()) && t == "datetime.datetime" =>
+                {
+                    true
+                }
                 Builtin(t) => typename(self, x()?) == *t,
                 _ => self.items(y()?)?.contains(&Builtin(typename(self, x()?))),
             }),

@@ -5,10 +5,121 @@ use crate::builtins::{arg, cmp};
 use crate::codec::csv_rows;
 use Object::{Data as D, Map, Seq};
 use V::*;
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Date([u32; 6]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Day,
+    Naive,
+    Utc,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Date([u32; 6], Kind);
+fn utc(tz: &V) -> bool {
+    matches!(tz,Builtin(k) if k=="datetime.timezone.utc")
+}
 impl Date {
+    pub fn is_day(&self) -> bool {
+        self.1 == Kind::Day
+    }
+    pub fn as_day(&self) -> Self {
+        let mut date = self.clone();
+        date.0[3..].fill(0);
+        date.1 = Kind::Day;
+        date
+    }
+    pub fn compatible(&self, other: &Self) -> R<()> {
+        if self.1 != other.1 {
+            return Err("TypeError: incompatible date or timezone".into());
+        }
+        Ok(())
+    }
+    pub fn compare(&self, other: &Self) -> R<core::cmp::Ordering> {
+        self.compatible(other)?;
+        Ok(self.0.cmp(&other.0))
+    }
+    pub fn isoformat(&self, space: bool) -> R<String> {
+        if self.is_day() {
+            return self.format("%Y-%m-%d");
+        }
+        let mut text = self.format(if space {
+            "%Y-%m-%d %H:%M:%S"
+        } else {
+            "%Y-%m-%dT%H:%M:%S"
+        })?;
+        if self.1 == Kind::Utc {
+            text.push_str("+00:00")
+        }
+        Ok(text)
+    }
+    pub fn representation(&self) -> String {
+        let [year, month, day, h, m, s] = self.0;
+        if self.is_day() {
+            return format!("datetime.date({year}, {month}, {day})");
+        }
+        let mut text = format!("datetime.datetime({year}, {month}, {day}, {h}, {m}");
+        if s != 0 {
+            text += &format!(", {s}")
+        }
+        if self.1 == Kind::Utc {
+            text += ", tzinfo=datetime.timezone.utc"
+        }
+        text.push(')');
+        text
+    }
+    fn epoch() -> Self {
+        Self([1970, 1, 1, 0, 0, 0], Kind::Utc)
+    }
+    pub fn timestamp(&self) -> R<V> {
+        if self.1 != Kind::Utc {
+            return Err("NotImplementedError: UTC datetime required".into());
+        }
+        Ok(F((self.seconds() - Self::epoch().seconds()) as f64))
+    }
+    fn iso(text: &str, day: bool) -> R<Self> {
+        // ISO constructors are stricter than the table reader. In
+        // particular, never discard a numeric offset to make a naive date.
+        let bad = "ValueError: invalid ISO date";
+        if !text.is_ascii() || text.trim() != text {
+            return Err(bad.into());
+        }
+        let input = text
+            .strip_suffix('Z')
+            .or_else(|| text.strip_suffix("+00:00"));
+        let s = input.unwrap_or(text);
+        if s.len() == 10 && input.is_none() {
+            let date = Self::parse(s, Some("%Y-%m-%d"))?;
+            return Ok(if day { date.as_day() } else { date });
+        }
+        if day || s.len() < 19 {
+            return Err(bad.into());
+        }
+        if s.len() > 19 && matches!(s.as_bytes()[19], b'+' | b'-' | b'.') {
+            return Err("NotImplementedError: offset or fractional ISO time".into());
+        }
+        let pattern = match s.as_bytes()[10] {
+            b'T' => "%Y-%m-%dT%H:%M:%S",
+            b' ' => "%Y-%m-%d %H:%M:%S",
+            _ => return Err(bad.into()),
+        };
+        if s.len() != 19 {
+            return Err(bad.into());
+        }
+        let mut dt = Self::parse(s, Some(pattern))?;
+        if input.is_some() {
+            dt.1 = Kind::Utc
+        }
+        Ok(dt)
+    }
     pub fn component(&self, key: &str) -> Option<V> {
+        if key == "tzinfo" && !self.is_day() {
+            return Some(if self.1 == Kind::Utc {
+                Builtin("datetime.timezone.utc".into())
+            } else {
+                Nil
+            });
+        }
+        if self.is_day() && matches!(key, "hour" | "minute" | "second" | "tzinfo") {
+            return None;
+        }
         ["year", "month", "day", "hour", "minute", "second"]
             .iter()
             .position(|s| *s == key)
@@ -49,7 +160,7 @@ impl Date {
                 hi = mid
             }
         }
-        let mut date = Self([y as u32, 1, 1, 0, 0, 0]);
+        let mut date = Self([y as u32, 1, 1, 0, 0, 0], self.1);
         for month in (1..=12).rev() {
             date.0[1] = month;
             if date.seconds() <= total {
@@ -61,11 +172,25 @@ impl Date {
         date.0[3] = rem / 3600 % 24;
         date.0[4] = rem / 60 % 60;
         date.0[5] = rem % 60;
-        Self::checked(date.0).map(Stamp)
+        Ok(Stamp(if self.is_day() { date.as_day() } else { date }))
     }
     pub fn change(&self, kw: Kw) -> R<V> {
         let mut date = self.0;
+        let mut kind = self.1;
         for (k, v) in kw {
+            if self.is_day() && !matches!(k.as_str(), "year" | "month" | "day") {
+                return Err("TypeError: invalid date argument".into());
+            }
+            if k == "tzinfo" {
+                kind = if utc(&v) {
+                    Kind::Utc
+                } else if v == Nil {
+                    Kind::Naive
+                } else {
+                    return Err("NotImplementedError: timezone".into());
+                };
+                continue;
+            }
             if k == "microsecond" && v.int()? == 0 {
                 continue;
             }
@@ -75,7 +200,9 @@ impl Date {
                 .ok_or("NotImplementedError: date field")?;
             date[i] = u32::try_from(v.int()?).map_err(|_| "ValueError: date field")?
         }
-        Self::checked(date).map(Stamp)
+        let mut dt = Self::checked(date)?;
+        dt.1 = kind;
+        Ok(Stamp(dt))
     }
     fn checked(a: [u32; 6]) -> R<Self> {
         let [y, m, d, h, i, s] = a;
@@ -88,7 +215,7 @@ impl Date {
         if !(1..10000).contains(&y) || d == 0 || d > max || h >= 24 || i >= 60 || s >= 60 {
             return Err("ValueError: date out of range".into());
         }
-        Ok(Self(a))
+        Ok(Self(a, Kind::Naive))
     }
     fn parse(s: &str, fmt: Option<&str>) -> R<Self> {
         let s = s.trim();
@@ -148,6 +275,13 @@ impl Date {
             let x = chars.next().ok_or("ValueError: incomplete directive")?;
             if x == '%' {
                 s.push('%');
+                continue;
+            }
+            if matches!(x, 'z' | 'Z') {
+                if self.1 == Kind::Utc {
+                    s += if x == 'z' { "+0000" } else { "UTC" }
+                }
+                limited(s.len(), MAX)?;
                 continue;
             }
             let i = "YmdHMS"
@@ -511,9 +645,46 @@ impl Vm<'_> {
         }
         self.column(out)
     }
+    pub(super) fn wall_seconds(&self) -> R<i64> {
+        self.timer
+            .and_then(Timer::unix_seconds)
+            .ok_or_else(|| "NotImplementedError: wall clock required".into())
+    }
     pub fn data_call(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
         match n {
+            "datetime.date" if a.len() == 3 && kw.is_empty() => {
+                let mut parts = [0; 6];
+                for (i, v) in a.iter().enumerate() {
+                    parts[i] = u32::try_from(v.int()?).map_err(|_| "ValueError: date")?
+                }
+                Ok(Stamp(Date::checked(parts)?.as_day()))
+            }
+            "datetime.datetime.now" | "datetime.datetime.fromtimestamp" => {
+                let given = n.ends_with("fromtimestamp");
+                let pos = usize::from(given);
+                let z = match (a.get(pos), kw.get("tz")) {
+                    (Some(t), None) if a.len() == pos + 1 && kw.is_empty() => t,
+                    (None, Some(t)) if a.len() == pos && kw.len() == 1 => t,
+                    (None, None) if a.len() == pos && kw.is_empty() => {
+                        return Err("NotImplementedError: local timezone unavailable".into());
+                    }
+                    _ => return Err("TypeError: invalid timestamp arguments".into()),
+                };
+                if !utc(z) {
+                    return Err("NotImplementedError: UTC timezone required".into());
+                }
+                let seconds = if given {
+                    match x()? {
+                        F(t) if t.is_finite() && libm::trunc(*t) == *t => *t as i64,
+                        F(_) => return Err("NotImplementedError: fractional Unix seconds".into()),
+                        v => v.int()?,
+                    }
+                } else {
+                    self.wall_seconds()?
+                };
+                Date::epoch().shift(seconds)
+            }
             "datetime.datetime" if (3..=6).contains(&a.len()) => {
                 let mut parts = [0u32; 6];
                 for (i, v) in a.iter().enumerate() {
@@ -549,8 +720,13 @@ impl Vm<'_> {
                 x()?.string()?,
                 Some(arg(&a, 1)?.string()?),
             )?)),
-            "datetime.datetime.fromisoformat" | "datetime.date.fromisoformat" => {
-                Ok(Stamp(Date::parse(x()?.string()?, None)?))
+            "datetime.datetime.fromisoformat" | "datetime.date.fromisoformat"
+                if a.len() == 1 && kw.is_empty() =>
+            {
+                Ok(Stamp(Date::iso(
+                    x()?.string()?,
+                    n == "datetime.date.fromisoformat",
+                )?))
             }
             "pandas.read_csv" => {
                 if !kw.keys().all(|k| k == "sep") {

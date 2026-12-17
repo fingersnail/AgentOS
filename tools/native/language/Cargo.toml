@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 libm = { version = "0.2", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

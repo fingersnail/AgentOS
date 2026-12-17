@@ -41,6 +41,9 @@ print(sum(pop_all(${n})))'`, '(n: int)\n' + (n+n+1) + '\n');
 
 function* calls(n) {
   yield* sql(n);
+  yield* check(`python3 -c 'import json
+v=json.loads("[2.5,1e-3,{\\"s\\":3}]")
+print(v==[2.5,0.001,{"s":3}])'`, 'True\n');
   yield* check(`python -c 'import struct; print(struct.unpack(">I", struct.pack(">I", ${n}))[0])'`, n+'\n');
   yield* check(`python3 -c 'import numpy as np; x,r,k,s=np.linalg.lstsq(np.array([[2.,4.],[1.,2.]]),np.ones(2),rcond=None); print(k,r.tolist())'`, '1 []\n');
   yield* check("python3 -c 'import numpy as np; print(np.array([1.0,"+n+".0]).sum())'", (1+n)+'.0\n');

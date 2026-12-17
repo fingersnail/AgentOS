@@ -97,7 +97,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
   include append, appendleft, pop, popleft and clear. The interpreter
   does not implement send, throw, yield from, automatic generator
   finalization or async generators. Fractions use reduced signed 64-bit components.
-  Date arithmetic supports naive Gregorian values to whole seconds.
+  Gregorian dates and datetimes use whole seconds. Datetimes support
+  naive values and UTC, including ISO 8601 Z and +00:00 suffixes.
+  Converting a Unix timestamp requires explicit UTC. datetime.now with
+  UTC and time.time require a wall clock through Timer::unix_seconds.
+  An embedding that supplies only monotonic time returns NotImplementedError
+  for wall time. Local zones and fractional seconds are unsupported.
 * UTF-8 regular expressions support captures and lookaround within the
   fancy-regex dialect and limits. Hashing supports SHA-256 and PBKDF2
   with HMAC-SHA-256. Native SQLite uses the
@@ -113,8 +118,9 @@ is safe Rust with no_std and alloc. No program stream is generated.
   permissions on new directories and writable files, read and write UTF-8
   or bytes and remove trees in child-first order. There are no symlinks
   or open-file unlinks. Dynamic paths outside the supplied view are absent.
-* JSON loads preserves insertion order. File iteration, defaultdict and
-  decimal operations are available. The decimal subset accepts integers
+* JSON loads preserves insertion order, replaces duplicate values in place
+  and parses raw numbers independently of Cargo feature unification.
+  File iteration, defaultdict and decimal operations are available. The decimal subset accepts integers
   and strings, uses up to 28 digits and a scale from -28 to 56, and
   supports quantize with half-even or half-up rounding. Out-of-range
   calculations fail. Signed decimal zero and context settings are absent.
@@ -207,3 +213,8 @@ exceptions and deque traversal.
 
 Use tests/formatting.py for module attribute updates, percent formatting,
 lazy short-circuiting, arithmetic evaluation order and base64 validation.
+
+Use tests/calendar_cases.py to compare date arithmetic, UTC timestamps,
+nested dictionary equality and errors. Run cargo test -p wagent-native-language
+--features serde_json/arbitrary_precision to exercise number decoding under
+the same dependency features as the full kernel.
