@@ -41,6 +41,41 @@ def response(i, start):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_completed_preview_is_a_read_only_native_continuation(self):
+        plan = dict(execution="native-tools", terminal_observations=["0/0"], guest=[[["native_run", []]]],
+                    shell_previews={"0/0": dict(preview_bytes=1, total_bytes=3, exit_code=0)})
+        output = "native-output_" + "a"*32
+        first = dict(activity="native-job_" + "a"*32, output=output, version=1, state="completed",
+                     exit_code=0, offset=0, next_offset=1, total_bytes=3, stream="stdout+stderr",
+                     text="x", truncated=True)
+        tail = dict(first, offset=1, next_offset=3, text="yz", truncated=False)
+
+        def run(first=first, tail=tail, wait=False):
+            records = {}
+
+            def record(number, name, job):
+                records[name] = {"result": json.dumps(job)}
+                return dict(job, source=name, number=number, round=0, index=0,
+                            page_sha256=hashlib.sha256(job["text"].encode()).hexdigest())
+
+            control = dict(record(0, "file_m_0_0", first), id="wait_m_0_0_0", kind="shell_output", wait=wait)
+            wire = [response(0, 1), dict(status="complete", start_ns=2, end_ns=3, shell_control=control,
+                        target_ns=[0], origin_sha256="same", forwarded_sha256="same"),
+                    dict(response(1, 5), shell_terminals=[record(1, control["id"], tail)])]
+            return shell_controls.logical_calls(wire, "message_m", plan, records)
+
+        turns, proof = run()
+        self.assertEqual([c["logical_round"] for c in turns], [0, 1])
+        self.assertEqual(proof, dict(count=1, output_bytes=2, wait_ns=2))
+        for args in [dict(wait=True), dict(first=dict(first, exit_code=1)),
+                     dict(first=dict(first, next_offset=2, text="xy")),
+                     dict(tail=dict(tail, next_offset=4, total_bytes=4, text="yzz"))]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                run(**args)
+        for name, value in [("execution", None), ("guest", [[["shell_run", []]]]), ("shell_previews", {})]:
+            with self.subTest(name=name), patch.dict(plan, {name: value}), self.assertRaises(ValueError):
+                run()
+
     def test_gateway_pages_require_the_same_process_and_terminal_bytes(self):
         plan = {"sha256": "script", "terminal_observations": ["0/0", "1/0"]}
         records = {}

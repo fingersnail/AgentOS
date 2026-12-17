@@ -54,6 +54,15 @@ def observations(root, trace):
     return records
 
 
+def check_successor(old, page):
+    if (page["offset"] != old["next_offset"] or page["activity"] != old["activity"]
+            or page["output"] != old["output"] or page["version"] < old["version"]
+            or page["total_bytes"] < old["total_bytes"]):
+        raise ValueError("shell control changed activity or skipped published output")
+    if old["state"] == "completed" and any(page[k] != old[k] for k in ("state", "exit_code", "total_bytes")):
+        raise ValueError("completed shell changed while reading its output")
+
+
 def logical_calls(calls, message, plan, records):
     logical = []
     pending = {}
@@ -75,10 +84,9 @@ def logical_calls(calls, message, plan, records):
             page_matches(closed, records)
             coord = f'{old["round"]}/{old["index"]}'
             expected_exit = plan.get("shell_exit_codes", {}).get(coord, plan.get("shell_previews", {}).get(coord, {}).get("exit_code", 0))
-            if (closed["state"] != "completed" or closed["exit_code"] != expected_exit or closed["offset"] != old["next_offset"]
-                    or closed["next_offset"] != closed["total_bytes"] or closed["activity"] != old["activity"]
-                    or closed["output"] != old["output"] or closed["total_bytes"] < old["total_bytes"]
-                    or closed["version"] < old["version"] or closed["index"] != old["index"]
+            check_successor(old, closed)
+            if (closed["state"] != "completed" or closed["exit_code"] != expected_exit
+                    or closed["next_offset"] != closed["total_bytes"] or closed["index"] != old["index"]
                     or closed["round"] != old["round"] or closed["number"] != old["number"] + 1):
                 raise ValueError("unfinished shell control returned a different or incomplete terminal page")
             control_bytes += closed["next_offset"] - closed["offset"]
@@ -90,8 +98,9 @@ def logical_calls(calls, message, plan, records):
             continue
         turn, index, number = control["round"], control["index"], control["number"]
         stem = f"{message.removeprefix('message_')}_{turn}_{index}"
+        coord = f"{turn}/{index}"
         if (call["status"] != "complete" or control["kind"] != "shell_output"
-                or f"{turn}/{index}" not in plan.get("terminal_observations", [])
+                or coord not in plan.get("terminal_observations", [])
                 or turn != len(logical) - 1 or control["id"] != f"wait_{stem}_{number}"
                 or control["id"] in ids or "logical_round" in call
                 or any(call["target_ns"]) or call["origin_sha256"] != call["forwarded_sha256"]):
@@ -99,14 +108,20 @@ def logical_calls(calls, message, plan, records):
         page_matches(control, records)
         source = control["source"]
         if number == 0:
-            if control["state"] != "running" or source != f"file_{stem}" or control["offset"] != 0:
-                raise ValueError("shell control did not originate at a foreground running observation")
+            if source != f"file_{stem}" or control["offset"] != 0:
+                raise ValueError("wrong initial foreground page")
+            if control["state"] != "running":
+                preview = plan.get("shell_previews", {}).get(coord)
+                if (not preview or plan.get("execution") != "native-tools"
+                        or plan["guest"][turn][index][0] != "native_run"
+                        or control["next_offset"] != preview["preview_bytes"]
+                        or control["next_offset"] >= control["total_bytes"]):
+                    raise ValueError("expected a running observation or a truncated native preview")
         else:
             old = pending.pop(source)
-            if (source != f"wait_{stem}_{number-1}" or control["offset"] != old["next_offset"]
-                    or control["activity"] != old["activity"] or control["output"] != old["output"]
-                    or control["version"] < old["version"] or control["total_bytes"] < old["total_bytes"]):
-                raise ValueError("shell control changed activity or skipped published output")
+            if source != f"wait_{stem}_{number-1}":
+                raise ValueError("out-of-order shell control")
+            check_successor(old, control)
             control_bytes += control["next_offset"] - control["offset"]
         if (control["state"] not in ("running", "completed") or control["wait"] != (control["state"] == "running")
                 or (not control["wait"] and control["next_offset"] == control["total_bytes"])):

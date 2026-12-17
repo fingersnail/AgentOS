@@ -32,7 +32,7 @@ export function shellPageBytes(job) {
   return bytes;
 }
 
-export function shellPage(previous, job, source, native = false) {
+export function shellPage(previous, job, source, native = false, preview) {
   if (native) {
     assert.match(job.activity,/^native-job_[0-9a-f]{32}$/);
     assert.equal(job.output,job.activity.replace(/^native-job_/, 'native-output_'));
@@ -62,6 +62,8 @@ export function shellPage(previous, job, source, native = false) {
       assert.equal(job.exit_code,previous.exit_code);
       assert.equal(job.total_bytes,previous.total_bytes);
     }
+  } else if (native && preview && job.state === 'completed') {
+    assert(job.truncated && job.next_offset === preview.preview_bytes,'invalid native preview boundary');
   } else assert.equal(job.state,'running');
   assert(['completed','running'].includes(job.state),'shell job ended in state '+job.state);
   if (job.state === 'running') assert.equal(job.exit_code,null);

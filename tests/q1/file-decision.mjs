@@ -138,9 +138,13 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
         if (control || shell || call.name === 'file_write') {
           sourceJob = JSON.parse(item.content);
           job = sourceJob;
-          if (control || (job.state === 'running' && shell && plan.terminal_observations?.includes(coordinate))) {
-            call.read = shellPage(call.read,job,item.tool_call_id,
-              plan.execution === 'native-tools' && call.name === 'native_run');
+          // A completed native process can still have unread output. Drain
+          // the same activity, retaining the registered prefix for comparison.
+          const native = plan.execution === 'native-tools' && call.name === 'native_run';
+          const preview = native && plan.shell_previews?.[coordinate];
+          if (control || (shell && plan.terminal_observations?.includes(coordinate) &&
+              (job.state === 'running' || (preview && job.truncated)))) {
+            call.read = shellPage(call.read,job,item.tool_call_id,native,preview);
             awaiting = null;
             if (job.state === 'running' || job.truncated) continue;
             const {prefix,...page} = call.read;

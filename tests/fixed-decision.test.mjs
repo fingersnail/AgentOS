@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import test from 'node:test';
 import {fixedDecision} from '../tests/guest-probes/workloads/terminal/serve.mjs';
 import {fileDecision} from './q1/file-decision.mjs';
@@ -64,6 +65,60 @@ test('a rejected appended tool result leaves the original delegation replayable'
   assert.equal(turn(history), turn({}));
   body.messages[0].content = content.replace('任务 1', '任务 2');
   assert.equal(turn(history), turn({}));
+});
+
+test('completed native previews drain the same output before the next logical turn', () => {
+  const id = 'f'.repeat(32), first = 'file_'+id+'_0_0';
+  const text = 'x'.repeat(4096);
+  const preview = {preview_bytes:text.length,total_bytes:4100,exit_code:0,
+    preview_sha256:createHash('sha256').update(text).digest('hex')};
+  const plan = {version:'file-interface-v2', execution:'native-tools', guest:[[['native_run',[]]],[]],
+    rounds:[[{tool:'native_run'}],[{tool:'complete'}]],terminal_observations:['0/0'],
+    shell_previews:{'0/0':preview},sha256:'1'.repeat(64),round_sha256:['2'.repeat(64),'3'.repeat(64)],logical_bytes:[12,8]};
+  const tools = [['native_run',[]],['shell_run',[]],['shell_output',['activity','offset','wait']]]
+    .map(([name,required]) => ({function:{name,parameters:{required}}}));
+  const messages = [{role:'user',content:`Delegate input web-input_${id}, original message message_${id}.\n任务 1（fixture）`}];
+  const checkpoints = new Map();
+  const read = (history=messages) => fileDecision({fixture:plan},JSON.stringify({messages:history,tools,stream:true}),
+    'fixture',0,Date.now(),checkpoints).observation;
+  const job = {activity:'native-job_'+id,output:'native-output_'+id,stream:'stdout+stderr',
+    state:'completed',exit_code:0,offset:0,next_offset:4096,total_bytes:4100,version:1,truncated:true,text};
+  function append(call,name,args,result) {
+    messages.push({role:'assistant',tool_calls:[{id:call,type:'function',function:{name,arguments:JSON.stringify(args)}}]},
+      {role:'tool',tool_call_id:call,content:JSON.stringify(result)});
+  }
+  append(first,'native_run',{},job);
+  const initial = read();
+  assert.equal(initial.sequence,0);
+  assert.equal(initial.logical_sha256,undefined);
+  assert.equal(initial.tool,'shell_output');
+  assert.equal(initial.shell_control.wait,false);
+  assert.equal(initial.shell_control.source,first);
+  const args = {activity:job.activity,offset:4096,wait:false};
+  append(initial.shell_control.id,'shell_output',args,{...job,offset:4096,next_offset:4098,text:'ab'});
+  const mid = read().shell_control;
+  assert.equal(mid.next_offset,4098);
+  assert.equal(mid.wait,false);
+  const tail = {...job,offset:4098,next_offset:4100,text:'cd',truncated:false};
+  append(mid.id,'shell_output',{...args,offset:4098},tail);
+  const end = read();
+  assert.equal(end.sequence,1);
+  assert.equal(end.shell_terminals[0].next_offset,4100);
+  assert.equal(end.shell_previews[0].preview_sha256,preview.preview_sha256);
+  assert.equal(read([messages[0],...messages.slice(-2)]).sequence,1);
+  for (const change of [{offset:4097},{total_bytes:4101},{exit_code:1},{activity:'native-job_'+'0'.repeat(32)}]) {
+    assert.throws(() => read([...messages.slice(0,-1),{...messages.at(-1),content:JSON.stringify({...tail,...change})}]));
+  }
+  messages[2].content = JSON.stringify({...job,text:'y'.repeat(4096)});
+  assert.throws(() => read(),/preview digest/);
+  messages[2].content = JSON.stringify(job);
+  messages.length = 3;
+  plan.shell_previews = {};
+  assert.throws(() => read());
+  plan.shell_previews = {'0/0':preview};
+  delete plan.execution;
+  plan.guest[0][0][0] = messages[1].tool_calls[0].function.name = 'shell_run';
+  assert.equal(read().sequence,1);
 });
 
 test('a timed-out shell read and later unassigned requests never advance file replay', () => {
