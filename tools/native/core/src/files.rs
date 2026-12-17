@@ -260,6 +260,22 @@ impl Context<'_> {
         Ok(out)
     }
 
+    pub(super) fn stage_tree(
+        &mut self,
+        root: &str,
+        suffix: &str,
+        paths: &mut alloc::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        for node in self.walk(root, usize::MAX, true)? {
+            if node.info.dir || node.path.ends_with(suffix) {
+                paths.insert(node.path);
+                if paths.len() > MAX_ARGS {
+                    return Err("package file limit".into());
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn glob(&self, p: &str) -> Result<Vec<String>> {
         let (prefix, pattern) = p
             .rsplit_once('/')

@@ -90,6 +90,15 @@ function* packages() {
   assert.equal(root.exit_code,0);
   assert.match(root.text,/^drwxr-xr-x\s/);
   completed(yield run("mkdir d; echo x >d/in; chmod 750 d/in; find d -type d -o -perm -700 -print"),0,'d/in\n');
+  completed(yield run(`mkdir -p sample/a && echo hi >sample/a/msg.txt && touch sample/.hidden && python3 - <<'PY'
+from pathlib import Path
+import shutil
+folder = 'sample'
+for path in Path('sample').rglob('*.txt'):
+    print(path.read_text().strip())
+shutil.rmtree(folder)
+PY
+test "$?" = 0 && test ! -e sample && test -f d/in`),0,'hi\n');
   completed(yield ['file_write',['/tmp/created','first']],0,'');
   const created = yield run('ls -l /tmp/created && chmod 0700 /tmp/created');
   assert.equal(created.exit_code,0);
@@ -178,7 +187,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,20,13,7,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,7,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

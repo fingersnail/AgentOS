@@ -399,6 +399,60 @@ fn proof_package_checks_native_objects_and_rejects_false_claims() {
     assert!(bad["writes"].get("/w/num.vo").is_none());
 }
 #[test]
+fn sparse_python_tree_walks_keep_siblings_private_and_remove_children_first() {
+    let run = |code: &str| {
+        dispatch_native(
+            NativeRequest {
+                v: 1,
+                cwd: "/w".into(),
+                argv: vec!["python3".into(), "-c".into(), code.into()],
+                files: [
+                    ("top/mid/a.txt", 0o644),
+                    ("top/.hidden", 0o600),
+                    ("toplevel/unrelated", 0),
+                ]
+                .into_iter()
+                .map(|(name, mode)| {
+                    (
+                        format!("/w/{name}"),
+                        NativeFile {
+                            mode,
+                            data: b"hi".to_vec(),
+                        },
+                    )
+                })
+                .collect(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+    };
+    let read = run(
+        "from pathlib import Path\np=Path('top')\nfor f in p.rglob('*.txt'):\n    print(f.read_text())",
+    );
+    assert_eq!(read.status, 0, "{read:?}");
+    assert_eq!(read.stdout, b"hi\n");
+    let denied = run("from pathlib import Path\nPath('top').rmdir()");
+    assert_ne!(denied.status, 0);
+    assert!(denied.removes.is_empty());
+    for source in [
+        "import shutil\nfolder='top'\nshutil.rmtree(folder)",
+        "from pathlib import Path\nimport shutil\nshutil.rmtree(Path('top'))",
+    ] {
+        let removed = run(source);
+        assert_eq!(removed.status, 0, "{removed:?}");
+        assert_eq!(
+            removed.removes,
+            ["/w/top/.hidden", "/w/top/mid/a.txt", "/w/top/mid", "/w/top"]
+        );
+    }
+    let blocked = sh(
+        "mkdir -p x/n; echo z >x/n/f; chmod 000 x/n; python3 -c 'import shutil; shutil.rmtree(\"x\")'",
+    );
+    assert_ne!(blocked["status"], 0);
+    assert_eq!(blocked["removes"], json!([]));
+}
+#[test]
 fn pathlib_joins_stage_only_the_named_file_in_each_directory() {
     let script = r#"from pathlib import Path
 root = Path('/w')

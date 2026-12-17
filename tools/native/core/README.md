@@ -190,7 +190,15 @@ is a subset. The interpreter and worker share one argument parser and wheel
 selection policy. The worker can pass a local wheel and locate installed modules
 under `.native/site-packages`. There is no network package fetch or binary
 extension loader. Each file is limited to 1 MiB and the Python input and
-write sets to 2 MiB each. Directory hints for computed names are bounded.
+write sets to 2 MiB each. Explicit `rglob("*")`, `rglob("*.ext")` and
+`rmtree` requests can stage a bounded subtree rooted at a literal path
+or a literal path variable. The directory walk includes dotfiles, checks
+permissions and uses the shell's walk budget. Suffix filters exclude
+nonmatching file payloads. The worker checks at most 1024 package paths
+including these hints. A directory with unreported children cannot be
+removed from either workspace adapter. A recursive remove followed by
+recreation of the directory in the same Python invocation still requires
+support for this operation in the interpreter's delta.
 
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.

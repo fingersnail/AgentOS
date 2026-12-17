@@ -14,6 +14,7 @@ struct Imports {
     probes: usize,
     lookups: usize,
     databases: BTreeSet<String>,
+    trees: BTreeSet<(String, String)>,
 }
 
 impl Imports {
@@ -118,7 +119,7 @@ impl Imports {
 
 impl Context<'_> {
     pub(super) fn python_inputs(
-        &self,
+        &mut self,
         argv: &[String],
         opts: &wagent_native_language::PythonOptions,
         stdin: &[u8],
@@ -192,6 +193,16 @@ impl Context<'_> {
             paths.insert(p.clone());
             staged.insert(p, bytes);
         }
+        // A sparse package must not treat a nonempty directory as empty.
+        // Expand only explicitly requested trees. The existing walk charges
+        // each visited entry and checks search permission and cancellation.
+        for (root, suffix) in imports.trees {
+            if let Ok(p) = self.path(&root)
+                && self.fs.stat(&p)?.is_some_and(|st| st.dir)
+            {
+                self.stage_tree(&p, &suffix, paths)?;
+            }
+        }
         *databases = imports.databases;
         Ok(staged)
     }
@@ -220,7 +231,7 @@ impl Context<'_> {
             // named directory and a constrained template. Never recurse or
             // evaluate a Python expression here.
             if !fields.starts_with('#') {
-                bound_paths.line(fields, self, paths, &mut imports.probes)?;
+                bound_paths.line(fields, self, paths, imports)?;
                 for (i, quote) in line.match_indices(['\'', '"']) {
                     if imports.probes >= 256 {
                         break;

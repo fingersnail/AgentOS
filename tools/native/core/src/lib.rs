@@ -329,6 +329,7 @@ struct Memory<'a> {
     used: usize,
     dirs: BTreeMap<String, u16>,
     dirty: alloc::collections::BTreeSet<String>,
+    removed_dirs: alloc::collections::BTreeSet<String>,
 }
 impl Workspace for Memory<'_> {
     fn timer(&self) -> Option<&dyn Timer> {
@@ -466,7 +467,32 @@ impl Workspace for Memory<'_> {
     }
     fn remove(&mut self, p: &str) -> Result<()> {
         self.mutable(p)?;
-        self.dirs.remove(p);
+        if self.dirs.contains_key(p) {
+            // A sparse interpreter may not know every child. Never detach
+            // a directory while the authoritative view still has children.
+            let prefix = format!("{p}/");
+            if p == "/"
+                || self
+                    .files
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&prefix))
+                || self
+                    .dirs
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&prefix))
+                || self
+                    .caps
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.path.starts_with(&prefix))
+            {
+                return Err("directory not empty".into());
+            }
+            self.dirs.remove(p);
+            self.removed_dirs.insert(p.into());
+        }
         if let Some(old) = self.files.remove(p) {
             self.used -= old.data.len();
         }
@@ -552,15 +578,21 @@ impl Memory<'_> {
             stderr: out.stderr,
             ..Default::default()
         };
+        let mut removed_dirs = Vec::new();
         for p in self.dirty {
             if let Some(file) = self.files.remove(&p) {
                 r.writes.insert(p, file);
             } else if let Some(m) = self.dirs.remove(&p) {
                 r.mkdirs.insert(p, m);
+            } else if self.removed_dirs.contains(&p) {
+                removed_dirs.push(p)
             } else {
                 r.removes.push(p)
             }
         }
+        // Paths in the dirty set sort parents first. Deliver directory
+        // removals last and in reverse order so each one is empty.
+        r.removes.extend(removed_dirs.into_iter().rev());
         r
     }
 }

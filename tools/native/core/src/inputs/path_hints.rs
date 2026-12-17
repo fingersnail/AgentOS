@@ -6,6 +6,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Paths<'a> {
     names: BTreeMap<&'a str, String>,
+    strings: BTreeMap<&'a str, &'a str>,
 }
 
 fn word(s: &str) -> (&str, &str) {
@@ -51,13 +52,35 @@ impl<'a> Paths<'a> {
         None
     }
 
+    fn subtree(&self, tail: &str, cwd: &str) -> Option<String> {
+        let arg = tail.trim_start().strip_prefix('(')?.trim_start();
+        let (name, end) = word(arg);
+        let (p, rest) = if let Some((s, end)) = literal(arg) {
+            (resolve(cwd, s).ok()?, end)
+        } else if let Some(s) = self.strings.get(name) {
+            (resolve(cwd, s).ok()?, end)
+        } else {
+            self.expression(arg, cwd)?
+        };
+        // The interpreter rejects removal of its working directory and
+        // ancestors. No directory contents are needed to reject that call.
+        if !rest.trim_start().starts_with([',', ')'])
+            || p == "/"
+            || p == cwd
+            || cwd.strip_prefix(&p).is_some_and(|s| s.starts_with('/'))
+        {
+            return None;
+        }
+        Some(p)
+    }
     pub(super) fn line(
         &mut self,
         line: &'a str,
         ctx: &Context<'_>,
         paths: &mut BTreeSet<String>,
-        probes: &mut usize,
+        imports: &mut Imports,
     ) -> Result<()> {
+        let probes = &mut imports.probes;
         let (key, tail) = word(line);
         let cwd = &ctx.session.cwd;
         if shell::ident(key)
@@ -66,6 +89,13 @@ impl<'a> Paths<'a> {
         {
             let expr = self.expression(rhs.trim_start(), cwd);
             self.names.remove(key);
+            self.strings.remove(key);
+            if let Some((s, end)) = literal(rhs.trim_start())
+                && (end.trim().is_empty() || end.trim_start().starts_with('#'))
+                && self.strings.len() < 128
+            {
+                self.strings.insert(key, s);
+            }
             if let Some((p, t)) = expr
                 && (t.trim().is_empty() || t.trim_start().starts_with('#'))
             {
@@ -75,7 +105,7 @@ impl<'a> Paths<'a> {
                 self.names.insert(key, p);
             }
         }
-        if self.names.is_empty() && !line.contains("Path(") {
+        if self.names.is_empty() && !line.contains("Path") && !line.contains("rmtree") {
             return Ok(());
         }
         let mut rest = line;
@@ -94,6 +124,12 @@ impl<'a> Paths<'a> {
                 rest = &rest[first.len_utf8()..];
                 continue;
             }
+            if head == "rmtree"
+                && let Some(p) = self.subtree(after, cwd)
+            {
+                *probes += 1;
+                imports.trees.insert((p, String::new()));
+            }
             if (head == "Path" || self.names.contains_key(head))
                 && let Some((p, end)) = self.expression(rest, cwd)
             {
@@ -104,6 +140,18 @@ impl<'a> Paths<'a> {
                     continue;
                 }
                 *probes += 1;
+                if let Some(arg) = end
+                    .trim_start()
+                    .strip_prefix(".rglob")
+                    .and_then(|s| s.trim_start().strip_prefix('('))
+                    && let Some((pat, tail)) = literal(arg.trim_start())
+                    && tail.trim_start().starts_with(')')
+                    && let Some(suffix) = pat.strip_prefix('*')
+                    && (suffix.is_empty() || suffix.starts_with('.'))
+                    && !suffix.contains(['*', '?', '[', '/'])
+                {
+                    imports.trees.insert((p.clone(), suffix.into()));
+                }
                 if let Ok(p) = ctx.path(&p)
                     && let Some(st) = ctx.fs.stat(&p)?
                 {
