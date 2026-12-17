@@ -53,6 +53,7 @@ pub struct PythonOptions<'a> {
     pub input: PythonInput<'a>,
     pub args: &'a [String],
     pub(crate) executable: &'a str,
+    pub(crate) compiler: Option<bytecode::Compilation<'a>>,
 }
 
 fn options<'a>(argv: &'a [String], executable: &'a str) -> PythonOptions<'a> {
@@ -66,6 +67,7 @@ fn options<'a>(argv: &'a [String], executable: &'a str) -> PythonOptions<'a> {
         literal: false,
         input: Stdin(""),
         args: &[],
+        compiler: None,
         executable,
     };
     // -c and -m consume either the rest of their switch group or one
@@ -109,7 +111,10 @@ fn options<'a>(argv: &'a [String], executable: &'a str) -> PythonOptions<'a> {
                     };
                     opts.input = match (flag, value) {
                         (b'c', code) => Code(code),
-                        (_, "py_compile") => Compile,
+                        (_, "py_compile") => {
+                            opts.compiler = bytecode::Compilation::parse(opts.args);
+                            Compile
+                        }
                         (_, name) => Module(name),
                     };
                     break 'options;

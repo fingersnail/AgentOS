@@ -333,7 +333,7 @@ impl<'a> Vm<'a> {
                 push(&mut self.fs.err, msg.as_bytes())?;
                 return Ok(2);
             }
-            Compile => return self.py_compile(opts.args),
+            Compile => return self.py_compile(opts.compiler),
             Code(text) => {
                 self.start_main(&opts, "-c", None)?;
                 syntax::parse(text)

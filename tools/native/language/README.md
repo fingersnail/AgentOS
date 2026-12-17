@@ -42,7 +42,9 @@ is safe Rust with no_std and alloc. No program stream is generated.
   from CPython.
 * python -m py_compile validates the supported grammar and emits the native
   interpreter's versioned instruction tree in __pycache__/NAME.wagent-1.pyc.
-  It accepts multiple filenames, a list on stdin with - and quiet mode with -q.
+  A single - reads one filename per line, preserving spaces. Compiler -q
+  may precede or follow the filename group. On the first error, earlier
+  caches remain available and subsequent files are left untouched.
   Running python PATH.pyc loads the compiled instructions without reading
   the source. Caches carry a SHA-256 checksum for damage detection. Loading
   also checks opcode tags, lengths, nesting, control flow and memory use.
@@ -184,9 +186,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
   lookup fails explicitly. No cross-process signalling, general signal
   handlers, socket event loops or asynchronous iterators are provided.
 * pip, pip3 and python -m pip can install a single offline pure Python wheel.
-  Supply a .whl path or a name with optional exact version, --find-links
-  and --target. Without a target the local .native/site-packages directory
-  is used. The workspace must supply the selected archive and later expose
+  Name matching ignores case and treats each run of dots, underscores or
+  hyphens as one separator. Supply a .whl path or a name with optional
+  exact version, --find-links and --target. The default target is
+  .native/site-packages. The workspace must supply the selected archive and later expose
   the installed modules. ZIP storage and deflate, checksums and SHA-256
   RECORD entries are checked before writing. No index, executable extension,
   dependency solver, entry point installation or native package upgrade is

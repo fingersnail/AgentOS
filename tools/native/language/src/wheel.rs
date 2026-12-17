@@ -19,8 +19,19 @@ fn text(b: &[u8]) -> R<&str> {
 fn digest(b: &[u8]) -> String {
     format!("sha256={}", URL_SAFE_NO_PAD.encode(Sha256::digest(b)))
 }
-fn normalized(name: &str) -> String {
-    name.to_ascii_lowercase().replace(['_', '.'], "-")
+// Distribution names are case-insensitive. Each run of '.', '_' and '-'
+// compares as one separator, including in the wheel's METADATA.
+fn normalized(name: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut separator = false;
+    name.bytes().filter_map(move |c| {
+        let previous = separator;
+        separator = matches!(c, b'.' | b'_' | b'-');
+        match (previous, separator) {
+            (true, true) => None,
+            (_, true) => Some(b'-'),
+            _ => Some(c.to_ascii_lowercase()),
+        }
+    })
 }
 fn filename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
@@ -155,7 +166,7 @@ fn prepare(
     let mut version_ok = false;
     for line in metadata.lines().take_while(|l| !l.is_empty()) {
         if let Some(s) = line.strip_prefix("Name: ") {
-            name_ok = normalized(s) == normalized(package)
+            name_ok = normalized(s).eq(normalized(package))
         }
         if let Some(s) = line.strip_prefix("Version: ") {
             version_ok = s == version
@@ -250,13 +261,17 @@ impl WheelPlan<'_> {
         if self.spec.ends_with(".whl") {
             return filename == self.spec.rsplit('/').next().unwrap_or_default();
         }
+        self.candidate(filename).is_some()
+    }
+
+    fn candidate<'a>(&self, filename: &'a str) -> Option<(&'a str, &'a str)> {
+        let (name, version) = wheel_info(filename).ok()?;
         let (want, ver) = self
             .spec
             .split_once("==")
             .map_or((self.spec, None), |(name, v)| (name, Some(v)));
-        wheel_info(filename).is_ok_and(|(name, v)| {
-            normalized(name) == normalized(want) && ver.is_none_or(|s| s == v)
-        })
+        (ver.is_none_or(|v| v == version) && normalized(name).eq(normalized(want)))
+            .then_some((name, version))
     }
 }
 pub fn wheel_plan<'a>(
@@ -300,6 +315,7 @@ pub fn wheel_plan<'a>(
 }
 impl Vm<'_> {
     pub fn pip(&mut self, args: &[String]) -> R<i32> {
+        self.tick()?;
         let plan = wheel_plan(args, &self.fs.env)?;
         let WheelPlan {
             dest,
@@ -309,25 +325,29 @@ impl Vm<'_> {
             quiet,
         } = plan;
         let dest = self.fs.path(dest)?;
-        let path = if spec.ends_with(".whl") {
-            self.fs.path(spec)?
+        let (path, package, version) = if spec.ends_with(".whl") {
+            let path = self.fs.path(spec)?;
+            let (name, version) = wheel_info(filename(spec))?;
+            (path, name, version)
         } else {
             let base = self.fs.path(links)?;
             let mut names = self
                 .fs
                 .files
                 .keys()
-                .filter(|p| parent(p) == base && plan.matches(filename(p)));
-            let found = names
+                .filter(|p| parent(p) == base)
+                .filter_map(|p| {
+                    let (name, version) = plan.candidate(filename(p))?;
+                    Some((p, name, version))
+                });
+            let (found, name, version) = names
                 .next()
                 .ok_or("ERROR: No matching offline pure Python distribution")?;
             if names.next().is_some() {
                 return Err("ValueError: pin an exact version".into());
             }
-            self.fs.path(found)?
+            (self.fs.path(found)?, name, version)
         };
-        let (package, version) = wheel_info(filename(&path))?;
-        self.tick()?;
         let files = prepare(
             self.fs.read(&path)?,
             package,
@@ -335,13 +355,11 @@ impl Vm<'_> {
             no_deps,
             self.cancelled,
         )?;
+        let message = (!quiet).then(|| format!("Successfully installed {package}-{version}\n"));
         self.tick()?;
         self.fs.install(&dest, files)?;
-        if !quiet {
-            push(
-                &mut self.fs.out,
-                format!("Successfully installed {package}-{version}\n").as_bytes(),
-            )?
+        if let Some(msg) = message {
+            push(&mut self.fs.out, msg.as_bytes())?;
         }
         Ok(0)
     }

@@ -315,31 +315,56 @@ pub(super) fn load(data: &[u8]) -> R<Block> {
     syntax::control(&code, false, false)?;
     Ok(code)
 }
-fn operands(args: &[String], stdin: &[u8]) -> R<Option<(bool, Vec<String>)>> {
-    let quiet = args
-        .first()
-        .is_some_and(|a| matches!(a.as_str(), "-q" | "--quiet"));
-    let args = &args[usize::from(quiet)..];
-    let literal = args.first().is_some_and(|a| a == "--");
-    let args = &args[usize::from(literal)..];
-    if args.is_empty() || (!literal && args.iter().any(|a| a.starts_with('-') && a != "-")) {
-        return Ok(None);
+/// py_compile accepts one contiguous group of filenames. The compiler's
+/// quiet flag is independent of the interpreter's -q. Bind argv once, but
+/// read a "-" list from the actual workspace, which staging cannot freeze.
+pub(super) struct Compilation<'a> {
+    quiet: bool,
+    files: Vec<&'a str>,
+}
+
+impl<'a> Compilation<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Option<Self> {
+        let mut quiet = false;
+        let mut literal = false;
+        let mut trailing = false;
+        let mut files = Vec::new();
+        for arg in args.iter().map(String::as_str) {
+            if !literal && arg == "--" {
+                literal = true;
+            } else if !literal && arg.starts_with('-') && arg != "-" {
+                if !("--quiet".starts_with(arg) && arg.starts_with("--")
+                    || arg[1..].bytes().all(|c| c == b'q'))
+                {
+                    return None;
+                }
+                quiet = true;
+                trailing = !files.is_empty();
+            } else if trailing || files.len() == ITEMS {
+                return None;
+            } else {
+                files.push(arg.trim_end_matches('\n'));
+            }
+        }
+        (!files.is_empty()).then_some(Self { quiet, files })
     }
-    let mut paths = Vec::new();
-    if args == ["-"] {
+
+    fn sources<'s>(&'s self, stdin: &'s [u8]) -> R<alloc::borrow::Cow<'s, [&'s str]>> {
+        use alloc::borrow::Cow;
+        if self.files != ["-"] {
+            return Ok(Cow::Borrowed(&self.files));
+        }
         limited(stdin.len(), MAX)?;
+        let mut paths = Vec::new();
         for line in core::str::from_utf8(stdin)
             .map_err(|_| "UnicodeError")?
             .lines()
         {
             limited(paths.len() + 1, ITEMS)?;
-            paths.push(line.trim_end().into());
+            paths.push(line);
         }
-    } else {
-        limited(args.len(), ITEMS)?;
-        paths.extend_from_slice(args);
+        Ok(Cow::Owned(paths))
     }
-    Ok(Some((quiet, paths)))
 }
 
 fn cache_paths(file: &str) -> R<(String, String)> {
@@ -369,19 +394,17 @@ pub fn py_compile_inputs(argv: &[String], stdin: &[u8]) -> Result<Vec<String>, S
 
 impl PythonOptions<'_> {
     pub fn compile_inputs(&self, stdin: &[u8]) -> Result<Vec<String>, String> {
-        if self.input != PythonInput::Compile {
-            return Ok(vec![]);
-        }
-        let Some((_, files)) = operands(self.args, stdin).map_err(Exception::into_text)? else {
+        let Some(plan) = &self.compiler else {
             return Ok(vec![]);
         };
+        let files = plan.sources(stdin).map_err(Exception::into_text)?;
         let mut result = BTreeSet::new();
         let mut bytes = 0;
-        for f in files {
-            let (dir, target) = cache_paths(&f).map_err(Exception::into_text)?;
+        for &f in files.iter() {
+            let (dir, target) = cache_paths(f).map_err(Exception::into_text)?;
             bytes += f.len() + dir.len() + target.len();
             limited(bytes, MAX).map_err(Exception::into_text)?;
-            result.extend([f, dir, target]);
+            result.extend([f.into(), dir, target]);
         }
         Ok(result.into_iter().collect())
     }
@@ -409,13 +432,13 @@ impl Vm<'_> {
         }
         Ok(())
     }
-    pub(super) fn py_compile(&mut self, args: &[String]) -> R<i32> {
-        let Some((quiet, args)) = operands(args, &self.fs.input)? else {
+    pub(super) fn py_compile(&mut self, compiler: Option<Compilation<'_>>) -> R<i32> {
+        let Some(plan) = compiler else {
             push(&mut self.fs.err, b"usage: py_compile [-q] filenames\n")?;
             return Ok(2);
         };
-        let mut status = 0;
-        for path in &args {
+        let stdin = core::mem::take(&mut self.fs.input);
+        for &path in plan.sources(&stdin)?.iter() {
             if let Err(e) = self.compile_file(path) {
                 if matches!(
                     e.kind(),
@@ -423,13 +446,13 @@ impl Vm<'_> {
                 ) {
                     return Err(e);
                 }
-                status = 1;
-                if !quiet {
+                if !plan.quiet {
                     push(&mut self.fs.err, format!("{path}: {e}\n").as_bytes())?
                 }
+                return Ok(1);
             }
         }
-        Ok(status)
+        Ok(0)
     }
 }
 

@@ -466,3 +466,189 @@ finally:
     assert_eq!(r.stdout, b"cleanup\n");
     assert_eq!(r.stderr, b"KeyboardInterrupt\n");
 }
+
+#[test]
+fn compiler_plan_uses_one_operand_group_and_stops_at_first_error() {
+    let files = [
+        ("/work/a.py", "x = 2"),
+        ("/work/bad.py", "def bad(:"),
+        ("/work/late.py", "print(3)"),
+        ("/work/-q", "print(7)"),
+    ];
+    for args in [
+        &["python3", "-Bmpy_compile", "a.py", "-q"][..],
+        &["python", "-m", "py_compile", "--quiet", "-q", "a.py"],
+        &["python3", "-m", "py_compile", "-qq", "a.py", "--quiet"],
+    ] {
+        let mut req = input(args, &files);
+        let argv = core::mem::take(&mut req.argv);
+        let command = command(&argv).unwrap();
+        let Command::Python(opts) = &command else {
+            panic!()
+        };
+        assert_eq!(
+            opts.compile_inputs(&[]).unwrap(),
+            ["__pycache__", "__pycache__/a.wagent-1.pyc", "a.py"]
+        );
+        let result = command.invoke(req, Context::default());
+        assert_eq!(result.status, 0);
+        assert_eq!(result.writes.len(), 1);
+        assert!(
+            result
+                .writes
+                .contains_key("/work/__pycache__/a.wagent-1.pyc")
+        );
+    }
+    let literal = run(input(&["python", "-mpy_compile", "--", "-q"], &files));
+    assert_eq!(literal.status, 0);
+    assert!(
+        literal
+            .writes
+            .contains_key("/work/__pycache__/-q.wagent-1.pyc")
+    );
+    let interleaved = input(&["python", "-mpy_compile", "a.py", "-q", "bad.py"], &files);
+    assert!(
+        py_compile_inputs(&interleaved.argv, &[])
+            .unwrap()
+            .is_empty()
+    );
+    let invalid = run(interleaved);
+    assert_eq!(invalid.status, 2);
+    assert!(invalid.writes.is_empty());
+    let result = run(input(
+        &["python", "-qmpy_compile", "a.py", "bad.py", "late.py"],
+        &files,
+    ));
+    assert_eq!(result.status, 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("bad.py"));
+    assert_eq!(result.writes.len(), 1);
+    assert!(
+        result
+            .writes
+            .contains_key("/work/__pycache__/a.wagent-1.pyc")
+    );
+    let quiet = run(input(
+        &["python", "-mpy_compile", "missing.py", "--quiet"],
+        &files,
+    ));
+    assert_eq!(quiet.status, 1);
+    assert!(quiet.writes.is_empty() && quiet.stderr.is_empty());
+}
+
+#[test]
+fn compiler_plan_respects_literal_input_and_current_stdin() {
+    let mut req = input(
+        &["python3", "-mpy_compile", "-"],
+        &[
+            ("/work/a.py", "print(1)"),
+            ("/work/b.py ", "print(2)"),
+            ("/work/b.py", "bad ="),
+        ],
+    );
+    let argv = core::mem::take(&mut req.argv);
+    let cmd = command(&argv).unwrap();
+    let Command::Python(opts) = &cmd else {
+        panic!()
+    };
+    assert!(
+        opts.compile_inputs(b"a.py\n")
+            .unwrap()
+            .contains(&"a.py".to_string())
+    );
+    req.stdin = b"b.py \r\n".to_vec();
+    assert!(
+        opts.compile_inputs(&req.stdin)
+            .unwrap()
+            .contains(&"b.py ".to_string())
+    );
+    let result = cmd.invoke(req, Context::default());
+    assert_eq!(result.status, 0);
+    assert_eq!(result.writes.len(), 1);
+    assert!(
+        result
+            .writes
+            .contains_key("/work/__pycache__/b.wagent-1.pyc")
+    );
+    let mut missing = input(
+        &["python3", "-mpy_compile", "-q", "-"],
+        &[("/work/a.py", "pass")],
+    );
+    missing.stdin = b"a.py \n".to_vec();
+    let res = run(missing);
+    assert_eq!(res.status, 1);
+    assert!(res.writes.is_empty() && res.stderr.is_empty());
+}
+
+#[test]
+fn wheel_discovery_and_install_agree_on_names_tags_and_ambiguity() {
+    let req = input(
+        &[
+            "pip",
+            "install",
+            "--no-index",
+            "-f",
+            ".",
+            "Example.-_MOD==1.2",
+        ],
+        &[
+            ("/work/example_mod-1.2-py3-none-any.whl", "bad zip"),
+            ("/work/example_mod-1.3-py3-none-any.whl", "other"),
+            (
+                "/work/example_mod-1.2-cp312-abi3-linux.whl",
+                "native extension",
+            ),
+        ],
+    );
+    let plan = wheel_plan(pip_args(&req.argv).unwrap(), &req.env).unwrap();
+    let selected: Vec<_> = req
+        .files
+        .keys()
+        .filter(|p| plan.matches(p.rsplit('/').next().unwrap()))
+        .collect();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].ends_with("1.2-py3-none-any.whl"));
+    let result = run(req.clone());
+    assert_eq!(result.status, 1);
+    assert!(
+        result.writes.is_empty()
+            && String::from_utf8_lossy(&result.stderr).contains("invalid wheel")
+    );
+    let mut ambiguous = req;
+    *ambiguous.argv.last_mut().unwrap() = "example-mod".into();
+    let result = run(ambiguous);
+    assert_eq!(result.status, 1);
+    assert!(
+        result.writes.is_empty()
+            && String::from_utf8_lossy(&result.stderr).contains("pin an exact version")
+    );
+}
+
+#[test]
+fn compiler_cancellation_before_publish_retains_only_completed_files() {
+    for (stop, count) in [(1, 0), (3, 0), (5, 1)] {
+        let polls = core::cell::Cell::new(0);
+        let cancel = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= stop
+        };
+        let result = invoke_native(
+            input(
+                &["python3", "-mpy_compile", "-q", "a.py", "b.py"],
+                &[("/work/a.py", "print(1)"), ("/work/b.py", "print(2)")],
+            ),
+            Context {
+                cancelled: &cancel,
+                ..Context::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, 130);
+        assert_eq!(result.stderr, b"KeyboardInterrupt\n");
+        assert_eq!(result.writes.len(), count);
+        assert!(
+            !result
+                .writes
+                .contains_key("/work/__pycache__/b.wagent-1.pyc")
+        );
+    }
+}
