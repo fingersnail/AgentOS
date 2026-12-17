@@ -117,7 +117,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * duckdb.connect exposes a subset of the Python frame API implemented by
   GraphiteSQL (version marker native-subset-graphitesql). A private memory
   connection keeps frame references with register/unregister. execute
-  snapshots their rows for one SELECT, including joins, CTEs, aggregates,
+  writes one private, size-limited snapshot using the engine's record and
+  b-tree writers. No generated CREATE or INSERT program runs on the Python
+  stack. A read-only connection prepares and executes one inspected
+  SELECT, including joins, CTEs, aggregates,
   windows, anonymous bindings and ISO DATE literals. df or fetchdf consumes
   the result. The input limit across registered frames is 65,536 cells and
   2 MiB of scalar payload. Dates use ISO text, booleans use integers and

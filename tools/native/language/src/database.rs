@@ -314,7 +314,8 @@ impl Vm<'_> {
             unreachable!()
         };
         let stop = || !self.interrupted && (self.cancelled)();
-        let (batch, columns) = match db.store.execute(sql, params, &stop, self.budget) {
+        let statement = backend::Sql::DbApi(sql);
+        let (batch, columns) = match db.store.execute(statement, params, &stop, self.budget) {
             Ok(Outcome::Query(rows, columns)) => (rows, columns),
             Ok(Outcome::Changed) => {
                 self.publish(db_id)?;

@@ -97,15 +97,18 @@ impl Main {
     pub(super) fn image(data: Rc<Vec<u8>>) -> Self {
         Self::Image(Rc::new(RefCell::new(data)))
     }
-    pub(super) fn open(&self, stop: &dyn Fn() -> bool) -> sql::Result<sql::Connection> {
+    pub(super) fn open(
+        &self,
+        writable: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> sql::Result<sql::Connection> {
         let vfs = Files(self, MemoryVfs::new());
         match self {
-            Self::Snapshot(_) => {
-                sql::Connection::open_readonly_vfs_interruptible(&vfs, "main", stop)
-            }
             Self::Image(data) if data.borrow().is_empty() => {
                 sql::Connection::create_vfs(&vfs, "main", 4096)
             }
+            Self::Snapshot(_) if writable => Err(io()),
+            _ if !writable => sql::Connection::open_readonly_vfs_interruptible(&vfs, "main", stop),
             _ => sql::Connection::open_vfs(&vfs, "main"),
         }
     }

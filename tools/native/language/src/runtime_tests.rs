@@ -1118,3 +1118,55 @@ print(select([10], worker()))
 "#));
     assert_eq!(r.stdout, b"2 True\n12001 17\n12\n");
 }
+
+#[test]
+fn frame_queries_use_the_current_rows_and_do_not_execute_names_as_sql() {
+    let out = ok(run(r#"import pandas as pd, duckdb
+db = duckdb.connect()
+def query(numbers):
+    db.register('odd "table',pd.DataFrame({'a"b':numbers,'label':['?','x',None]}))
+    sql = 'SELECT rowid AS id, "a""b" AS n, label FROM "odd ""table" WHERE "a""b" > ? ORDER BY id'
+    f = db.execute(sql,[2]).df()
+    print(f['id'][0], f['n'].sum(), len(f))
+query([17,33,45])
+query([1,7,1])
+db.unregister('odd "table')
+try:
+    db.execute('SELECT * FROM "odd ""table"')
+except Exception:
+    print('removed', db.df())
+db.register('r',pd.DataFrame({'n':[17,33,45]}))
+print(db.execute('SELECT n FROM r').df().head())
+"#));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with("1 95.0 3\n2 7.0 1\nremoved None\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("2  45\n"), "{text}");
+}
+
+#[test]
+fn private_frame_schema_rejects_collisions_and_sql_side_effects() {
+    let out = ok(run(r#"import pandas as pd, duckdb
+db=duckdb.connect()
+for name,cols in [('sqlite_master',{'a':[1]}),('t',{'x':[1],'X':[2]})]:
+    try:
+        db.register(name,pd.DataFrame(cols))
+        db.execute('select 1')
+    except Exception:
+        print('blocked')
+    db.unregister(name)
+db.register('t',pd.DataFrame({'n':[4,5,6]}))
+for stmt in ['drop table t', 'select 1; delete from t', 'pragma index_list(t)', 'explain select * from t']:
+    try:
+        db.execute(stmt)
+    except Exception:
+        print('blocked',db.df())
+print(db.execute('select sum(n) as x from t').df()['x'][0])
+"#));
+    assert_eq!(
+        out.stdout,
+        b"blocked\nblocked\nblocked None\nblocked None\nblocked None\nblocked None\n15\n"
+    );
+}
