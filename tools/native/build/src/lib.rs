@@ -12,12 +12,17 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use wagent_native_protocol::{
+    self as protocol, Context, File, NativeFile, NativeRequest, NativeResponse, Response, VERSION,
+};
 mod fortran;
 mod make;
 mod proof;
 mod vim;
 type R<T> = Result<T, String>;
 const LIMIT: usize = 1 << 20;
+// The legacy build entry requires all seven fields, ignores extensions and
+// accepts a u16 version for a separate "invalid request" diagnostic.
 #[derive(Deserialize)]
 struct Input {
     v: u16,
@@ -28,33 +33,101 @@ struct Input {
     files: Map<String, File>,
     dirs: Map<String, u16>,
 }
-#[derive(Deserialize, Serialize)]
-struct File {
-    mode: u16,
-    data_b64: String,
+fn metadata(p: &str, m: u16) -> R<()> {
+    if !protocol::valid_path(p) {
+        path("/", p)?; // preserve the more specific traversal/length errors
+        return Err("invalid metadata".into());
+    }
+    check(protocol::valid_mode(m), "invalid metadata")
 }
-#[derive(Default, Serialize)]
-struct Response {
-    v: u8,
-    status: i32,
-    stdout_b64: String,
-    stderr_b64: String,
-    writes: Map<String, File>,
-    mkdirs: Map<String, u16>,
-    removes: Vec<String>,
+fn shape(version: u16, files: usize, dirs: usize, env: usize) -> R<()> {
+    check(
+        version == VERSION as u16 && files + dirs <= 4096 && env <= 1024,
+        "invalid request",
+    )
 }
+fn distinct(dirs: &Map<String, u16>, p: &str) -> R<()> {
+    check(!dirs.contains_key(p) && p != "/", "file shadows directory")
+}
+fn bytes(s: &str, remaining: usize, msg: &str) -> R<Vec<u8>> {
+    protocol::decode(s, remaining).map_err(|e| {
+        if e == protocol::Error::Limit {
+            "input limit"
+        } else {
+            msg
+        }
+        .into()
+    })
+}
+impl Input {
+    fn decode(self) -> R<(NativeRequest, usize)> {
+        shape(self.v, self.files.len(), self.dirs.len(), self.env.len())?;
+        for (p, m) in &self.dirs {
+            metadata(p, *m)?
+        }
+        for (p, f) in &self.files {
+            metadata(p, f.mode)?
+        }
+        let stdin = bytes(&self.stdin_b64, LIMIT, "bad stdin")?;
+        let mut used = stdin.len();
+        let mut files = Map::new();
+        for (p, f) in self.files {
+            distinct(&self.dirs, &p)?;
+            let data = bytes(&f.data_b64, LIMIT - used, "bad file")?;
+            used += data.len();
+            files.insert(p, NativeFile { mode: f.mode, data });
+        }
+        let i = NativeRequest {
+            v: VERSION,
+            argv: self.argv,
+            cwd: self.cwd,
+            env: self.env,
+            stdin,
+            files,
+            dirs: self.dirs,
+        };
+        i.dir(&i.cwd, 0o100)?;
+        Ok((i, used))
+    }
+}
+
+fn validate(i: &NativeRequest) -> R<usize> {
+    shape(i.v.into(), i.files.len(), i.dirs.len(), i.env.len())?;
+    check(i.argv.len() <= 1024, "invalid request")?;
+    for (p, m) in &i.dirs {
+        metadata(p, *m)?
+    }
+    let mut used = i.stdin.len();
+    check(used <= LIMIT, "input limit")?;
+    for (p, f) in &i.files {
+        metadata(p, f.mode)?;
+        distinct(&i.dirs, p)?;
+        check(f.data.len() <= LIMIT - used, "input limit")?;
+        used += f.data.len();
+    }
+    i.dir(&i.cwd, 0o100)?;
+    Ok(used)
+}
+
 struct Fs<'a> {
     cancelled: &'a dyn Fn() -> bool,
-    cwd: String,
-    env: Map<String, String>,
-    dirs: Map<String, u16>,
-    files: Map<String, (u16, Vec<u8>)>,
-    stdin: Vec<u8>,
+    request: NativeRequest,
     out: Vec<u8>,
-    changed: Set<String>,
-    old: Set<String>,
+    // Remember existence just before the first change, even across rm/write/rm.
+    changed: Map<String, bool>,
     fuel: usize,
     used: usize,
+}
+impl core::ops::Deref for Fs<'_> {
+    type Target = NativeRequest;
+    fn deref(&self) -> &Self::Target {
+        &self.request
+    }
+}
+impl core::ops::DerefMut for Fs<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.request
+    }
 }
 fn parent(s: &str) -> &str {
     s.rsplit_once('/')
@@ -95,53 +168,13 @@ fn path(cwd: &str, s: &str) -> R<String> {
     }
     Ok(p)
 }
-impl<'a> Fs<'a> {
-    fn init(i: Input, cancelled: &'a dyn Fn() -> bool) -> R<Self> {
-        check(
-            i.v == 1
-                && i.files.len() + i.dirs.len() <= 4096
-                && i.argv.len() <= 1024
-                && i.env.len() <= 1024,
-            "invalid request",
-        )?;
-        for (p, m) in i
-            .dirs
-            .iter()
-            .map(|(k, m)| (k, *m))
-            .chain(i.files.iter().map(|(p, f)| (p, f.mode)))
-        {
-            check(path("/", p)? == *p && m <= 0o7777, "invalid metadata")?
-        }
-        let stdin = B64.decode(i.stdin_b64).map_err(|_| "bad stdin")?;
-        let mut used = stdin.len();
-        let mut files = Map::new();
-        for (p, f) in i.files {
-            check(
-                !i.dirs.contains_key(&p) && p != "/",
-                "file shadows directory",
-            )?;
-            let bytes = B64.decode(f.data_b64).map_err(|_| "bad file")?;
-            used += bytes.len();
-            files.insert(p, (f.mode, bytes));
-        }
-        check(used <= LIMIT, "input limit")?;
-        let old = files.keys().cloned().collect();
-        let fs = Self {
-            cancelled,
-            cwd: i.cwd,
-            env: i.env,
-            dirs: i.dirs,
-            files,
-            old,
-            stdin,
-            out: Vec::new(),
-            changed: Set::new(),
-            fuel: 200_000,
-            used,
-        };
-        fs.dir(&fs.cwd, 0o100)?;
-        Ok(fs)
-    }
+trait Source {
+    fn dir(&self, p: &str, bits: u16) -> R<()>;
+    fn path(&self, p: &str) -> R<String>;
+    fn read(&self, p: &str) -> R<&[u8]>;
+    fn text(&self, p: &str) -> R<&str>;
+}
+impl Source for NativeRequest {
     fn dir(&self, p: &str, bits: u16) -> R<()> {
         let mut d = p;
         loop {
@@ -168,35 +201,49 @@ impl<'a> Fs<'a> {
     fn read(&self, p: &str) -> R<&[u8]> {
         let p = self.path(p)?;
         self.dir(parent(&p), 0o100)?;
-        let (m, b) = self
+        let f = self
             .files
             .get(&p)
             .ok_or_else(|| format!("{p}: No such file"))?;
-        check(m & 0o400 != 0, "Permission denied")?;
-        Ok(b)
+        check(f.mode & 0o400 != 0, "Permission denied")?;
+        Ok(&f.data)
     }
     fn text(&self, p: &str) -> R<&str> {
         core::str::from_utf8(self.read(p)?).map_err(|_| "invalid UTF-8 source".into())
     }
+}
+impl<'a> Fs<'a> {
+    fn new(request: NativeRequest, used: usize, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            request,
+            used,
+            cancelled,
+            out: Vec::new(),
+            changed: Map::new(),
+            fuel: 200_000,
+        }
+    }
+    #[cfg(test)]
+    fn init(i: Input, cancelled: &'a dyn Fn() -> bool) -> R<Self> {
+        let (request, used) = i.decode()?;
+        Ok(Self::new(request, used, cancelled))
+    }
     fn write(&mut self, name: &str, bytes: Vec<u8>, mode: u16) -> R<()> {
         let p = self.path(name)?;
         check(p != "/" && !self.dirs.contains_key(&p), "is a directory")?;
-        let mode = if let Some((m, old)) = self.files.get(&p) {
+        let (mode, old) = if let Some(f) = self.files.get(&p) {
             self.dir(parent(&p), 0o100)?;
-            check(m & 0o200 != 0, "Permission denied")?;
-            self.used -= old.len();
-            (*m & 0o777) | (mode & 0o111)
+            check(f.mode & 0o200 != 0, "Permission denied")?;
+            ((f.mode & 0o777) | (mode & 0o111), Some(f.data.len()))
         } else {
             self.dir(parent(&p), 0o300)?;
-            mode
+            (mode, None)
         };
-        self.used += bytes.len();
-        check(
-            self.used <= LIMIT && self.changed.len() < 1024,
-            "write limit",
-        )?;
-        self.changed.insert(p.clone());
-        self.files.insert(p, (mode, bytes));
+        let used = self.used - old.unwrap_or(0) + bytes.len();
+        check(used <= LIMIT && self.changed.len() < 1024, "write limit")?;
+        self.used = used;
+        self.changed.entry(p.clone()).or_insert(old.is_some());
+        self.files.insert(p, NativeFile { mode, data: bytes });
         Ok(())
     }
     fn emit(&mut self, b: &[u8]) -> R<()> {
@@ -210,31 +257,35 @@ impl<'a> Fs<'a> {
         Ok(())
     }
 }
-fn error(code: i32, s: &str) -> Response {
-    Response {
-        v: 1,
-        status: code,
-        stderr_b64: B64.encode(format!("{s}\n")),
-        ..Response::default()
+fn error(status: i32, s: &str) -> NativeResponse {
+    NativeResponse {
+        v: VERSION,
+        status,
+        stderr: format!("{s}\n").into_bytes(),
+        ..Default::default()
     }
 }
-fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
-    let args = core::mem::take(&mut i.argv);
-    let Some(cmd) = args.first() else {
-        return Some(error(2, "empty argv"));
-    };
-    let name = base(cmd);
-    if !matches!(
-        name,
-        "coqc" | "coqchk" | "gfortran" | "make" | "vim" | "nvim"
-    ) && !cmd.contains('/')
-    {
+fn candidate(args: &[String]) -> bool {
+    args.first()
+        .is_none_or(|cmd| owns(cmd) || cmd.contains('/'))
+}
+pub fn invoke_native(i: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
+    if !candidate(&i.argv) {
         return None;
     }
-    let mut fs = match Fs::init(i, cancelled) {
-        Ok(x) => x,
-        Err(e) => return Some(error(2, &e)),
-    };
+    if i.argv.is_empty() {
+        return Some(error(2, "empty argv"));
+    }
+    match validate(&i) {
+        Ok(used) => run(i, used, ctx.cancelled),
+        Err(e) => Some(error(2, &e)),
+    }
+}
+fn run(mut i: NativeRequest, used: usize, cancelled: &dyn Fn() -> bool) -> Option<NativeResponse> {
+    let args = core::mem::take(&mut i.argv);
+    let cmd = &args[0];
+    let name = base(cmd);
+    let mut fs = Fs::new(i, used, cancelled);
     if cancelled() {
         return Some(error(130, "cancelled"));
     }
@@ -245,8 +296,7 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
         "gfortran" => fortran::compile(&mut fs, &args[1..]),
         _ => {
             let key = fs.path(cmd).ok()?;
-            let (_, b) = fs.files.get(&key)?;
-            if !b.starts_with(fortran::EXE) {
+            if !is_executable(&fs.files.get(&key)?.data) {
                 return None;
             }
             fortran::execute(&mut fs, cmd)
@@ -256,27 +306,47 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
         return Some(error(130, "cancelled"));
     }
     let mut resp = match result {
-        Ok(()) => Response {
-            v: 1,
-            ..Response::default()
+        Ok(()) => NativeResponse {
+            v: VERSION,
+            ..Default::default()
         },
         Err(e) => error(if name == "make" { 2 } else { 1 }, &format!("{name}: {e}")),
     };
-    resp.stdout_b64 = B64.encode(fs.out);
-    for p in fs.changed {
-        if let Some((m, data)) = fs.files.get(&p) {
-            resp.writes.insert(
-                p,
-                File {
-                    mode: *m,
-                    data_b64: B64.encode(data),
-                },
-            );
-        } else if fs.old.contains(&p) {
+    resp.stdout = fs.out;
+    for (p, existed) in fs.changed {
+        if let Some(f) = fs.request.files.remove(&p) {
+            resp.writes.insert(p, f);
+        } else if existed {
             resp.removes.push(p)
         }
     }
     Some(resp)
+}
+fn wire(r: NativeResponse) -> Vec<u8> {
+    // stdout and the aggregate writes are bounded by emit/write. Error strings
+    // can also contain an operand from the larger wire envelope.
+    let response = Response {
+        v: r.v,
+        status: r.status,
+        stdout_b64: B64.encode(r.stdout),
+        stderr_b64: B64.encode(r.stderr),
+        writes: r
+            .writes
+            .into_iter()
+            .map(|(p, f)| {
+                (
+                    p,
+                    File {
+                        mode: f.mode,
+                        data_b64: B64.encode(f.data),
+                    },
+                )
+            })
+            .collect(),
+        mkdirs: r.mkdirs,
+        removes: r.removes,
+    };
+    serde_json::to_vec(&response).expect("wire types")
 }
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)
@@ -285,12 +355,17 @@ pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Optio
     let r = if request.len() > 3 * LIMIT {
         error(2, "request too large")
     } else {
-        match serde_json::from_slice(request) {
-            Ok(i) => run(i, cancelled)?,
+        match serde_json::from_slice::<Input>(request) {
             Err(_) => error(2, "invalid build request"),
+            Ok(i) if !candidate(&i.argv) => return None,
+            Ok(i) if i.argv.is_empty() => error(2, "empty argv"),
+            Ok(i) => match i.decode() {
+                Ok((request, used)) => run(request, used, cancelled)?,
+                Err(e) => error(2, &e),
+            },
         }
     };
-    Some(serde_json::to_vec(&r).expect("wire types"))
+    Some(wire(r))
 }
 fn pack<T: Serialize>(magic: &[u8], value: &T) -> R<Vec<u8>> {
     let payload = serde_json::to_vec(value).map_err(|_| "object encoding")?;
@@ -353,29 +428,36 @@ pub fn is_executable(data: &[u8]) -> bool {
 /// Additional paths for a sparse workspace. Repeat with newly available files
 /// until stable. Only *.mod in a clean recipe requires a directory filter.
 pub fn inputs(request: &[u8]) -> Vec<String> {
-    let Ok(mut i) = serde_json::from_slice::<Input>(request) else {
+    if request.len() > 3 * LIMIT {
+        return Vec::new();
+    }
+    let Ok(i) = serde_json::from_slice::<Input>(request) else {
         return Vec::new();
     };
-    let args = core::mem::take(&mut i.argv);
-    let Some((cmd, a)) = args.split_first() else {
+    let Ok((i, _)) = i.decode() else {
         return Vec::new();
     };
-    let Ok(fs) = Fs::init(i, &|| false) else {
+    discover(&i)
+}
+/// Borrow the sparse request in place. No wire conversion or execution state.
+pub fn inputs_native(i: &NativeRequest) -> Vec<String> {
+    if validate(i).is_err() {
+        return Vec::new();
+    }
+    discover(i)
+}
+fn discover(fs: &NativeRequest) -> Vec<String> {
+    let Some((cmd, a)) = fs.argv.split_first() else {
         return Vec::new();
     };
     let mut paths = Set::new();
+    let mut search = Set::new();
     match base(cmd) {
-        "vim" | "nvim" => vim::inputs(&fs, a, &mut paths),
+        "vim" | "nvim" => vim::inputs(fs, a, &mut paths),
         "make" => {
-            let _ = make::inputs(&fs, a, &mut paths);
+            let _ = make::inputs(fs, a, &mut paths, &mut search);
         }
-        "gfortran" => {
-            for f in a.iter().filter(|s| !s.starts_with('-')) {
-                if let Ok(p) = fs.path(f) {
-                    paths.insert(p);
-                }
-            }
-        }
+        "gfortran" => compiler_inputs(fs, a, &mut paths, &mut search),
         _ if cmd.contains('/') => {
             if let Ok(p) = fs.path(cmd) {
                 paths.insert(p);
@@ -383,21 +465,73 @@ pub fn inputs(request: &[u8]) -> Vec<String> {
         }
         _ => {}
     }
-    for p in paths.clone() {
-        if p.to_ascii_lowercase().ends_with(".f90")
-            && let Ok(src) = fs.text(&p)
+    if !matches!(base(cmd), "gfortran" | "make") {
+        return missing(fs, paths);
+    }
+    let mut modules = Set::new();
+    'sources: for p in &paths {
+        if p.as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".f90"))
+            && let Ok(src) = fs.text(p)
         {
             for line in src.lines() {
                 let mut words = line.split_whitespace();
                 if words.next().is_some_and(|s| s.eq_ignore_ascii_case("use"))
                     && let Some(n) = words.next()
-                    && let Ok(path) = fs.path(&format!("{}.mod", n.to_ascii_lowercase()))
+                    && n.len() <= 255
                 {
-                    paths.insert(path);
+                    let name = format!("{}.mod", n.to_ascii_lowercase());
+                    if let Ok(p) = fs.path(&name)
+                        && !fs.files.contains_key(&p)
+                    {
+                        modules.insert(p);
+                        for d in &search {
+                            if let Ok(p) = fs.path(&format!("{d}/{name}")) {
+                                modules.insert(p);
+                            }
+                            if modules.len() >= 1024 {
+                                break 'sources;
+                            }
+                        }
+                    }
+                    if modules.len() >= 1024 {
+                        break 'sources;
+                    }
                 }
             }
         }
     }
+    paths.append(&mut modules);
+    missing(fs, paths)
+}
+fn compiler_inputs(
+    fs: &NativeRequest,
+    args: &[String],
+    paths: &mut Set<String>,
+    search: &mut Set<String>,
+) {
+    let mut iter = args.iter();
+    while let Some(s) = iter.next() {
+        match s.as_str() {
+            "-I" => {
+                if let Some(d) = iter.next() {
+                    search.insert(d.clone());
+                }
+            }
+            x if x.starts_with("-I") => {
+                search.insert(x[2..].into());
+            }
+            x if !x.starts_with('-') => {
+                if let Ok(p) = fs.path(x) {
+                    paths.insert(p);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn missing(fs: &NativeRequest, paths: Set<String>) -> Vec<String> {
     paths
         .into_iter()
         .filter(|p| !fs.files.contains_key(p))
@@ -460,7 +594,7 @@ mod chain {
             fortran::execute(&mut fs, "./app").unwrap();
             assert_eq!(fs.out, format!("{y}\n").as_bytes());
         }
-        fs.files.get_mut("/w/app").unwrap().1[32] ^= 8;
+        fs.files.get_mut("/w/app").unwrap().data[32] ^= 8;
         assert!(fortran::execute(&mut fs, "./app").is_err());
         make::run(&mut fs, &args("clean")).unwrap();
         assert_eq!(fs.files.len(), 3)
@@ -494,7 +628,7 @@ mod chain {
         fortran::compile(&mut fs, &args("-fopenmp -O2 src.f90")).unwrap();
         fortran::execute(&mut fs, "./a.out").unwrap();
         assert_eq!(fs.out, b"86\n");
-        fs.files.get_mut("/w/a.out").unwrap().0 = 0o644;
+        fs.files.get_mut("/w/a.out").unwrap().mode = 0o644;
         assert!(fortran::execute(&mut fs, "./a.out").is_err())
     }
     #[test]

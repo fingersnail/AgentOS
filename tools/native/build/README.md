@@ -1,6 +1,23 @@
 # Native build tools
 
-The no_std library accepts JSON v1 through `invoke` and `invoke_with_cancel`.
+The no_std library accepts shared protocol values through `invoke_native`.
+Call `inputs_native(&request)` on the growing sparse view, then move the request
+into `invoke_native(request, context)`. Discovery borrows file contents, visits
+reachable literal Vim sources once per call and inspects Fortran imports and
+-I search paths. The view can change between calls, so no graph or source
+is cached across requests. Execution takes ownership of file buffers and
+tracks the original presence of each touched path. Cancellation returns
+status 130 with no writes or removals.
+
+The standalone JSON v1 adapters `inputs`, `invoke` and `invoke_with_cancel`
+still parse one envelope per call. Build requires all seven request fields
+and both file fields, ignores extensions, and distinguishes a malformed
+envelope from an unsupported u16 version. Core's optional defaults do not
+apply at this boundary. Build rejects a wire envelope over 3 MiB and checks
+the remaining decoded input budget before allocating each byte buffer.
+The native API checks the 1,024 argument limit directly. Legacy execution
+historically removed argv before validating the workspace and retains that
+behavior. For a sparse request use the native path throughout the loop.
 Paths are owner-mode checked against supplied files and searchable directories.
 There is no access to a host filesystem or host tools. Inputs and writes are
 bounded to 1 MiB. An absent owner returns None. A recognized command reports

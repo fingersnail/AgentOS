@@ -931,7 +931,7 @@ pub(super) fn compile(fs: &mut Fs, args: &[String]) -> R<()> {
 pub(super) fn execute(fs: &mut Fs, p: &str) -> R<()> {
     let path = fs.path(p)?;
     check(
-        fs.files.get(&path).is_some_and(|x| x.0 & 0o100 != 0),
+        fs.files.get(&path).is_some_and(|x| x.mode & 0o100 != 0),
         "Permission denied",
     )?;
     let units: Vec<Unit> = unpack(EXE, fs.read(p)?)?;

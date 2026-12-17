@@ -876,38 +876,41 @@ impl Editor<'_, '_> {
                     .push_str(rest);
                 continue;
             }
-            if line.starts_with("normal! ") {
-                lines.push(line.into());
-                continue;
-            }
-            let mut quote = None;
-            let mut start = 0;
-            let mut escaped = false;
-            for (i, c) in line.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if c == '\\' && quote != Some('\'') {
-                    escaped = true;
-                    continue;
-                }
-                if quote == Some(c) {
-                    quote = None
-                } else if quote.is_none() {
-                    if c == '\'' || c == '"' {
-                        quote = Some(c)
-                    } else if c == '|' {
-                        lines.push(line[start..i].trim().into());
-                        start = i + 1
-                    }
-                }
-            }
-            lines.push(line[start..].trim().into());
+            commands(line, |cmd| lines.push(cmd.into()));
         }
         self.block(&lines)?;
         Ok(())
     }
+}
+fn commands(line: &str, mut emit: impl FnMut(&str)) {
+    if line.starts_with("normal! ") {
+        emit(line);
+        return;
+    }
+    let mut quote = None;
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if quote == Some(c) {
+            quote = None
+        } else if quote.is_none() {
+            if c == '\'' || c == '"' {
+                quote = Some(c)
+            } else if c == '|' {
+                emit(line[start..i].trim());
+                start = i + 1
+            }
+        }
+    }
+    emit(line[start..].trim());
 }
 fn split(s: &str) -> (&str, &str) {
     s.split_once(char::is_whitespace)
@@ -1002,41 +1005,78 @@ pub(super) fn run(fs: &mut Fs, name: &str, args: &[String]) -> R<()> {
     Ok(())
 }
 
-pub(super) fn inputs(fs: &Fs, a: &[String], paths: &mut Set<String>) {
-    let mut source = |s: &str| {
-        for line in s.lines() {
-            let (op, rest) = split(line.trim().trim_start_matches(':'));
-            if matches!(op, "source" | "so" | "edit" | "e")
-                && let Ok(name) = unescape(rest)
-                && let Ok(p) = fs.path(&name)
+pub(super) fn inputs<'a>(fs: &'a NativeRequest, a: &'a [String], paths: &mut Set<String>) {
+    // Follow only source edges reachable from -S/-c. Script names may have
+    // arbitrary extensions. Key by the request's canonical paths to handle
+    // cycles and diamonds without copying the script or reading it twice.
+    let mut seen = Set::new();
+    let mut scripts = Vec::new();
+    let mut enqueue = |p: String, paths: &mut Set<String>, scripts: &mut Vec<&'a str>| {
+        if let Some((key, f)) = fs.files.get_key_value(&p) {
+            if seen.insert(key)
+                && f.mode & 0o400 != 0
+                && fs.dir(parent(key), 0o100).is_ok()
+                && f.data.len() <= 65536
+                && let Ok(src) = core::str::from_utf8(&f.data)
             {
-                paths.insert(p);
+                scripts.push(src);
             }
-            // A literal writefile target can be an existing file in append mode.
-            if let Some(suffix) = line.split_once("writefile(").map(|x| x.1) {
-                for field in suffix.rsplit(',').take(2) {
-                    let mut c = Cursor(field.trim());
-                    if c.0.starts_with(['\'', '"'])
-                        && let Ok(p) = c.literal()
-                        && let Ok(k) = fs.path(&p)
-                    {
-                        paths.insert(k);
-                    }
-                }
-            }
+        } else {
+            paths.insert(p);
         }
     };
-    for pair in a.windows(2) {
-        if pair[0] == "-c" {
-            source(&pair[1])
+    let mut args = a.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-S" => {
+                if let Some(name) = args.next()
+                    && let Ok(p) = fs.path(name)
+                {
+                    enqueue(p, paths, &mut scripts)
+                }
+            }
+            "-c" => {
+                if let Some(cmd) = args.next() {
+                    scripts.push(cmd)
+                }
+            }
+            "-Nu" | "-u" | "-i" => {
+                args.next();
+            }
+            _ => {}
         }
     }
-    for (p, (m, b)) in &fs.files {
-        if *m & 0o400 != 0
-            && (p.ends_with(".vim") || a.iter().any(|x| fs.path(x).as_ref() == Ok(p)))
-            && let Ok(s) = core::str::from_utf8(b)
-        {
-            source(s)
+    while let Some(script) = scripts.pop() {
+        for line in script.lines() {
+            let line = line.trim().trim_start_matches(':').trim_start();
+            if line.starts_with('"') {
+                continue;
+            }
+            commands(line, |line| {
+                let (op, rest) = split(line);
+                if matches!(op, "source" | "so" | "edit" | "e")
+                    && let Ok(name) = unescape(rest)
+                    && let Ok(p) = fs.path(&name)
+                {
+                    if matches!(op, "source" | "so") {
+                        enqueue(p, paths, &mut scripts)
+                    } else {
+                        paths.insert(p);
+                    }
+                }
+                // A literal writefile target can be an existing file in append mode.
+                if let Some(suffix) = line.split_once("writefile(").map(|x| x.1) {
+                    for field in suffix.rsplit(',').take(2) {
+                        let mut c = Cursor(field.trim());
+                        if c.0.starts_with(['\'', '"'])
+                            && let Ok(p) = c.literal()
+                            && let Ok(k) = fs.path(&p)
+                        {
+                            paths.insert(k);
+                        }
+                    }
+                }
+            });
         }
     }
 }

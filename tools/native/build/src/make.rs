@@ -86,7 +86,7 @@ fn words(s: &str) -> R<Vec<String>> {
     Ok(out)
 }
 impl Make {
-    fn parse(fs: &Fs, args: &[String]) -> R<Self> {
+    fn parse(fs: &NativeRequest, args: &[String]) -> R<Self> {
         let mut g = Self::default();
         g.vars.insert("FC".into(), "f77".into());
         g.vars.extend(fs.env.clone());
@@ -291,9 +291,9 @@ fn recipe(fs: &mut Fs, argv: &[String]) -> R<()> {
                         continue;
                     }
                     fs.dir(parent(&p), 0o300)?;
-                    let (_, bytes) = fs.files.remove(&p).ok_or("missing file")?;
-                    fs.used -= bytes.len();
-                    fs.changed.insert(p);
+                    let file = fs.files.remove(&p).ok_or("missing file")?;
+                    fs.used -= file.data.len();
+                    fs.changed.entry(p).or_insert(true);
                 }
             }
             Ok(())
@@ -311,7 +311,12 @@ pub(super) fn run(fs: &mut Fs, args: &[String]) -> R<()> {
     }
     Ok(())
 }
-pub(super) fn inputs(fs: &Fs, args: &[String], out: &mut Set<String>) -> R<()> {
+pub(super) fn inputs(
+    fs: &NativeRequest,
+    args: &[String],
+    out: &mut Set<String>,
+    search: &mut Set<String>,
+) -> R<()> {
     if !args.iter().any(|s| s == "-f" || s == "--file") {
         for name in ["GNUmakefile", "makefile", "Makefile"] {
             out.insert(fs.path(name)?);
@@ -342,7 +347,9 @@ pub(super) fn inputs(fs: &Fs, args: &[String], out: &mut Set<String>) -> R<()> {
                 let cmd = expand(line.trim_start_matches(['@', '-']), &g.vars, 0, &mut budget)?;
                 let args = words(&cmd)?;
                 if let Some((name, rest)) = args.split_first() {
-                    if matches!(name.as_str(), "rm" | "gfortran" | "coqc") {
+                    if name == "gfortran" {
+                        compiler_inputs(fs, rest, out, search)
+                    } else if matches!(name.as_str(), "rm" | "coqc") {
                         for p in rest.iter().filter(|s| !s.starts_with('-')) {
                             out.insert(fs.path(p)?);
                         }
