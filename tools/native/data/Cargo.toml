@@ -1,0 +1,11 @@
+[package]
+name = "wagent-native-data"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+regex = { version = "1.12", default-features = false, features = ["unicode", "perf-backtrack"] }
