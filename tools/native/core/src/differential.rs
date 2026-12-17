@@ -15,6 +15,20 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"private=secret; bash -c 'echo "<$private>"' >dest; echo "$private"; cat dest"#,
+        r#"a=one b=$a; echo "$a/$b" >dest; export a; bash -c 'echo "$a/$b"'; cat dest"#,
+        r#"export x; x=ok; bash -c 'echo "$x"' >dest; unset x; x=local; bash -c 'echo "<$x>"'; cat dest"#,
+        r#"x=private; x=arg y="$x" bash -c 'echo "$x/$y"' >dest; echo "$x/$y"; cat dest"#,
+        r#"x=outer; x=inner echo "$x" >dest; x=other bash -c 'echo "$x"'; echo "$x"; cat dest"#,
+        r#"x=one; export x; x=two; export -n x; bash -c 'echo "$x"' >dest; echo "$x"; cat dest"#,
+        r#"echo 'echo "$a/$b"' >show; a=local; export b=public; . ./show >dest; bash show; cat dest"#,
+        r#"read priv <<<local; export x; read x <<<shared; bash -c 'echo "$priv/$x"' >dest; echo "$priv"; cat dest"#,
+        r#"for arg in one two; do bash -c 'echo "<$arg>"' >>dest; echo "$arg"; done; cat dest"#,
+        r#"set -a; x=two; set +a; y=one; bash -c 'echo "$x/$y"' >dest; cat dest"#,
+        r#"echo init >dest; bash -euc 'echo "$1"; false; echo bad' arg first >>dest; echo $?; cat dest"#,
+        r#"echo init >dest; bash -eo pipefail -c 'false | cat; echo bad'; echo $?; cat dest"#,
+        r#"echo init >dest; printf 'echo "$1"\nfalse\necho bad\n' | bash -es -- first >>dest; echo $?; cat dest"#,
+        r#"echo init >dest; printf 'echo "$1"\nfalse\necho bad\n' >file; bash -e -- file first >>dest; echo $?; cat dest"#,
         r#"echo safe >dest; false && echo bad | while read x; do echo wrong >>dest; done || cat dest"#,
         r#"echo safe >dest; true || echo a | if read x; then echo wrong >>dest; fi; cat dest"#,
         r#"echo begin >dest; false && true | cat | for x in a b; do echo bad; done >dest || cat dest"#,

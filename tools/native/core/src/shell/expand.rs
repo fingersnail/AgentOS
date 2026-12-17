@@ -213,7 +213,7 @@ impl Context<'_> {
                 k if k.bytes().all(|b| b.is_ascii_digit()) => {
                     pos.get(k.parse::<usize>().map_err(|_| "invalid argument number")?)
                 }
-                k if ident(k) => self.session.env.get(k),
+                k if ident(k) => self.session.value(k),
                 _ => return Err("unsupported parameter".into()),
             };
             if let Some(def) = default
@@ -226,6 +226,7 @@ impl Context<'_> {
             } else if let Some(v) = value {
                 out.add(v, split)?;
             } else if self.session.nounset {
+                self.session.exiting = true;
                 return Err(format!("{key}: unbound variable"));
             }
         }

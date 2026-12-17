@@ -133,11 +133,10 @@ impl Context<'_> {
             }
         }
         let line = String::from_utf8(data).map_err(|_| "read: invalid text")?;
-        let env = &mut self.session.env;
         if names.is_empty() {
-            env.insert("REPLY".into(), line);
+            self.session.assign("REPLY", line)?;
         } else {
-            let ifs = env.get("IFS").map_or(" \t\n", String::as_str);
+            let ifs = self.session.value("IFS").map_or(" \t\n", String::as_str);
             if !ifs.is_ascii() {
                 return Err("read: non-ASCII IFS unavailable".into());
             }
@@ -146,7 +145,7 @@ impl Context<'_> {
                     .iter()
                     .zip(split(&line, &quoted, ifs.as_bytes(), names.len()))
             {
-                env.insert(name.clone(), value.to_string());
+                self.session.assign(name, value.to_string())?;
             }
         }
         Ok(Output {

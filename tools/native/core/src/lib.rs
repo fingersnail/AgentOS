@@ -6,7 +6,7 @@
 extern crate alloc;
 use alloc::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
@@ -19,6 +19,7 @@ mod image;
 mod inputs;
 mod packages;
 mod shell;
+mod variables;
 pub use commands::owns;
 pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages, Timer};
 use shell::input::Input;
@@ -140,7 +141,12 @@ impl Output {
 #[derive(Clone)]
 pub struct Session {
     pub cwd: String,
+    /// Values inherited by external commands. A shell assignment defaults
+    /// to a local name unless the name already has the export attribute.
     pub env: BTreeMap<String, String>,
+    locals: BTreeMap<String, String>,
+    declared: BTreeSet<String>,
+    auto_export: bool,
     pub status: i32,
     pub umask: u16,
     errexit: bool,
@@ -160,6 +166,9 @@ impl Session {
         Ok(Self {
             cwd: cwd.into(),
             env: BTreeMap::new(),
+            locals: BTreeMap::new(),
+            declared: BTreeSet::new(),
+            auto_export: false,
             status: 0,
             umask: 0o022,
             errexit: false,

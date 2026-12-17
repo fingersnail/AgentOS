@@ -137,6 +137,9 @@ test "$?" = 0 && test ! -e sample && test -f d/in`),0,'hi\n');
   const fail = yield run("python3 -c 'import this_module_is_absent'");
   assert.notEqual(fail.exit_code,0);
   assert.match(fail.text,/ModuleNotFoundError/);
+  completed(yield run(`x=private; export y=visible; python3 -c 'import os; print(os.getenv("x","absent")); print(os.getenv("y"))'`),0,'absent\nvisible\n');
+  completed(yield run(`x=secret; bash -c 'echo "<$x>"'; x=temp bash -c 'echo "$x"'; echo "$x"`),0,'<>\ntemp\nsecret\n');
+  completed(yield run(`bash -euo pipefail -c 'echo "$1"; false | cat; echo bad' label word; echo "$?"`),0,'word\n1\n');
   return 'linked';
 }
 function* database() {
@@ -201,7 +204,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,16,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,16,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

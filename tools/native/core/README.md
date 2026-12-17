@@ -46,7 +46,12 @@ quoted empty arguments and passes positional parameters through script files
 and `sh -c`. Use `set --` and `shift` to change them. Command substitutions
 preserve diagnostics and supply the status for an assignment. A child shell
 has its own directory and variables. Sourced scripts share the caller's
-state. An if/elif/else or for statement can be tested as a unit in an AND/OR
+state. Child interpreters and packages receive exported variables and
+temporary assignment prefixes. Plain shell variables remain local. Use
+`export NAME`, `export NAME=value`, `export -n NAME` or `unset NAME` to
+control inheritance. The sh and bash entries accept grouped -a, -e, -u,
+-o pipefail, -c and -s flags. Flag effects are scoped to that invocation.
+An if/elif/else or for statement can be tested as a unit in an AND/OR
 list. A skipped condition does not execute any arm. Pipeline negation uses
 the final status after pipefail. The saved cursor retains the active arm when
 an OS timer suspends the shell. While and until loops test the condition

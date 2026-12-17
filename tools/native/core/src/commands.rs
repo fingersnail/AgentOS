@@ -128,7 +128,9 @@ fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
     }
     Ok(m)
 }
+mod options;
 mod print;
+use options::Options;
 impl Context<'_> {
     fn test(&self, args: &[String]) -> Result<bool> {
         Ok(match args {
@@ -184,8 +186,9 @@ impl Context<'_> {
         name: &str,
         args: &[String],
         stdin: &mut Input<'_>,
-        exec: bool,
+        options: Option<Options>,
     ) -> Result<Output> {
+        let exec = options.is_none();
         let path = self.path(name)?;
         let Some(info) = self.fs.stat(&path)? else {
             return Ok(self.launch_error(127, name, "No such file or directory"));
@@ -213,7 +216,7 @@ impl Context<'_> {
         {
             return Ok(Output::error(126, "unsupported interpreter"));
         }
-        self.subshell(name, args, source, stdin)
+        self.subshell(name, args, source, stdin, options.unwrap_or_default())
     }
     fn subshell(
         &mut self,
@@ -221,15 +224,15 @@ impl Context<'_> {
         args: &[String],
         source: &str,
         stdin: &mut Input<'_>,
+        opts: Options,
     ) -> Result<Output> {
-        let old = self.session.clone();
-        self.session.positional = vec![zero.into()];
-        self.session.positional.extend_from_slice(args);
-        self.session.status = 0;
-        self.session.errexit = false;
-        self.session.pipefail = false;
-        self.session.nounset = false;
-        self.session.last_pid = None;
+        let mut child = Session::new(&self.session.cwd)?;
+        child.umask = self.session.umask;
+        child.env = self.session.env.clone();
+        child.positional = vec![zero.into()];
+        child.positional.extend_from_slice(args);
+        opts.apply(&mut child);
+        let old = core::mem::replace(self.session, child);
         let o = self.script(source, stdin);
         *self.session = old;
         o
@@ -239,12 +242,11 @@ impl Context<'_> {
         let a = &argv[1..];
         let name = match cmd.rsplit_once('/') {
             Some((dir, base)) if installed(dir, base) => base,
-            Some(_) => return self.script_file(cmd, a, stdin, true),
+            Some(_) => return self.script_file(cmd, a, stdin, None),
             None if !builtin(cmd) => {
                 let path = self
                     .session
-                    .env
-                    .get("PATH")
+                    .value("PATH")
                     .map_or(DEFAULT_PATH, String::as_str);
                 let mut present = false;
                 for dir in path.split(':') {
@@ -262,7 +264,7 @@ impl Context<'_> {
                             .stat(&p)?
                             .is_some_and(|s| !s.dir && s.mode & 0o100 != 0)
                     {
-                        return self.script_file(&p, a, stdin, true);
+                        return self.script_file(&p, a, stdin, None);
                     }
                 }
                 if !present {
@@ -274,23 +276,7 @@ impl Context<'_> {
         };
         let mut out = vec![];
         match name {
-            "sh" | "bash" => match a {
-                [flag, src, rest @ ..] if flag == "-c" => {
-                    let (zero, args) = rest
-                        .split_first()
-                        .map_or((cmd.as_str(), &[][..]), |(z, a)| (z.as_str(), a));
-                    return self.subshell(zero, args, src, stdin);
-                }
-                [] => {
-                    return self.subshell(
-                        name,
-                        &[],
-                        core::str::from_utf8(&stdin.take()).map_err(|_| "invalid script")?,
-                        &mut Input::default(),
-                    );
-                }
-                [file, args @ ..] => return self.script_file(file, args, stdin, false),
-            },
+            "sh" | "bash" => return self.interpreter(cmd, a, stdin),
             "true" | ":" => {}
             "wait" => {
                 let pid = match a {
@@ -378,33 +364,7 @@ impl Context<'_> {
                 }
                 self.session.positional.drain(1..1 + n);
             }
-            "set" => {
-                let mut it = a.iter();
-                if a.is_empty() {
-                    return Err("set: expected options".into());
-                }
-                while let Some(opt) = it.next() {
-                    if opt == "--" {
-                        self.session.positional.truncate(1);
-                        self.session.positional.extend(it.cloned());
-                        break;
-                    }
-                    let on = opt.starts_with('-');
-                    if opt.len() < 2 || !on && !opt.starts_with('+') {
-                        return Err("set: unsupported arguments".into());
-                    }
-                    for flag in opt[1..].chars() {
-                        match flag {
-                            'e' => self.session.errexit = on,
-                            'u' => self.session.nounset = on,
-                            'o' if it.next().map(String::as_str) == Some("pipefail") => {
-                                self.session.pipefail = on
-                            }
-                            _ => return Err("set: unsupported option".into()),
-                        }
-                    }
-                }
-            }
+            "set" => self.set_options(a)?,
             "rm" | "rmdir" | "touch" | "mv" | "cp" | "find" | "tree" | "view_image" => {
                 return self.files(name, a);
             }
@@ -457,8 +417,7 @@ impl Context<'_> {
                     }
                     let dirs = self
                         .session
-                        .env
-                        .get("PATH")
+                        .value("PATH")
                         .map_or(DEFAULT_PATH, String::as_str);
                     let mut found = false;
                     for dir in dirs.split(':') {
@@ -549,7 +508,7 @@ impl Context<'_> {
             "cd" => {
                 let p = self.path(
                     a.first()
-                        .or(self.session.env.get("HOME"))
+                        .or(self.session.value("HOME"))
                         .ok_or("missing directory")?,
                 )?;
                 let f = self.info(&p)?;
@@ -558,18 +517,10 @@ impl Context<'_> {
                 }
                 self.session.cwd = p
             }
-            "export" => {
-                for s in a {
-                    let (k, v) = s.split_once('=').ok_or("expected NAME=value")?;
-                    if !shell::ident(k) {
-                        return Err("invalid name".into());
-                    }
-                    self.session.env.insert(k.into(), v.into());
-                }
-            }
+            "export" => self.session.export_vars(a)?,
             "unset" => {
                 for s in a {
-                    self.session.env.remove(s);
+                    self.session.unset(s)
                 }
             }
             "[" | "test" => {

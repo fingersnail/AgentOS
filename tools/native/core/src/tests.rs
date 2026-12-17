@@ -746,6 +746,28 @@ fn skipped_pipeline_never_enters_compound_stages_or_opens_their_redirects() {
     assert_eq!(r["stdout_b64"], B64.encode("ready\n"));
 }
 #[test]
+fn rejected_assignment_does_not_poison_the_session_or_export_private_data() {
+    let mut session = Session::new("/").unwrap();
+    session.assign("a", "preserved".into()).unwrap();
+    assert!(session.assign("a", "b".repeat(MAX_BYTES)).is_err());
+    assert_eq!(session.value("a").unwrap(), "preserved");
+    assert!(session.check_variables().is_ok());
+    let r = sh(
+        r#"x=private; export y=visible; python3 -c 'import os; print(os.getenv("x","absent")); print(os.getenv("y"))' "#,
+    );
+    assert_eq!(r["stdout_b64"], B64.encode("absent\nvisible\n"));
+}
+#[test]
+fn local_bindings_are_private_to_the_current_shell() {
+    let r = sh(r#"secret=private; bash -c 'echo "<$secret>"'; echo "$secret" "#);
+    assert_eq!(r["stdout_b64"], B64.encode("<>\nprivate\n"));
+    let r = sh(r#"name=before; name=temp name=next bash -c 'echo "$name"'; echo "$name" "#);
+    assert_eq!(r["stdout_b64"], B64.encode("next\nbefore\n"));
+    let r = sh(r#"set -u; echo "$missing"; echo wrong >unexpected"#);
+    assert_ne!(r["status"], 0);
+    assert_eq!(r["writes"], json!({}));
+}
+#[test]
 fn descriptors_and_pipe_status() {
     let r = sh("echo notice >&2; cat nope 2>&1 >tmp; cat tmp");
     assert_eq!(r["stderr_b64"], B64.encode("notice\n"));

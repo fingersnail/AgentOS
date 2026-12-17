@@ -436,7 +436,7 @@ impl Context<'_> {
         let resumable = stream.is_some();
         let mut args = vec![];
         let mut expansion = Expansion::default();
-        let mut assignments = 0;
+        let mut assignments = vec![];
         let mut source_line = 0;
         let mut io = Redirects::default();
         let mut it = t.iter();
@@ -444,14 +444,17 @@ impl Context<'_> {
         while let Some(a) = it.next() {
             match a {
                 Word(w, line) => {
-                    let values = if args.len() == assignments
-                        && w.split_once('=').is_some_and(|(k, _)| ident(k))
+                    if args.is_empty()
+                        && let Some((name, value)) = w.split_once('=')
+                        && ident(name)
                     {
-                        assignments += 1;
-                        vec![self.scalar(w, false, &mut expansion)?]
-                    } else if args
-                        .get(assignments)
-                        .is_some_and(|cmd: &String| cmd == "export")
+                        if assignments.len() >= MAX_ARGS {
+                            return Err("assignment limit".into());
+                        }
+                        assignments.push((name, value));
+                        continue;
+                    }
+                    let values = if args.first().is_some_and(|cmd: &String| cmd == "export")
                         && w.contains('=')
                     {
                         vec![self.scalar(w, false, &mut expansion)?]
@@ -459,10 +462,11 @@ impl Context<'_> {
                         self.words(w, &mut expansion)?
                     };
                     bytes += values.iter().map(String::len).sum::<usize>();
-                    if bytes > MAX_BYTES || args.len() + values.len() > MAX_ARGS {
+                    if bytes > MAX_BYTES || assignments.len() + args.len() + values.len() > MAX_ARGS
+                    {
                         return Err("argument limit".into());
                     }
-                    if source_line == 0 && args.len() == assignments && !values.is_empty() {
+                    if source_line == 0 && args.is_empty() && !values.is_empty() {
                         source_line = *line;
                     }
                     args.extend(values)
@@ -476,7 +480,7 @@ impl Context<'_> {
             && stdin.terminal
             && let Some((out, published)) = stream
             && let Some(tty) = self.fs.terminal()
-            && let [cmd, rest @ ..] = &args[assignments..]
+            && let [cmd, rest @ ..] = args.as_slice()
             && (cmd == "read"
                 || cmd == "cat" && (rest.is_empty() || matches!(rest,[dash] if dash=="-")))
         {
@@ -503,10 +507,31 @@ impl Context<'_> {
                 io.input = Some(data);
             }
         }
+        // Expand argv before temporary command assignments. Process right
+        // hand sides in order so later assignments see earlier bindings.
         let mut saved = vec![];
-        for arg in args.drain(..assignments) {
-            let (k, v) = arg.split_once('=').ok_or("invalid assignment")?;
-            saved.push((k.to_string(), self.session.env.insert(k.into(), v.into())));
+        let applied = (|| {
+            for (name, raw) in assignments {
+                let value = self.scalar(raw, false, &mut expansion)?;
+                bytes += name.len() + 1 + value.len();
+                if bytes > MAX_BYTES {
+                    return Err(String::from("assignment limit"));
+                }
+                if args.is_empty() {
+                    self.session.assign(name, value)?;
+                } else {
+                    saved.push((name, self.session.env.insert(name.into(), value)));
+                }
+            }
+            if saved.is_empty() {
+                Ok(())
+            } else {
+                self.session.check_variables()
+            }
+        })();
+        if let Err(e) = applied {
+            self.session.restore_env(saved);
+            return Err(e);
         }
         if args.is_empty() {
             return Ok(Output {
@@ -527,16 +552,7 @@ impl Context<'_> {
         let output = self.run(&args, redirected.as_mut().unwrap_or(stdin));
         self.session.line = old_line;
         self.combined = combined;
-        for (k, old) in saved.into_iter().rev() {
-            match old {
-                Some(v) => {
-                    self.session.env.insert(k, v);
-                }
-                None => {
-                    self.session.env.remove(&k);
-                }
-            }
-        }
+        self.session.restore_env(saved);
         io.finish(self, output, expansion, piped)
     }
     pub(super) fn script(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
@@ -586,7 +602,7 @@ impl Context<'_> {
             if self.fs.cancelled() {
                 return Ok(Output::error(130, "cancelled"));
             }
-            self.session.env.insert(key.clone(), value);
+            self.session.assign(key, value)?;
             self.depth += 1;
             let part = self.resume_block(&t[start..], stdin, None, tested);
             self.depth -= 1;
@@ -739,17 +755,7 @@ impl Context<'_> {
                 out.status = 130;
                 return Ok(out);
             }
-            if self.session.env.len() > MAX_ARGS
-                || self
-                    .session
-                    .env
-                    .iter()
-                    .map(|(k, v)| k.len() + v.len())
-                    .sum::<usize>()
-                    > MAX_BYTES
-            {
-                return Err("environment limit".into());
-            }
+            self.session.check_variables()?;
             if tokens[i] == Op(";") {
                 i += 1;
                 continue;
