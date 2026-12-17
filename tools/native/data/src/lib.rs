@@ -11,7 +11,9 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 
+mod awk;
 pub mod codec;
+mod diff;
 mod jq;
 mod search;
 pub mod sql;
@@ -274,6 +276,8 @@ pub fn owns(cmd: &str) -> bool {
             | "zcat"
             | "csvcut"
             | "csvjson"
+            | "awk"
+            | "diff"
             | "sqlite3"
             | "jq"
             | "grep"
@@ -307,6 +311,8 @@ pub fn execute(r: &Request) -> Option<Reply> {
             "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => {
                 codec::run(&mut c, cmd, &args)
             }
+            "awk" => awk::run(&mut c, &args),
+            "diff" => diff::run(&mut c, &args),
             "sqlite3" => sql::run(&mut c, &args),
             "jq" => jq::run(&mut c, &args),
             "grep" | "fgrep" | "egrep" | "rg" => search::grep(&mut c, cmd, &args),
@@ -317,7 +323,10 @@ pub fn execute(r: &Request) -> Option<Reply> {
     });
     if let Err(e) = result {
         c.error(
-            if matches!(cmd, "grep" | "egrep" | "fgrep" | "rg" | "sed") {
+            if matches!(
+                cmd,
+                "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk" | "diff"
+            ) {
                 2
             } else {
                 1

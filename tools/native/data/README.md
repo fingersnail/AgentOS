@@ -58,3 +58,19 @@ the bounded JSON adapter. GraphiteSQL 0.2's no_std stack accounting assumes a
 single execution stack per engine image. Keep SQL work on one worker, including
 between invocations. A caller must budget the engine's result materialization
 and VM execution in addition to the adapter's byte and statement limits.
+
+## Record programs and differences
+
+awk parses a bounded pattern/action program or -f source. It supports -F,
+-v, BEGIN and END, field and variable assignment, regular expressions, range
+patterns, arithmetic, implicit concatenation, comparisons, next, exit, if,
+associative arrays, for-in, print, common printf formats, split, substr, index,
+match, case conversion, sub and gsub. Input is UTF-8 with newline records.
+Array iteration follows key order. Sort outside the command for portable order.
+General loops, user functions, external commands, file redirection, custom
+record separators and locale-specific formatting are unavailable.
+
+diff compares file or stdin bytes. Normal and unified hunks distinguish an
+unterminated final line. Use -L for labels. Without labels v1 has paths but
+no timestamps. The middle region after common ends is limited to 8 Mi cells
+in the edit matrix. Ambiguous shortest edits can differ from GNU diff.

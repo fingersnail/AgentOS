@@ -291,3 +291,65 @@ fn sql_snapshot_does_not_copy_the_payload() {
     assert!(src.read.get() < src.bytes.len() / 4);
     assert!(snapshot.execute("DELETE FROM t").is_err())
 }
+
+#[test]
+fn diff_ranges_and_partial_lines() {
+    let files = &[("/work/a", 0o400, b"b\nc\nd\n".as_slice())];
+    let r = run(&["diff", "a", "-"], b"a\nb\nc\nD", files);
+    assert_eq!(r.status, 1);
+    assert_eq!(
+        decode(&r.stdout_b64).unwrap(),
+        b"0a1\n> a\n3c4\n< d\n---\n> D\n\\ No newline at end of file\n"
+    );
+    let r = run(
+        &["diff", "-U0", "-L", "old", "-L", "new", "a", "-"],
+        b"b\nd\n",
+        files,
+    );
+    assert_eq!(r.status, 1);
+    assert_eq!(
+        decode(&r.stdout_b64).unwrap(),
+        b"--- old\n+++ new\n@@ -2 +1,0 @@\n-c\n"
+    );
+    assert_eq!(run(&["diff", "a", "a"], b"", files).status, 0);
+    assert_eq!(run(&["diff", "a", "x"], b"", files).status, 2);
+}
+
+#[test]
+fn awk_patterns_state_and_error_paths() {
+    let rows = b"blue,11\nred,20\nred,2\nblue,17";
+    let group = r#"BEGIN {OFS=":"} $2 >= cutoff {sum[$1]+=$2} END {for (k in sum) print k,sum[k]}"#;
+    let groups = pipe(&["awk", "-F,", "-v", "cutoff=10", group], rows);
+    assert_eq!(pipe(&["sort"], &groups), b"blue:28\nred:20\n");
+    let script =
+        br#"/^red/,/blue/{if ($2<5) next; sub(/e/,"E",$1); printf "%02d %s %.1f\n",NR,$1,$NF/2}"#;
+    assert_eq!(
+        out(run(
+            &["awk", "-F,", "-f", "p"],
+            rows,
+            &[("/work/p", 0o400, script)]
+        )),
+        b"02 rEd 10.0\n04 bluE 8.5\n"
+    );
+    assert_eq!(
+        pipe(
+            &["awk", r#"{print FNR,$2 ~ /^[0-9]+$/,substr($1,1,2)}"#],
+            b"aba 31\nc xy\n"
+        ),
+        b"1 1 ab\n2 0 c\n"
+    );
+    assert_eq!(run(&["awk", "NR==2{exit 7}"], rows, &[]).status, 7);
+    for prog in [
+        "{print $(-1)}",
+        "{print 1/0}",
+        "{print 1 > file}",
+        "BEGIN{system(\"x\")}",
+        "/[/",
+        "{RS=\";\"}",
+        "{x++",
+    ] {
+        let r = run(&["awk", prog], rows, &[]);
+        assert_eq!(r.status, 2, "{prog}");
+        assert!(r.writes.is_empty());
+    }
+}
