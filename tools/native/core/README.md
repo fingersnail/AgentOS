@@ -24,6 +24,13 @@ the program stream interfaces.
 Run `cargo test --locked -p wagent-native-core` for working examples. The
 shell subset is under development. Recursive script entry, pipelines, basic
 redirection, status tests and permission changes use the same command API.
+The shell splits unquoted expansions on spaces, tabs and newlines, keeps
+quoted empty arguments and passes positional parameters through script files
+and `sh -c`. Use `set --` and `shift` to change them. Command substitutions
+preserve diagnostics and supply the status for an assignment. A child shell
+has its own directory and variables. Sourced scripts share the caller's
+state. Custom IFS, backticks, arithmetic expansion and general job control
+are outside this subset.
 
 ## Guest entry
 

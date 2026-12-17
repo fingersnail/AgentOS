@@ -20,6 +20,7 @@ fn builtin(s: &str) -> bool {
             | "source"
             | "command"
             | "wait"
+            | "shift"
             | "kill"
             | "jobs"
             | ":"
@@ -35,7 +36,7 @@ fn installed(dir: &str, name: &str) -> bool {
     match name {
         "file" | "write_file" | "view_image" => dir == "/native/bin",
         "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command"
-        | "wait" | "jobs" | ":" => false,
+        | "wait" | "shift" | "jobs" | ":" => false,
         _ => matches!(dir, "/usr/bin" | "/bin"),
     }
 }
@@ -49,6 +50,7 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "date"
             | "sleep"
             | "wait"
+            | "shift"
             | "kill"
             | "jobs"
             | "ps"
@@ -247,11 +249,23 @@ impl Context<'_> {
         {
             return Ok(Output::error(126, "unsupported interpreter"));
         }
+        self.subshell(name, args, source, stdin)
+    }
+    fn subshell(
+        &mut self,
+        zero: &str,
+        args: &[String],
+        source: &str,
+        stdin: &[u8],
+    ) -> Result<Output> {
         let old = self.session.clone();
-        self.session.env.insert("0".into(), name.into());
-        for (i, a) in args.iter().enumerate() {
-            self.session.env.insert((i + 1).to_string(), a.clone());
-        }
+        self.session.positional = vec![zero.into()];
+        self.session.positional.extend_from_slice(args);
+        self.session.status = 0;
+        self.session.errexit = false;
+        self.session.pipefail = false;
+        self.session.nounset = false;
+        self.session.last_pid = None;
         let o = self.script(source, stdin);
         *self.session = old;
         o
@@ -297,9 +311,16 @@ impl Context<'_> {
         let mut out = vec![];
         match name {
             "sh" | "bash" => match a {
-                [flag, src, ..] if flag == "-c" => return self.script(src, stdin),
+                [flag, src, rest @ ..] if flag == "-c" => {
+                    let (zero, args) = rest
+                        .split_first()
+                        .map_or((name, &[][..]), |(z, a)| (z.as_str(), a));
+                    return self.subshell(zero, args, src, stdin);
+                }
                 [] => {
-                    return self.script(
+                    return self.subshell(
+                        name,
+                        &[],
                         core::str::from_utf8(stdin).map_err(|_| "invalid script")?,
                         &[],
                     );
@@ -368,12 +389,31 @@ impl Context<'_> {
                     self.delay = Some(ns);
                 }
             }
+            "shift" => {
+                let n = match a {
+                    [] => 1,
+                    [n] => n.parse::<usize>().map_err(|_| "shift: invalid count")?,
+                    _ => return Err("shift: too many arguments".into()),
+                };
+                if n >= self.session.positional.len() {
+                    return Ok(Output {
+                        status: 1,
+                        ..Output::default()
+                    });
+                }
+                self.session.positional.drain(1..1 + n);
+            }
             "set" => {
                 let mut it = a.iter();
                 if a.is_empty() {
                     return Err("set: expected options".into());
                 }
                 while let Some(opt) = it.next() {
+                    if opt == "--" {
+                        self.session.positional.truncate(1);
+                        self.session.positional.extend(it.cloned());
+                        break;
+                    }
                     let on = opt.starts_with('-');
                     if opt.len() < 2 || !on && !opt.starts_with('+') {
                         return Err("set: unsupported arguments".into());
@@ -394,15 +434,23 @@ impl Context<'_> {
                 return self.files(name, a);
             }
             "source" | "." => {
-                let [file] = a else {
-                    return Err("expected one source file".into());
+                let [file, args @ ..] = a else {
+                    return Err("expected source file".into());
                 };
                 let src = self.read(&self.path(file)?)?;
                 let text = core::str::from_utf8(&src).map_err(|_| "invalid source")?;
                 if text.contains('\0') {
                     return Err("binary source rejected".into());
                 }
-                return self.script(text, stdin);
+                if args.is_empty() {
+                    return self.script(text, stdin);
+                }
+                let old = self.session.positional.clone();
+                self.session.positional.truncate(1);
+                self.session.positional.extend_from_slice(args);
+                let o = self.script(text, stdin);
+                self.session.positional = old;
+                return o;
             }
             "umask" => match a {
                 [] => out = format!("{:04o}\n", self.session.umask).into_bytes(),

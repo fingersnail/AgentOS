@@ -101,6 +101,8 @@ pub struct Session {
     pipefail: bool,
     nounset: bool,
     last_pid: Option<u32>,
+    // Zero is the script name. Positional arguments are never environment keys.
+    positional: Vec<String>,
 }
 impl Session {
     pub fn new(cwd: &str) -> Result<Self> {
@@ -114,6 +116,7 @@ impl Session {
             pipefail: false,
             nounset: false,
             last_pid: None,
+            positional: vec!["sh".into()],
         })
     }
     pub fn run(&mut self, fs: &mut dyn Workspace, argv: &[String], stdin: &[u8]) -> Output {

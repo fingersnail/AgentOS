@@ -1,4 +1,6 @@
 use super::*;
+mod expand;
+use expand::Expansion;
 #[derive(PartialEq, Debug, Clone)]
 enum Token {
     Word(String),
@@ -292,128 +294,10 @@ pub(crate) fn ident(s: &str) -> bool {
             .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i != 0 && c.is_ascii_digit())
 }
 impl Context<'_> {
-    fn expand(&mut self, raw: &str) -> Result<String> {
-        self.expand_text(raw, false)
-    }
-    fn expand_text(&mut self, mut raw: &str, here: bool) -> Result<String> {
-        let mut quote = None;
-        let mut out = String::new();
-        while !raw.is_empty() {
-            let c = raw.chars().next().unwrap();
-            raw = &raw[c.len_utf8()..];
-            if quote == Some(c) {
-                quote = None;
-                continue;
-            }
-            if !here && quote.is_none() && matches!(c, '\'' | '"') {
-                quote = Some(c);
-                continue;
-            }
-            if quote == Some('\'') {
-                out.push(c);
-                continue;
-            }
-            if c == '\\' {
-                let n = raw.chars().next().ok_or("unfinished escape")?;
-                if here && n == '\n' {
-                    raw = &raw[1..];
-                    continue;
-                }
-                if here && !matches!(n, '$' | '\\' | '`')
-                    || quote.is_some() && !matches!(n, '$' | '"' | '\\' | '`')
-                {
-                    out.push(c)
-                }
-                out.push(n);
-                raw = &raw[n.len_utf8()..];
-                continue;
-            }
-            if c == '`' {
-                return Err("backtick substitution unsupported".into());
-            }
-            if c != '$' {
-                out.push(c);
-                continue;
-            }
-            if let Some(body) = raw.strip_prefix('(') {
-                let i = close(body)?;
-                let old = self.session.clone();
-                // Bash's redirection-only substitution reads the named file.
-                // The same redirection outside a substitution emits no bytes.
-                let sub = body[..i].trim();
-                let result =
-                    if sub.starts_with('<') && matches!(lex(sub)?.as_slice(), [Op("<"), Word(_)]) {
-                        self.run(&["sh".into(), "-c".into(), format!("cat {sub}")], &[])
-                    } else {
-                        self.run(&["sh".into(), "-c".into(), sub.into()], &[])
-                    };
-                *self.session = old;
-                if result.status != 0 {
-                    return Err(String::from_utf8_lossy(&result.stderr).into_owned());
-                }
-                out.push_str(
-                    core::str::from_utf8(&result.stdout)
-                        .map_err(|_| "binary substitution")?
-                        .trim_end_matches('\n'),
-                );
-                raw = &body[i + 1..];
-            } else if let Some(t) = raw.strip_prefix('?') {
-                out.push_str(&self.session.status.to_string());
-                raw = t
-            } else if let Some(t) = raw.strip_prefix('!') {
-                if let Some(pid) = self.session.last_pid {
-                    out.push_str(&pid.to_string());
-                } else if self.session.nounset {
-                    return Err("!: unbound variable".into());
-                }
-                raw = t
-            } else {
-                let key = if let Some(s) = raw.strip_prefix('{') {
-                    let (k, t) = s.split_once('}').ok_or("unterminated parameter")?;
-                    raw = t;
-                    k
-                } else {
-                    let n = if raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                        1
-                    } else {
-                        raw.bytes()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                            .count()
-                    };
-                    let key = &raw[..n];
-                    raw = &raw[n..];
-                    key
-                };
-                let (key, default) = key
-                    .split_once(":-")
-                    .map_or((key, None), |(k, v)| (k, Some(v)));
-                if let Some(def) = default
-                    && self.session.env.get(key).is_none_or(|v| v.is_empty())
-                {
-                    if def.contains(['$', '`']) {
-                        return Err("nested parameter default unsupported".into());
-                    }
-                    out.push_str(def);
-                } else if key.is_empty() {
-                    out.push('$')
-                } else if key == "PWD" {
-                    out.push_str(&self.session.cwd)
-                } else if let Some(v) = self.session.env.get(key) {
-                    out.push_str(v)
-                } else if !ident(key) && !key.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("unsupported parameter".into());
-                } else if self.session.nounset {
-                    return Err(format!("{key}: unbound variable"));
-                }
-            }
-            if out.len() > MAX_BYTES {
-                return Err("expansion limit".into());
-            }
-        }
-        Ok(out)
-    }
     fn simple(&mut self, t: &[Token], stdin: &[u8], resumable: bool) -> Result<(Output, bool)> {
         let mut args = vec![];
+        let mut expansion = Expansion::default();
+        let mut assignments = 0;
         let mut input = None;
         let mut dst = Sink::Stdout;
         let mut err = Sink::Stderr;
@@ -422,14 +306,19 @@ impl Context<'_> {
         while let Some(a) = it.next() {
             match a {
                 Word(w) => {
-                    let val = self.expand(w)?;
-                    let values = if !w.contains(['\'', '"', '\\'])
-                        && val.contains(['*', '?'])
-                        && !val.contains('=')
+                    let values = if args.len() == assignments
+                        && w.split_once('=').is_some_and(|(k, _)| ident(k))
                     {
-                        self.glob(&val)?
+                        assignments += 1;
+                        vec![self.scalar(w, false, &mut expansion)?]
+                    } else if args
+                        .get(assignments)
+                        .is_some_and(|cmd: &String| cmd == "export")
+                        && w.contains('=')
+                    {
+                        vec![self.scalar(w, false, &mut expansion)?]
                     } else {
-                        vec![val]
+                        self.words(w, &mut expansion)?
                     };
                     bytes += values.iter().map(String::len).sum::<usize>();
                     if bytes > MAX_BYTES || args.len() + values.len() > MAX_ARGS {
@@ -442,7 +331,7 @@ impl Context<'_> {
                         return Err("missing here-document".into());
                     };
                     input = Some(if *expand {
-                        self.expand_text(body, true)?.into_bytes()
+                        self.scalar(body, true, &mut expansion)?.into_bytes()
                     } else {
                         body.as_bytes().to_vec()
                     });
@@ -454,7 +343,11 @@ impl Context<'_> {
                     let Some(Word(w)) = it.next() else {
                         return Err("missing redirect operand".into());
                     };
-                    let s = self.expand(w)?;
+                    let mut redirects = self.words(w, &mut expansion)?;
+                    if redirects.len() != 1 {
+                        return Err("ambiguous redirect".into());
+                    }
+                    let s = redirects.pop().unwrap();
                     let p = if s == "/dev/null" { s } else { self.path(&s)? };
                     if *op == "<" {
                         input = Some(if p == "/dev/null" {
@@ -478,16 +371,19 @@ impl Context<'_> {
             }
         }
         let mut saved = vec![];
-        while let Some((k, v)) = args
-            .first()
-            .and_then(|x| x.split_once('='))
-            .filter(|(k, _)| ident(k))
-        {
+        for arg in args.drain(..assignments) {
+            let (k, v) = arg.split_once('=').ok_or("invalid assignment")?;
             saved.push((k.to_string(), self.session.env.insert(k.into(), v.into())));
-            args.remove(0);
         }
         if args.is_empty() {
-            return Ok((Output::default(), false));
+            return Ok((
+                Output {
+                    status: expansion.status.unwrap_or(0),
+                    stderr: expansion.diagnostics,
+                    ..Output::default()
+                },
+                false,
+            ));
         }
         let quit = args[0] == "exit";
         if resumable {
@@ -507,6 +403,7 @@ impl Context<'_> {
         let mut written = None;
         let stdout = core::mem::take(&mut output.stdout);
         let stderr = core::mem::take(&mut output.stderr);
+        output.stderr = expansion.diagnostics;
         for (target, mut data) in [(dst, stdout), (err, stderr)] {
             match target {
                 Sink::Stdout => output.stdout.append(&mut data),
@@ -534,15 +431,11 @@ impl Context<'_> {
         }
         let mut i = 3;
         let mut words = vec![];
+        let mut expansion = Expansion::default();
         let mut bytes = 0;
         while let Some(Word(w)) = t.get(i) {
             if run {
-                let value = self.expand(w)?;
-                let values = if w.contains(['\'', '"', '\\']) {
-                    vec![value]
-                } else {
-                    self.glob(&value)?
-                };
+                let values = self.words(w, &mut expansion)?;
                 bytes += values.iter().map(String::len).sum::<usize>();
                 if bytes > MAX_BYTES || words.len() + values.len() > MAX_ARGS {
                     return Err("loop argument limit".into());
@@ -580,6 +473,7 @@ impl Context<'_> {
             return Err("missing done".into());
         }
         let mut out = Output::default();
+        out.stderr = expansion.diagnostics;
         for value in words {
             if self.left == 0 || self.depth >= 8 {
                 return Err("loop limit".into());
