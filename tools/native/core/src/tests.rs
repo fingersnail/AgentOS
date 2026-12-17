@@ -326,6 +326,27 @@ fn loops_and_file_filters() {
     assert_ne!(sh("for i in a b; do echo \"$i\"")["status"], 0);
 }
 #[test]
+fn find_short_circuits_and_rejects_incomplete_expressions() {
+    let r = sh(r#"mkdir d; touch d/aa d/bb; chmod 750 d/aa
+        find d -type d -o \( -perm /111 -a -perm -700 \) -print0"#);
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode(b"d/aa\0"));
+    assert_eq!(
+        sh("find . -name . -maxdepth 0")["stdout_b64"],
+        B64.encode(".\n")
+    );
+    for src in [
+        "find . -type f -o",
+        "find . -o -print",
+        "find . -type f -a -o -print",
+        "find . -size ++2c",
+        "find . !",
+        "find . -type f -o -unknown",
+    ] {
+        assert_ne!(sh(src)["status"], 0, "{src}");
+    }
+}
+#[test]
 fn files_and_wildcards() {
     let r =
         sh("mkdir a && cp start a/x && mv a/x a/y && cat a/* && find . -name y -type f && rm -r a");

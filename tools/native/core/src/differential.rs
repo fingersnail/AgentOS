@@ -33,6 +33,8 @@ fn bash_bytes_exit_mode_and_cwd() {
         "printf '#!/bin/sh\\necho ran\\n' > dest; chmod 700 dest && ./dest",
         "set -o pipefail; printf '%s' sample >dest; false | cat",
         "sh -c 'echo before >&2; echo after' >dest 2>&1; cat dest; echo separate >&2",
+        r#"mkdir d; echo data >d/file; touch d/empty; chmod 750 d/file; find d -type d -o \( -size +0c -perm -700 \) -print0 >dest; cat dest"#,
+        "mkdir d; touch d/f; find d -mindepth 1 -not -type d -print -print >dest; cat dest",
     ]
     .iter()
     .enumerate()

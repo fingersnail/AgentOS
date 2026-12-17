@@ -1,6 +1,7 @@
 //! Directory walks use immediate children and a bounded work list. Never follow
 //! names returned by a provider outside their own parent.
 use super::*;
+mod find;
 
 // English ASCII names compare on the base letters and digits first. Case
 // and punctuation only break ties. Keep byte order for the C locale. The
@@ -528,38 +529,7 @@ impl Context<'_> {
                     stderr: vec![],
                 });
             }
-            "find" => {
-                let n = a
-                    .iter()
-                    .take_while(|s| !s.starts_with('-') && *s != "!")
-                    .count();
-                let expr = &a[n..];
-                let max = expr
-                    .iter()
-                    .position(|s| s == "-maxdepth")
-                    .map(|i| {
-                        expr.get(i + 1)
-                            .and_then(|s| s.parse().ok())
-                            .ok_or("invalid depth")
-                    })
-                    .transpose()?
-                    .unwrap_or(usize::MAX);
-                for root in a[..n]
-                    .iter()
-                    .map(String::as_str)
-                    .chain((n == 0).then_some("."))
-                {
-                    for node in self.walk(root, max, true)? {
-                        if predicate(expr, &node)? {
-                            out.extend(node.display.bytes());
-                            out.push(b'\n');
-                        }
-                        if out.len() > MAX_BYTES {
-                            return Err("output limit".into());
-                        }
-                    }
-                }
-            }
+            "find" => return find::run(self, a),
             "view_image" => {
                 let (file, metadata) = match a {
                     [file] => (file, false),
@@ -572,77 +542,4 @@ impl Context<'_> {
         }
         Ok(Output::bytes(out))
     }
-}
-fn predicate(expr: &[String], n: &Node) -> Result<bool> {
-    let mut it = expr.iter();
-    let (mut yes, mut group, mut invert) = (false, true, false);
-    while let Some(tok) = it.next() {
-        let val = match tok.as_str() {
-            "-not" | "!" => {
-                invert = !invert;
-                continue;
-            }
-            "-or" | "-o" => {
-                yes |= group;
-                group = true;
-                continue;
-            }
-            "-a" | "-and" | "-print" => continue,
-            "-maxdepth" => {
-                it.next().ok_or("missing depth")?;
-                continue;
-            }
-            "-mindepth" => {
-                n.depth
-                    >= it
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or("invalid depth")?
-            }
-            "-type" => match it.next().map(String::as_str) {
-                Some("f") => !n.info.dir,
-                Some("d") => n.info.dir,
-                _ => return Err("unsupported type".into()),
-            },
-            "-size" => {
-                let arg = it.next().ok_or("missing size")?;
-                let value = arg.trim_start_matches(['+', '-']);
-                let (count, scale) = match value.as_bytes().last() {
-                    Some(b'c') => (&value[..value.len() - 1], 1),
-                    Some(b'k') => (&value[..value.len() - 1], 1024),
-                    Some(b'M') => (&value[..value.len() - 1], 1024 * 1024),
-                    _ => (value, 512),
-                };
-                let size = count.parse::<usize>().map_err(|_| "invalid size")?;
-                let actual = n.info.len.div_ceil(scale);
-                if arg.starts_with('+') {
-                    actual > size
-                } else if arg.starts_with('-') {
-                    actual < size
-                } else {
-                    actual == size
-                }
-            }
-            "-perm" => {
-                n.info.mode & 0o7777
-                    == u16::from_str_radix(it.next().ok_or("missing mode")?, 8)
-                        .map_err(|_| "invalid mode")?
-            }
-            "-name" | "-path" => matches(
-                it.next().ok_or("missing pattern")?,
-                if tok == "-name" {
-                    n.path.rsplit('/').next().unwrap()
-                } else {
-                    &n.display
-                },
-            ),
-            _ => return Err(format!("unsupported predicate {tok}")),
-        };
-        group &= val ^ invert;
-        invert = false;
-    }
-    if invert {
-        return Err("missing predicate".into());
-    }
-    Ok(group || yes)
 }

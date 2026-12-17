@@ -86,6 +86,10 @@ The OS shell starts with PATH=/usr/bin:/bin and LANG=en_US.UTF-8.
 For ASCII names, `tree` and `ls` compare base letters and digits before
 case and punctuation in this locale. LC_ALL and LC_COLLATE take priority.
 C and C.UTF-8 use byte order. Full Unicode locale collation is unavailable.
+The native `find` parses grouped expressions up to depth 12, short-circuits
+AND and OR, and evaluates `-print` and `-print0` where they occur. Predicates
+cover name, path, file or directory type, size, and exact, all-bit or any-bit
+octal permission tests. Minimum and maximum depth apply to the whole walk.
 Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
