@@ -73,6 +73,7 @@ pub enum Stmt {
     If(Ex, Block, Block),
     For(Ex, Ex, Block, Block),
     While(Ex, Block, Block),
+    Class(String, Block),
     Fn(Rc<Declaration>, Vec<(String, Option<Ex>)>, Block, bool),
     Return(Ex),
     Yield(Ex),
@@ -682,7 +683,16 @@ impl P {
                 continue;
             }
             let async_ = self.take("async");
-            let st = if self.take("def") {
+            let st = if !async_ && self.take("class") {
+                let name = self.id()?;
+                if self.take("(") && !self.take(")") {
+                    return Err("NotImplementedError: class bases and metaclasses".into());
+                }
+                let outer = self.generator.take();
+                let body = self.suite()?;
+                self.generator = outer;
+                Stmt::Class(name, body)
+            } else if self.take("def") {
                 let mut decl = Declaration {
                     name: self.id()?,
                     deferred: self.deferred,

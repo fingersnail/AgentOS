@@ -32,6 +32,7 @@ fn exported(module: &str, name: &str) -> bool {
         }
         "pathlib" => "Path",
         "PIL.Image" => "open",
+        "heapq" => "heapify heappop heappush",
         "pyarrow" => "Table bool_ field float64 int64 schema string",
         "pyarrow.parquet" => "ParquetFile read_table write_table",
         "random" => "choice getrandbits randint random randrange seed",
@@ -125,6 +126,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Obj(i) => match &vm.arena[*i] {
             CsvWriter(..) => "writer",
             Iter(..) => "iterator",
+            Enumerate(..) => "enumerate",
             Deque(_) => "deque",
             Generator(..) => "generator",
             Hash(_) => "HASH",
@@ -141,13 +143,18 @@ fn typename(vm: &Vm, x: &V) -> String {
             Seq(..) => "list",
             Map(_) => "dict",
             Function(_) => "function",
+            Class(..) => "type",
+            Instance(id, _) => match &vm.arena[*id] {
+                Class(name, _) => return name.clone(),
+                _ => unreachable!(),
+            },
             Signature(_) => "Signature",
             File { .. } => "TextIOWrapper",
         },
         Exc(e) => e.split(':').next().unwrap(),
         Module(_) => "module",
         Builtin(_) => "type",
-        Method(..) => "method",
+        Method(..) | Bound(..) => "method",
         Slice(..) => "slice",
     }
     .into()
@@ -301,6 +308,7 @@ impl Vm<'_> {
                 | "inspect"
                 | "functools"
                 | "sqlite3"
+                | "heapq"
                 | "hashlib"
                 | "re"
                 | "PIL"
@@ -569,9 +577,28 @@ impl Vm<'_> {
             self.alloc(Seq(k, v))
         }
     }
+    // Dict membership, lookup, update and setdefault must agree even if a
+    // tuple key came from a different loop iteration or function call.
+    fn key_position(&self, pairs: &[(V, V)], key: &V) -> R<Option<usize>> {
+        for (i, (stored, _)) in pairs.iter().enumerate() {
+            if self.equal(stored, key, 0)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn put(&mut self, v: V, k: V, x: V) -> R<()> {
         let i = v.id()?;
-        self.charge(128)?;
+        let slot = if let Map(p) = &self.arena[i] {
+            let slot = self.key_position(p, &k)?;
+            if slot.is_none() {
+                self.charge(128)?;
+            }
+            slot
+        } else {
+            None
+        };
         match &mut self.arena[i] {
             Data(_) => return self.set_column(i, k, x),
             Array(arr) => return arr.set(k, x),
@@ -580,8 +607,8 @@ impl Vm<'_> {
                 a[j] = x
             }
             Map(p) => {
-                if let Some(pair) = p.iter_mut().find(|(key, _)| *key == k) {
-                    pair.1 = x
+                if let Some(j) = slot {
+                    p[j].1 = x
                 } else {
                     limited(p.len() + 1, ITEMS)?;
                     p.push((k, x))
@@ -613,8 +640,8 @@ impl Vm<'_> {
         if let Obj(i) = v
             && let Map(p) = &self.arena[i]
         {
-            if let Some((_, x)) = p.iter().find(|(key, _)| *key == k) {
-                return Ok(x.clone());
+            if let Some(j) = self.key_position(p, &k)? {
+                return Ok(p[j].1.clone());
             }
             if let Some(factory) = self.factories.get(&i).cloned() {
                 let x = self.call(factory, vec![], Kw::new())?;
@@ -742,6 +769,17 @@ impl Vm<'_> {
         Ok(S(s.into()))
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if matches!(op, "<" | ">" | "==" | "!=") {
+            let (left, right, method) = match op {
+                "<" => (&x, &y, "__lt__"),
+                ">" => (&y, &x, "__lt__"),
+                _ => (&x, &y, "__eq__"),
+            };
+            if let Some(f) = self.special(left, method) {
+                let v = self.call(f, vec![right.clone()], Kw::new())?;
+                return Ok(if op == "!=" { B(!self.truth(&v)) } else { v });
+            }
+        }
         if op == "%"
             && let S(template) = &x
         {
@@ -817,7 +855,7 @@ impl Vm<'_> {
         }
         if matches!(op, "in" | "not in") {
             let yes = if let Obj(id) = y
-                && matches!(self.arena[id], Generator(..) | Iter(..))
+                && matches!(self.arena[id], Generator(..) | Iter(..) | Enumerate(..))
             {
                 let mut values = self.iter_values(&y)?;
                 let mut found = false;
@@ -828,6 +866,10 @@ impl Vm<'_> {
                     }
                 }
                 found
+            } else if let Obj(id) = &y
+                && let Map(p) = &self.arena[*id]
+            {
+                self.key_position(p, &x)?.is_some()
             } else if let S(s) = y {
                 s.contains(x.string()?)
             } else {
@@ -936,6 +978,11 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Obj(i) = v
+            && matches!(self.arena[i], Class(..) | Instance(..))
+        {
+            return self.class_attr(i, name);
+        }
         if let Obj(i) = &v
             && let Function(f) = &self.arena[*i]
             && name == "__name__"
@@ -1394,8 +1441,8 @@ impl Vm<'_> {
                 Map(p) => match n {
                     "get" | "setdefault" => {
                         let k = x()?;
-                        if let Some((_, v)) = p.iter().find(|(key, _)| key == k) {
-                            return Ok(v.clone());
+                        if let Some(j) = self.key_position(p, k)? {
+                            return Ok(p[j].1.clone());
                         }
                         let d = a.get(1).cloned().unwrap_or(Nil);
                         if n == "setdefault" {
@@ -1423,6 +1470,24 @@ impl Vm<'_> {
             },
             S(s) => {
                 return Ok(match n {
+                    "rjust" | "ljust" if (1..=2).contains(&a.len()) => {
+                        let width = usize::try_from(a[0].int()?).unwrap_or(0);
+                        let fill = a.get(1).map(V::string).transpose()?.unwrap_or(" ");
+                        if fill.chars().count() != 1 {
+                            return Err("TypeError: expected one fill character".into());
+                        }
+                        let count = width.saturating_sub(s.chars().count());
+                        limited(
+                            count.saturating_mul(fill.len()).saturating_add(s.len()),
+                            MAX,
+                        )?;
+                        let pad = fill.repeat(count);
+                        if n == "rjust" {
+                            V::text(pad + s)
+                        } else {
+                            V::text(s.to_string() + &pad)
+                        }
+                    }
                     "strip" | "lstrip" | "rstrip" => {
                         let set = a.first().map(V::string).transpose()?;
                         let f = |c: char| set.map_or_else(|| c.is_whitespace(), |v| v.contains(c));
@@ -1518,6 +1583,7 @@ impl Vm<'_> {
             {
                 return self.path_call(n, a, kw);
             }
+            "heapq" if kw.is_empty() => return self.heap(n, &a),
             "random" if kw.is_empty() => return self.random(n, &a),
             "inspect" => return self.inspect(n, &a, &kw),
             "struct" | "binascii" if kw.is_empty() => return self.binary_struct(n, &a),
@@ -1575,7 +1641,7 @@ impl Vm<'_> {
             "fractions.Fraction" => return numbers::construct(&a),
             "iter" if a.len() == 1 => {
                 if let Obj(i) = x()?
-                    && matches!(self.arena[*i], Iter(..) | Generator(..))
+                    && matches!(self.arena[*i], Iter(..) | Generator(..) | Enumerate(..))
                 {
                     return Ok(x()?.clone());
                 }
@@ -1583,9 +1649,10 @@ impl Vm<'_> {
             }
             "next" if a.len() <= 2 => {
                 let id = x()?.id()?;
-                if matches!(self.arena[id], Generator(..)) {
+                if matches!(self.arena[id], Generator(..) | Enumerate(..)) {
                     return self
-                        .resume_generator(id, false)?
+                        .iter_values(x()?)?
+                        .advance(self)?
                         .or_else(|| a.get(1).cloned())
                         .ok_or_else(|| "StopIteration".into());
                 }
@@ -1637,7 +1704,7 @@ impl Vm<'_> {
                     if i != 0 {
                         buf += sep.string()?
                     }
-                    buf += &self.show(v, false)?;
+                    buf += &self.str_value(v, false)?;
                     limited(buf.len(), MAX)?
                 }
                 buf += end.string()?;
@@ -1667,7 +1734,7 @@ impl Vm<'_> {
             "str" | "repr" => V::text(if a.is_empty() {
                 String::new()
             } else {
-                self.show(x()?, n == "repr")?
+                self.str_value(x()?, n == "repr")?
             }),
             "bool" => B(a.first().is_some_and(|x| self.truth(x))),
             "int" => I(match a.first() {
@@ -1690,8 +1757,17 @@ impl Vm<'_> {
                     .map_err(|_| "ValueError: could not convert string to float")?,
                 Some(v) => v.num()?,
             }),
-            "type" => Builtin(typename(self, x()?)),
+            "type" => match x()? {
+                Obj(id) => match &self.arena[*id] {
+                    Instance(class, _) => Obj(*class),
+                    _ => Builtin(typename(self, x()?)),
+                },
+                _ => Builtin(typename(self, x()?)),
+            },
             "isinstance" => B(match y()? {
+                Obj(class) if matches!(self.arena[*class], Class(..)) => {
+                    matches!(x()?,Obj(id) if matches!(&self.arena[*id],Instance(c,_) if c==class))
+                }
                 Builtin(t) if matches!(x()?, Stamp(_)) && t == "datetime.date" => true,
                 Builtin(t)
                     if matches!(x()?,Stamp(d) if !d.is_day()) && t == "datetime.datetime" =>
@@ -1752,14 +1828,14 @@ impl Vm<'_> {
                     .map(V::int)
                     .transpose()?
                     .unwrap_or(0);
-                let mut v = vec![];
-                for (i, x) in self.consume(x()?)?.into_iter().enumerate() {
-                    v.push(self.alloc(Seq(
-                        '(',
-                        vec![I(start.checked_add(i as i64).ok_or("OverflowError")?), x],
-                    ))?)
+                if a.len() > 2
+                    || (a.len() == 2 && !kw.is_empty())
+                    || kw.keys().any(|k| k != "start")
+                {
+                    return Err("TypeError: enumerate arguments".into());
                 }
-                self.list(v)?
+                let source = self.iter_values(x()?)?;
+                self.alloc(Enumerate(Some(source), Some(start)))?
             }
             "map" | "zip" => {
                 let mut v = vec![];

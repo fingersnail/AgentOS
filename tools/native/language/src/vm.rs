@@ -1,4 +1,5 @@
 use super::*;
+mod classes;
 use syntax::{Block, E, Ex, Stmt};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +16,7 @@ pub(crate) enum V {
     Path(Rc<str>),
     Bytes(Rc<[u8]>),
     Obj(usize),
+    Bound(usize, usize),
     Module(String),
     Builtin(String),
     Method(Box<V>, String),
@@ -68,6 +70,7 @@ pub(crate) struct Func {
 pub(crate) enum Object {
     CsvWriter(V, char),
     Iter(Vec<V>, core::cell::Cell<usize>),
+    Enumerate(Option<tasks::Values>, Option<i64>),
     Hash(Box<sha2::Sha256>),
     Pattern(Rc<fancy_regex::Regex>),
     Groups(Vec<V>),
@@ -81,6 +84,8 @@ pub(crate) enum Object {
     Seq(char, Vec<V>),
     Map(Vec<(V, V)>),
     Function(Func),
+    Class(String, usize),
+    Instance(usize, Kw),
     Signature(String),
     Generator(Option<Box<tasks::Task>>, bool),
     Deque(alloc::collections::VecDeque<V>),
@@ -98,6 +103,7 @@ pub(crate) struct Scope {
     parent: Option<usize>,
     bindings: BTreeMap<String, usize>,
     captured: bool,
+    class: bool,
     frame_charge: usize,
 }
 pub(crate) struct Vm<'a> {
@@ -501,9 +507,8 @@ impl<'a> Vm<'a> {
                     let seq = self.eval(s)?;
                     let mut values = self.iter_values(&seq)?;
                     let mut normal = true;
-                    while let Some(item) = values.advance(self)? {
+                    while values.advance_into(self, a)? {
                         self.tick()?;
-                        self.assign(a, item)?;
                         match self.run(b)? {
                             Break => {
                                 normal = false;
@@ -535,6 +540,10 @@ impl<'a> Vm<'a> {
                 T::Return(x) => return Ok(Return(self.eval(x)?)),
                 T::Break => return Ok(Break),
                 T::Continue => return Ok(Continue),
+                T::Class(name, body) => {
+                    self.class_body(name, body)?;
+                    Next
+                }
                 T::Fn(decl, args, b, async_) => {
                     let mut params = vec![];
                     for (k, e) in args {
@@ -543,7 +552,7 @@ impl<'a> Vm<'a> {
                     let v = self.alloc(Function(Func {
                         decl: decl.clone(),
                         args: params,
-                        parent: self.at,
+                        parent: self.lexical_parent(),
                         body: b.clone(),
                         async_: *async_,
                     }))?;
@@ -688,8 +697,10 @@ impl<'a> Vm<'a> {
                 Ok(())
             }
             E::Dot(a, attr) => {
-                let Module(name) = self.eval(a)? else {
-                    return Err("AttributeError: assignment requires a source module".into());
+                let name = match self.eval(a)? {
+                    Obj(id) => return self.assign_attr(id, attr, val),
+                    Module(name) => name,
+                    _ => return Err("AttributeError: object is read only".into()),
                 };
                 let id = *self
                     .modules
@@ -785,7 +796,11 @@ impl<'a> Vm<'a> {
                 let mut s = String::new();
                 for (x, fmt) in parts {
                     let v = self.eval(x)?;
-                    s += &self.format(&v, fmt)?;
+                    s += &if fmt.is_empty() || fmt == "!r" {
+                        self.str_value(&v, fmt == "!r")?
+                    } else {
+                        self.format(&v, fmt)?
+                    };
                     limited(s.len(), MAX)?
                 }
                 Ok(V::text(s))
@@ -884,12 +899,11 @@ impl<'a> Vm<'a> {
                 let result = (|| -> R<V> {
                     let mut stack = vec![it];
                     'advance: while let Some(i) = stack.len().checked_sub(1) {
-                        let Some(value) = stack[i].advance(self)? else {
+                        let clause = &clauses[i];
+                        if !stack[i].advance_into(self, &clause.target)? {
                             stack.pop();
                             continue;
-                        };
-                        let clause = &clauses[i];
-                        self.assign(&clause.target, value)?;
+                        }
                         for cond in &clause.filters {
                             let ok = self.eval(cond)?;
                             if !self.truth(&ok) {
@@ -960,6 +974,12 @@ impl<'a> Vm<'a> {
         self.tick()?;
         match f {
             Builtin(n) => self.builtin(&n, args, kw),
+            Bound(id, f) => {
+                let mut args = args;
+                args.insert(0, Obj(id));
+                self.call(Obj(f), args, kw)
+            }
+            Obj(id) if matches!(self.arena[id], Class(..)) => self.instance(id, args, kw),
             Method(obj, n) => self.method(*obj, &n, args, kw),
             Obj(i) if matches!(self.arena[i], Function(_)) => {
                 let Function(fun) = &self.arena[i] else {

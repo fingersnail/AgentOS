@@ -20,6 +20,14 @@ is safe Rust with no_std and alloc. No program stream is generated.
   This is a Python subset. Unsupported syntax, imports or calls can fail, and
   some signatures, representation details and exceptional behavior differ
   from CPython. It does not generate Python bytecode.
+* A class body has its own namespace. Source classes can define methods,
+  default arguments, instance attributes, initialization, string conversion
+  and direct equality or less-than comparisons. Bound methods keep their
+  original receiver and function. Inheritance, metaclasses, descriptors,
+  custom hashing and general operator overloading are unsupported.
+  heapq provides heapify, heappush and heappop on lists. enumerate retains
+  iterator state and allocates result pairs only when the loop can keep
+  them. Tuple dictionary keys use element equality across calls.
 * Native math and numpy subsets provide dense one- and two-dimensional f64
   arrays, scalar arithmetic, elementary functions, reductions, vector slice
   fills, Euclidean and vector infinity norms, square systems via pivoted
@@ -222,3 +230,6 @@ Use tests/calendar_cases.py to compare date arithmetic, UTC timestamps,
 nested dictionary equality and errors. Run cargo test -p wagent-native-language
 --features serde_json/arbitrary_precision to exercise number decoding under
 the same dependency features as the full kernel.
+
+Use tests/classes.py for module-defined classes, heap ties, interrupted
+comparisons, iteration and dictionary keys.

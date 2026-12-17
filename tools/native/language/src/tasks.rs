@@ -459,13 +459,11 @@ impl Vm<'_> {
                 }
                 self.tick()?;
                 let (more, body, other) = match &b[i] {
-                    S::For(target, _, block, other) => {
-                        let x = iter.as_mut().unwrap().advance(self)?;
-                        if let Some(v) = &x {
-                            self.assign(target, v.clone())?
-                        }
-                        (x.is_some(), block, other)
-                    }
+                    S::For(target, _, block, other) => (
+                        iter.as_mut().unwrap().advance_into(self, target)?,
+                        block,
+                        other,
+                    ),
                     S::While(c, block, other) => {
                         let v = self.eval(c)?;
                         (self.truth(&v), block, other)
@@ -727,9 +725,31 @@ pub(super) enum Values {
     Snapshot(alloc::vec::IntoIter<V>),
     Sequence(usize, usize),
     Suspended(usize),
+    Enumerate(usize),
     Iter(usize),
 }
 impl Values {
+    // Direct unpacking cannot retain the pair itself. Bind the two values
+    // without allocating one arena tuple for each step of the loop.
+    pub(super) fn advance_into(&mut self, vm: &mut Vm<'_>, target: &Ex) -> R<bool> {
+        if let Self::Enumerate(id) = self
+            && let E::Collect('(' | '[', targets) = target.as_ref()
+            && targets.len() == 2
+        {
+            let Some((n, x)) = vm.next_enumerated(*id)? else {
+                return Ok(false);
+            };
+            vm.assign(&targets[0], I(n))?;
+            vm.assign(&targets[1], x)?;
+        } else {
+            let Some(x) = self.advance(vm)? else {
+                return Ok(false);
+            };
+            vm.assign(target, x)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn advance(&mut self, vm: &mut Vm<'_>) -> R<Option<V>> {
         match self {
             Self::Snapshot(it) => Ok(it.next()),
@@ -752,11 +772,43 @@ impl Values {
                 Ok(x)
             }
             Self::Suspended(id) => vm.resume_generator(*id, false),
+            Self::Enumerate(id) => vm
+                .next_enumerated(*id)?
+                .map(|(n, x)| vm.alloc(Object::Seq('(', vec![I(n), x])))
+                .transpose(),
         }
     }
 }
 impl Vm<'_> {
+    fn next_enumerated(&mut self, id: usize) -> R<Option<(i64, V)>> {
+        if self.depth >= 44 {
+            return Err("RecursionError: iterator nesting".into());
+        }
+        let Object::Enumerate(slot, _) = &mut self.arena[id] else {
+            unreachable!()
+        };
+        let mut source = slot
+            .take()
+            .ok_or("ValueError: iterator already executing")?;
+        self.depth += 1;
+        let item = source.advance(self);
+        self.depth -= 1;
+        let Object::Enumerate(slot, index) = &mut self.arena[id] else {
+            unreachable!()
+        };
+        *slot = Some(source);
+        let Some(x) = item? else { return Ok(None) };
+        let n = index.ok_or("OverflowError: enumerate index")?;
+        *index = n.checked_add(1);
+        Ok(Some((n, x)))
+    }
+
     pub(super) fn iter_values(&mut self, v: &V) -> R<Values> {
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Enumerate(..))
+        {
+            return Ok(Values::Enumerate(*id));
+        }
         if let Obj(id) = v
             && matches!(self.arena[*id], Object::Generator(..))
         {
@@ -778,10 +830,14 @@ impl Vm<'_> {
     }
     pub(super) fn consume(&mut self, v: &V) -> R<Vec<V>> {
         if let Obj(id) = v
-            && matches!(self.arena[*id], Object::Generator(..))
+            && matches!(
+                self.arena[*id],
+                Object::Generator(..) | Object::Enumerate(..)
+            )
         {
+            let mut iter = self.iter_values(v)?;
             let mut out = vec![];
-            while let Some(x) = self.resume_generator(*id, false)? {
+            while let Some(x) = iter.advance(self)? {
                 limited(out.len() + 1, ITEMS)?;
                 out.push(x);
             }

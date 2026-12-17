@@ -902,3 +902,99 @@ print(json.loads('{"a":[true,-0.0,null]}'))
         assert!(stream(&r, "stderr_b64").contains("JSONDecodeError"));
     }
 }
+
+#[test]
+fn classes_bind_the_original_method_and_enclosing_names() {
+    assert_eq!(
+        success(
+            r#"x=6
+def make(x):
+    class Counter:
+        x=5
+        def __init__(self,start=1):
+            self.n=start
+        def step(self,inc):
+            self.n+=inc
+            return x*self.n
+    return Counter
+C=make(7)
+c=C(start=9)
+g=c.step
+C.step=lambda self,d: d
+print(g(2),c.step(10),c.n,c.x,type(c) is C,isinstance(c,C),c.__class__.__name__)
+"#
+        ),
+        "77 10 11 5 True True Counter\n"
+    );
+    let r = run("class Child(Base):\n    pass\n");
+    assert_eq!(r["status"], 1);
+    assert!(stream(&r, "stderr_b64").contains("NotImplementedError"));
+}
+
+#[test]
+fn heap_does_not_hold_a_list_borrow_across_rich_comparison() {
+    let r = run(r#"import heapq
+class Bad:
+    def __lt__(self, other):
+        h.pop()
+        return False
+h=[Bad()]
+heapq.heappush(h,Bad())
+"#);
+    assert_eq!(r["status"], 1);
+    assert!(stream(&r, "stderr_b64").contains("RuntimeError: heap changed"));
+    assert_eq!(
+        success(
+            r#"from heapq import heappush, heappop
+class Key:
+    def __init__(self,n):
+        self.n=n
+    def __lt__(self,other):
+        return self.n<other.n
+    def __str__(self):
+        return str(self.n).rjust(2,"0")
+h=[]
+for n in [7,2,13,-8]:
+    heappush(h,Key(n))
+print([str(heappop(h)) for i in range(4)])"#
+        ),
+        "['-8', '02', '07', '13']\n"
+    )
+}
+
+#[test]
+fn lazy_enumeration_skips_transient_pairs_only_when_they_cannot_escape() {
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    let suite = syntax::parse(
+        "xs=range(3000)\nfor i,n in enumerate(xs,1):\n    pass\nassert i==3000 and n==2999",
+    )
+    .unwrap();
+    vm.block(&suite).unwrap();
+    assert!(vm.arena.len() < 8);
+    assert_eq!(
+        success(
+            r#"xs=[1,2]
+it=enumerate(xs,start=3)
+print(next(it))
+xs.append(7)
+print(list(it),list(it),iter(it) is it)
+print([p for p in enumerate([8,9])])
+print([(a,b) for a,b in enumerate('ok')])
+"#
+        ),
+        "(3, 1)\n[(4, 2), (5, 7)] [] True\n[(0, 8), (1, 9)]\n[(0, 'o'), (1, 'k')]\n"
+    );
+}
+#[test]
+fn reconstructed_tuple_keys_use_the_same_slot() {
+    assert_eq!(
+        success(
+            r#"a={(4,(3,)):1}
+k=(4,(3.0,))
+print(k in a,a.get(k),a.setdefault(k,2))
+a[k]+=4
+print(len(a),a[(4,(3,))])"#
+        ),
+        "True 1 1\n1 5\n"
+    );
+}
