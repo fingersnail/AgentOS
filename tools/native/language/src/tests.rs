@@ -424,3 +424,29 @@ print(json.dumps(json.loads('{"z":3,"a":4,"z":5}'),separators=(',',':')))"#
         0
     );
 }
+
+#[test]
+fn reuse_does_not_break_closures_or_retain_dead_call_frames() {
+    let f = Fs::default();
+    let mut vm = Vm::new(f, &|| false);
+    let p = "def keep(x):\n    return lambda y: x+y\ndef increment(x):\n    return x+1\nsaved=keep(40)\nfor i in range(200):\n    increment(i)\n    [z for z in [i]]\nprint(saved(2))\n";
+    assert_eq!(
+        vm.main(&["python".into(), "-c".into(), p.into()]).unwrap(),
+        0
+    );
+    assert_eq!(vm.fs.out, b"42\n");
+    assert_eq!(vm.scopes.len(), 2);
+}
+#[test]
+fn membership_compares_nested_tuple_values_and_cache_respects_flags() {
+    assert_eq!(
+        success(
+            "s=set()\nfor i in range(500):\n    s.add(((1,2),3))\nprint(len(s),((1,2),3) in s,((0,2),3) in s)"
+        ),
+        "1 True False\n"
+    );
+    let r = success(
+        "import re\nfor i in range(400):\n    assert re.findall('x','Xx')==['x']\n    assert re.findall('x','Xx',re.I)==['X','x']\nprint(i)",
+    );
+    assert_eq!(r, "399\n");
+}

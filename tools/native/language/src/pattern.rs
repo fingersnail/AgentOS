@@ -41,15 +41,25 @@ impl Vm<'_> {
                 }
             }
             source.push_str(expr);
-            self.charge(256 * 1024)?;
-            let r = RegexBuilder::new(&source)
-                .backtrack_limit(200000)
-                .delegate_size_limit(MAX)
-                .delegate_dfa_size_limit(MAX / 4)
-                .build()
-                .map_err(|_| "error: invalid or unsupported regular expression")?;
-            limited(r.captures_len(), 128)?;
-            Rc::new(r)
+            if let Some(p) = self.patterns.get(&source) {
+                p.clone()
+            } else {
+                self.charge(256 * 1024)?;
+                let r = RegexBuilder::new(&source)
+                    .backtrack_limit(200000)
+                    .delegate_size_limit(MAX)
+                    .delegate_dfa_size_limit(MAX / 4)
+                    .build()
+                    .map_err(|_| "error: invalid or unsupported regular expression")?;
+                limited(r.captures_len(), 128)?;
+                let r = Rc::new(r);
+                // Bound retained compiled automata per interpreter and include flags in the key.
+                if self.patterns.len() == 8 {
+                    self.patterns.pop_first();
+                }
+                self.patterns.insert(source, r.clone());
+                r
+            }
         };
         if cmd == "compile" {
             return self.alloc(Pattern(regex));

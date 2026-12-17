@@ -14,6 +14,9 @@ fn length(n: i64) -> R<usize> {
     Ok(n)
 }
 impl Array {
+    pub fn len(&self) -> usize {
+        self.cols.map_or(self.data.len(), |n| self.data.len() / n)
+    }
     pub fn values(&self) -> R<Vec<V>> {
         if self.cols.is_some() {
             return Err("NotImplementedError: matrix iterator".into());
@@ -159,22 +162,23 @@ impl Vm<'_> {
         let arr = a.or(b).ok_or("TypeError")?;
         let l = if a.is_none() { x.num()? } else { 0. };
         let r = if b.is_none() { y.num()? } else { 0. };
-        let data = (0..arr.data.len())
-            .map(|j| {
-                let p = a.map_or(l, |a| a.data[j]);
-                let q = b.map_or(r, |b| b.data[j]);
-                Ok(match op {
-                    "+" => p + q,
-                    "-" => p - q,
-                    "*" => p * q,
-                    "/" => p / q,
-                    "**" => libm::pow(p, q),
-                    "min" => p.min(q),
-                    "max" => p.max(q),
-                    _ => return Err("NotImplementedError: array operator".into()),
-                })
-            })
-            .collect::<R<Vec<_>>>()?;
+        // An iterator over Result values hides its length from collect.
+        // Allocate once for the exact shape, including on bump allocators.
+        let mut data = Vec::with_capacity(arr.data.len());
+        for j in 0..arr.data.len() {
+            let p = a.map_or(l, |a| a.data[j]);
+            let q = b.map_or(r, |b| b.data[j]);
+            data.push(match op {
+                "+" => p + q,
+                "-" => p - q,
+                "*" => p * q,
+                "/" => p / q,
+                "**" => libm::pow(p, q),
+                "min" => p.min(q),
+                "max" => p.max(q),
+                _ => return Err("NotImplementedError: array operator".into()),
+            });
+        }
         self.dense(arr.cols, data)
     }
     pub fn numpy(&mut self, n: &str, args: Vec<V>, kw: Kw) -> R<V> {
@@ -201,7 +205,7 @@ impl Vm<'_> {
         match n {
             "numpy.array" | "numpy.asarray" => {
                 let rows = self.items(x)?;
-                let mut data = vec![];
+                let mut data = Vec::with_capacity(rows.len());
                 let mut cols = None;
                 if matches!(rows.first(), Some(Obj(_))) {
                     for r in rows {
@@ -285,7 +289,7 @@ impl Vm<'_> {
                 }
             }
             "numpy.save" => {
-                let mut p = self.fs.path(x.string()?)?;
+                let mut p = self.fs.path(x.filename()?)?;
                 if !p.ends_with(".npy") {
                     p += ".npy"
                 }

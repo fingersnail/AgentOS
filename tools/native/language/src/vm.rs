@@ -93,6 +93,7 @@ pub(crate) struct Scope {
     pub vars: BTreeMap<String, V>,
     parent: Option<usize>,
     bindings: BTreeMap<String, usize>,
+    captured: bool,
 }
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
@@ -103,6 +104,7 @@ pub(crate) struct Vm<'a> {
     pub at: usize,
     pub modules: BTreeMap<String, usize>,
     pub factories: BTreeMap<usize, V>,
+    pub patterns: BTreeMap<String, Rc<fancy_regex::Regex>>,
     pub argv: Vec<String>,
     pub search: Option<usize>,
     pub exc: String,
@@ -134,6 +136,7 @@ impl<'a> Vm<'a> {
             at: 0,
             modules: BTreeMap::new(),
             factories: BTreeMap::new(),
+            patterns: BTreeMap::new(),
             search: None,
             argv: vec![],
             exc: String::new(),
@@ -169,6 +172,9 @@ impl<'a> Vm<'a> {
         };
         limited(size, ITEMS * 2)?;
         self.charge(128 + size * core::mem::size_of::<V>())?;
+        if let Function(f) = &o {
+            self.scopes[f.parent].captured = true;
+        }
         let id = self.arena.len();
         self.arena.push(o);
         Ok(Obj(id))
@@ -182,7 +188,20 @@ impl<'a> Vm<'a> {
             .get(name)
             .copied()
             .unwrap_or(self.at);
-        self.scopes[s].vars.insert(name.into(), v);
+        let vars = &mut self.scopes[s].vars;
+        if let Some(old) = vars.get_mut(name) {
+            *old = v;
+        } else {
+            vars.insert(name.into(), v);
+        }
+    }
+    // A suspended coroutine, imported module or closure may keep a scope.
+    // Only recycle an uncaptured synchronous frame at the top of the stack.
+    fn leave_local(&mut self, caller: usize) {
+        if self.at + 1 == self.scopes.len() && !self.scopes[self.at].captured {
+            self.scopes.pop();
+        }
+        self.at = caller;
     }
     pub fn lookup(&self, n: &str) -> Option<V> {
         let mut s = Some(self.at);
@@ -566,7 +585,13 @@ impl<'a> Vm<'a> {
                 "False" => Ok(B(false)),
                 "None" => Ok(Nil),
                 _ if n.as_bytes()[0].is_ascii_digit() || n.starts_with('.') => {
-                    let s = n.replace('_', "");
+                    let clean;
+                    let s = if n.contains('_') {
+                        clean = n.replace('_', "");
+                        clean.as_str()
+                    } else {
+                        n.as_str()
+                    };
                     for (p, radix) in [
                         ("0o", 8),
                         ("0O", 8),
@@ -700,7 +725,7 @@ impl<'a> Vm<'a> {
                     }
                     self.collect(*k, out)
                 })();
-                self.at = old;
+                self.leave_local(old);
                 result
             }
             E::Lambda(params, e) => {
@@ -717,7 +742,7 @@ impl<'a> Vm<'a> {
             }
             E::Call(func, args) => {
                 let f = self.eval(func)?;
-                let mut values = vec![];
+                let mut values = Vec::with_capacity(args.len());
                 let mut kwargs = Kw::new();
                 for (k, x) in args {
                     let v = self.eval(x)?;
@@ -792,7 +817,7 @@ impl<'a> Vm<'a> {
                     return self.alloc(Async(tasks::Awaitable::Coro(Some((scope, fun.body)))));
                 }
                 let res = self.run(&fun.body);
-                self.at = old;
+                self.leave_local(old);
                 match res? {
                     Next => Ok(Nil),
                     Return(v) => Ok(v),

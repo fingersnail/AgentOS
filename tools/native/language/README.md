@@ -144,3 +144,6 @@ operations, a positive asynchronous wait, regular expressions and exit codes.
 ```sh
 python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"
 ```
+Run tests/pressure.py with NumPy to check repeated regular expressions,
+tuple membership and long numeric vectors in a guest whose heap does
+not recycle memory within the request.

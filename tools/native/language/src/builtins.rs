@@ -163,6 +163,46 @@ impl Vm<'_> {
         }
         cmp(a, b)
     }
+    // Tuple keys compare by element value, even when built in different
+    // calls. Cloning the entire container on each lookup costs O(n) space.
+    fn equal(&self, x: &V, y: &V, depth: usize) -> R<bool> {
+        if x == y {
+            return Ok(true);
+        }
+        if depth > 16 {
+            return Err("RecursionError: comparing sequences".into());
+        }
+        Ok(match (x, y) {
+            (Obj(a), Obj(b)) => match (&self.arena[*a], &self.arena[*b]) {
+                (Seq(l, u), Seq(r, v)) if l == r && u.len() == v.len() => {
+                    for (a, b) in u.iter().zip(v) {
+                        if !self.equal(a, b, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            (Fraction(..), Fraction(..) | I(_) | B(_)) | (I(_) | B(_), Fraction(..)) => {
+                numbers::compare(x, y)?.is_eq()
+            }
+            (Decimal(_), Decimal(_) | I(_)) | (I(_), Decimal(_)) => {
+                decimal::operand(x)?.compare(decimal::operand(y)?).is_eq()
+            }
+            (I(_) | B(_), I(_) | B(_)) => x.int()? == y.int()?,
+            (I(_) | F(_) | B(_), I(_) | F(_) | B(_)) => x.num()? == y.num()?,
+            _ => false,
+        })
+    }
+    fn contains(&self, values: &[V], x: &V) -> R<bool> {
+        for item in values {
+            if self.equal(item, x, 0)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub fn native_module(&self, n: &str) -> bool {
         matches!(
             n,
@@ -408,7 +448,7 @@ impl Vm<'_> {
             if k == 's' {
                 let mut seen = vec![];
                 for x in v {
-                    if !seen.contains(&x) {
+                    if !self.contains(&seen, &x)? {
                         seen.push(x)
                     }
                 }
@@ -561,14 +601,8 @@ impl Vm<'_> {
         if matches!(op, "==" | "!=" | "is" | "is not") {
             let same = if op.starts_with("is") {
                 x == y
-            } else if matches!((&x, &y), (I(_), F(_)) | (F(_), I(_))) {
-                x.num()? == y.num()?
-            } else if let (Obj(a), Obj(b)) = (&x, &y)
-                && let (Seq(l, u), Seq(r, v)) = (&self.arena[*a], &self.arena[*b])
-            {
-                l == r && u == v
             } else {
-                x == y
+                self.equal(&x, &y, 0)?
             };
             return Ok(B(same ^ matches!(op, "!=" | "is not")));
         }
@@ -576,7 +610,13 @@ impl Vm<'_> {
             let yes = if let S(s) = y {
                 s.contains(x.string()?)
             } else {
-                self.items(&y)?.contains(&x)
+                if let Obj(i) = &y
+                    && let Seq(_, v) = &self.arena[*i]
+                {
+                    self.contains(v, &x)?
+                } else {
+                    self.contains(&self.items(&y)?, &x)?
+                }
             };
             return Ok(B(yes ^ (op == "not in")));
         }
@@ -1003,7 +1043,7 @@ impl Vm<'_> {
                         let mut vals = s.clone();
                         for q in &a {
                             for item in self.items(q)? {
-                                if !vals.contains(&item) {
+                                if !self.contains(&vals, &item)? {
                                     limited(vals.len() + 1, ITEMS)?;
                                     vals.push(item)
                                 }
@@ -1019,6 +1059,9 @@ impl Vm<'_> {
                         return Ok(Nil);
                     }
                     "append" | "extend" | "add" => {
+                        if n == "add" && *kind == 's' && self.contains(s, x()?)? {
+                            return Ok(Nil);
+                        }
                         let vals = if n == "extend" {
                             self.items(x()?)?
                         } else {
@@ -1029,11 +1072,7 @@ impl Vm<'_> {
                         if let Seq(k, b) = &mut self.arena[*i] {
                             match (*k, n) {
                                 ('[', "append" | "extend") => b.extend(vals),
-                                ('s', "add") => {
-                                    if !b.contains(x()?) {
-                                        b.extend(vals)
-                                    }
-                                }
+                                ('s', "add") => b.extend(vals),
                                 _ => return Err("AttributeError: immutable sequence".into()),
                             }
                         }
@@ -1302,6 +1341,13 @@ impl Vm<'_> {
             "len" => I(match x()? {
                 S(s) => s.chars().count(),
                 Bytes(b) => b.len(),
+                Obj(i) => match &self.arena[*i] {
+                    Seq(_, v) => v.len(),
+                    Map(v) => v.len(),
+                    Array(a) => a.len(),
+                    File { .. } | Iter(..) => return Err("TypeError: object has no len()".into()),
+                    _ => self.items(&Obj(*i))?.len(),
+                },
                 v => self.items(v)?.len(),
             } as i64),
             "str" | "repr" => V::text(if a.is_empty() {
