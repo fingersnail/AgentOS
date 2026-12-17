@@ -1,0 +1,442 @@
+use super::*;
+pub(super) fn owns(cmd: &str) -> bool {
+    matches!(
+        cmd.rsplit('/').next().unwrap(),
+        "sh" | "bash"
+            | "echo"
+            | "printf"
+            | "pwd"
+            | "cd"
+            | "true"
+            | "false"
+            | ":"
+            | "exit"
+            | "cat"
+            | "chmod"
+            | "ls"
+            | "mkdir"
+            | "test"
+            | "["
+            | "write_file"
+            | "file"
+            | "export"
+            | "unset"
+    )
+}
+fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
+    if let Ok(n) = u16::from_str_radix(arg, 8) {
+        return (n <= 0o7777)
+            .then_some(n)
+            .ok_or_else(|| "invalid mode".into());
+    }
+    let mut m = mode;
+    for part in arg.split(',') {
+        let i = part.find(['+', '-', '=']).ok_or("invalid mode")?;
+        let mut who = 0;
+        for c in part[..i].chars() {
+            who |= match c {
+                'a' => 0o777,
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 7,
+                _ => return Err("invalid mode".into()),
+            }
+        }
+        if who == 0 {
+            who = 0o777 & !mask
+        }
+        let mut bits = 0;
+        for c in part[i + 1..].chars() {
+            bits |= match c {
+                'r' => 0o444,
+                'w' => 0o222,
+                'x' => 0o111,
+                'X' if dir || m & 0o111 != 0 => 0o111,
+                'X' => 0,
+                _ => return Err("invalid mode".into()),
+            }
+        }
+        m = match part.as_bytes()[i] {
+            b'+' => m | (who & bits),
+            b'-' => m & !(who & bits),
+            _ => m & !who | bits & who,
+        };
+    }
+    Ok(m)
+}
+fn print(args: &[String]) -> Result<Vec<u8>> {
+    let mut out = String::new();
+    let Some(fmt) = args.first() else {
+        return Err("missing format".into());
+    };
+    let mut values = args[1..].iter();
+    loop {
+        let before = values.len();
+        let mut cs = fmt.chars();
+        while let Some(c) = cs.next() {
+            match c {
+                '\\' => match cs.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    Some(c) => {
+                        out.push('\\');
+                        out.push(c)
+                    }
+                    None => out.push('\\'),
+                },
+                '%' => match cs.next() {
+                    Some('%') => out.push('%'),
+                    Some('s') => out.push_str(values.next().map_or("", String::as_str)),
+                    Some('d') => out.push_str(
+                        &values
+                            .next()
+                            .map_or("0", String::as_str)
+                            .parse::<i64>()
+                            .map_err(|_| "invalid integer")?
+                            .to_string(),
+                    ),
+                    _ => return Err("unsupported format".into()),
+                },
+                _ => out.push(c),
+            }
+            if out.len() > MAX_BYTES {
+                return Err("output limit".into());
+            }
+        }
+        if before == values.len() || values.len() == 0 {
+            break;
+        }
+    }
+    Ok(out.into_bytes())
+}
+impl Context<'_> {
+    fn test(&self, args: &[String]) -> Result<bool> {
+        Ok(match args {
+            [] => false,
+            [s] => !s.is_empty(),
+            [flag, s] if flag == "-z" => s.is_empty(),
+            [flag, s] if flag == "-n" => !s.is_empty(),
+            [flag, s] => {
+                let Some(f) = self.fs.stat(&self.path(s)?)? else {
+                    return Ok(false);
+                };
+                match flag.as_str() {
+                    "-d" => f.dir,
+                    "-f" => !f.dir,
+                    "-e" => true,
+                    "-s" => f.len != 0,
+                    "-x" => f.mode & 0o100 != 0,
+                    "-w" => f.mode & 0o200 != 0,
+                    "-r" => f.mode & 0o400 != 0,
+                    _ => return Err("invalid file test".into()),
+                }
+            }
+            [a, op, b] => match op.as_str() {
+                "=" | "==" => a == b,
+                "!=" => a != b,
+                "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le" => {
+                    let a = a.parse::<i64>().map_err(|_| "invalid integer")?;
+                    let b = b.parse::<i64>().map_err(|_| "invalid integer")?;
+                    match op.as_str() {
+                        "-eq" => a == b,
+                        "-ne" => a != b,
+                        "-gt" => a > b,
+                        "-ge" => a >= b,
+                        "-lt" => a < b,
+                        _ => a <= b,
+                    }
+                }
+                _ => return Err("invalid comparison".into()),
+            },
+            _ => return Err("invalid test".into()),
+        })
+    }
+    fn script_file(
+        &mut self,
+        name: &str,
+        args: &[String],
+        stdin: &[u8],
+        exec: bool,
+    ) -> Result<Output> {
+        let path = self.path(name)?;
+        let Some(info) = self.fs.stat(&path)? else {
+            return Ok(Output::error(
+                127,
+                format!("{name}: No such file or directory"),
+            ));
+        };
+        if exec && (info.mode & 0o100 == 0 || info.dir) {
+            return Ok(Output::error(126, format!("{name}: Permission denied")));
+        }
+        let bytes = self.read(&path)?;
+        let source = core::str::from_utf8(&bytes).map_err(|_| "not a text script")?;
+        if source.contains('\0') || source.starts_with("\x7fELF") {
+            return Ok(Output::error(126, "binary execution prohibited"));
+        }
+        if exec
+            && let Some(line) = source.strip_prefix("#!").and_then(|s| s.lines().next())
+            && !matches!(
+                line.trim(),
+                "/bin/sh" | "/bin/bash" | "/usr/bin/env bash" | "/usr/bin/env sh"
+            )
+        {
+            return Ok(Output::error(126, "unsupported interpreter"));
+        }
+        let old = self.session.clone();
+        self.session.env.insert("0".into(), name.into());
+        for (i, a) in args.iter().enumerate() {
+            self.session.env.insert((i + 1).to_string(), a.clone());
+        }
+        let o = self.script(source, stdin);
+        *self.session = old;
+        o
+    }
+    pub(super) fn command(&mut self, argv: &[String], stdin: &[u8]) -> Result<Output> {
+        let cmd = &argv[0];
+        let a = &argv[1..];
+        let name = cmd
+            .strip_prefix("/bin/")
+            .or_else(|| cmd.strip_prefix("/usr/bin/"))
+            .unwrap_or(cmd);
+        let mut out = vec![];
+        match name {
+            "sh" | "bash" => match a {
+                [flag, src, ..] if flag == "-c" => return self.script(src, stdin),
+                [] => {
+                    return self.script(
+                        core::str::from_utf8(stdin).map_err(|_| "invalid script")?,
+                        &[],
+                    );
+                }
+                [file, args @ ..] => return self.script_file(file, args, stdin, false),
+            },
+            "true" | ":" => {}
+            "false" => {
+                return Ok(Output {
+                    status: 1,
+                    ..Output::default()
+                });
+            }
+            "exit" => {
+                return Ok(Output {
+                    status: a
+                        .first()
+                        .map_or(Ok(self.session.status), |n| n.parse::<i32>())
+                        .map_err(|_| "invalid exit code")?
+                        & 255,
+                    ..Output::default()
+                });
+            }
+            "echo" => {
+                let no = a.first().is_some_and(|x| x == "-n");
+                out = a[usize::from(no)..].join(" ").into_bytes();
+                if !no {
+                    out.push(b'\n')
+                }
+            }
+            "printf" => out = print(a)?,
+            "pwd" => out = format!("{}\n", self.session.cwd).into_bytes(),
+            "cd" => {
+                let p = self.path(
+                    a.first()
+                        .or(self.session.env.get("HOME"))
+                        .ok_or("missing directory")?,
+                )?;
+                let f = self.info(&p)?;
+                if !f.dir || f.mode & 0o100 == 0 {
+                    return Err("not searchable".into());
+                }
+                self.session.cwd = p
+            }
+            "export" => {
+                for s in a {
+                    let (k, v) = s.split_once('=').ok_or("expected NAME=value")?;
+                    if !shell::ident(k) {
+                        return Err("invalid name".into());
+                    }
+                    self.session.env.insert(k.into(), v.into());
+                }
+            }
+            "unset" => {
+                for s in a {
+                    self.session.env.remove(s);
+                }
+            }
+            "[" | "test" => {
+                let mut args = if name == "[" {
+                    if !a.last().is_some_and(|x| x == "]") {
+                        return Err("missing ]".into());
+                    }
+                    &a[..a.len() - 1]
+                } else {
+                    a
+                };
+                let invert = args.first().is_some_and(|x| x == "!");
+                if invert {
+                    args = &args[1..]
+                }
+                return Ok(Output {
+                    status: i32::from(self.test(args)? == invert),
+                    ..Output::default()
+                });
+            }
+            "cat" => {
+                let show = a.first().is_some_and(|x| x == "-A");
+                let files = &a[usize::from(show)..];
+                for f in files
+                    .iter()
+                    .map(String::as_str)
+                    .chain(files.is_empty().then_some("-"))
+                {
+                    let data = if f == "-" {
+                        stdin.to_vec()
+                    } else {
+                        self.read(&self.path(f)?)?
+                    };
+                    if data.len() + out.len() > MAX_BYTES {
+                        return Err("output limit".into());
+                    }
+                    if show {
+                        for b in data {
+                            match b {
+                                b'\n' => out.extend(b"$\n"),
+                                0..=31 => out.extend([b'^', b + 64]),
+                                127 => out.extend(b"^?"),
+                                _ => out.push(b),
+                            }
+                        }
+                    } else {
+                        out.extend(data)
+                    }
+                }
+            }
+            "write_file" => {
+                let [path, text] = a else {
+                    return Err("expected path and text".into());
+                };
+                self.write(&self.path(path)?, text.as_bytes(), false)?;
+            }
+            "chmod" => {
+                let [mode, paths @ ..] = a else {
+                    return Err("missing mode".into());
+                };
+                if paths.is_empty() {
+                    return Err("missing operand".into());
+                }
+                for n in paths {
+                    let p = self.path(n)?;
+                    let f = self.info(&p)?;
+                    self.fs
+                        .chmod(&p, symbolic(mode, f.mode, f.dir, self.session.umask)?)?;
+                }
+            }
+            "mkdir" => {
+                let parents = a.first().is_some_and(|x| x == "-p");
+                let paths = &a[usize::from(parents)..];
+                if paths.is_empty() {
+                    return Err("missing path".into());
+                }
+                for n in paths {
+                    let full = resolve(&self.session.cwd, n)?;
+                    let mut p = String::new();
+                    for part in full.split('/').filter(|s| !s.is_empty()) {
+                        p.push('/');
+                        p.push_str(part);
+                        self.path(&p)?;
+                        match self.fs.stat(&p)? {
+                            Some(s) if s.dir && (parents || p != full) => (),
+                            None if parents || p == full => {
+                                self.writable(&p)?;
+                                self.fs.mkdir(&p, 0o777 & !self.session.umask)?
+                            }
+                            _ => return Err(format!("cannot create {p}")),
+                        }
+                    }
+                }
+            }
+            "ls" => {
+                let mut long = false;
+                let mut all = false;
+                let mut paths = vec![];
+                for f in a {
+                    if let Some(flags) = f.strip_prefix('-') {
+                        for c in flags.chars() {
+                            match c {
+                                'l' => long = true,
+                                'a' => all = true,
+                                '1' => {}
+                                _ => return Err("unsupported ls option".into()),
+                            }
+                        }
+                    } else {
+                        paths.push(f.as_str())
+                    }
+                }
+                if paths.is_empty() {
+                    paths.push(".")
+                }
+                for f in paths {
+                    let p = self.path(f)?;
+                    let s = self.info(&p)?;
+                    let mut entries = if s.dir {
+                        if s.mode & 0o400 == 0 {
+                            return Err("Permission denied".into());
+                        }
+                        let mut v = self.fs.list(&p)?;
+                        if all {
+                            v.extend([".".into(), "..".into()])
+                        } else {
+                            v.retain(|n| !n.starts_with('.'))
+                        }
+                        v
+                    } else {
+                        vec![f.into()]
+                    };
+                    entries.sort();
+                    for e in entries {
+                        if long {
+                            let st = if s.dir {
+                                self.info(&resolve(&p, &e)?)?
+                            } else {
+                                s
+                            };
+                            out.push(if st.dir { b'd' } else { b'-' });
+                            for (i, c) in b"rwxrwxrwx".iter().enumerate() {
+                                out.push(if st.mode & (256 >> i) != 0 { *c } else { b'-' })
+                            }
+                            out.extend(format!(" 1 {} ", st.len).bytes())
+                        }
+                        out.extend(e.bytes());
+                        out.push(b'\n');
+                        if out.len() > MAX_BYTES {
+                            return Err("output limit".into());
+                        }
+                    }
+                }
+            }
+            "file" => {
+                if a.is_empty() {
+                    return Err("missing operand".into());
+                }
+                for f in a {
+                    let d = self.read(&self.path(f)?)?;
+                    let kind = if d.starts_with(b"#!/bin/bash\n") {
+                        "Bourne-Again shell script, ASCII text executable"
+                    } else if d.is_empty() {
+                        "empty"
+                    } else if d.is_ascii() && !d.contains(&0) {
+                        "ASCII text"
+                    } else {
+                        "data"
+                    };
+                    out.extend(format!("{f}: {kind}\n").bytes())
+                }
+            }
+            _ if cmd.contains('/') => return self.script_file(cmd, a, stdin, true),
+            _ => return Ok(Output::error(127, format!("{cmd}: command not found"))),
+        }
+        Ok(Output::bytes(out))
+    }
+}
