@@ -773,74 +773,95 @@ impl Graph {
     }
 }
 
-pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (mut path, mut query, mut csv) = (None, None, false);
-    let mut args = a.iter().copied();
-    while let Some(k) = args.next() {
-        match k {
-            "--data" | "-d" => path = Some(args.next().ok_or("missing data path")?),
-            "--query" | "-q" => {
-                query = Some(
-                    String::from_utf8(
-                        c.input(args.next().ok_or("missing query path")?)?
-                            .into_owned(),
-                    )
-                    .map_err(|_| "invalid UTF-8 query")?,
-                )
-            }
-            "--results" => {
-                csv = match args.next() {
-                    Some("csv") => true,
-                    Some("tsv") => false,
-                    _ => return Err("expected csv or tsv".into()),
+pub(super) struct Args<'a> {
+    path: Option<&'a str>,
+    query: Source<'a>,
+    csv: bool,
+}
+impl<'a> Args<'a> {
+    pub(super) fn parse(a: &[&'a str]) -> Result<Self> {
+        let (mut path, mut query, mut csv) = (None, None, false);
+        let mut args = a.iter().copied();
+        while let Some(k) = args.next() {
+            match k {
+                "--data" | "-d" => path = Some(args.next().ok_or("missing data path")?),
+                "--query" | "-q" => {
+                    query = Some(Source::File(args.next().ok_or("missing query path")?))
                 }
+                "--results" => {
+                    csv = match args.next() {
+                        Some("csv") => true,
+                        Some("tsv") => false,
+                        _ => return Err("expected csv or tsv".into()),
+                    }
+                }
+                _ if !k.starts_with('-') && query.is_none() => query = Some(Source::Inline(k)),
+                _ => return Err(format!("unsupported argument {k}")),
             }
-            _ if !k.starts_with('-') && query.is_none() => query = Some(k.to_string()),
-            _ => return Err(format!("unsupported argument {k}")),
         }
+        let query = query.ok_or("missing query")?;
+        Ok(Self { path, query, csv })
     }
-    let b = c.input(path.unwrap_or("-"))?;
-    let graph = Graph::parse_checked(
-        core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 graph")?,
-        c.cancel,
-    )?;
-    let result = graph.select_checked(&query.ok_or("missing query")?, c.cancel)?;
-    let sep = if csv { b"," } else { b"\t" };
-    let end = if csv { b"\r\n".as_slice() } else { b"\n" };
-    for (i, k) in result.variables.iter().enumerate() {
-        if i > 0 {
-            c.emit(sep)?
-        }
-        if !csv {
-            c.emit(b"?")?
-        }
-        c.emit(k.as_bytes())?
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        let mut inputs = Inputs::data(self.path.as_slice());
+        inputs.program(self.query);
+        inputs
     }
-    c.emit(end)?;
-    for row in result.rows {
-        for (i, v) in row.into_iter().enumerate() {
+}
+impl Args<'_> {
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let Self { path, query, csv } = self;
+        let script;
+        let query = match query {
+            Source::Inline(q) => q,
+            Source::File(p) => {
+                script = c.input(p)?;
+                core::str::from_utf8(&script).map_err(|_| "invalid UTF-8 query")?
+            }
+        };
+        let b = c.input(path.unwrap_or("-"))?;
+        let graph = Graph::parse_checked(
+            core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 graph")?,
+            c.cancel,
+        )?;
+        let result = graph.select_checked(query, c.cancel)?;
+        let sep = if csv { b"," } else { b"\t" };
+        let end = if csv { b"\r\n".as_slice() } else { b"\n" };
+        for (i, k) in result.variables.iter().enumerate() {
             if i > 0 {
                 c.emit(sep)?
             }
-            if let Some(t) = v {
-                if csv {
-                    let s = t.value();
-                    if matches!(t, Term::Blank(_)) {
-                        c.emit(b"_:")?
-                    }
-                    if s.contains([',', '\n', '\r', '"']) {
-                        c.emit(b"\"")?;
-                        c.emit(s.replace('"', "\"\"").as_bytes())?;
-                        c.emit(b"\"")?
+            if !csv {
+                c.emit(b"?")?
+            }
+            c.emit(k.as_bytes())?
+        }
+        c.emit(end)?;
+        for row in result.rows {
+            for (i, v) in row.into_iter().enumerate() {
+                if i > 0 {
+                    c.emit(sep)?
+                }
+                if let Some(t) = v {
+                    if csv {
+                        let s = t.value();
+                        if matches!(t, Term::Blank(_)) {
+                            c.emit(b"_:")?
+                        }
+                        if s.contains([',', '\n', '\r', '"']) {
+                            c.emit(b"\"")?;
+                            c.emit(s.replace('"', "\"\"").as_bytes())?;
+                            c.emit(b"\"")?
+                        } else {
+                            c.emit(s.as_bytes())?
+                        }
                     } else {
-                        c.emit(s.as_bytes())?
+                        c.emit(t.turtle().as_bytes())?
                     }
-                } else {
-                    c.emit(t.turtle().as_bytes())?
                 }
             }
+            c.emit(end)?
         }
-        c.emit(end)?
+        Ok(())
     }
-    Ok(())
 }

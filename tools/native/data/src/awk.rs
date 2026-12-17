@@ -1060,11 +1060,10 @@ fn binary(op: &str, a: Val, b: Val) -> Result<Val> {
     }
     Ok(Val::Num(n))
 }
-fn variable(m: &mut Machine, s: &str) -> Result<()> {
-    let (k, v) = s
-        .split_once('=')
-        .filter(|(k, _)| name(k))
-        .ok_or("invalid assignment")?;
+fn assignment(s: &str) -> Option<(&str, &str)> {
+    s.split_once('=').filter(|(k, _)| name(k))
+}
+fn variable(m: &mut Machine, (k, v): (&str, &str)) -> Result<()> {
     if matches!(k, "RS" | "OFMT" | "CONVFMT") {
         return Err("unsupported record or number format".into());
     }
@@ -1073,87 +1072,134 @@ fn variable(m: &mut Machine, s: &str) -> Result<()> {
         Val::Input(v.replace("\\t", "\t").replace("\\n", "\n")),
     )
 }
-pub(super) fn run(c: &mut Context, args: &[&str]) -> Result<()> {
-    let mut m = Machine::default();
-    for (k, v) in [("FS", " "), ("OFS", " "), ("ORS", "\n")] {
-        m.set(k, Val::Str(v.into()))
-    }
-    for k in ["NR", "FNR", "NF"] {
-        m.set(k, Val::Num(0.))
-    }
-    let mut it = args.iter().copied().peekable();
-    let mut src = String::new();
-    let mut script = false;
-    while let Some(&x) = it.peek() {
-        if x == "--" {
+enum Operand<'a> {
+    Assign(&'a str, &'a str),
+    Path(&'a str),
+}
+pub(super) struct Args<'a> {
+    machine: Machine,
+    scripts: Vec<Source<'a>>,
+    paths: Vec<Operand<'a>>,
+}
+impl<'a> Args<'a> {
+    pub(super) fn parse(args: &[&'a str]) -> Result<Self> {
+        let mut m = Machine::default();
+        for (k, v) in [("FS", " "), ("OFS", " "), ("ORS", "\n")] {
+            m.set(k, Val::Str(v.into()))
+        }
+        for k in ["NR", "FNR", "NF"] {
+            m.set(k, Val::Num(0.))
+        }
+
+        let mut scripts = vec![];
+        let mut it = args.iter().copied().peekable();
+        while let Some(&x) = it.peek() {
+            if x == "--" {
+                it.next();
+                break;
+            }
+            if !x.starts_with('-') || x == "-" {
+                break;
+            }
             it.next();
-            break;
-        }
-        if !x.starts_with('-') || x == "-" {
-            break;
-        }
-        it.next();
-        let (k, v) = x.split_at_checked(2).ok_or("bad option")?;
-        let v = if v.is_empty() {
-            it.next().ok_or("missing argument")?
-        } else {
-            v
-        };
-        match k {
-            "-F" => m.set("FS", Val::Str(v.replace("\\t", "\t"))),
-            "-v" => variable(&mut m, v)?,
-            "-f" => {
-                let b = c.input(v)?;
-                if b.len() + src.len() > 65536 {
-                    return Err("program size".into());
-                }
-                src.push_str(core::str::from_utf8(&b).map_err(|_| "bad program encoding")?);
-                src.push('\n');
-                script = true
+            let (k, v) = x.split_at_checked(2).ok_or("bad option")?;
+            let v = if v.is_empty() {
+                it.next().ok_or("missing argument")?
+            } else {
+                v
+            };
+            match k {
+                "-F" => m.set("FS", Val::Str(v.replace("\\t", "\t"))),
+                "-v" => variable(&mut m, assignment(v).ok_or("invalid assignment")?)?,
+                "-f" => scripts.push(Source::File(v)),
+                _ => return Err("unknown option".into()),
             }
-            _ => return Err("unknown option".into()),
         }
+        if scripts.is_empty() {
+            scripts.push(Source::Inline(it.next().ok_or("missing program")?));
+        }
+        let mut paths = vec![];
+        let mut named = false;
+        for arg in it {
+            if let Some((k, v)) = assignment(arg) {
+                paths.push(Operand::Assign(k, v));
+            } else {
+                named = true;
+                paths.push(Operand::Path(arg));
+            }
+        }
+        if !named {
+            paths.push(Operand::Path("-"));
+        }
+        Ok(Self {
+            machine: m,
+            scripts,
+            paths,
+        })
     }
-    if !script {
-        src = it.next().ok_or("missing program")?.into()
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        let mut inputs = Inputs::default();
+        for &script in &self.scripts {
+            inputs.program(script);
+        }
+        for path in &self.paths {
+            if let Operand::Path(p) = path {
+                inputs.program(Source::File(p));
+            }
+        }
+        inputs
     }
-    let mut rules = Parser {
-        tokens: tokens(&src)?,
-        i: 0,
-    }
-    .parse()?;
-    if m.rules(c, &mut rules, 0)? != Flow::Exit && rules.iter().any(|r| !matches!(r.0, When::Begin))
-    {
-        let mut paths: Vec<_> = it.collect();
-        if paths
-            .iter()
-            .all(|s| s.split_once('=').is_some_and(|(k, _)| name(k)))
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let mut m = self.machine;
+        let mut src = String::new();
+        for script in self.scripts {
+            match script {
+                Source::Inline(text) => src.push_str(text),
+                Source::File(p) => {
+                    let b = c.input(p)?;
+                    if b.len() + src.len() > 65536 {
+                        return Err("program size".into());
+                    }
+                    src.push_str(core::str::from_utf8(&b).map_err(|_| "bad program encoding")?);
+                    src.push('\n');
+                }
+            }
+        }
+        let mut rules = Parser {
+            tokens: tokens(&src)?,
+            i: 0,
+        }
+        .parse()?;
+        if m.rules(c, &mut rules, 0)? != Flow::Exit
+            && rules.iter().any(|r| !matches!(r.0, When::Begin))
         {
-            paths.push("-")
-        }
-        'input: for path in paths {
-            if path.split_once('=').is_some_and(|(k, _)| name(k)) {
-                variable(&mut m, path)?;
-                continue;
-            }
-            m.set("FILENAME", Val::Str(path.into()));
-            m.set("FNR", Val::Num(0.));
-            let b = c.input(path)?;
-            let s = core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 input")?;
-            let mut budget = Budget::new(c.cancel);
-            for row in s.split_terminator('\n') {
-                budget.tick()?;
-                for key in ["NR", "FNR"] {
-                    m.set(key, Val::Num(m.get(key).num() + 1.))
+            'input: for operand in self.paths {
+                let path = match operand {
+                    Operand::Path(path) => path,
+                    Operand::Assign(k, v) => {
+                        variable(&mut m, (k, v))?;
+                        continue;
+                    }
+                };
+                m.set("FILENAME", Val::Str(path.into()));
+                m.set("FNR", Val::Num(0.));
+                let b = c.input(path)?;
+                let s = core::str::from_utf8(&b).map_err(|_| "invalid UTF-8 input")?;
+                let mut budget = Budget::new(c.cancel);
+                for row in s.split_terminator('\n') {
+                    budget.tick()?;
+                    for key in ["NR", "FNR"] {
+                        m.set(key, Val::Num(m.get(key).num() + 1.))
+                    }
+                    m.record(row.into())?;
+                    if m.rules(c, &mut rules, 1)? == Flow::Exit {
+                        break 'input;
+                    }
                 }
-                m.record(row.into())?;
-                if m.rules(c, &mut rules, 1)? == Flow::Exit {
-                    break 'input;
-                }
             }
         }
+        m.rules(c, &mut rules, 2)?;
+        c.status = m.status;
+        Ok(())
     }
-    m.rules(c, &mut rules, 2)?;
-    c.status = m.status;
-    Ok(())
 }

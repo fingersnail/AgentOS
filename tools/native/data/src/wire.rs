@@ -46,6 +46,23 @@ impl<'de> Visitor<'de> for Keys<File> {
     }
 }
 
+impl<'de> Visitor<'de> for Keys<BTreeMap<String, File>> {
+    type Value = BTreeMap<String, File>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("workspace files")
+    }
+    fn visit_map<M: MapAccess<'de>>(
+        self,
+        mut fields: M,
+    ) -> core::result::Result<Self::Value, M::Error> {
+        let mut files = BTreeMap::new();
+        while let Some((p, Strict(file))) = fields.next_entry::<String, Strict<File>>()? {
+            files.insert(p, file);
+        }
+        Ok(files)
+    }
+}
+
 impl<'de> Visitor<'de> for Keys<Request> {
     type Value = Request;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -81,10 +98,7 @@ impl<'de> Visitor<'de> for Keys<Request> {
                 Key::Env => r.env = fields.next_value()?,
                 Key::StdinB64 => r.stdin_b64 = fields.next_value()?,
                 Key::Dirs => r.dirs = fields.next_value()?,
-                Key::Files => {
-                    let files: BTreeMap<String, Strict<File>> = fields.next_value()?;
-                    r.files = files.into_iter().map(|(p, Strict(f))| (p, f)).collect();
-                }
+                Key::Files => r.files = fields.next_value::<Strict<BTreeMap<String, File>>>()?.0,
             }
         }
         for k in [Key::V, Key::Argv, Key::Cwd] {
@@ -118,58 +132,72 @@ pub(super) fn wire(r: NativeResponse) -> Reply {
         removes: r.removes,
     }
 }
-fn native(r: &Request) -> Result<NativeRequest> {
-    let mut size = r.stdin_b64.len();
+fn native(r: Cow<'_, Request>) -> Result<NativeRequest> {
     if r.files.len() + r.dirs.len() > 4096 {
         return Err("invalid request".into());
     }
-    let mut files = BTreeMap::new();
-    for (p, f) in &r.files {
+    let mut size = r.stdin_b64.len();
+    let mut request = NativeRequest {
+        v: r.v,
+        ..Default::default()
+    };
+    let mut file = |p: String, f: &File| -> Result<()> {
+        // Reject the encoded total before allocating the decoded storage.
         size = size.saturating_add(f.data_b64.len());
         if size > LIMIT * 2 {
             return Err("input limit".into());
         }
-        files.insert(
-            p.clone(),
+        request.files.insert(
+            p,
             NativeFile {
                 mode: f.mode,
                 data: decode(&f.data_b64)?,
             },
         );
+        Ok(())
+    };
+    match r {
+        Cow::Borrowed(r) => {
+            for (p, f) in &r.files {
+                file(p.clone(), f)?;
+            }
+            request.cwd = r.cwd.clone();
+            request.env = r.env.clone();
+            request.dirs = r.dirs.clone();
+            request.stdin = decode(&r.stdin_b64)?;
+        }
+        Cow::Owned(r) => {
+            for (p, f) in r.files {
+                file(p, &f)?;
+            }
+            request.cwd = r.cwd;
+            request.env = r.env;
+            request.dirs = r.dirs;
+            request.stdin = decode(&r.stdin_b64)?;
+        }
     }
-    Ok(NativeRequest {
-        v: r.v,
-        cwd: r.cwd.clone(),
-        argv: r.argv.clone(),
-        env: r.env.clone(),
-        dirs: r.dirs.clone(),
-        files,
-        stdin: decode(&r.stdin_b64)?,
-    })
+    Ok(request)
 }
-pub(super) fn legacy(r: &Request, ctx: protocol::Context) -> Option<Reply> {
-    if r.argv
-        .first()
-        .is_some_and(|n| !basename(n).is_empty() && !owns(n))
-    {
-        return None;
-    }
+pub(super) fn legacy(mut r: Cow<'_, Request>, ctx: protocol::Context) -> Option<Reply> {
+    let owned;
+    let argv = match &mut r {
+        Cow::Borrowed(r) => &r.argv,
+        Cow::Owned(r) => {
+            owned = core::mem::take(&mut r.argv);
+            &owned
+        }
+    };
+    let plan = prepare(argv)?;
     if (ctx.cancelled)() {
         return Some(wire(failure(130, "cancelled")));
     }
     Some(wire(match native(r) {
-        Ok(r) => invoke_native(r, ctx)?,
-        Err(e) => {
-            let cmd = basename(r.argv.first().map_or("", String::as_str));
-            failure(
-                tool(cmd).map_or(1, Tool::error_status),
-                &format!("{cmd}: {e}"),
-            )
-        }
+        Ok(r) => plan.invoke(r, ctx),
+        Err(e) => plan.error(&e),
     }))
 }
 pub fn execute(r: &Request) -> Option<Reply> {
-    legacy(r, Default::default())
+    legacy(Cow::Borrowed(r), Default::default())
 }
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)
@@ -180,7 +208,7 @@ pub fn invoke_with_cancel(request: &[u8], cancelled: Cancel) -> Option<Vec<u8>> 
         .flatten()
     {
         Some(Strict(r)) => legacy(
-            &r,
+            Cow::Owned(r),
             protocol::Context {
                 cancelled,
                 ..Default::default()

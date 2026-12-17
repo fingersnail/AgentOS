@@ -39,18 +39,26 @@ fn check_cancel(cancel: Cancel) -> Result<()> {
 /// Count logical operations, e.g. records or comparisons, never input bytes.
 struct Budget<'a> {
     cancel: Cancel<'a>,
-    left: u8,
+    used: u8,
 }
 impl<'a> Budget<'a> {
     fn new(cancel: Cancel<'a>) -> Self {
-        Self { cancel, left: 0 }
+        Self {
+            cancel,
+            used: u8::MAX,
+        }
+    }
+    /// Entry or the input pull just polled. The next check is due after
+    /// a batch, not on the first row following the same poll.
+    fn after_poll(cancel: Cancel<'a>) -> Self {
+        Self { cancel, used: 0 }
     }
     #[inline]
     fn tick(&mut self) -> Result<()> {
-        if self.left == 0 {
+        self.used = self.used.wrapping_add(1);
+        if self.used == 0 {
             check_cancel(self.cancel)?;
         }
-        self.left = self.left.wrapping_sub(1);
         Ok(())
     }
 }
@@ -77,6 +85,10 @@ fn extend(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     out.extend_from_slice(bytes);
     Ok(())
 }
+// Stdin has no writable path. Preserve the resolved target only for
+// operations that need mode or replacement semantics.
+type Operand<'a> = (Cow<'a, [u8]>, Option<(String, u16)>);
+
 struct Context<'a> {
     req: &'a NativeRequest,
     cancel: Cancel<'a>,
@@ -105,10 +117,6 @@ impl<'a> Context<'a> {
     fn validate(&mut self) -> Result<()> {
         let r = self.req;
         if r.v != 1
-            || r.argv.is_empty()
-            || r.argv.len() > 1024
-            || r.argv.iter().any(|s| s.contains('\0') || s.len() > 65536)
-            || r.argv.iter().map(String::len).sum::<usize>() > LIMIT
             || !canonical(&r.cwd)
             || r.files.len() + r.dirs.len() > 4096
             || r.env.len() > 1024
@@ -123,7 +131,7 @@ impl<'a> Context<'a> {
             return Err("input limit".into());
         }
         let mut size = self.stdin.len().div_ceil(3) * 4;
-        let mut budget = Budget::new(self.cancel);
+        let mut budget = Budget::after_poll(self.cancel);
         for (p, f) in &r.files {
             budget.tick()?;
             if !canonical(p)
@@ -203,40 +211,57 @@ impl<'a> Context<'a> {
             self.writes.get(p).or_else(|| self.req.files.get(p))
         }
     }
-    fn read(&self, s: &str) -> Result<Vec<u8>> {
-        Ok(self.bytes(s)?.into_owned())
-    }
-    // Borrow the caller's immutable bytes across output operations. Only a
-    // re-read of a staged file needs a private copy since writes can replace it.
-    fn bytes(&self, s: &str) -> Result<Cow<'a, [u8]>> {
+    // Resolve the name once. A filter that replaces a file needs the same
+    // path and mode after it finishes reading. Only a staged re-read needs
+    // private bytes, since subsequent writes may replace the staged entry.
+    fn open(&self, s: &str) -> Result<(Cow<'a, [u8]>, String, u16)> {
         check_cancel(self.cancel)?;
         let p = self.path(s)?;
-        let src = self.req.files.get(&p);
-        let f = self
-            .writes
-            .get(&p)
-            .or(src)
-            .filter(|_| !self.removes.contains(&p))
-            .ok_or_else(|| format!("{s}: No such file or directory"))?;
-        if f.mode & 0o400 == 0 {
-            return Err(format!("{s}: Permission denied"));
+        let missing = || format!("{s}: No such file or directory");
+        if self.removes.contains(&p) {
+            return Err(missing());
         }
-        match src {
-            Some(src) if !self.writes.contains_key(&p) => Ok(Cow::Borrowed(&src.data)),
-            _ => Ok(Cow::Owned(f.data.clone())),
+        let checked = |mode: u16| {
+            if mode & 0o400 == 0 {
+                Err(format!("{s}: Permission denied"))
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(f) = self.writes.get(&p) {
+            checked(f.mode)?;
+            return Ok((Cow::Owned(f.data.clone()), p, f.mode));
+        }
+        let f = self.req.files.get(&p).ok_or_else(missing)?;
+        checked(f.mode)?;
+        Ok((Cow::Borrowed(&f.data), p, f.mode))
+    }
+    fn bytes(&self, s: &str) -> Result<Cow<'a, [u8]>> {
+        self.open(s).map(|(data, _, _)| data)
+    }
+    fn operand(&mut self, s: &str) -> Result<Operand<'a>> {
+        if s == "-" {
+            check_cancel(self.cancel)?;
+            Ok((Cow::Owned(core::mem::take(&mut self.stdin)), None))
+        } else {
+            self.open(s).map(|(data, p, mode)| (data, Some((p, mode))))
         }
     }
     fn input(&mut self, s: &str) -> Result<Cow<'a, [u8]>> {
-        if s == "-" {
-            check_cancel(self.cancel)?;
-            Ok(Cow::Owned(core::mem::take(&mut self.stdin)))
-        } else {
-            self.bytes(s)
-        }
+        self.operand(s).map(|(data, _)| data)
     }
     fn write(&mut self, s: &str, bytes: Vec<u8>, mode: u16, replace: bool) -> Result<()> {
+        self.write_at(s, self.path(s)?, bytes, mode, replace)
+    }
+    fn write_at(
+        &mut self,
+        s: &str,
+        p: String,
+        bytes: Vec<u8>,
+        mode: u16,
+        replace: bool,
+    ) -> Result<()> {
         check_cancel(self.cancel)?;
-        let p = self.path(s)?;
         let old = self.file(&p);
         if replace || old.is_none() {
             self.check(parent(&p), 0o300)?
@@ -257,6 +282,17 @@ impl<'a> Context<'a> {
     }
     fn emit(&mut self, b: &[u8]) -> Result<()> {
         extend(&mut self.out, b)
+    }
+    fn append(&mut self, data: Vec<u8>) -> Result<()> {
+        if data.len() > LIMIT {
+            return Err("output limit".into());
+        }
+        if self.out.is_empty() {
+            self.out = data;
+            Ok(())
+        } else {
+            self.emit(&data)
+        }
     }
     fn error(&mut self, n: i32, s: &str) {
         self.status = n;
@@ -281,47 +317,20 @@ fn operands(mut paths: Vec<&str>) -> Vec<&str> {
     paths
 }
 
-#[derive(Clone, Copy)]
-enum Tool {
-    Codec,
-    Awk,
-    Diff,
-    Sparql,
-    Sql,
-    Jq,
-    Grep,
-    Sed,
-    Text,
-}
-fn tool(cmd: &str) -> Option<Tool> {
-    Some(match cmd {
-        "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => Tool::Codec,
-        "awk" => Tool::Awk,
-        "diff" => Tool::Diff,
-        "sparql" => Tool::Sparql,
-        "sqlite3" => Tool::Sql,
-        "jq" => Tool::Jq,
-        "grep" | "fgrep" | "egrep" | "rg" => Tool::Grep,
-        "sed" => Tool::Sed,
-        "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" => Tool::Text,
-        _ => return None,
-    })
+mod plan;
+use plan::Source;
+pub use plan::{Inputs, Prepared, owns, prepare};
+
+fn valid_args<'a>(args: impl ExactSizeIterator<Item = &'a str>) -> bool {
+    let mut used = 0;
+    args.len() <= 1024
+        && args.into_iter().all(|s| {
+            used += s.len();
+            used <= LIMIT && s.len() <= 65536 && !s.contains('\0')
+        })
 }
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
-}
-pub fn owns(cmd: &str) -> bool {
-    tool(basename(cmd)).is_some()
-}
-
-impl Tool {
-    fn error_status(self) -> i32 {
-        if matches!(self, Tool::Grep | Tool::Awk | Tool::Diff) {
-            2
-        } else {
-            1
-        }
-    }
 }
 fn failure(status: i32, msg: &str) -> NativeResponse {
     NativeResponse {
@@ -334,53 +343,8 @@ fn failure(status: i32, msg: &str) -> NativeResponse {
 /// All command effects stay private until the last successful checkpoint.
 /// Latch transient interruption locally, including callbacks during VM unwind.
 pub fn invoke_native(mut r: NativeRequest, ctx: protocol::Context<'_>) -> Option<NativeResponse> {
-    let cmd = basename(r.argv.first().map_or("", String::as_str));
-    if cmd.is_empty() {
-        return Some(failure(
-            1,
-            if r.argv.is_empty() {
-                ": invalid request"
-            } else {
-                ": empty command"
-            },
-        ));
-    }
-    let tool = tool(cmd)?;
-    let stopped = core::cell::Cell::new(false);
-    let cancel = || {
-        if !stopped.get() && (ctx.cancelled)() {
-            stopped.set(true);
-        }
-        stopped.get()
-    };
-    let stdin = core::mem::take(&mut r.stdin);
-    let mut c = Context::new(&r, stdin, &cancel);
-    let result = check_cancel(&cancel)
-        .and_then(|_| c.validate())
-        .and_then(|_| {
-            if ctx.snapshot.is_some() && !matches!(tool, Tool::Sql) {
-                return Err("invalid database snapshot".into());
-            }
-            let args: Vec<_> = r.argv[1..].iter().map(String::as_str).collect();
-            match tool {
-                Tool::Codec => codec::run(&mut c, cmd, &args),
-                Tool::Awk => awk::run(&mut c, &args),
-                Tool::Diff => diff::run(&mut c, &args),
-                Tool::Sparql => rdf::run(&mut c, &args),
-                Tool::Sql => sql::run(&mut c, &args, ctx.snapshot),
-                Tool::Jq => jq::run(&mut c, &args),
-                Tool::Grep => search::grep(&mut c, cmd, &args),
-                Tool::Sed => search::sed(&mut c, &args),
-                Tool::Text => text::run(&mut c, cmd, &args),
-            }
-        });
-    if cancel() {
-        return Some(failure(130, "cancelled"));
-    }
-    if let Err(e) = result {
-        c.error(tool.error_status(), &format!("{cmd}: {e}"))
-    }
-    Some(c.reply())
+    let argv = core::mem::take(&mut r.argv);
+    Some(prepare(&argv)?.invoke(r, ctx))
 }
 
 mod wire;

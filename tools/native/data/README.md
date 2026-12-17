@@ -15,6 +15,21 @@ The adapter uses canonical absolute workspace paths, owner permissions, padded
 base64 and a 1 MiB input/output bound. Missing ancestor metadata implies 0755.
 Commit only validated response deltas to the original workspace.
 
+## Discovering inputs
+
+Use `prepare(&argv)` once when a caller stages a sparse request. The plan
+borrows the original arguments. `plan.inputs(stdin)` supplies workspace
+paths (including scripts and output metadata), the stdin requirement and
+an optional SQLite database path and readonly bit. Use `sql::scripts` on
+each authorized include for nested SQL. Check parent modes and total limits
+during staging. A plan with invalid options needs no file contents and
+returns the command error at execution.
+
+Call `plan.invoke(request, context)` with empty argv or the same argv.
+This consumes the parsed values. The direct `invoke_native` and v1
+interfaces use the same execution path. The dispatcher still controls
+workspace access and applies the final effects.
+
 ## Cooperative interruption
 
 The caller supplies a per-invocation predicate. Its first true result

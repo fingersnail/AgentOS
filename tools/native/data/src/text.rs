@@ -6,6 +6,70 @@ fn lines(b: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
 fn body(b: &[u8]) -> &[u8] {
     b.strip_suffix(b"\n").unwrap_or(b)
 }
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Head,
+    Tail,
+    Wc,
+    Sort,
+    Uniq,
+    Cut,
+    Tr,
+}
+
+pub(super) struct Args<'a> {
+    kind: Kind,
+    options: Options<'a>,
+}
+
+impl<'a> Args<'a> {
+    pub(super) fn parse(kind: Kind, args: &[&'a str]) -> Result<Self> {
+        use Kind::*;
+        let (takes, flags) = match kind {
+            Head | Tail => ("nc", "#qv"),
+            Wc => ("", "cwlmL"),
+            Sort => ("tko", "nrufbs"),
+            Uniq => ("", "cdiu"),
+            Cut => ("bcfd", "s"),
+            Tr => ("", "cdsC"),
+        };
+        Ok(Self {
+            kind,
+            options: opts(args, takes, flags)?,
+        })
+    }
+
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        let (flags, paths) = &self.options;
+        if matches!(self.kind, Kind::Tr) {
+            return Inputs::data(&[]);
+        }
+        let mut inputs = Inputs::data(paths);
+        // The destination is needed for mode and overwrite checks. It
+        // never supplies stdin, even when it is the only named operand.
+        if matches!(self.kind, Kind::Sort) {
+            inputs
+                .files
+                .extend(flags.iter().find(|x| x.0 == 'o').map(|x| x.1));
+        } else if matches!(self.kind, Kind::Uniq) {
+            inputs.reads_stdin = paths.first().is_none_or(|s| *s == "-");
+        }
+        inputs
+    }
+
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        use Kind::*;
+        match self.kind {
+            Head | Tail => slice(c, matches!(self.kind, Tail), self.options),
+            Wc => wc(c, self.options),
+            Sort => sort(c, self.options),
+            Uniq => uniq(c, self.options),
+            Cut => cut(c, self.options),
+            Tr => tr(c, self.options),
+        }
+    }
+}
+
 type Options<'a> = (Vec<(char, &'a str)>, Vec<&'a str>);
 fn opts<'a>(a: &[&'a str], takes: &str, flags: &str) -> Result<Options<'a>> {
     let mut o = vec![];
@@ -66,8 +130,7 @@ fn read_operand<'a>(c: &mut Context<'a>, cmd: &str, path: &str) -> Result<Option
         }
     }
 }
-fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
-    let (opts, files) = opts(a, "nc", "#qv")?;
+fn slice(c: &mut Context, tail: bool, (opts, files): Options<'_>) -> Result<()> {
     let mut count = 10;
     let mut bytes = false;
     let mut sign = None;
@@ -110,7 +173,7 @@ fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
         } else {
             sign == Some(b'-')
         };
-        let mut budget = Budget::new(c.cancel);
+        let mut budget = Budget::after_poll(c.cancel);
         let mut add = |n: usize, b: &[u8]| -> Result<usize> {
             budget.tick()?;
             Ok(n + b.len())
@@ -173,8 +236,7 @@ impl Counts {
         ]
     }
 }
-fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (o, files) = opts(a, "", "cwlmL")?;
+fn wc(c: &mut Context, (o, files): Options<'_>) -> Result<()> {
     let mask = if o.is_empty() {
         "lwc".to_string()
     } else {
@@ -281,11 +343,38 @@ fn numeric_cmp(left: &[u8], right: &[u8]) -> Ordering {
         by_magnitude
     }
 }
-fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (o, files) = opts(a, "tko", "nrufbs")?;
-    let has = |k| o.iter().any(|t| t.0 == k);
-    let get = |k| o.iter().find(|t| t.0 == k).map(|t| t.1);
-    let sep = match get('t') {
+fn sort(c: &mut Context, (o, files): Options<'_>) -> Result<()> {
+    #[derive(Clone, Copy, Default)]
+    struct Flags {
+        numeric: bool,
+        fold: bool,
+        trim: bool,
+        reverse: bool,
+    }
+    impl Flags {
+        fn add(&mut self, k: char) {
+            match k {
+                'n' => self.numeric = true,
+                'f' => self.fold = true,
+                'b' => self.trim = true,
+                'r' => self.reverse = true,
+                _ => (),
+            }
+        }
+    }
+    let mut global = Flags::default();
+    let (mut unique, mut stable) = (false, false);
+    let (mut output, mut separator) = (None, None);
+    for &(k, value) in &o {
+        match k {
+            'u' => unique = true,
+            's' => stable = true,
+            'o' if output.is_none() => output = Some(value),
+            't' if separator.is_none() => separator = Some(value),
+            _ => global.add(k),
+        }
+    }
+    let sep = match separator {
         Some(s) if s.len() == 1 => Some(s.as_bytes()[0]),
         None => None,
         _ => return Err("invalid field separator".into()),
@@ -300,6 +389,10 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
                 .and_then(|n| n.checked_sub(1))
                 .ok_or("invalid key")
         };
+        let mut flags = global;
+        for k in s.chars() {
+            flags.add(k);
+        }
         keys.push((
             idx(first)?,
             if last.is_empty() {
@@ -307,7 +400,7 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
             } else {
                 idx(last)?
             },
-            s,
+            flags,
         ));
     }
     let mut inputs = vec![];
@@ -320,7 +413,7 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
         }
         inputs.push(b);
     }
-    let mut budget = Budget::new(c.cancel);
+    let mut budget = Budget::after_poll(c.cancel);
     let mut rows = Vec::new();
     for row in inputs.iter().flat_map(|b| lines(b)) {
         budget.tick()?;
@@ -343,35 +436,34 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
         }
         &b[start.unwrap_or(b.len())..]
     }
-    let cmp = |x: &[u8], y: &[u8], modifiers: &str| {
-        let flag = |k| has(k) || modifiers.contains(k);
-        let (x, y) = if flag('b') {
+    let cmp = |x: &[u8], y: &[u8], flags: Flags| {
+        let (x, y) = if flags.trim {
             (x.trim_ascii_start(), y.trim_ascii_start())
         } else {
             (x, y)
         };
-        let ord = if flag('n') {
+        let ord = if flags.numeric {
             numeric_cmp(x, y)
-        } else if flag('f') {
+        } else if flags.fold {
             x.iter()
                 .map(u8::to_ascii_lowercase)
                 .cmp(y.iter().map(u8::to_ascii_lowercase))
         } else {
             x.cmp(y)
         };
-        if flag('r') { ord.reverse() } else { ord }
+        if flags.reverse { ord.reverse() } else { ord }
     };
     let compare = |x: &&[u8], y: &&[u8]| {
         let ord = if keys.is_empty() {
-            cmp(x, y, "")
+            cmp(x, y, global)
         } else {
             keys.iter()
                 .map(|&(i, j, k)| cmp(field(x, sep, i, j), field(y, sep, i, j), k))
                 .find(|v| !v.is_eq())
                 .unwrap_or(Ordering::Equal)
         };
-        if ord.is_eq() && !has('s') && !has('u') {
-            if has('r') { y.cmp(x) } else { x.cmp(y) }
+        if ord.is_eq() && !stable && !unique {
+            if global.reverse { y.cmp(x) } else { x.cmp(y) }
         } else {
             ord
         }
@@ -426,35 +518,36 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
     let mut out = Vec::with_capacity(size);
     for row in rows {
         budget.tick()?;
-        if has('u') && previous.is_some_and(|prev| compare(&prev, &row).is_eq()) {
+        if unique && previous.is_some_and(|prev| compare(&prev, &row).is_eq()) {
             continue;
         }
         previous = Some(row);
         extend(&mut out, row)?;
         extend(&mut out, b"\n")?
     }
-    if let Some(p) = get('o') {
+    if let Some(p) = output {
         c.write(p, out, 0o644, false)
     } else {
-        c.emit(&out)
+        c.out = out;
+        Ok(())
     }
 }
-fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (o, f) = opts(a, "", "cdiu")?;
-    let has = |k| o.iter().any(|v| v.0 == k);
+fn uniq(c: &mut Context, (o, f): Options<'_>) -> Result<()> {
+    let [ignore_case, repeated, unique, count] =
+        ['i', 'd', 'u', 'c'].map(|flag| o.iter().any(|x| x.0 == flag));
     if f.len() > 2 {
         return Err("extra operand".into());
     }
     let data = c.input(f.first().unwrap_or(&"-"))?;
     let mut rows = lines(&data).map(body).peekable();
     let mut out = vec![];
-    let mut budget = Budget::new(c.cancel);
+    let mut budget = Budget::after_poll(c.cancel);
     while let Some(row) = rows.next() {
         budget.tick()?;
         let mut n = 1;
         while rows
             .next_if(|v| {
-                if has('i') {
+                if ignore_case {
                     v.eq_ignore_ascii_case(row)
                 } else {
                     *v == row
@@ -465,10 +558,10 @@ fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
             budget.tick()?;
             n += 1
         }
-        if (has('d') && n == 1) || (has('u') && n > 1) {
+        if (repeated && n == 1) || (unique && n > 1) {
             continue;
         }
-        if has('c') {
+        if count {
             extend(&mut out, format!("{n:7} ").as_bytes())?
         }
         extend(&mut out, row)?;
@@ -477,11 +570,11 @@ fn uniq(c: &mut Context, a: &[&str]) -> Result<()> {
     if f.len() == 2 && f[1] != "-" {
         c.write(f[1], out, 0o644, false)
     } else {
-        c.emit(&out)
+        c.out = out;
+        Ok(())
     }
 }
-fn cut(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (o, f) = opts(a, "bcfd", "s")?;
+fn cut(c: &mut Context, (o, f): Options<'_>) -> Result<()> {
     let mut delim = b'\t';
     let mut which = None;
     let mut skip = false;
@@ -520,7 +613,7 @@ fn cut(c: &mut Context, a: &[&str]) -> Result<()> {
         let Some(data) = read_operand(c, "cut", p)? else {
             continue;
         };
-        let mut budget = Budget::new(c.cancel);
+        let mut budget = Budget::after_poll(c.cancel);
         for row in lines(&data).map(body) {
             budget.tick()?;
             if fields && !row.contains(&delim) {
@@ -606,8 +699,7 @@ fn set(s: &str) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn tr(c: &mut Context, a: &[&str]) -> Result<()> {
-    let (o, f) = opts(a, "", "cdsC")?;
+fn tr(c: &mut Context, (o, f): Options<'_>) -> Result<()> {
     let has = |k| o.iter().any(|v| v.0 == k);
     let del = has('d');
     let squeeze = has('s');
@@ -652,15 +744,4 @@ fn tr(c: &mut Context, a: &[&str]) -> Result<()> {
         }
     }
     Ok(())
-}
-pub(super) fn run(c: &mut Context, name: &str, a: &[&str]) -> Result<()> {
-    match name {
-        "head" | "tail" => slice(c, name == "tail", a),
-        "wc" => wc(c, a),
-        "sort" => sort(c, a),
-        "uniq" => uniq(c, a),
-        "cut" => cut(c, a),
-        "tr" => tr(c, a),
-        _ => Err("unsupported command".into()),
-    }
 }

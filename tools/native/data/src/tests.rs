@@ -1005,3 +1005,168 @@ fn sed_distinguishes_script_errors_from_unreadable_inputs() {
     assert_eq!(r.status, 2);
     assert_eq!(decode(&r.stdout_b64).unwrap(), b"before\n");
 }
+
+#[test]
+fn shell_routes_same_statement_through_policy_and_execution() {
+    let long = format!(
+        "insert into t values('{}') returning length(k);",
+        "x".repeat(8192)
+    );
+    let r = run(
+        &[
+            "sqlite3",
+            "-cmd",
+            "create table t(k);",
+            ":memory:",
+            &long,
+            ".read script",
+            "select count(*) from t;",
+        ],
+        b"ignored invalid SQL",
+        &[
+            (
+                "/work/script",
+                0o400,
+                b".read nested\n\n select 'a;b'; -- tail\n",
+            ),
+            ("/work/nested", 0o400, b"begin; delete from t; rollback;"),
+        ],
+    );
+    assert_eq!(out(r), b"8192\na;b\n1\n");
+    for statement in [
+        "attach 'test' as x",
+        "insert into t values(1)",
+        "pragma user_version=1",
+    ] {
+        let r = run(&["sqlite3", "-readonly", ":memory:", statement], b"", &[]);
+        assert_eq!(r.status, 1);
+        assert!(r.writes.is_empty());
+    }
+    let r = run(&["sqlite3", ":memory:"], b" ; -- blank\n", &[]);
+    assert_eq!(out(r), b"");
+}
+
+#[test]
+fn sort_combines_global_and_per_key_flags() {
+    let data = b"a:3\nB:23\nc:3\na:13\nb:5";
+    assert_eq!(
+        pipe(&["sort", "-f", "-t:", "-k2,2nr", "-k1,1"], data),
+        b"B:23\na:13\nb:5\na:3\nc:3\n"
+    );
+    assert_eq!(
+        pipe(&["sort", "-u", "-t:", "-k2,2n"], data),
+        b"a:3\nb:5\na:13\nB:23\n"
+    );
+}
+
+#[test]
+fn discovery_and_execution_share_operands_including_scripts_and_aliases() {
+    for (argv, files, reads_stdin) in [
+        (
+            vec!["/bin/egrep", "-nm2", "-ek", "--", "-in"],
+            vec!["-in"],
+            false,
+        ),
+        (vec!["fgrep", "-f-", "a"], vec!["a", "-"], true),
+        (vec!["rg", "--ignore-case", "hidden", "a"], vec!["a"], false),
+        (
+            vec!["sed", "-ni.bak", "-fedit", "in"],
+            vec!["in", "edit"],
+            false,
+        ),
+        (vec!["sort", "-nrk2,2", "-oout"], vec!["out"], true),
+        (vec!["uniq", "src", "-"], vec!["src", "-"], false),
+        (vec!["tr", "a", "b"], vec![], true),
+        (
+            vec!["jq", "--arg", "k", "secret", "--from-file", "prog", "src"],
+            vec!["src", "prog"],
+            false,
+        ),
+        (vec!["jq", "-n", "."], vec![], false),
+        (
+            vec!["awk", "-F:", "-f", "prog", "k=hidden", "src"],
+            vec!["prog", "src"],
+            false,
+        ),
+        (
+            vec!["sparql", "-d", "in", "--query", "q"],
+            vec!["in", "q"],
+            false,
+        ),
+        (vec!["csvcut", "--columns", "x,y", "in"], vec!["in"], false),
+        (
+            vec!["diff", "-L", "a", "-U2", "x", "y"],
+            vec!["x", "y"],
+            false,
+        ),
+        (vec!["base64", "--wrap", "0", "src"], vec!["src"], false),
+        (vec!["zcat", "src"], vec!["src"], false),
+    ] {
+        let mut req = request(&argv, vec![]);
+        assert!(owns(argv[0]));
+        let direct = invoke_native(req.clone(), Default::default()).unwrap();
+        let args = core::mem::take(&mut req.argv);
+        let plan = prepare(&args).unwrap();
+        let got = plan.inputs(&[]).unwrap();
+        assert_eq!(got.files, files, "{argv:?}");
+        assert_eq!(got.reads_stdin, reads_stdin, "{argv:?}");
+        assert_eq!(plan.invoke(req, Default::default()), direct, "{argv:?}");
+    }
+    let bad = request(&["grep", "-m"], vec![]);
+    let plan = prepare(&bad.argv).unwrap();
+    assert_eq!(plan.inputs(&[]).unwrap(), Inputs::default());
+    assert_eq!(plan.invoke(bad.clone(), Default::default()).status, 2);
+    let other = request(&["sed", "-i", "s/a/b/", "a"], vec![]);
+    let denied = prepare(&bad.argv)
+        .unwrap()
+        .invoke(other, Default::default());
+    assert!(denied.writes.is_empty());
+    assert_eq!(denied.stderr, b"grep: argument mismatch\n");
+}
+
+#[test]
+fn sql_inputs_ignore_dot_commands_in_literals_and_unused_stdin() {
+    let args = request(
+        &[
+            "sqlite3",
+            "-readonly",
+            "-separator",
+            "hidden",
+            "-cmd",
+            ".read 'setup'",
+            "state",
+            "select '\n.read forbidden\n';\n.read after",
+        ],
+        vec![],
+    );
+    let inputs = prepare(&args.argv).unwrap();
+    let q = inputs.inputs(b".read stale\n").unwrap();
+    assert_eq!(q.files, ["setup", "after"]);
+    assert_eq!(q.database, Some(("state", true)));
+    assert!(!q.reads_stdin);
+    let args = request(&["sqlite3", ":memory:"], vec![]);
+    let plan = prepare(&args.argv).unwrap();
+    let q = plan.inputs(b".read work\n").unwrap();
+    assert_eq!(q.files, ["work"]);
+    assert!(q.reads_stdin && q.database.is_none());
+}
+
+#[test]
+fn filter_carries_a_partial_quartet_across_read_boundaries() {
+    let mut src = vec![b'\n'; 16383];
+    src.extend_from_slice(b"Y\nWJj\nZHg=\n");
+    let r = run(&["base64", "-d", "in"], b"", &[("/work/in", 0o400, &src)]);
+    assert_eq!(out(r), b"abcdx");
+    interrupt(request(&["base64", "-di"], vec![b' '; 210000]), 8);
+}
+
+#[test]
+fn shell_directives_advance_by_original_utf8_line_lengths() {
+    let src = "  .separator  |   \r\n.header on\nselect 'á;字' as s, 9 as k;\n";
+    assert_eq!(
+        pipe(&["sqlite3", ":memory:"], src.as_bytes()),
+        "s|k\ná;字|9\n".as_bytes()
+    );
+    assert_eq!(pipe(&["base64", "-di"], b"Y!Q=="), b"a");
+    assert_eq!(pipe(&["base64", "-iw0"], b"a"), b"YQ==");
+}

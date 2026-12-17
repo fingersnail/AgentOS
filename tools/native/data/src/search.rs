@@ -40,10 +40,26 @@ pub(crate) fn regex(pattern: &str, case: bool) -> Result<Regex> {
         .build()
         .map_err(|e| format!("invalid regular expression: {e}"))
 }
+#[derive(Default)]
+struct Flags {
+    ignore_case: bool,
+    invert: bool,
+    number: bool,
+    hide_name: bool,
+    show_name: bool,
+    quiet: bool,
+    silent: bool,
+    with_matches: bool,
+    without_matches: bool,
+    count: bool,
+    word: bool,
+    whole: bool,
+    only: bool,
+}
 struct Search {
     re: Regex,
     alternatives: Vec<Regex>,
-    flags: String,
+    flags: Flags,
     max: usize,
     ripgrep: bool,
 }
@@ -79,122 +95,179 @@ fn branches(pattern: &str) -> Result<Vec<&str>> {
     }
     Ok(parts)
 }
-fn parse_search<'a>(
-    cmd: &str,
-    args: &[&'a str],
-    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
-) -> Result<(Search, Vec<&'a str>)> {
-    let mut patterns = vec![];
-    let mut files = vec![];
-    let mut flags = String::new();
-    let mut max = usize::MAX;
-    let mut extended = matches!(cmd, "rg" | "egrep");
-    let mut fixed = cmd == "fgrep";
-    let mut it = args.iter().copied();
-    let mut end = false;
-    while let Some(s) = it.next() {
-        if !end && s == "--" {
-            end = true;
-            continue;
-        }
-        if !end && s.starts_with('-') && s != "-" {
-            let opt = match s {
-                "--ignore-case" => "i",
-                "--invert-match" => "v",
-                "--line-number" => "n",
-                "--no-filename" | "--no-heading" => "h",
-                "--with-filename" => "H",
-                "--fixed-strings" => "F",
-                "--only-matching" => "o",
-                "--quiet" => "q",
-                "--count" => "c",
-                "--files-with-matches" => "l",
-                "--word-regexp" => "w",
-                "--line-regexp" => "x",
-                "--color=never" | "--color=auto" => continue,
-                _ => &s[1..],
-            };
-            for (idx, k) in opt.char_indices() {
-                match k {
-                    'E' => extended = true,
-                    'F' => fixed = true,
-                    'G' => extended = false,
-                    'e' | 'm' | 'f' => {
-                        let v = if opt.len() > idx + 1 {
-                            &opt[idx + 1..]
-                        } else {
-                            it.next().ok_or("missing option argument")?
-                        };
-                        if k == 'e' {
-                            patterns.push(v.to_string())
-                        } else if k == 'm' {
-                            max = v.parse().map_err(|_| "invalid max count")?
-                        } else {
-                            patterns.extend(
-                                String::from_utf8(read(v)?)
-                                    .map_err(|_| "invalid pattern file")?
-                                    .split_terminator('\n')
-                                    .map(str::to_string),
-                            );
-                            flags.push('f')
-                        }
-                        break;
-                    }
-                    'i' | 'v' | 'n' | 'h' | 'H' | 'q' | 's' | 'l' | 'L' | 'c' | 'w' | 'x' | 'o'
-                    | 'a' => flags.push(k),
-                    _ => return Err(format!("invalid option -- '{k}'")),
-                }
+pub(super) struct Grep<'a> {
+    cmd: &'a str,
+    patterns: Vec<Source<'a>>,
+    files: Vec<&'a str>,
+    flags: Flags,
+    max: usize,
+    extended: bool,
+    fixed: bool,
+}
+impl<'a> Grep<'a> {
+    pub(super) fn parse(cmd: &'a str, args: &[&'a str]) -> Result<Self> {
+        let mut patterns = vec![];
+        let mut files = vec![];
+        let mut flags = Flags::default();
+        let mut max = usize::MAX;
+        let mut extended = matches!(cmd, "rg" | "egrep");
+        let mut fixed = cmd == "fgrep";
+        let mut it = args.iter().copied();
+        let mut end = false;
+        while let Some(s) = it.next() {
+            if !end && s == "--" {
+                end = true;
+                continue;
             }
-        } else if patterns.is_empty() && !flags.contains('f') {
-            patterns.push(s.to_string())
-        } else {
-            files.push(s)
+            if !end && s.starts_with('-') && s != "-" {
+                let opt = match s {
+                    "--ignore-case" => "i",
+                    "--invert-match" => "v",
+                    "--line-number" => "n",
+                    "--no-filename" | "--no-heading" => "h",
+                    "--with-filename" => "H",
+                    "--fixed-strings" => "F",
+                    "--only-matching" => "o",
+                    "--quiet" => "q",
+                    "--count" => "c",
+                    "--files-with-matches" => "l",
+                    "--word-regexp" => "w",
+                    "--line-regexp" => "x",
+                    "--color=never" | "--color=auto" => continue,
+                    _ => &s[1..],
+                };
+                for (idx, k) in opt.char_indices() {
+                    match k {
+                        'E' => extended = true,
+                        'F' => fixed = true,
+                        'G' => extended = false,
+                        'e' | 'm' | 'f' => {
+                            let v = if opt.len() > idx + 1 {
+                                &opt[idx + 1..]
+                            } else {
+                                it.next().ok_or("missing option argument")?
+                            };
+                            if k == 'e' {
+                                patterns.push(Source::Inline(v))
+                            } else if k == 'm' {
+                                max = v.parse().map_err(|_| "invalid max count")?
+                            } else {
+                                patterns.push(Source::File(v));
+                            }
+                            break;
+                        }
+                        'i' => flags.ignore_case = true,
+                        'v' => flags.invert = true,
+                        'n' => flags.number = true,
+                        'h' => flags.hide_name = true,
+                        'H' => flags.show_name = true,
+                        'q' => flags.quiet = true,
+                        's' => flags.silent = true,
+                        'l' => flags.with_matches = true,
+                        'L' => flags.without_matches = true,
+                        'c' => flags.count = true,
+                        'w' => flags.word = true,
+                        'x' => flags.whole = true,
+                        'o' => flags.only = true,
+                        'a' => (),
+                        _ => return Err(format!("invalid option -- '{k}'")),
+                    }
+                }
+            } else if patterns.is_empty() {
+                patterns.push(Source::Inline(s))
+            } else {
+                files.push(s)
+            }
         }
+        if patterns.is_empty() {
+            return Err("missing pattern".into());
+        }
+        Ok(Self {
+            cmd,
+            patterns,
+            files,
+            flags,
+            max,
+            extended,
+            fixed,
+        })
     }
-    let has = |k| flags.contains(k);
-    if patterns.is_empty() && !has('f') {
-        return Err("missing pattern".into());
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        let mut inputs = Inputs::data(&self.files);
+        for &source in &self.patterns {
+            inputs.program(source);
+        }
+        inputs
     }
-    let mut parts = vec![];
-    for p in &patterns {
-        for s in p.split('\n') {
+    fn compile<'b>(
+        self,
+        mut read: impl FnMut(&str) -> Result<Cow<'b, [u8]>>,
+    ) -> Result<(Search, Vec<&'a str>)> {
+        let Self {
+            cmd,
+            patterns,
+            files,
+            flags,
+            max,
+            extended,
+            fixed,
+        } = self;
+        let mut parts = vec![];
+        let mut add = |s: &str| -> Result<()> {
             parts.push(if fixed {
                 regex::escape(s)
             } else if extended {
                 s.to_string()
             } else {
                 basic(s)?
-            })
+            });
+            Ok(())
+        };
+        for p in patterns {
+            match p {
+                Source::Inline(s) => {
+                    for line in s.split('\n') {
+                        add(line)?;
+                    }
+                }
+                Source::File(p) => {
+                    let b = read(p)?;
+                    let text = core::str::from_utf8(&b).map_err(|_| "invalid pattern file")?;
+                    for line in text.split_terminator('\n') {
+                        add(line)?;
+                    }
+                }
+            }
         }
-    }
-    let mut pattern = if parts.is_empty() {
-        String::from(r"[^\s\S]")
-    } else {
-        parts.join("|")
-    };
-    if has('x') {
-        pattern = format!("^(?:{pattern})$")
-    } else if has('w') {
-        pattern = format!(r"\b(?:{pattern})\b")
-    }
-    let re = regex(&pattern, has('i'))?;
-    let ripgrep = cmd == "rg";
-    let mut alternatives = vec![];
-    if !ripgrep && has('o') && !has('x') && !has('w') && !has('v') {
-        for p in branches(&pattern)? {
-            alternatives.push(regex(p, has('i'))?);
+        let mut pattern = if parts.is_empty() {
+            String::from(r"[^\s\S]")
+        } else {
+            parts.join("|")
+        };
+        if flags.whole {
+            pattern = format!("^(?:{pattern})$")
+        } else if flags.word {
+            pattern = format!(r"\b(?:{pattern})\b")
         }
+        let re = regex(&pattern, flags.ignore_case)?;
+        let ripgrep = cmd == "rg";
+        let mut alternatives = vec![];
+        if !ripgrep && flags.only && !flags.whole && !flags.word && !flags.invert {
+            for p in branches(&pattern)? {
+                alternatives.push(regex(p, flags.ignore_case)?);
+            }
+        }
+        Ok((
+            Search {
+                re,
+                alternatives,
+                flags,
+                max,
+                ripgrep,
+            },
+            files,
+        ))
     }
-    Ok((
-        Search {
-            re,
-            alternatives,
-            flags,
-            max,
-            ripgrep,
-        },
-        files,
-    ))
 }
 impl Search {
     fn matched_parts(
@@ -246,34 +319,34 @@ impl Search {
         cancel: Cancel,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
-        let has = |k| self.flags.contains(k);
-        let mut budget = Budget::new(cancel);
+        let flags = &self.flags;
+        let mut budget = Budget::after_poll(cancel);
         let mut count = 0;
         let mut n = 0u64;
         let mut line = |row: &[u8]| -> Result<bool> {
             budget.tick()?;
             n = n.checked_add(1).ok_or("too many lines")?;
-            if self.re.is_match(row) == has('v') {
+            if self.re.is_match(row) == flags.invert {
                 return Ok(true);
             }
             count += 1;
-            if has('q') || has('l') || has('L') {
+            if flags.quiet || flags.with_matches || flags.without_matches {
                 return Ok(false);
             }
-            if !has('c') {
+            if !flags.count {
                 let mut print = |part: &[u8]| -> Result<()> {
                     if multi {
                         emit(label.as_bytes())?;
                         emit(b":")?
                     }
-                    if has('n') {
+                    if flags.number {
                         emit(format!("{n}:").as_bytes())?
                     }
                     emit(part)?;
                     emit(b"\n")
                 };
-                if has('o') {
-                    if !has('v') {
+                if flags.only {
+                    if !flags.invert {
                         self.matched_parts(row, &mut budget, print)?
                     }
                 } else {
@@ -285,13 +358,13 @@ impl Search {
         if self.max > 0 {
             records(chunks, cancel, &mut line)?;
         }
-        if !has('q') {
-            if has('l') || has('L') {
-                if (count > 0) == has('l') {
+        if !flags.quiet {
+            if flags.with_matches || flags.without_matches {
+                if (count > 0) == flags.with_matches {
                     emit(label.as_bytes())?;
                     emit(b"\n")?
                 }
-            } else if has('c') && (!self.ripgrep || count > 0) {
+            } else if flags.count && (!self.ripgrep || count > 0) {
                 if multi {
                     emit(label.as_bytes())?;
                     emit(b":")?
@@ -359,57 +432,56 @@ pub fn grep_stream_with_cancel<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
     let Some((&cmd, args)) = argv.split_first() else {
         return Err("missing command".into());
     };
-    if !matches!(tool(cmd), Some(Tool::Grep))
-        || argv.len() > 1024
-        || argv.iter().any(|s| s.len() > 65536 || s.contains('\0'))
-        || argv.iter().map(|s| s.len()).sum::<usize>() > LIMIT
-    {
+    let cmd = basename(cmd);
+    if !plan::grep_name(cmd) || !valid_args(argv.iter().copied()) {
         return Err("invalid grep argv".into());
     }
     let (search, files) =
-        parse_search(cmd, args, |_| Err("pattern file needs a workspace".into()))?;
+        Grep::parse(cmd, args)?.compile(|_| Err("pattern file needs a workspace".into()))?;
     if !files.is_empty() && files != ["-"] {
         return Err("file input needs a workspace".into());
     }
     let found = search.scan(
         "(standard input)",
-        search.flags.contains('H'),
+        search.flags.show_name,
         chunks,
         cancel,
         emit,
     )?;
     Ok(i32::from(!found))
 }
-pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
-    let (search, files) = parse_search(cmd, args, |p| c.input(p).map(Cow::into_owned))?;
-    let has = |k| search.flags.contains(k);
-    let files = operands(files);
-    let multi = has('H') || files.len() > 1 && !has('h');
-    let mut found = false;
-    let mut error = false;
-    for p in files {
-        let data = match c.input(p) {
-            Ok(b) => b,
-            Err(e) => {
-                check_cancel(c.cancel)?;
-                error = true;
-                if !has('s') {
-                    c.error(2, &format!("{cmd}: {e}"))
+impl Grep<'_> {
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let cmd = self.cmd;
+        let (search, files) = self.compile(|p| c.input(p))?;
+        let flags = &search.flags;
+        let files = operands(files);
+        let multi = flags.show_name || files.len() > 1 && !flags.hide_name;
+        let mut found = false;
+        let mut error = false;
+        for p in files {
+            let data = match c.input(p) {
+                Ok(b) => b,
+                Err(e) => {
+                    check_cancel(c.cancel)?;
+                    error = true;
+                    if !flags.silent {
+                        c.error(2, &format!("{cmd}: {e}"))
+                    }
+                    continue;
                 }
-                continue;
+            };
+            let label = if p == "-" { "(standard input)" } else { p };
+            found |= search.scan(label, multi, data.chunks(16384), c.cancel, |b| c.emit(b))?;
+            if found && flags.quiet {
+                c.status = 0;
+                return Ok(());
             }
-        };
-        let label = if p == "-" { "(standard input)" } else { p };
-        found |= search.scan(label, multi, data.chunks(16384), c.cancel, |b| c.emit(b))?;
-        if found && has('q') {
-            c.status = 0;
-            return Ok(());
         }
+        c.status = if error { 2 } else { i32::from(!found) };
+        Ok(())
     }
-    c.status = if error { 2 } else { i32::from(!found) };
-    Ok(())
 }
-
 enum Address {
     Line(usize),
     Last,
@@ -617,165 +689,209 @@ fn substitute(
         Ok(None)
     }
 }
-pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
-    let mut scripts = vec![];
-    let mut files = vec![];
-    let mut it = args.iter().copied();
-    let (mut quiet, mut ext, mut inplace, mut end) = (false, false, None, false);
-    while let Some(x) = it.next() {
-        if !end && x == "--" {
-            end = true;
-            continue;
-        }
-        if end || !x.starts_with('-') || x == "-" {
-            if scripts.is_empty() {
-                scripts.push(x.to_string())
-            } else {
-                files.push(x)
-            }
-            continue;
-        }
-        for (i, k) in x.char_indices().skip(1) {
-            match k {
-                'E' | 'r' => ext = true,
-                'n' => quiet = true,
-                'i' => {
-                    inplace = Some(&x[i + 1..]);
-                    break;
-                }
-                'e' | 'f' => {
-                    let v = if i + 1 == x.len() {
-                        it.next().ok_or("missing script")?
-                    } else {
-                        &x[i + 1..]
-                    };
-                    scripts.push(if k == 'f' {
-                        match c.read(v) {
-                            Ok(src) => String::from_utf8(src).map_err(|_| "invalid script")?,
-                            Err(e) => {
-                                c.error(4, &format!("sed: {e}"));
-                                return Ok(());
-                            }
-                        }
-                    } else {
-                        v.to_string()
-                    });
-                    break;
-                }
-                _ => return Err(format!("invalid option -- '{k}'")),
-            }
-        }
-    }
-    if scripts.is_empty() {
-        return Err("missing expression".into());
-    }
-    let mut ops = vec![];
-    for s in scripts {
-        edits(&s, ext, &mut ops)?
-    }
-    // Compile the program before checking -i operands. A syntax error
-    // exits 1, an unreadable input 2, and a fatal script/file error 4.
-    if inplace.is_some() && files.is_empty() {
-        c.error(4, "sed: no input files");
-        return Ok(());
-    }
-    let files = operands(files);
-    let mut n = 0;
-    let mut budget = Budget::new(c.cancel);
-    for (index, p) in files.iter().enumerate() {
-        let data = match c.input(p) {
-            Ok(data) => data,
-            Err(e) => {
-                check_cancel(c.cancel)?;
-                c.error(2, &format!("sed: can't read {e}"));
+
+pub(super) struct Sed<'a> {
+    scripts: Vec<Source<'a>>,
+    files: Vec<&'a str>,
+    quiet: bool,
+    ext: bool,
+    inplace: Option<&'a str>,
+}
+impl<'a> Sed<'a> {
+    pub(super) fn parse(args: &[&'a str]) -> Result<Self> {
+        let mut scripts = vec![];
+        let mut files = vec![];
+        let mut it = args.iter().copied();
+        let (mut quiet, mut ext, mut inplace, mut end) = (false, false, None, false);
+        while let Some(x) = it.next() {
+            if !end && x == "--" {
+                end = true;
                 continue;
             }
-        };
-        if inplace.is_some() {
-            n = 0;
-            for op in &mut ops {
-                op.active = false
+            if end || !x.starts_with('-') || x == "-" {
+                if scripts.is_empty() {
+                    scripts.push(Source::Inline(x))
+                } else {
+                    files.push(x)
+                }
+                continue;
+            }
+            for (i, k) in x.char_indices().skip(1) {
+                match k {
+                    'E' | 'r' => ext = true,
+                    'n' => quiet = true,
+                    'i' => {
+                        inplace = Some(&x[i + 1..]);
+                        break;
+                    }
+                    'e' | 'f' => {
+                        let v = if i + 1 == x.len() {
+                            it.next().ok_or("missing script")?
+                        } else {
+                            &x[i + 1..]
+                        };
+                        scripts.push(if k == 'f' {
+                            Source::File(v)
+                        } else {
+                            Source::Inline(v)
+                        });
+                        break;
+                    }
+                    _ => return Err(format!("invalid option -- '{k}'")),
+                }
             }
         }
-        let mut out = vec![];
-        let mut rows = data.split_inclusive(|b| *b == 10).peekable();
-        let mut quit = false;
-        while let Some(line) = rows.next() {
-            let last = rows.peek().is_none() && (inplace.is_some() || index + 1 == files.len());
-            n += 1;
-            let mut row = line.strip_suffix(b"\n").unwrap_or(line).to_vec();
-            let mut deleted = false;
-            let emit = |out: &mut Vec<u8>, b: &[u8]| -> Result<()> {
-                extend(out, b)?;
-                if line.ends_with(b"\n") {
-                    extend(out, b"\n")?
-                }
-                Ok(())
-            };
-            budget.tick()?;
-            for edit in &mut ops {
-                budget.tick()?;
-                let matched =
-                    edit.active || edit.start.as_ref().is_none_or(|a| a.matches(n, last, &row));
-                if matched && let Some(stop) = &edit.end {
-                    edit.active = match stop {
-                        Address::Line(k) => n < *k,
-                        Address::Pattern(_) if !edit.active => true,
-                        _ => !stop.matches(n, last, &row),
-                    };
-                }
-                if matched == edit.invert {
+        if scripts.is_empty() {
+            return Err("missing expression".into());
+        }
+
+        Ok(Self {
+            scripts,
+            files,
+            quiet,
+            ext,
+            inplace,
+        })
+    }
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        let mut inputs = Inputs::data(&self.files);
+        for &script in &self.scripts {
+            if let Source::File(p) = script {
+                inputs.files.push(p);
+            }
+        }
+        inputs
+    }
+}
+impl Sed<'_> {
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let Self {
+            scripts,
+            files,
+            quiet,
+            ext,
+            inplace,
+        } = self;
+        let mut ops = vec![];
+        for s in scripts {
+            match s {
+                Source::Inline(code) => edits(code, ext, &mut ops)?,
+                Source::File(p) => match c.bytes(p) {
+                    Ok(src) => edits(
+                        core::str::from_utf8(&src).map_err(|_| "invalid script")?,
+                        ext,
+                        &mut ops,
+                    )?,
+                    Err(e) => {
+                        c.error(4, &format!("sed: {e}"));
+                        return Ok(());
+                    }
+                },
+            }
+        }
+        // Compile the program before checking -i operands. A syntax error
+        // exits 1, an unreadable input 2, and a fatal script/file error 4.
+        if inplace.is_some() && files.is_empty() {
+            c.error(4, "sed: no input files");
+            return Ok(());
+        }
+        let files = operands(files);
+        let mut n = 0;
+        let mut budget = Budget::after_poll(c.cancel);
+        for (index, p) in files.iter().enumerate() {
+            let (data, target) = match c.operand(p) {
+                Ok(data) => data,
+                Err(e) => {
+                    check_cancel(c.cancel)?;
+                    c.error(2, &format!("sed: can't read {e}"));
                     continue;
                 }
-                match &edit.action {
-                    Action::Print => emit(&mut out, &row)?,
-                    Action::Delete => {
-                        deleted = true;
-                        break;
+            };
+            if inplace.is_some() {
+                n = 0;
+                for op in &mut ops {
+                    op.active = false
+                }
+            }
+            let mut out = vec![];
+            let mut rows = data.split_inclusive(|b| *b == 10).peekable();
+            let mut quit = false;
+            while let Some(line) = rows.next() {
+                let last = rows.peek().is_none() && (inplace.is_some() || index + 1 == files.len());
+                n += 1;
+                let mut row = line.strip_suffix(b"\n").unwrap_or(line).to_vec();
+                let mut deleted = false;
+                let emit = |out: &mut Vec<u8>, b: &[u8]| -> Result<()> {
+                    extend(out, b)?;
+                    if line.ends_with(b"\n") {
+                        extend(out, b"\n")?
                     }
-                    Action::Quit => {
-                        quit = true;
-                        break;
+                    Ok(())
+                };
+                budget.tick()?;
+                for edit in &mut ops {
+                    budget.tick()?;
+                    let matched =
+                        edit.active || edit.start.as_ref().is_none_or(|a| a.matches(n, last, &row));
+                    if matched && let Some(stop) = &edit.end {
+                        edit.active = match stop {
+                            Address::Line(k) => n < *k,
+                            Address::Pattern(_) if !edit.active => true,
+                            _ => !stop.matches(n, last, &row),
+                        };
                     }
-                    Action::Sub {
-                        re,
-                        to,
-                        global,
-                        print,
-                        nth,
-                    } => {
-                        if let Some(v) = substitute(re, to, &row, *global, *nth, &mut budget)? {
-                            row = v;
-                            if *print {
-                                emit(&mut out, &row)?
+                    if matched == edit.invert {
+                        continue;
+                    }
+                    match &edit.action {
+                        Action::Print => emit(&mut out, &row)?,
+                        Action::Delete => {
+                            deleted = true;
+                            break;
+                        }
+                        Action::Quit => {
+                            quit = true;
+                            break;
+                        }
+                        Action::Sub {
+                            re,
+                            to,
+                            global,
+                            print,
+                            nth,
+                        } => {
+                            if let Some(v) = substitute(re, to, &row, *global, *nth, &mut budget)? {
+                                row = v;
+                                if *print {
+                                    emit(&mut out, &row)?
+                                }
                             }
                         }
                     }
                 }
+                if !deleted && !quiet {
+                    emit(&mut out, &row)?
+                }
+                if quit {
+                    break;
+                }
             }
-            if !deleted && !quiet {
-                emit(&mut out, &row)?
+            if let Some(backup) = inplace {
+                let Some((path, mode)) = target else {
+                    c.error(4, "sed: cannot edit standard input");
+                    return Ok(());
+                };
+                if !backup.is_empty() {
+                    c.write(&format!("{p}{backup}"), data.into_owned(), mode, true)?
+                }
+                c.write_at(p, path, out, mode, true)?
+            } else {
+                c.append(out)?
             }
             if quit {
                 break;
             }
         }
-        if let Some(backup) = inplace {
-            if *p == "-" {
-                c.error(4, "sed: cannot edit standard input");
-                return Ok(());
-            }
-            let mode = c.file(&c.path(p)?).ok_or("missing file")?.mode;
-            if !backup.is_empty() {
-                c.write(&format!("{p}{backup}"), data.into_owned(), mode, true)?
-            }
-            c.write(p, out, mode, true)?
-        } else {
-            c.emit(&out)?
-        }
-        if quit {
-            break;
-        }
+        Ok(())
     }
-    Ok(())
 }

@@ -40,3 +40,9 @@ the index even for a large outer loop. Small estimates and other joins
 keep the existing cap. The connection's automatic_index flag applies to
 execution, the statement cache key and EXPLAIN QUERY PLAN. These indexes
 use the existing ephemeral pager and do not mutate the database file.
+
+The local connection API `prepare_single` binds the AST, connection and
+SQL source for one inspection and execution. It uses the connection's
+parser limits. The workspace shell checks readonly and attachment policy
+on that tree. Query, pragma, write and RETURNING paths consume it through
+the same authorizer, VM, transaction and cancellation code as the text API.

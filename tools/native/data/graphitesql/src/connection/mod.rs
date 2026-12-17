@@ -580,6 +580,41 @@ struct AttachedDb {
     schema: Schema,
 }
 
+/// A single statement for callers that must inspect the AST before execution.
+/// The source, connection and parsed tree cannot be exchanged after inspection.
+pub struct Single<'db, 'sql> {
+    db: &'db mut Connection,
+    sql: &'sql str,
+    // Keep the parser allocation. Reboxing even a SELECT that hits the
+    // VM cache would allocate another full Statement per execution.
+    parsed: Vec<Statement>,
+}
+
+impl Single<'_, '_> {
+    pub fn statement(&self) -> &Statement {
+        &self.parsed[0]
+    }
+
+    pub fn query(self, params: &Params, cancelled: &dyn Fn() -> bool) -> Result<QueryResult> {
+        self.db.query_with(self.sql, params, cancelled, self.parsed)
+    }
+
+    pub fn execute(self, params: &Params, cancelled: &dyn Fn() -> bool) -> Result<usize> {
+        self.db
+            .execute_with(self.sql, params, cancelled, self.parsed)
+    }
+
+    pub fn pragma(self, params: &Params, cancelled: &dyn Fn() -> bool) -> Result<QueryResult> {
+        self.db
+            .pragma_with(self.sql, params, cancelled, self.parsed)
+    }
+
+    pub fn returning(self, params: &Params, cancelled: &dyn Fn() -> bool) -> Result<QueryResult> {
+        self.db
+            .returning_with(self.sql, params, cancelled, self.parsed)
+    }
+}
+
 impl Connection {
     fn from_pager(db: WritePager) -> Result<Connection> {
         let backend = Backend::Write(Box::new(db));
@@ -1048,6 +1083,44 @@ impl Connection {
         }
     }
 
+    /// Apply the connection's limits even when the caller needs to decide
+    /// whether a statement is allowed. Empty/comment-only segments do no work.
+    pub fn prepare_single<'db, 'sql>(
+        &'db mut self,
+        sql: &'sql str,
+    ) -> Result<Option<Single<'db, 'sql>>> {
+        let parsed = sql::parser::parse_with_limits(sql, self.parse_limits())?;
+        let Some(stmt) = parsed.first() else {
+            return Ok(None);
+        };
+        if parsed.len() != 1 {
+            return Err(Error::Parse("multiple statements in segment".into()));
+        }
+        self.note_schema_read(stmt);
+        Ok(Some(Single {
+            db: self,
+            sql,
+            parsed,
+        }))
+    }
+
+    fn note_schema_read(&self, stmt: &Statement) {
+        // The statement's `cmd` action reads the schema (`sqlite3ReadSchema`),
+        // except for the transaction-control and PRAGMA statements.
+        if !matches!(
+            stmt,
+            Statement::Pragma(_)
+                | Statement::Begin(_)
+                | Statement::Commit
+                | Statement::Rollback
+                | Statement::Savepoint(_)
+                | Statement::Release(_)
+                | Statement::RollbackTo(_)
+        ) {
+            self.schema_read.set(true);
+        }
+    }
+
     /// Parse one statement, reusing the AST of a recently parsed identical
     /// text (see [`stmt_cache`](Self::stmt_cache)). Returns an owned clone, as
     /// execution consumes the statement.
@@ -1065,20 +1138,7 @@ impl Connection {
             return Ok(cache[0].1.clone());
         }
         let (stmt, deep) = sql::parser::parse_one_with_limits(sql, self.parse_limits())?;
-        // The statement's `cmd` action reads the schema (`sqlite3ReadSchema`),
-        // except for the transaction-control and PRAGMA statements.
-        if !matches!(
-            stmt,
-            Statement::Pragma(_)
-                | Statement::Begin(_)
-                | Statement::Commit
-                | Statement::Rollback
-                | Statement::Savepoint(_)
-                | Statement::Release(_)
-                | Statement::RollbackTo(_)
-        ) {
-            self.schema_read.set(true);
-        }
+        self.note_schema_read(&stmt);
         // A deeply nested tree is not worth a copy per execution.
         if sql.len() <= MAX_LEN && !deep {
             cache.truncate(CAPACITY - 1);
@@ -1099,8 +1159,18 @@ impl Connection {
         params: &Params,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<QueryResult> {
+        self.query_with(sql, params, cancelled, Vec::new())
+    }
+
+    fn query_with(
+        &self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+        parsed: Vec<Statement>,
+    ) -> Result<QueryResult> {
         let live = self.misc.stmt_begin(sql);
-        let r = self.query_params_inner(sql, params, cancelled);
+        let r = self.query_params_inner(sql, params, cancelled, parsed);
         self.misc.stmt_end(live);
         r.map_err(|e| self.locate_error(sql, e))
     }
@@ -1132,11 +1202,15 @@ impl Connection {
         sql: &str,
         params: &Params,
         cancelled: &dyn Fn() -> bool,
+        mut parsed: Vec<Statement>,
     ) -> Result<QueryResult> {
         if let Some(r) = self.vm_query_fast(sql, params, cancelled) {
             return r;
         }
-        let stmt = self.parse_cached(sql)?;
+        let stmt = match parsed.pop() {
+            Some(stmt) => stmt,
+            None => self.parse_cached(sql)?,
+        };
         if self.shared_cache.is_some() {
             self.shared_cache_schema_check()?;
             self.shared_cache_refresh_ref()?;
@@ -1677,6 +1751,16 @@ impl Connection {
         params: &Params,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<usize> {
+        self.execute_with(sql, params, cancelled, Vec::new())
+    }
+
+    fn execute_with(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+        mut parsed: Vec<Statement>,
+    ) -> Result<usize> {
         if self.exec_depth.get() == 0 {
             self.settle_blob_tx()?;
         }
@@ -1688,13 +1772,17 @@ impl Connection {
             } else {
                 Ok(())
             })
-            .and_then(|()| self.parse_cached(sql))
-            .and_then(|stmt| self.shared_cache_admit(&stmt))
-            .and_then(|()| self.execute_params_inner(sql, params, cancelled));
+            .and_then(|()| {
+                if parsed.is_empty() {
+                    parsed.push(self.parse_cached(sql)?);
+                }
+                self.shared_cache_admit(&parsed[0])?;
+                self.execute_params_inner(sql, params, cancelled, parsed)
+            });
             self.shared_cache_note_schema();
             r
         } else {
-            self.execute_params_inner(sql, params, cancelled)
+            self.execute_params_inner(sql, params, cancelled, parsed)
         };
         self.misc.stmt_end(live);
         let r = r.map_err(|e| self.classify_constraint(e));
@@ -1715,11 +1803,15 @@ impl Connection {
         sql: &str,
         params: &Params,
         cancelled: &dyn Fn() -> bool,
+        mut parsed: Vec<Statement>,
     ) -> Result<usize> {
         if let Some(r) = self.vm_dml_fast(sql, params, cancelled) {
             return r;
         }
-        let stmt = self.parse_cached(sql)?;
+        let stmt = match parsed.pop() {
+            Some(stmt) => stmt,
+            None => self.parse_cached(sql)?,
+        };
         let prev_dqs = self.dqs_now.get();
         self.dqs_enter(&stmt);
         let r = self.execute_parsed_stmt(stmt, sql, params, cancelled);
@@ -2490,39 +2582,40 @@ impl Connection {
         params: &Params,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<QueryResult> {
-        let r = self.execute_returning_inner(sql, params, cancelled);
-        r.map_err(|e| self.classify_constraint(e))
+        let stmt = self.parse_cached(sql)?;
+        self.returning_with(sql, params, cancelled, alloc::vec![stmt])
     }
 
-    fn execute_returning_inner(
+    fn returning_with(
         &mut self,
         sql: &str,
         params: &Params,
         cancelled: &dyn Fn() -> bool,
+        parsed: Vec<Statement>,
     ) -> Result<QueryResult> {
-        let stmt = self.parse_cached(sql)?;
         let prev_dqs = self.dqs_now.get();
-        self.dqs_enter(&stmt);
-        let r = self.execute_returning_stmt(stmt, sql, params, cancelled);
+        self.dqs_enter(&parsed[0]);
+        let r = self.execute_returning_stmt(parsed, sql, params, cancelled);
         self.dqs_now.set(prev_dqs);
-        r
+        r.map_err(|e| self.classify_constraint(e))
     }
 
     fn execute_returning_stmt(
         &mut self,
-        stmt: Statement,
+        parsed: Vec<Statement>,
         sql: &str,
         params: &Params,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<QueryResult> {
-        if !self.run_authorizer(&stmt, sql)? {
+        let stmt = &parsed[0];
+        if !self.run_authorizer(stmt, sql)? {
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             });
         }
-        self.check_defensive(&stmt)?;
-        let returning: &[ResultColumn] = match &stmt {
+        self.check_defensive(stmt)?;
+        let returning: &[ResultColumn] = match stmt {
             Statement::Insert(i) => &i.returning,
             Statement::Update(u) => &u.returning,
             Statement::Delete(d) => &d.returning,
@@ -2537,17 +2630,20 @@ impl Connection {
         let count_rows = self.vm_pragma.borrow().flags
             & crate::vm::codegen::pragma::db_flags::SQLITE_CountRows
             != 0;
-        if returning.is_empty() && !count_rows {
-            self.without_authorizer(|c| c.execute_params_interruptible(sql, params, cancelled))?;
+        let capture = !returning.is_empty() || count_rows;
+        if capture {
+            self.returning_rows.borrow_mut().clear();
+            self.returning_cols.borrow_mut().clear();
+        }
+        // The inspected tree is also the one executed, including for long
+        // statements that the connection deliberately does not cache.
+        self.without_authorizer(|c| c.execute_with(sql, params, cancelled, parsed))?;
+        if !capture {
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             });
         }
-        self.returning_rows.borrow_mut().clear();
-        self.returning_cols.borrow_mut().clear();
-        // Already authorized above: the inner run must not re-consult it.
-        self.without_authorizer(|c| c.execute_params_interruptible(sql, params, cancelled))?;
         let rows = core::mem::take(&mut *self.returning_rows.borrow_mut());
         let columns = core::mem::take(&mut *self.returning_cols.borrow_mut());
         Ok(QueryResult { columns, rows })

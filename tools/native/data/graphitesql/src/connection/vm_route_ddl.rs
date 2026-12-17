@@ -1284,11 +1284,21 @@ impl Connection {
         params: &Params,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<QueryResult> {
+        self.pragma_with(sql, params, cancelled, Vec::new())
+    }
+
+    pub(super) fn pragma_with(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        cancelled: &dyn Fn() -> bool,
+        parsed: Vec<Statement>,
+    ) -> Result<QueryResult> {
         let prev = self.vm_pragma.borrow_mut().captured.replace(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
         });
-        let r = self.execute_params_interruptible(sql, params, cancelled);
+        let r = self.execute_with(sql, params, cancelled, parsed);
         let got = core::mem::replace(&mut self.vm_pragma.borrow_mut().captured, prev);
         r?;
         Ok(got.unwrap_or(QueryResult {

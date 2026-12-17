@@ -123,90 +123,122 @@ fn unified(
     }
     Ok(())
 }
-pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
-    let mut paths = vec![];
-    let mut labels = vec![];
-    let mut context = None;
-    let (mut brief, mut text) = (false, false);
-    let mut args = a.iter().copied();
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" => {
-                paths.extend(args);
-                break;
+
+pub(super) struct Args<'a> {
+    paths: Vec<&'a str>,
+    labels: Vec<&'a str>,
+    context: Option<usize>,
+    brief: bool,
+    text: bool,
+}
+impl<'a> Args<'a> {
+    pub(super) fn parse(a: &[&'a str]) -> Result<Self> {
+        let mut paths = vec![];
+        let mut labels = vec![];
+        let mut context = None;
+        let (mut brief, mut text) = (false, false);
+        let mut args = a.iter().copied();
+        while let Some(arg) = args.next() {
+            match arg {
+                "--" => {
+                    paths.extend(args);
+                    break;
+                }
+                "-u" | "--unified" => context = Some(3),
+                "-q" | "--brief" => brief = true,
+                "-a" | "--text" => text = true,
+                "-L" | "--label" => labels.push(args.next().ok_or("missing label")?),
+                s if s.starts_with("-U") || s.starts_with("--unified=") => {
+                    let n = match s
+                        .strip_prefix("-U")
+                        .or_else(|| s.strip_prefix("--unified="))
+                    {
+                        Some("") => args.next().ok_or("missing context")?,
+                        Some(n) => n,
+                        _ => return Err("invalid context".into()),
+                    };
+                    context = Some(
+                        n.parse::<usize>()
+                            .ok()
+                            .filter(|n| *n <= LIMIT)
+                            .ok_or("invalid context")?,
+                    )
+                }
+                s if s.starts_with('-') && s != "-" => return Err(format!("unknown option {s}")),
+                _ => paths.push(arg),
             }
-            "-u" | "--unified" => context = Some(3),
-            "-q" | "--brief" => brief = true,
-            "-a" | "--text" => text = true,
-            "-L" | "--label" => labels.push(args.next().ok_or("missing label")?),
-            s if s.starts_with("-U") || s.starts_with("--unified=") => {
-                let n = match s
-                    .strip_prefix("-U")
-                    .or_else(|| s.strip_prefix("--unified="))
-                {
-                    Some("") => args.next().ok_or("missing context")?,
-                    Some(n) => n,
-                    _ => return Err("invalid context".into()),
-                };
-                context = Some(
-                    n.parse::<usize>()
-                        .ok()
-                        .filter(|n| *n <= LIMIT)
-                        .ok_or("invalid context")?,
-                )
+        }
+        if paths.len() != 2 || labels.len() > 2 {
+            return Err("expected two files".into());
+        }
+
+        Ok(Self {
+            paths,
+            labels,
+            context,
+            brief,
+            text,
+        })
+    }
+    pub(super) fn inputs(&self) -> Inputs<'a> {
+        Inputs::data(&self.paths)
+    }
+}
+impl Args<'_> {
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let Self {
+            paths,
+            labels,
+            context,
+            brief,
+            text,
+        } = self;
+        if paths == ["-", "-"] {
+            return Ok(());
+        }
+        let x = c.input(paths[0])?;
+        let y = c.input(paths[1])?;
+        if x == y {
+            return Ok(());
+        }
+        c.status = 1;
+        let left = labels.first().copied().unwrap_or(paths[0]);
+        let right = labels.get(1).copied().unwrap_or(paths[1]);
+        if brief || (!text && (x.contains(&0) || y.contains(&0))) {
+            let prefix = if brief { "Files" } else { "Binary files" };
+            return c.emit(format!("{prefix} {left} and {right} differ\n").as_bytes());
+        }
+        let split = |b: &[u8]| b.iter().filter(|v| **v == b'\n').count();
+        if split(&x) + split(&y) > 131072 {
+            return Err("line count limit".into());
+        }
+        let x: Vec<_> = x.split_inclusive(|v| *v == 10).collect();
+        let y: Vec<_> = y.split_inclusive(|v| *v == 10).collect();
+        let edits = changes(c.cancel, &x, &y)?;
+        if let Some(n) = context {
+            // v1 carries modes and bytes only. Never invent a modification time.
+            c.emit(format!("--- {left}\n+++ {right}\n").as_bytes())?;
+            return unified(c, &x, &y, &edits, n);
+        }
+        for (a, b) in edits {
+            let op = if a.is_empty() {
+                'a'
+            } else if b.is_empty() {
+                'd'
+            } else {
+                'c'
+            };
+            c.emit(format!("{}{op}{}\n", span(&a, false), span(&b, false)).as_bytes())?;
+            for s in &x[a] {
+                line(c, b"< ", s)?
             }
-            s if s.starts_with('-') && s != "-" => return Err(format!("unknown option {s}")),
-            _ => paths.push(arg),
+            if op == 'c' {
+                c.emit(b"---\n")?
+            }
+            for s in &y[b] {
+                line(c, b"> ", s)?
+            }
         }
+        Ok(())
     }
-    if paths.len() != 2 || labels.len() > 2 {
-        return Err("expected two files".into());
-    }
-    if paths == ["-", "-"] {
-        return Ok(());
-    }
-    let x = c.input(paths[0])?;
-    let y = c.input(paths[1])?;
-    if x == y {
-        return Ok(());
-    }
-    c.status = 1;
-    let left = labels.first().copied().unwrap_or(paths[0]);
-    let right = labels.get(1).copied().unwrap_or(paths[1]);
-    if brief || (!text && (x.contains(&0) || y.contains(&0))) {
-        let prefix = if brief { "Files" } else { "Binary files" };
-        return c.emit(format!("{prefix} {left} and {right} differ\n").as_bytes());
-    }
-    let split = |b: &[u8]| b.iter().filter(|v| **v == b'\n').count();
-    if split(&x) + split(&y) > 131072 {
-        return Err("line count limit".into());
-    }
-    let x: Vec<_> = x.split_inclusive(|v| *v == 10).collect();
-    let y: Vec<_> = y.split_inclusive(|v| *v == 10).collect();
-    let edits = changes(c.cancel, &x, &y)?;
-    if let Some(n) = context {
-        // v1 carries modes and bytes only. Never invent a modification time.
-        c.emit(format!("--- {left}\n+++ {right}\n").as_bytes())?;
-        return unified(c, &x, &y, &edits, n);
-    }
-    for (a, b) in edits {
-        let op = if a.is_empty() {
-            'a'
-        } else if b.is_empty() {
-            'd'
-        } else {
-            'c'
-        };
-        c.emit(format!("{}{op}{}\n", span(&a, false), span(&b, false)).as_bytes())?;
-        for s in &x[a] {
-            line(c, b"< ", s)?
-        }
-        if op == 'c' {
-            c.emit(b"---\n")?
-        }
-        for s in &y[b] {
-            line(c, b"> ", s)?
-        }
-    }
-    Ok(())
 }
