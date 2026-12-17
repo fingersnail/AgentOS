@@ -137,17 +137,16 @@ impl Admissions {
 
     pub fn resume(&self, receipt: Receipt, live: impl FnOnce() -> bool) {
         let mask = 1 << receipt.lane;
-        if self.finish(receipt, true, live)
+        if self.requeue(receipt, live)
             && let Some(receiver) = self.receiver.with(|slot| slot.clone())
         {
             receiver(mask);
         }
     }
 
-    pub fn finish(&self, receipt: Receipt, failed: bool, live: impl FnOnce() -> bool) -> bool {
-        if !failed {
-            return false;
-        }
+    /// A parked root and a failed activation retain the same receipt and permit.
+    /// The caller decides when to signal: resume now or retry on a carrier.
+    pub fn requeue(&self, receipt: Receipt, live: impl FnOnce() -> bool) -> bool {
         let i = receipt.lane;
         self.lanes[i].with(|q| {
             if !live() {

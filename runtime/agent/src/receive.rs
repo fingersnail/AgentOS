@@ -309,8 +309,7 @@ impl WakeReceiver {
     fn defer(&self, i: usize) {
         // Refusing a carrier must not collapse multiple partitions to one.
         let state = &self.lanes[i].0;
-        state.fetch_or(PENDING, Ordering::AcqRel);
-        state.fetch_and(!ACTIVE, Ordering::Release);
+        state.update(Ordering::AcqRel, Ordering::Acquire, |v| (v | PENDING) & !ACTIVE);
         self.retry.fetch_or(1 << i, Ordering::Release);
     }
 
@@ -446,10 +445,12 @@ impl WakeReceiver {
         partition: usize,
         wake: Activation,
     ) -> bool {
+        // A reserved receipt already carries the partition chosen by the
+        // index. A transferred activity stays on its prepared mailbox.
         let lane = match &wake {
-            Activation::Reserved(w) => iface_event::wake_partition(&w.receipt.owner),
+            Activation::Reserved(_) => partition % self.lanes.len(),
             Activation::Prepared(_) => receiver,
-        } % self.lanes.len();
+        };
         if !self.independent_executor.load(Ordering::Acquire) {
             self.enqueue(lane, wake);
             return true;

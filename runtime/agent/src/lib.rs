@@ -1003,10 +1003,10 @@ impl Runtime {
             iface_object::TurnSpan::start(self.turn_probe(), "wake", &event.id, Some(&owner));
         let result = self.activate(&owner, &event, &mut receipt, bound);
         drop(activation);
-        self.host.deliveries.finish(receipt, result.is_err(), || {
-            self.host.owner(&owner).with(|s| s.live.contains(&owner))
-        });
         if result.is_err() {
+            self.host.deliveries.requeue(receipt, || {
+                self.host.owner(&owner).with(|s| s.live.contains(&owner))
+            });
             let next = self
                 .host
                 .owner(&owner)

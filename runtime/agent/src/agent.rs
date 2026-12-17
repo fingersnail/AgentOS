@@ -236,9 +236,8 @@ impl TypeProvider for AgentType {
             });
             (image, cancelled, s.parked_wakes.remove(id))
         });
-        if let Some(receipt) = parked {
-            self.host.deliveries.finish(receipt, false, || false);
-        }
+        // Permit release can notify the receiver. Keep it outside the owner lock.
+        drop(parked);
         if image || !cancelled.is_empty() || self.cleanup_pager {
             self.host.defer(|s| {
                 if self.cleanup_pager {
