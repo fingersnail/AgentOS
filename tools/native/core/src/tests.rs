@@ -735,6 +735,17 @@ fn append_admits_write_only_files_and_fails_before_the_producer() {
     assert_eq!(r["writes"]["/w/empty"]["data_b64"], "");
 }
 #[test]
+fn skipped_pipeline_never_enters_compound_stages_or_opens_their_redirects() {
+    let r = sh("false && echo a | while read v; do echo wrong >ignored; done || echo ok");
+    assert_eq!(r["writes"], json!({}));
+    assert_eq!(r["stdout_b64"], B64.encode("ok\n"));
+    let r = sh("echo keep >result; true || cat | if true; then echo bad; fi >result; cat result");
+    assert_eq!(r["stdout_b64"], B64.encode("keep\n"));
+    let r =
+        sh("echo ready >result; while true; do echo wrong >result; done <missing || cat result");
+    assert_eq!(r["stdout_b64"], B64.encode("ready\n"));
+}
+#[test]
 fn descriptors_and_pipe_status() {
     let r = sh("echo notice >&2; cat nope 2>&1 >tmp; cat tmp");
     assert_eq!(r["stderr_b64"], B64.encode("notice\n"));

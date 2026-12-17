@@ -51,8 +51,11 @@ list. A skipped condition does not execute any arm. Pipeline negation uses
 the final status after pipefail. The saved cursor retains the active arm when
 an OS timer suspends the shell. While and until loops test the condition
 on each iteration and share the command and nesting limits with for loops.
-A loop at the end of a pipe consumes the upstream descriptor in a private
-shell. A finite input has one read position across successive reads, sourced
+Loops and if statements can receive and produce pipes. Each pipeline
+stage runs with a private copy of the shell state. A redirect after done
+or fi opens once for the whole block. A skipped pipeline leaves every file
+untouched, including redirects inside a nested loop.
+A finite input has one read position across successive reads, sourced
 scripts and plain cat. Redirects give the command its own descriptor.
 Package calls consume a whole input buffer. Data filters with only named
 data files leave stdin in place. Partial consumption inside an external

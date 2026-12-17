@@ -73,6 +73,10 @@ function* input() {
   completed(fields,0,'joinedup|a b\nx|y:z\n');
   completed(yield run(`x=before; printf 'a b\\nc d\\n' | while read x y; do echo "$x/$y"; done; echo "$x"`),0,'a/b\nc/d\nbefore\n');
   completed(yield run(`printf 'one\\ntwo\\ntail' | bash -c 'read a; read b; echo "$a/$b"; cat; cat'`),0,'one/two\ntail');
+  completed(yield run('false && echo skip | while read x; do echo bad >unexpected; done || echo skipped; test ! -e unexpected'),0,'skipped\n');
+  completed(yield run(`printf 'one\\ntwo\\n' >rows; while read x; do echo "item/$x"; done <rows >log; cat log`),0,'item/one\nitem/two\n');
+  completed(yield run('for x in a b; do echo "$x"; done | while read x; do echo "$x!" >&2; done 2>&1 | cat'),0,'a!\nb!\n');
+  completed(yield run('echo value | if read x; then echo "$x"; sleep .01; echo done; fi >saved; cat saved'),0,'value\ndone\n');
   return 'stdin';
 }
 function* pages() {
@@ -197,7 +201,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,12,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,21,13,16,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

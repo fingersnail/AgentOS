@@ -15,6 +15,20 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"echo safe >dest; false && echo bad | while read x; do echo wrong >>dest; done || cat dest"#,
+        r#"echo safe >dest; true || echo a | if read x; then echo wrong >>dest; fi; cat dest"#,
+        r#"echo begin >dest; false && true | cat | for x in a b; do echo bad; done >dest || cat dest"#,
+        r#"printf 'one\ntwo\n' >rows; while read x; do echo "item:$x"; done <rows >dest; cat dest"#,
+        r#"for x in a b; do echo "$x"; done | while read v; do echo "$v/$v"; done | cat >dest; cat dest"#,
+        r#"printf 'val\n' | if read x; then echo "ok$x"; else echo bad; fi >dest; echo "$x"; cat dest"#,
+        r#"if true; then echo a; echo b >&2; fi 2>&1 | cat >dest; cat dest"#,
+        r#"echo before >dest; if false; then exit 7; else for i in a b; do echo "$i"; done; fi >>dest; cat dest"#,
+        r#"while read -r x; do printf '%s' "$x"; done <<< "quoted word" >dest; cat dest"#,
+        "while read x; do echo \"$x\"; done <<EOF >dest\none\n$V\nEOF\ncat dest",
+        r#"echo start >dest; set -o pipefail; for x in a; do exit 7; done | true; echo $?; cat dest"#,
+        r#"echo start >dest; ! false | if true; then exit 4; fi; echo $?; cat dest"#,
+        r#"echo start >dest; if true; then echo changed; exit 8; fi >dest; echo bad"#,
+        r#"echo start >dest; set -e; false && echo unused | while read x; do exit 2; done; cat dest"#,
         r#"read -r arg <<< " $V "; printf '<%s>\n' "$arg" >dest; cat dest"#,
         r#"read <<< '  escaped\ text  '; printf '%s' "$REPLY" >dest; cat dest"#,
         r#"set -- "two words" "" tail; printf '<%s>\n' "$#" "$@" >dest; shift; echo "$*"; cat dest"#,

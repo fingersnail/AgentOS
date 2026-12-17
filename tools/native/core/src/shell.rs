@@ -1,5 +1,7 @@
 use super::*;
 mod expand;
+mod redirects;
+use redirects::Redirects;
 pub(crate) mod input;
 use expand::Expansion;
 #[derive(PartialEq, Debug, Clone)]
@@ -71,7 +73,7 @@ fn accepts(flow: &str, status: i32) -> bool {
 // Only a command-position keyword closes a compound command. Find the
 // operator before entering the body: "set -e" is suppressed for the whole
 // body when its result is tested by && or ||.
-fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, &'static str)> {
+fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, usize, &'static str)> {
     let mut depth = 0usize;
     let mut start = true;
     for (i, t) in tokens.iter().enumerate() {
@@ -82,15 +84,30 @@ fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, &'s
                 } else if w == close {
                     depth = depth.checked_sub(1).ok_or("unexpected keyword")?;
                     if depth == 0 {
-                        let op = match tokens.get(i + 1) {
+                        // Include all suffix redirections before deciding whether to
+                        // evaluate anything. Skipped stages must never open them.
+                        let mut end = i + 1;
+                        while let Some(Op(op)) = tokens.get(end) {
+                            end += match *op {
+                                "2>&1" | "1>&2" | ">&2" => 1,
+                                "<" | ">" | ">>" | "2>" | "2>>" | "<<<"
+                                    if matches!(tokens.get(end + 1), Some(Word(..))) =>
+                                {
+                                    2
+                                }
+                                "<<" | "<<-" if matches!(tokens.get(end + 1), Some(Here(..))) => 2,
+                                _ => break,
+                            };
+                        }
+                        let op = match tokens.get(end) {
                             None => ";",
-                            Some(Op(op @ ("&&" | "||" | ";"))) => *op,
+                            Some(Op(op @ ("&&" | "||" | ";" | "|"))) => *op,
                             _ => return Err(format!("unsupported operator after {close}")),
                         };
-                        if op != ";" && i + 2 >= tokens.len() {
+                        if op != ";" && end + 1 >= tokens.len() {
                             return Err("unfinished conditional list".into());
                         }
-                        return Ok((i, op));
+                        return Ok((i, end, op));
                     }
                 }
                 start = matches!(
@@ -234,12 +251,6 @@ pub(super) fn duration(args: &[String]) -> Result<u64> {
     args.iter()
         .try_fold(0u64, |sum, v| sum.checked_add(parse(v)?))
         .ok_or_else(|| "sleep: invalid interval".into())
-}
-#[derive(Clone, PartialEq)]
-enum Sink {
-    Stdout,
-    Stderr,
-    File(String, bool),
 }
 // Bodies start after the entire command line. The delimiter undergoes quote
 // removal only; any quoted character suppresses expansion in its body.
@@ -427,9 +438,7 @@ impl Context<'_> {
         let mut expansion = Expansion::default();
         let mut assignments = 0;
         let mut source_line = 0;
-        let mut input = None;
-        let mut dst = Sink::Stdout;
-        let mut err = Sink::Stderr;
+        let mut io = Redirects::default();
         let mut it = t.iter();
         let mut bytes = 0usize;
         while let Some(a) = it.next() {
@@ -458,63 +467,12 @@ impl Context<'_> {
                     }
                     args.extend(values)
                 }
-                Op("<<<") => {
-                    let Some(Word(w, _)) = it.next() else {
-                        return Err("missing here-string".into());
-                    };
-                    let mut data = self.scalar(w, false, &mut expansion)?.into_bytes();
-                    data.push(b'\n');
-                    input = Some(data);
-                }
-                Op("<<" | "<<-") => {
-                    let Some(Here(body, expand)) = it.next() else {
-                        return Err("missing here-document".into());
-                    };
-                    input = Some(if *expand {
-                        self.scalar(body, true, &mut expansion)?.into_bytes()
-                    } else {
-                        body.as_bytes().to_vec()
-                    });
-                }
-                Here(..) => return Err("unexpected here-document".into()),
-                Op("2>&1") => err = dst.clone(),
-                Op("1>&2" | ">&2") => dst = err.clone(),
-                Op(op @ (">" | ">>" | "2>" | "2>>" | "<")) => {
-                    let Some(Word(w, _)) = it.next() else {
-                        return Err("missing redirect operand".into());
-                    };
-                    let mut redirects = self.words(w, &mut expansion)?;
-                    if redirects.len() != 1 {
-                        return Err("ambiguous redirect".into());
-                    }
-                    let s = redirects.pop().unwrap();
-                    let p = if s == "/dev/null" { s } else { self.path(&s)? };
-                    if *op == "<" {
-                        input = Some(if p == "/dev/null" {
-                            vec![]
-                        } else {
-                            self.read(&p)?
-                        })
-                    } else {
-                        let append = op.ends_with(">>");
-                        // Open before executing the command. A failed append
-                        // must not run its producer, even for an empty stream.
-                        if p != "/dev/null" {
-                            self.write(&p, &[], append)?
-                        }
-                        if op.starts_with('2') {
-                            err = Sink::File(p, append)
-                        } else {
-                            dst = Sink::File(p, append)
-                        }
-                    }
-                }
-                Op(op) => return Err(format!("unsupported operator {op}")),
+                _ => io.open(self, a, &mut it, &mut expansion)?,
             }
         }
         // Redirections and pipelines supply their own stdin. A foreground
         // read or plain cat on a labelled terminal waits for real input.
-        if input.is_none()
+        if io.input.is_none()
             && stdin.terminal
             && let Some((out, published)) = stream
             && let Some(tty) = self.fs.terminal()
@@ -533,7 +491,7 @@ impl Context<'_> {
             if cmd == "cat" {
                 let mut data = Vec::new();
                 while let Some(line) = tty.read_line()? {
-                    if matches!(dst, Sink::Stdout) {
+                    if io.stdout() {
                         flush(Output::bytes(line), published)?;
                     } else {
                         if data.len() + line.len() > MAX_BYTES {
@@ -542,7 +500,7 @@ impl Context<'_> {
                         data.extend(line);
                     }
                 }
-                input = Some(data);
+                io.input = Some(data);
             }
         }
         let mut saved = vec![];
@@ -563,11 +521,10 @@ impl Context<'_> {
         // A nested shell only merges channels when both descriptors refer
         // to the same destination. In particular, a pipe takes stdout alone.
         let combined = self.combined;
-        self.combined = dst == err
-            || (combined && !piped && matches!(dst, Sink::Stdout) && matches!(err, Sink::Stderr));
+        self.combined = io.combined(combined, piped);
         let old_line = core::mem::replace(&mut self.session.line, source_line);
-        let mut redirected = input.map(|bytes| Input::new(Cow::Owned(bytes)));
-        let mut output = self.run(&args, redirected.as_mut().unwrap_or(stdin));
+        let mut redirected = io.input.take().map(|bytes| Input::new(Cow::Owned(bytes)));
+        let output = self.run(&args, redirected.as_mut().unwrap_or(stdin));
         self.session.line = old_line;
         self.combined = combined;
         for (k, old) in saved.into_iter().rev() {
@@ -580,39 +537,14 @@ impl Context<'_> {
                 }
             }
         }
-        let mut written = None;
-        let stdout = core::mem::take(&mut output.stdout);
-        let stderr = core::mem::take(&mut output.stderr);
-        if combined && !piped {
-            output.stdout = expansion.diagnostics;
-        } else {
-            output.stderr = expansion.diagnostics;
-        }
-        for (target, mut data) in [(dst, stdout), (err, stderr)] {
-            match target {
-                Sink::Stdout => collect(&mut output.stdout, &mut data),
-                Sink::Stderr => collect(&mut output.stderr, &mut data),
-                Sink::File(p, append) if p != "/dev/null" && !data.is_empty() => {
-                    self.write(&p, data, append || written.as_ref() == Some(&p))?;
-                    written = Some(p);
-                }
-                _ => {}
-            }
-        }
-        Ok(output)
+        io.finish(self, output, expansion, piped)
     }
     pub(super) fn script(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
         self.block(&lex(src, 1)?, stdin)
     }
     // Loop bodies reuse the parsed tokens and share the same fuel and output
     // limits as their parent. An empty body must consume fuel too.
-    fn for_loop(
-        &mut self,
-        t: &[Token],
-        stdin: &mut Input<'_>,
-        run: bool,
-        tested: bool,
-    ) -> Result<Output> {
+    fn for_loop(&mut self, t: &[Token], stdin: &mut Input<'_>, tested: bool) -> Result<Output> {
         let [Word(..), Word(key, _), Word(kw, _), ..] = t else {
             return Err("invalid for loop".into());
         };
@@ -624,14 +556,12 @@ impl Context<'_> {
         let mut expansion = Expansion::default();
         let mut bytes = 0;
         while let Some(Word(w, _)) = t.get(i) {
-            if run {
-                let values = self.words(w, &mut expansion)?;
-                bytes += values.iter().map(String::len).sum::<usize>();
-                if bytes > MAX_BYTES || words.len() + values.len() > MAX_ARGS {
-                    return Err("loop argument limit".into());
-                }
-                words.extend(values);
+            let values = self.words(w, &mut expansion)?;
+            bytes += values.iter().map(String::len).sum::<usize>();
+            if bytes > MAX_BYTES || words.len() + values.len() > MAX_ARGS {
+                return Err("loop argument limit".into());
             }
+            words.extend(values);
             i += 1;
         }
         while t.get(i) == Some(&Op(";")) {
@@ -679,7 +609,6 @@ impl Context<'_> {
         &mut self,
         tokens: &[Token],
         stdin: &mut Input<'_>,
-        run: bool,
         tested: bool,
         until: bool,
     ) -> Result<Output> {
@@ -705,9 +634,6 @@ impl Context<'_> {
             return Err("missing loop command".into());
         }
         let mut out = Output::default();
-        if !run {
-            return Ok(out);
-        }
         loop {
             if self.left == 0 || self.depth >= 8 {
                 return Err("loop limit".into());
@@ -743,6 +669,46 @@ impl Context<'_> {
                 }
             }
         }
+    }
+    // Execute a redirected compound command as one stage. A nested block
+    // uses the worker's timer, shares its budget and cannot suspend the
+    // outer cursor halfway through opening the redirects.
+    fn compound(
+        &mut self,
+        t: &[Token],
+        close: usize,
+        stdin: &mut Input<'_>,
+        piped: bool,
+        tested: bool,
+    ) -> Result<Output> {
+        let mut io = Redirects::default();
+        let mut expansion = Expansion::default();
+        let mut it = t[close + 1..].iter();
+        while let Some(token) = it.next() {
+            if let Err(e) = io.open(self, token, &mut it, &mut expansion) {
+                return Ok(Output::error(1, e));
+            }
+        }
+        let mut redirected = io.input.take().map(|v| Input::new(Cow::Owned(v)));
+        let input = redirected.as_mut().unwrap_or(stdin);
+        let parent = self.combined;
+        self.combined = io.combined(parent, piped);
+        let Word(kind, _) = &t[0] else { unreachable!() };
+        let output = match kind.as_str() {
+            "if" => {
+                if self.depth >= 8 {
+                    return Err("conditional depth limit".into());
+                }
+                self.depth += 1;
+                let nested = self.resume_block(&t[..=close], input, None, tested);
+                self.depth -= 1;
+                nested
+            }
+            "for" => self.for_loop(&t[..close], input, tested),
+            _ => self.condition_loop(&t[1..close], input, tested, kind == "until"),
+        };
+        self.combined = parent;
+        io.finish(self, output?, expansion, piped)
     }
     fn block(&mut self, tokens: &[Token], stdin: &mut Input<'_>) -> Result<Output> {
         self.resume_block(tokens, stdin, None, false)
@@ -792,80 +758,35 @@ impl Context<'_> {
                 || branches
                     .iter()
                     .any(|b| b.tested || b.phase == Phase::Condition);
+            let start = i;
+            let mut compound = None;
             if let Word(w, _) = &tokens[i] {
                 match w.as_str() {
-                    "for" | "while" | "until" => {
-                        let run = active && accepts(flow, self.session.status);
-                        let (end, next) = compound_end(&tokens[i..], w, "done")?;
-                        let invert = core::mem::take(&mut negate);
-                        let tested = tested || next != ";" || invert;
-                        let mut incoming = pipe.take().map(|bytes| Input::new(Cow::Owned(bytes)));
-                        let isolated = incoming.is_some().then(|| self.session.clone());
-                        let input = incoming.as_mut().unwrap_or(stdin);
-                        let part = if w == "for" {
-                            self.for_loop(&tokens[i..i + end], input, run, tested)
+                    "for" | "while" | "until" | "if" => {
+                        let close = if w == "if" { "fi" } else { "done" };
+                        let (last, end, next) = compound_end(&tokens[i..], w, close)?;
+                        if w != "if" || flow == "|" || next == "|" || end != last + 1 {
+                            compound = Some(last);
+                            i += end;
                         } else {
-                            self.condition_loop(
-                                &tokens[i + 1..i + end],
-                                input,
-                                run,
-                                tested,
-                                w == "until",
-                            )
-                        };
-                        if let Some(old) = isolated {
-                            *self.session = old;
+                            // An ordinary if can still suspend and resume in place.
+                            if branches.len() >= 32 {
+                                return Err("conditional nesting limit".into());
+                            }
+                            let enabled = active && accepts(flow, self.session.status);
+                            branches.push(Branch {
+                                parent: active,
+                                enabled,
+                                selected: false,
+                                phase: Phase::Condition,
+                                tested: next != ";" || negate,
+                                invert: core::mem::take(&mut negate),
+                            });
+                            active = enabled;
+                            flow = ";";
+                            i += 1;
+                            continue;
                         }
-                        let mut part = part?;
-                        i += end + 2;
-                        if run {
-                            if self.session.pipefail && part.status == 0 {
-                                part.status = pipe_error;
-                            }
-                            pipe_error = 0;
-                            if invert {
-                                part.status = i32::from(part.status == 0);
-                            }
-                            self.session.status = part.status;
-                            out.status = part.status;
-                            collect(&mut out.stdout, &mut part.stdout);
-                            collect(&mut out.stderr, &mut part.stderr);
-                            if self.combined {
-                                collect(&mut out.stdout, &mut out.stderr);
-                            }
-                            if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
-                                return Err("output limit".into());
-                            }
-                            if self.session.exiting
-                                || (!tested && self.session.errexit && out.status != 0)
-                            {
-                                return Ok(out);
-                            }
-                        }
-                        flow = next;
-                        continue;
-                    }
-                    "if" => {
-                        if flow == "|" {
-                            return Err("pipeline into if unavailable".into());
-                        }
-                        if branches.len() >= 32 {
-                            return Err("conditional nesting limit".into());
-                        }
-                        let (_, next) = compound_end(&tokens[i..], "if", "fi")?;
-                        let enabled = active && accepts(flow, self.session.status);
-                        branches.push(Branch {
-                            parent: active,
-                            enabled,
-                            selected: false,
-                            phase: Phase::Condition,
-                            tested: next != ";" || negate,
-                            invert: core::mem::take(&mut negate),
-                        });
-                        active = enabled;
-                        flow = ";";
-                        i += 1;
-                        continue;
                     }
                     "then" => {
                         let b = branches.last_mut().ok_or("unexpected then")?;
@@ -928,8 +849,10 @@ impl Context<'_> {
                     _ => {}
                 }
             }
-            let start = i;
-            while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||" | "|" | "&")) {
+            while compound.is_none()
+                && i < tokens.len()
+                && !matches!(tokens[i], Op(";" | "&&" | "||" | "|" | "&"))
+            {
                 i += 1
             }
             if start == i {
@@ -965,22 +888,37 @@ impl Context<'_> {
                 i += 1;
                 continue;
             }
-            if active && accepts(flow, self.session.status) {
+            // A skipped stage has no pipe. Some(empty) is a real pipe with
+            // zero bytes. Parse every stage even on a short circuit, so inner
+            // semicolons cannot re-enable commands in a skipped loop.
+            if active && accepts(flow, self.session.status) && (flow != "|" || pipe.is_some()) {
                 let mut incoming = pipe.take().map(|bytes| Input::new(Cow::Owned(bytes)));
                 let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
-                let mut r = self
-                    .simple(
+                let input = incoming.as_mut().unwrap_or(stdin);
+                let result = if let Some(close) = compound {
+                    self.compound(
                         &tokens[start..i],
-                        incoming.as_mut().unwrap_or(stdin),
+                        close,
+                        input,
                         next == "|",
-                        (resume.is_some() && isolated.is_none())
-                            .then_some((&mut out, &mut published)),
+                        tested || next != ";" || negate,
                     )
-                    .unwrap_or_else(|e| Output::error(1, e));
-                let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);
+                } else {
+                    Ok(self
+                        .simple(
+                            &tokens[start..i],
+                            input,
+                            next == "|",
+                            (resume.is_some() && isolated.is_none())
+                                .then_some((&mut out, &mut published)),
+                        )
+                        .unwrap_or_else(|e| Output::error(1, e)))
+                };
                 if let Some(old) = isolated {
-                    *self.session = old;
+                    *self.session = old
                 }
+                let mut r = result?;
+                let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);
                 if next == "|" && r.status != 0 {
                     pipe_error = r.status;
                 }
@@ -1027,18 +965,6 @@ impl Context<'_> {
                     self.delay = Some(ns);
                     return Ok(Output::default());
                 }
-            } else if next == "|" {
-                negate = false;
-                i += 1;
-                while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||")) {
-                    i += 1
-                }
-                flow = match tokens.get(i) {
-                    Some(Op(op)) => op,
-                    _ => ";",
-                };
-                i += 1;
-                continue;
             }
             if next != "|" {
                 negate = false;
