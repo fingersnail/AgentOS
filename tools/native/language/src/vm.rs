@@ -9,8 +9,10 @@ pub(crate) enum V {
     B(bool),
     I(i64),
     Fraction(i64, i64),
+    Decimal(decimal::Number),
     F(f64),
     S(Rc<str>),
+    Path(Rc<str>),
     Bytes(Rc<[u8]>),
     Obj(usize),
     Module(String),
@@ -40,6 +42,10 @@ impl V {
     pub fn num(&self) -> R<f64> {
         match self {
             Fraction(n, d) => Ok(*n as f64 / *d as f64),
+            Decimal(n) => n
+                .decimal_string()
+                .parse()
+                .map_err(|_| "ValueError: decimal conversion".into()),
             F(f) => Ok(*f),
             _ => self.int().map(|n| n as f64),
         }
@@ -76,7 +82,7 @@ pub(crate) enum Object {
     Function(Func),
     File {
         path: String,
-        pos: usize,
+        pos: core::cell::Cell<usize>,
         mode: String,
         closed: bool,
     },
@@ -96,6 +102,7 @@ pub(crate) struct Vm<'a> {
     pub scopes: Vec<Scope>,
     pub at: usize,
     pub modules: BTreeMap<String, usize>,
+    pub factories: BTreeMap<usize, V>,
     pub argv: Vec<String>,
     pub search: Option<usize>,
     pub exc: String,
@@ -126,6 +133,7 @@ impl<'a> Vm<'a> {
             scopes: vec![Scope::default()],
             at: 0,
             modules: BTreeMap::new(),
+            factories: BTreeMap::new(),
             search: None,
             argv: vec![],
             exc: String::new(),
@@ -559,10 +567,19 @@ impl<'a> Vm<'a> {
                 "None" => Ok(Nil),
                 _ if n.as_bytes()[0].is_ascii_digit() || n.starts_with('.') => {
                     let s = n.replace('_', "");
-                    if let Some(x) = s.strip_prefix("0x") {
-                        return i64::from_str_radix(x, 16)
-                            .map(I)
-                            .map_err(|_| "SyntaxError: bad hex".into());
+                    for (p, radix) in [
+                        ("0o", 8),
+                        ("0O", 8),
+                        ("0b", 2),
+                        ("0B", 2),
+                        ("0x", 16),
+                        ("0X", 16),
+                    ] {
+                        if let Some(x) = s.strip_prefix(p) {
+                            return i64::from_str_radix(x, radix)
+                                .map(I)
+                                .map_err(|_| "SyntaxError: bad integer literal".into());
+                        }
                     }
                     if s.contains(['.', 'e', 'E']) {
                         s.parse()

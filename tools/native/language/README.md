@@ -75,6 +75,17 @@ is safe Rust with no_std and alloc. No program stream is generated.
   materializes a query before the VM checks the row count. Do not treat
   its SQL resource limits as a global allocator cap. Concurrent connections
   to a single workspace path are rejected.
+* pathlib.Path, os and shutil operate on the supplied file view. Use
+  explicit inputs for directory traversal. rglob supports * and simple
+  extension patterns. The package can create and remove directories, set
+  permissions on new directories and writable files, read and write UTF-8
+  or bytes and remove trees in child-first order. There are no symlinks
+  or open-file unlinks. Dynamic paths outside the supplied view are absent.
+* JSON loads preserves insertion order. File iteration, defaultdict and
+  decimal operations are available. The decimal subset accepts integers
+  and strings, uses up to 28 digits and a scale from -28 to 56, and
+  supports quantize with half-even or half-up rounding. Out-of-range
+  calculations fail. Signed decimal zero and context settings are absent.
 * Unsupported packages and unsupported install options give errors.
   This package does not yet provide the full standard library, full data libraries
   or a CPython-compatible terminal console.
@@ -117,7 +128,8 @@ tests/pictures.py with Pillow and NumPy for pixel and grid checks. JPEG
 comparisons check dimensions and quantization tables and report decoded
 mean absolute error per channel.
 
-Run tests/stdlib.py for SQLite file integrity, read-only handling, hash
+Run tests/paths.py as an unprivileged user for creation, removal,
+read denial, file modes, JSON lines and decimal rounding. Run tests/stdlib.py for SQLite file integrity, read-only handling, hash
 and pattern differentials. Run tests/more.py for fractions, sorting, powers,
 dates, iterators and CSV. Use Python 3.12 for the reference interpreter.
 

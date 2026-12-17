@@ -20,10 +20,13 @@ mod builtins;
 mod codec;
 mod data;
 mod database;
+mod decimal;
 mod grid;
 mod hashing;
+mod json;
 mod numbers;
 mod parquet;
+mod paths;
 mod pattern;
 mod picture;
 mod syntax;
@@ -72,6 +75,7 @@ struct Fs {
     files: BTreeMap<String, (u16, Vec<u8>)>,
     dirs: BTreeMap<String, u16>,
     dirty: BTreeSet<String>,
+    created: BTreeSet<String>,
     new_dirs: BTreeMap<String, u16>,
     removed: BTreeSet<String>,
     input: Vec<u8>,
@@ -232,7 +236,10 @@ impl Fs {
             .sum();
         limited(other.saturating_add(n), MAX)?;
         if !self.files.contains_key(p) {
-            limited(self.files.len() + 1, 4096)?
+            limited(self.files.len() + 1, 4096)?;
+            if !self.removed.contains(p) {
+                self.created.insert(p.into());
+            }
         }
         let dst = &mut self.files.entry(p.into()).or_insert((m, Vec::new())).1;
         if truncate {
@@ -247,6 +254,7 @@ impl Fs {
         Ok(())
     }
     fn finish(&mut self, result: R<i32>) -> Vec<u8> {
+        self.created.clear();
         let status = match result {
             Ok(n) => n,
             Err(e) => {
@@ -277,7 +285,10 @@ impl Fs {
             stderr_b64: B64.encode(core::mem::take(&mut self.err)),
             writes,
             mkdirs: core::mem::take(&mut self.new_dirs),
-            removes: core::mem::take(&mut self.removed).into_iter().collect(),
+            removes: core::mem::take(&mut self.removed)
+                .into_iter()
+                .rev()
+                .collect(),
         })
         .unwrap_or_default()
     }

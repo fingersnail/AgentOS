@@ -65,36 +65,6 @@ fn quoted(s: &str, ascii: bool) -> R<String> {
     Ok(r)
 }
 impl Vm<'_> {
-    fn json_value(&mut self, x: serde_json::Value, depth: usize) -> R<V> {
-        use serde_json::Value as J;
-        limited(depth, 32)?;
-        Ok(match x {
-            J::Null => Nil,
-            J::Bool(v) => B(v),
-            J::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    I(i)
-                } else {
-                    F(n.as_f64().ok_or("ValueError")?)
-                }
-            }
-            J::String(s) => V::text(s),
-            J::Array(a) => {
-                let mut v = vec![];
-                for x in a {
-                    v.push(self.json_value(x, depth + 1)?)
-                }
-                self.list(v)?
-            }
-            J::Object(a) => {
-                let mut map = vec![];
-                for (k, v) in a {
-                    map.push((V::text(k), self.json_value(v, depth + 1)?))
-                }
-                self.alloc(Map(map))?
-            }
-        })
-    }
     fn dump_json(&self, v: &V, kw: &Kw, depth: usize, s: &mut String) -> R<()> {
         limited(depth, 32)?;
         limited(s.len(), MAX)?;
@@ -112,6 +82,17 @@ impl Vm<'_> {
                     .transpose()?
                     .map(|v| v.max(0) as usize);
                 limited(indent.unwrap_or(0), 64)?;
+                let (comma, colon) = if let Some(seps) = kw.get("separators") {
+                    let Seq('(' | '[', values) = &self.arena[seps.id()?] else {
+                        return Err("TypeError: separators".into());
+                    };
+                    let [comma, colon] = values.as_slice() else {
+                        return Err("ValueError: separators".into());
+                    };
+                    (comma.string()?, colon.string()?)
+                } else {
+                    (if indent.is_some() { "," } else { ", " }, ": ")
+                };
                 let (l, r, mut values) = match &self.arena[*i] {
                     Seq('[' | '(', a) => {
                         ('[', ']', a.iter().map(|v| (None, v)).collect::<Vec<_>>())
@@ -127,7 +108,7 @@ impl Vm<'_> {
                 s.push(l);
                 for (j, (k, val)) in values.iter().enumerate() {
                     if j != 0 {
-                        s.push_str(if indent.is_some() { "," } else { ", " })
+                        s.push_str(comma)
                     }
                     if let Some(n) = indent {
                         s.push('\n');
@@ -135,7 +116,7 @@ impl Vm<'_> {
                     }
                     if let Some(key) = k {
                         s.push_str(&quoted(&self.show(key, false)?, ascii)?);
-                        s.push_str(": ")
+                        s.push_str(colon)
                     }
                     self.dump_json(val, kw, depth + 1, s)?;
                 }
@@ -182,7 +163,7 @@ impl Vm<'_> {
                 (n, key.as_str()),
                 (
                     "json.dump" | "json.dumps",
-                    "indent" | "ensure_ascii" | "sort_keys"
+                    "indent" | "ensure_ascii" | "sort_keys" | "separators"
                 ) | ("csv.writer" | "csv.reader" | "csv.DictReader", "delimiter")
             ) {
                 return Err(format!("NotImplementedError: {n} {key}"));
@@ -201,10 +182,7 @@ impl Vm<'_> {
                     value.string()?.as_bytes()
                 };
                 limited(b.len(), MAX / 2)?;
-                self.json_value(
-                    serde_json::from_slice(b).map_err(|_| "JSONDecodeError: invalid input")?,
-                    0,
-                )
+                json::loads(self, b)
             }
             "json.dump" | "json.dumps" => {
                 let mut out = String::new();

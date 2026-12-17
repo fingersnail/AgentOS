@@ -381,3 +381,46 @@ fn datetime_replacement_is_checked() {
         0
     );
 }
+
+#[test]
+fn sparse_tree_creation_and_deletion() {
+    let mut req = request(&[
+        "python3",
+        "-c",
+        "from pathlib import Path\nimport shutil,os\np=Path('new/test')\np.mkdir(0o750,parents=True)\nf=p/'answer.txt'\nf.write_text('violet')\nos.chmod(f,0o640)\nshutil.rmtree('old')\nprint(f.name,f.stem,f.suffix,f.parent)",
+    ]);
+    req["files"] = json!({"/app/old/sub/a":{"mode":420,"data_b64":"eA=="}, "/app/old-file":{"mode":420,"data_b64":"YQ=="}});
+    let r = wire(req);
+    assert_eq!(r["status"], 0, "{}", stream(&r, "stderr_b64"));
+    assert_eq!(
+        r["removes"],
+        json!(["/app/old/sub/a", "/app/old/sub", "/app/old"])
+    );
+    assert_eq!(r["mkdirs"], json!({"/app/new":493,"/app/new/test":488}));
+    assert_eq!(r["writes"]["/app/new/test/answer.txt"]["mode"], 0o640);
+    assert_eq!(
+        stream(&r, "stdout_b64"),
+        "answer.txt answer .txt new/test\n"
+    );
+    let r = run("import os,shutil\nos.mkdir('x')\nopen('x/a','w').close()\nshutil.rmtree('x')");
+    assert_eq!(r["status"], 0);
+    assert_eq!(r["removes"], json!([]));
+    assert_eq!(r["mkdirs"], json!({}));
+    assert_eq!(r["writes"], json!({}));
+}
+#[test]
+fn decimal_and_mapping_order() {
+    assert_eq!(
+        success(
+            r#"from decimal import Decimal as D, ROUND_HALF_UP
+print((D(1)/D(8)).quantize(D('0.01')),D('-0.125').quantize(D('0.01'),rounding=ROUND_HALF_UP))
+import json
+print(json.dumps(json.loads('{"z":3,"a":4,"z":5}'),separators=(',',':')))"#
+        ),
+        "0.12 -0.13\n{\"z\":5,\"a\":4}\n"
+    );
+    assert_ne!(
+        run("from decimal import Decimal;Decimal(3)/Decimal(0)")["status"],
+        0
+    );
+}

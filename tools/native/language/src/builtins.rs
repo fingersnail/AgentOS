@@ -61,6 +61,7 @@ pub(crate) fn idx(x: i64, n: usize) -> R<usize> {
 fn typename(vm: &Vm, x: &V) -> String {
     match x {
         Fraction(..) => "Fraction",
+        Decimal(_) => "Decimal",
         Delta(_) => "timedelta",
         Stamp(_) => "datetime",
         Nil => "NoneType",
@@ -68,6 +69,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         F(_) => "float",
         I(_) => "int",
         S(_) => "str",
+        Path(_) => "PosixPath",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
             CsvWriter(..) => "writer",
@@ -109,6 +111,9 @@ fn floatstr(n: f64) -> String {
     s
 }
 pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
+    if matches!(a, Decimal(_)) || matches!(b, Decimal(_)) {
+        return Ok(decimal::operand(a)?.compare(decimal::operand(b)?));
+    }
     if (matches!(a, Fraction(..)) || matches!(b, Fraction(..)))
         && !matches!((a, b), (F(_), _) | (_, F(_)))
     {
@@ -117,7 +122,9 @@ pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
     if let (Stamp(x), Stamp(y)) = (a, b) {
         return Ok(x.cmp(y));
     }
-    if let (S(x), S(y)) = (a, b) {
+    if let (Path(x), Path(y)) = (a, b) {
+        Ok(x.split('/').cmp(y.split('/')))
+    } else if let (S(x), S(y)) = (a, b) {
         Ok(x.cmp(y))
     } else if let (I(x), I(y)) = (a, b) {
         Ok(x.cmp(y))
@@ -160,6 +167,7 @@ impl Vm<'_> {
         matches!(
             n,
             "fractions"
+                | "decimal"
                 | "itertools"
                 | "functools"
                 | "sqlite3"
@@ -182,6 +190,8 @@ impl Vm<'_> {
                 | "numpy.linalg"
                 | "os"
                 | "os.path"
+                | "pathlib"
+                | "shutil"
                 | "math"
                 | "sys"
                 | "__future__"
@@ -192,6 +202,7 @@ impl Vm<'_> {
         match v {
             Nil => false,
             I(x) | Fraction(x, _) => *x != 0,
+            Decimal(x) => x.0 != 0,
             B(b) => *b,
             F(f) => *f != 0.,
             S(s) => !s.is_empty(),
@@ -225,6 +236,8 @@ impl Vm<'_> {
             Stamp(d) => d.format("%Y-%m-%d %H:%M:%S")?,
             Nil => "None".into(),
             B(b) => if *b { "True" } else { "False" }.into(),
+            Decimal(x) if repr => format!("Decimal('{}')", x.decimal_string()),
+            Decimal(x) => x.decimal_string(),
             Fraction(a, b) if repr => format!("Fraction({a}, {b})"),
             Fraction(a, 1) => a.to_string(),
             Fraction(a, b) => format!("{a}/{b}"),
@@ -239,6 +252,8 @@ impl Vm<'_> {
                     .replace('\r', "\\r")
             ),
             S(s) => s.to_string(),
+            Path(s) if repr => format!("PosixPath({})", self.show(&S(s.clone()), true)?),
+            Path(s) => s.to_string(),
             Bytes(b) => {
                 let mut s = String::from("b'");
                 for &v in b.iter() {
@@ -325,6 +340,32 @@ impl Vm<'_> {
     pub fn items(&self, v: &V) -> R<Vec<V>> {
         match v {
             Obj(i) => match &self.arena[*i] {
+                File {
+                    path,
+                    pos,
+                    mode,
+                    closed,
+                } => {
+                    if *closed {
+                        return Err("ValueError: closed file".into());
+                    }
+                    if !mode.starts_with('r') && !mode.contains('+') {
+                        return Err("UnsupportedOperation: not readable".into());
+                    }
+                    let contents = self.fs.read(path)?;
+                    let tail = contents.get(pos.get()..).unwrap_or_default();
+                    let mut lines = vec![];
+                    for r in tail.split_inclusive(|b| *b == b'\n') {
+                        limited(lines.len() + 1, ITEMS)?;
+                        lines.push(if mode.contains('b') {
+                            Bytes(r.into())
+                        } else {
+                            V::text(source_text(r)?.replace("\r\n", "\n"))
+                        });
+                    }
+                    pos.set(contents.len());
+                    return Ok(lines);
+                }
                 Iter(xs, pos) => return Ok(xs[pos.replace(xs.len())..].to_vec()),
                 Data(t) => return t.values(),
                 Grid(g) => return g.items(),
@@ -420,11 +461,15 @@ impl Vm<'_> {
         if let Obj(i) = v
             && let Map(p) = &self.arena[i]
         {
-            return p
-                .iter()
-                .find(|(key, _)| *key == k)
-                .map(|(_, x)| x.clone())
-                .ok_or("KeyError".into());
+            if let Some((_, x)) = p.iter().find(|(key, _)| *key == k) {
+                return Ok(x.clone());
+            }
+            if let Some(factory) = self.factories.get(&i).cloned() {
+                let x = self.call(factory, vec![], Kw::new())?;
+                self.put(v, k, x.clone())?;
+                return Ok(x);
+            }
+            return Err("KeyError".into());
         }
         if let Slice(a, b, step) = k {
             if step == 0 {
@@ -472,6 +517,9 @@ impl Vm<'_> {
         Ok(a[idx(i, a.len())?].clone())
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if op == "/" && (matches!(&x, Path(_)) || matches!(&y, Path(_))) {
+            return paths::joined(&x, &y);
+        }
         match (&x, op, &y) {
             (Stamp(dt), "+", Delta(s)) | (Delta(s), "+", Stamp(dt)) => return dt.shift(*s),
             (Stamp(dt), "-", Delta(s)) => {
@@ -488,6 +536,11 @@ impl Vm<'_> {
         }
         if self.array(&x).is_some() || self.array(&y).is_some() {
             return self.array_bin(op, &x, &y);
+        }
+        if (matches!(x, Decimal(_)) || matches!(y, Decimal(_)))
+            && !matches!(op, "is" | "is not" | "in" | "not in")
+        {
+            return decimal::operand(&x)?.binary(op, decimal::operand(&y)?);
         }
         if matches!(x, Fraction(..)) || matches!(y, Fraction(..)) {
             if matches!(
@@ -622,6 +675,11 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Path(s) = &v
+            && let Some(x) = paths::attribute(s, name)?
+        {
+            return Ok(x);
+        }
         if let Stamp(d) = &v
             && let Some(part) = d.component(name)
         {
@@ -678,6 +736,7 @@ impl Vm<'_> {
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
                 "re.MULTILINE" | "re.M" => I(8),
+                "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" => V::text(name),
                 "re.IGNORECASE" | "re.I" => I(2),
                 "re.S" | "re.DOTALL" => I(16),
                 "re.X" | "re.VERBOSE" => I(64),
@@ -775,13 +834,28 @@ impl Vm<'_> {
         };
         self.alloc(File {
             path: p,
-            pos,
+            pos: pos.into(),
             mode: mode.into(),
             closed: false,
         })
     }
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        if let Path(s) = &v {
+            return self.path_method(s, n, a, kw);
+        }
         let x = || arg(&a, 0);
+        if let Decimal(value) = &v
+            && n == "quantize"
+            && a.len() == 1
+            && kw.keys().all(|k| k == "rounding")
+        {
+            let up = match kw.get("rounding").map(V::string).transpose()? {
+                None | Some("ROUND_HALF_EVEN") => false,
+                Some("ROUND_HALF_UP") => true,
+                _ => return Err("NotImplementedError: decimal rounding".into()),
+            };
+            return value.quantize(decimal::operand(x()?)?, up);
+        }
         if let Stamp(d) = &v
             && a.is_empty()
         {
@@ -841,7 +915,7 @@ impl Vm<'_> {
                     }
                     let path = path.clone();
                     let binary = mode.contains('b');
-                    let mut offset = *pos;
+                    let mut offset = pos.get();
                     let ret = match n {
                         "close" => {
                             self.close(v)?;
@@ -877,7 +951,8 @@ impl Vm<'_> {
                                 return Err("UnsupportedOperation: not writable".into());
                             }
                             if mode.starts_with('a') {
-                                offset = self.fs.files[&path].1.len()
+                                offset =
+                                    self.fs.files.get(&path).ok_or("FileNotFoundError")?.1.len()
                             }
                             let bytes = match x()? {
                                 Bytes(b) if binary => &b[..],
@@ -901,7 +976,7 @@ impl Vm<'_> {
                         _ => return Err(format!("AttributeError: file.{n}")),
                     };
                     if let File { pos, .. } = &mut self.arena[*i] {
-                        *pos = offset
+                        pos.set(offset)
                     }
                     return Ok(ret);
                 }
@@ -1106,6 +1181,14 @@ impl Vm<'_> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
         match n.split('.').next().unwrap_or("") {
+            "pathlib" | "shutil" => return self.path_call(n, a, kw),
+            "os" if matches!(
+                n,
+                "os.mkdir" | "os.makedirs" | "os.remove" | "os.rmdir" | "os.unlink" | "os.chmod"
+            ) =>
+            {
+                return self.path_call(n, a, kw);
+            }
             "re" => return self.re_call(n, a, kw),
             "hashlib" => return self.hash_call(n, a, kw),
             "sqlite3" => return self.connect(n, a, kw),
@@ -1127,6 +1210,23 @@ impl Vm<'_> {
             return Err(format!("TypeError: unsupported keyword for {n}"));
         }
         let value = match n {
+            "collections.defaultdict" if a.len() <= 1 => {
+                let map = self.alloc(Map(vec![]))?;
+                if let Some(factory) = a.first()
+                    && *factory != Nil
+                {
+                    if !matches!(factory, Builtin(_) | Method(..))
+                        && !matches!(factory,Obj(i) if matches!(self.arena[*i],Function(_)))
+                    {
+                        return Err("TypeError: first argument must be callable or None".into());
+                    }
+                    self.factories.insert(map.id()?, factory.clone());
+                }
+                map
+            }
+            "decimal.Decimal" if a.len() <= 1 => {
+                Decimal(decimal::Number::parse(a.first().unwrap_or(&I(0)))?)
+            }
             "fractions.Fraction" => return numbers::construct(&a),
             "iter" if a.len() == 1 => {
                 if let Obj(i) = x()?
@@ -1174,7 +1274,7 @@ impl Vm<'_> {
                 }
                 I(g.try_into().map_err(|_| "OverflowError: gcd")?)
             }
-            "os.path.abspath" if a.len() == 1 => V::text(self.fs.path(x()?.string()?)?),
+            "os.path.abspath" if a.len() == 1 => V::text(self.fs.path(x()?.filename()?)?),
             "bytes.fromhex" if a.len() == 1 => return hashing::unhex(x()?.string()?),
             op if op.starts_with("numpy.") => return self.numpy(n, a, kw),
             "print" => {
@@ -1484,7 +1584,7 @@ impl Vm<'_> {
                 {
                     return Err("LookupError: encoding".into());
                 }
-                self.open(x()?.string()?, mode)?
+                self.open(x()?.filename()?, mode)?
             }
             "os.getcwd" => V::text(&self.fs.cwd),
             "os.getenv" => self
@@ -1494,20 +1594,20 @@ impl Vm<'_> {
                 .map(V::text)
                 .unwrap_or_else(|| a.get(1).cloned().unwrap_or(Nil)),
             "os.path.exists" | "os.path.isfile" | "os.path.isdir" => {
-                let p = self.fs.path(x()?.string()?)?;
+                let p = self.fs.path(x()?.filename()?)?;
                 B((n != "os.path.isdir" && self.fs.files.contains_key(&p))
                     || (n != "os.path.isfile" && self.fs.dirs.contains_key(&p)))
             }
             "os.path.dirname" => V::text(
-                x()?.string()?
+                x()?.filename()?
                     .rsplit_once('/')
                     .map_or("", |t| if t.0.is_empty() { "/" } else { t.0 }),
             ),
-            "os.path.basename" => V::text(x()?.string()?.rsplit('/').next().unwrap_or_default()),
+            "os.path.basename" => V::text(x()?.filename()?.rsplit('/').next().unwrap_or_default()),
             "os.path.join" => {
                 let mut path = String::new();
                 for s in &a {
-                    let s = s.string()?;
+                    let s = s.filename()?;
                     if s.starts_with('/') {
                         path.clear()
                     } else if !path.is_empty() && !path.ends_with('/') {
@@ -1517,33 +1617,6 @@ impl Vm<'_> {
                     limited(path.len(), 4096)?
                 }
                 V::text(path)
-            }
-            "os.makedirs" | "os.mkdir" => {
-                let p = self.fs.path(x()?.string()?)?;
-                let mut d = p.as_str();
-                let mut dirs = vec![];
-                while !self.fs.dirs.contains_key(d) {
-                    if self.fs.files.contains_key(d) {
-                        return Err("FileExistsError".into());
-                    }
-                    dirs.push(d);
-                    d = parent(d)
-                }
-                if dirs.is_empty() && !kw.get("exist_ok").is_some_and(|v| self.truth(v)) {
-                    return Err("FileExistsError".into());
-                }
-                if dirs.len() > 1 && n == "os.mkdir" {
-                    return Err("FileNotFoundError".into());
-                }
-                for dir in dirs.into_iter().rev() {
-                    if self.fs.dirs[parent(dir)] & 0o300 != 0o300 {
-                        return Err("PermissionError".into());
-                    }
-                    limited(self.fs.dirs.len() + 1, 4096)?;
-                    self.fs.dirs.insert(dir.into(), 0o755);
-                    self.fs.new_dirs.insert(dir.into(), 0o755);
-                }
-                Nil
             }
             xname
                 if xname.ends_with("Error")
