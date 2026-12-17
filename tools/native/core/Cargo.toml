@@ -9,7 +9,6 @@ wagent-native-protocol.workspace = true
 wagent-native-language.workspace = true
 wagent-native-build.workspace = true
 wagent-native-data.workspace = true
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }

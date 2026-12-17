@@ -327,6 +327,31 @@ fn language_package_runs_through_dispatch_and_shell() {
     assert_ne!(reply(&r)["status"], 0);
 }
 #[test]
+fn wire_checks_ownership_version_encoding_and_ancestors() {
+    fn run(r: Value) -> Response {
+        let bytes = serde_json::to_vec(&r).unwrap();
+        serde_json::from_slice(&dispatch(&bytes)).unwrap()
+    }
+    let mut req = json!({"v":1,"cwd":"/w","argv":["cat"],"stdin_b64":"AP8="});
+    let ok = run(req.clone());
+    assert_eq!((ok.status, ok.stdout_b64.as_str()), (0, "AP8="));
+    for bad in ["AP8", "AP9=", "====", "%%=="] {
+        req["stdin_b64"] = json!(bad);
+        assert_eq!(run(req.clone()).status, 2);
+    }
+    req["stdin_b64"] = json!("");
+    req["files"] = json!({"/a/../b":{"mode":420,"data_b64":""}});
+    assert_eq!(run(req.clone()).status, 2);
+    req["files"] = json!({});
+    req["v"] = json!(2);
+    assert_eq!(run(req.clone()).status, 2);
+    req["v"] = json!(1);
+    req["argv"] = json!(["not-installed"]);
+    assert_eq!(invoke(&serde_json::to_vec(&req).unwrap()), None);
+    assert_eq!(run(req).status, 127);
+}
+
+#[test]
 fn wire_environment_cannot_claim_process_identity() {
     let request = json!({"v":1,"argv":["python3","-c","import os; print(os.getpid())"],
                          "cwd":"/w","env":{"PID":"2","PPID":"1"},"pid":2});

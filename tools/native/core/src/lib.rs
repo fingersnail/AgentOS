@@ -10,7 +10,7 @@ use alloc::{
     vec::Vec,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use serde::{Deserialize, Serialize};
+use wagent_native_protocol::{self as protocol, File, Request, Response};
 mod clock;
 mod commands;
 mod files;
@@ -193,16 +193,7 @@ struct Context<'a> {
     delay: Option<u64>,
 }
 fn check_path(path: &str) -> Result<()> {
-    if path == "/" {
-        return Ok(());
-    }
-    if path.len() > 4096
-        || !path.starts_with('/')
-        || path.contains('\0')
-        || path[1..]
-            .split('/')
-            .any(|s| matches!(s, "" | "." | "..") || s.len() > 255)
-    {
+    if !protocol::valid_path(path) {
         return Err("invalid absolute path".into());
     }
     Ok(())
@@ -320,35 +311,6 @@ impl Context<'_> {
         }
     }
 }
-#[derive(Serialize, Deserialize, Clone)]
-struct File {
-    mode: u16,
-    data_b64: String,
-}
-#[derive(Serialize, Deserialize, Default)]
-struct Request {
-    v: u8,
-    argv: Vec<String>,
-    cwd: String,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
-    stdin_b64: String,
-    #[serde(default)]
-    files: BTreeMap<String, File>,
-    #[serde(default)]
-    dirs: BTreeMap<String, u16>,
-}
-#[derive(Default, Serialize, Deserialize)]
-struct Response {
-    v: u8,
-    status: i32,
-    stdout_b64: String,
-    stderr_b64: String,
-    writes: BTreeMap<String, File>,
-    mkdirs: BTreeMap<String, u16>,
-    removes: Vec<String>,
-}
 #[derive(Default)]
 struct Memory {
     files: BTreeMap<String, (u16, Vec<u8>)>,
@@ -460,7 +422,7 @@ impl Workspace for Memory {
     }
 }
 fn decode(s: &str) -> Result<Vec<u8>> {
-    B64.decode(s).map_err(|_| "invalid base64".into())
+    protocol::decode(s, 2 * MAX_BYTES).map_err(|_| "invalid base64".into())
 }
 impl Memory {
     fn load(&mut self, r: &mut Request) -> Result<()> {
@@ -472,13 +434,13 @@ impl Memory {
         }
         for (p, &mode) in &self.dirs {
             check_path(p)?;
-            if mode > 0o7777 {
+            if !protocol::valid_mode(mode) {
                 return Err("invalid mode".into());
             }
         }
         for (p, f) in core::mem::take(&mut r.files) {
             check_path(&p)?;
-            if f.mode > 0o7777 || self.dirs.contains_key(&p) {
+            if !protocol::valid_mode(f.mode) || self.dirs.contains_key(&p) {
                 return Err("invalid file".into());
             }
             self.files.insert(p, (f.mode, decode(&f.data_b64)?));
@@ -537,10 +499,8 @@ pub fn dispatch(request: &[u8]) -> Vec<u8> {
 }
 fn wire(request: &[u8], all: bool) -> Option<Vec<u8>> {
     let mut fs = Memory::default();
-    let parsed = (request.len() <= 2 * MAX_BYTES)
-        .then(|| serde_json::from_slice::<Request>(request).ok())
-        .flatten();
-    let Some(mut r) = parsed.filter(|r| r.v == 1 && !r.argv.is_empty()) else {
+    let parsed = protocol::parse_request(request, 2 * MAX_BYTES).ok();
+    let Some(mut r) = parsed.filter(|r| !r.argv.is_empty()) else {
         return Some(fs.finish(Output::error(2, "invalid v1 request")));
     };
     if !all && !commands::owns(&r.argv[0]) {
