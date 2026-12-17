@@ -89,6 +89,15 @@ async def main():
     await asyncio.gather(child(2),child(3))
 asyncio.run(main())' & p=$!; sleep 0.5; kill -INT "$p"; wait "$p"; echo "$?"`, 'KeyboardInterrupt\n130\n');
   yield* check('cat released-2 released-3', '23');
+  yield* check(`python3 -c 'import asyncio, inspect
+async def current():
+    return asyncio.get_running_loop()
+with asyncio.Runner() as r:
+    loop=r.run(current())
+    print(loop is r.run(current()))
+print(loop.is_closed())
+for f in [asyncio.Runner.run, asyncio.Runner._on_sigint]:
+    print(f.__name__, f.__name__ in inspect.getsource(f))'`, 'True\nTrue\nrun True\n_on_sigint True\n');
   return 'calls-ok';
 }
 
@@ -111,10 +120,10 @@ await runScenario('native-tools', {
   runSequence:boot => fixedBatch(boot, cases, {
     files:{},
     afterGateway:async (_guest, tasks) => {
-      assert.deepEqual(tasks.map(t => t.outcomes.length), [7,10]);
+      assert.deepEqual(tasks.map(t => t.outcomes.length), [10,12]);
       assert(tasks.every(t => t.outcomes.every(o => o.tool === 'native_run')));
     }
   })
 }, {hostPort, cwd:process.cwd(), runner:resolve('tools/run-qemu.sh'), kernel:resolve(process.argv[2]),
     timeoutMs:120000, onEvidence:() => {}});
-console.log('17 native worker commands passed');
+console.log('22 native worker commands passed');

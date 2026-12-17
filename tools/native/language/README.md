@@ -76,6 +76,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * Coroutines support async def, await as a statement or direct assignment
   or return, asyncio.run, create_task, gather, sleep, Event and Semaphore,
   task cancellation, exception propagation and asynchronous cleanup.
+  asyncio.run uses the embedded Python Runner. Repeated Runner.run calls
+  share a loop and pending work. Closing it cancels and drains its remaining
+  tasks. A pending task belongs to a single loop. There is no support for
+  loop factories, debug settings, contextvars or scheduling on a stopped loop.
+  Synchronous with calls source-defined __enter__ and __exit__ methods.
+  Exception exits supply the type and value but no traceback object.
   The default entry supports cooperative yields with sleep(0). Positive
   waits and time.monotonic need invoke_timed or a session with a Timer
   supplied by the embedding activity. Without it the request fails.
@@ -199,7 +205,8 @@ exclusive VM lease. Two independent workers use generated inputs and no
 tool volume. The worker test covers real pipes, files, permissions, array
 operations, a positive asynchronous wait, regular expressions, binary fields,
 least squares, separate SQLite connections, self-interruption, a background child
-receiving SIGINT, cleanup files and exit codes.
+receiving SIGINT, cleanup files, interactive prompts, class comparisons,
+loop reuse, method inspection and exit codes.
 
 ```sh
 python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"
@@ -223,8 +230,12 @@ comprehensions and missing exports.
 The inspect subset supports signature display for source functions with
 ordinary parameters, common type expressions, postponed annotations and
 definition-time defaults. It exposes isfunction and iscoroutinefunction.
-It does not recover the source of native operators or implement the full
-Signature API. Use tests/signature.py for CPython comparisons.
+getsource reads the definition span of an interpreted function or method
+from its parsed file, including the Python runner that dispatches SIGINT.
+It cannot recover the source of Rust operators, interactive cells or lambdas.
+The native implementation has its own source text. It does not implement
+the entire Signature API. Use tests/signature.py and tests/runners.py for
+CPython comparisons.
 
 Run tests/iteration.py to compare partial consumption, generator cleanup,
 exceptions and deque traversal.

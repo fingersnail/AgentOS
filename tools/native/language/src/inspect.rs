@@ -65,7 +65,11 @@ impl Vm<'_> {
         if !kw.is_empty() {
             return Err("NotImplementedError: inspect options".into());
         }
-        let Some(Function(f)) = v.id().ok().map(|i| &self.arena[i]) else {
+        let id = match v {
+            Bound(_, f) if n != "inspect.isfunction" => Some(*f),
+            _ => v.id().ok(),
+        };
+        let Some(Function(f)) = id.map(|i| &self.arena[i]) else {
             return match n {
                 "inspect.isfunction" | "inspect.iscoroutinefunction" => Ok(B(false)),
                 _ => Err("TypeError: expected Python function".into()),
@@ -74,12 +78,26 @@ impl Vm<'_> {
         match n {
             "inspect.isfunction" => return Ok(B(true)),
             "inspect.iscoroutinefunction" => return Ok(B(f.async_)),
+            "inspect.getsource" => {
+                let (src, span) = f
+                    .decl
+                    .source
+                    .clone()
+                    .ok_or("OSError: could not get source code")?;
+                self.charge(span.len())?;
+                return Ok(V::text(&src[span]));
+            }
             "inspect.signature" => {}
             _ => return Err(format!("NotImplementedError: {n}")),
         }
         let mut s = String::from("(");
         let decl = &f.decl;
-        for (i, (name, default)) in f.args.iter().enumerate() {
+        for (i, (name, default)) in f
+            .args
+            .iter()
+            .skip(usize::from(matches!(v, Bound(..))))
+            .enumerate()
+        {
             if i > 0 {
                 s.push_str(", ")
             }

@@ -6,7 +6,6 @@ use core::cmp::Ordering;
 // which check for an optional dependency without ever calling it.
 fn exported(module: &str, name: &str) -> bool {
     let names = match module {
-        "asyncio" => "CancelledError Event Semaphore create_task gather get_running_loop run sleep",
         "base64" => "b64encode b64decode",
         "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
         "collections" => "defaultdict deque",
@@ -18,7 +17,7 @@ fn exported(module: &str, name: &str) -> bool {
         "functools" => "reduce",
         "hashlib" => "pbkdf2_hmac sha256",
         "itertools" => "chain",
-        "inspect" => "signature isfunction iscoroutinefunction",
+        "inspect" => "getsource signature isfunction iscoroutinefunction",
         "json" => "dump dumps load loads",
         "math" => "ceil cos exp fabs floor gcd isfinite isnan log sin sqrt",
         "numpy" => {
@@ -1103,11 +1102,44 @@ impl Vm<'_> {
         }
         Ok(Method(Box::new(v), name.into()))
     }
-    pub fn enter(&mut self, v: &V) -> R<()> {
+    pub fn enter(&mut self, v: &V) -> R<(V, Option<V>)> {
         if matches!(self.arena[v.id()?], File { .. }) {
-            Ok(())
+            return Ok((v.clone(), None));
+        }
+        // Look up both methods before acquisition, including the exit
+        // method that must run even if binding the target later fails.
+        let enter = self
+            .special(v, "__enter__")
+            .ok_or("TypeError: not a context manager")?;
+        let exit = self
+            .special(v, "__exit__")
+            .ok_or("TypeError: not a context manager")?;
+        Ok((self.call(enter, vec![], Kw::new())?, Some(exit)))
+    }
+    pub fn exit_context(&mut self, manager: V, exit: Option<V>, flow: R<Flow>) -> R<Flow> {
+        let Some(method) = exit else {
+            self.close(manager)?;
+            return flow;
+        };
+        let args = if let Err(error) = &flow {
+            let kind = error.split(':').next().unwrap_or("");
+            vec![Builtin(kind.into()), Exc(error.clone()), Nil]
         } else {
-            Err("TypeError: not a context manager".into())
+            vec![Nil, Nil, Nil]
+        };
+        let old = flow
+            .as_ref()
+            .err()
+            .map(|e| core::mem::replace(&mut self.exc, e.clone()));
+        let value = self.call(method, args, Kw::new());
+        if let Some(previous) = old {
+            self.exc = previous;
+        }
+        let result = value?;
+        if flow.is_err() && self.truth(&result) && self.left > 0 && self.budget > 0 {
+            Ok(Flow::Next)
+        } else {
+            flow
         }
     }
     pub fn close(&mut self, v: V) -> R<()> {

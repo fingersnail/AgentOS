@@ -61,6 +61,9 @@ pub enum E {
 }
 #[derive(Debug, Default)]
 pub struct Declaration {
+    // One immutable copy per source file. Bound methods and closures can
+    // outlive a module binding without confusing two definitions of a name.
+    pub source: Option<(Rc<str>, core::ops::Range<usize>)>,
     pub generator: bool,
     pub name: String,
     pub deferred: bool,
@@ -90,12 +93,24 @@ pub enum Stmt {
 fn atom(x: &str) -> Ex {
     Rc::new(E::Atom(x.into()))
 }
-fn lex(s: &str) -> R<Vec<String>> {
-    scan(s, false)?.ok_or_else(|| "SyntaxError: incomplete input".into())
+struct Tokens {
+    t: Vec<String>,
+    // Index of logical newline token, start and end in normalized source.
+    lines: Vec<(usize, usize, usize)>,
+    source: Option<Rc<str>>,
 }
-fn scan(s: &str, partial: bool) -> R<Option<Vec<String>>> {
+fn lex(s: &str, file: bool) -> R<Tokens> {
+    scan(s, false, file)?.ok_or_else(|| "SyntaxError: incomplete input".into())
+}
+fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
+    let mut lines = Vec::new();
+    let mut first = 0;
     limited(s.len(), MAX / 2)?;
-    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut s = s.replace("\r\n", "\n").replace('\r', "\n");
+    // Source inspection follows the line cache's newline convention.
+    if file && !s.ends_with('\n') {
+        s.push('\n');
+    }
     let b = s.as_bytes();
     let mut i = 0;
     let mut nesting = 0;
@@ -105,6 +120,7 @@ fn scan(s: &str, partial: bool) -> R<Option<Vec<String>>> {
     while i < b.len() {
         limited(t.len(), ITEMS)?;
         if new && nesting == 0 {
+            first = i;
             let mut n = 0;
             while matches!(b.get(i), Some(b' ' | b'\t')) {
                 n += if b[i] == 9 { 8 - n % 8 } else { 1 };
@@ -143,6 +159,9 @@ fn scan(s: &str, partial: bool) -> R<Option<Vec<String>>> {
             b'\n' => {
                 i += 1;
                 if !new && nesting == 0 {
+                    if file {
+                        lines.push((t.len(), first, i));
+                    }
                     t.push("\n".into())
                 }
                 new = true;
@@ -227,12 +246,19 @@ fn scan(s: &str, partial: bool) -> R<Option<Vec<String>>> {
         return Err("SyntaxError: unclosed delimiter".into());
     }
     if !new {
+        if file {
+            lines.push((t.len(), first, i));
+        }
         t.push("\n".into())
     }
     for _ in 1..indent.len() {
         t.push("<dedent>".into())
     }
-    Ok(Some(t))
+    Ok(Some(Tokens {
+        t,
+        lines,
+        source: file.then(|| Rc::from(s)),
+    }))
 }
 fn unquote(token: &str, raw: bool) -> R<String> {
     let n = if token.starts_with("\"\"\"") || token.starts_with("'''") {
@@ -290,15 +316,20 @@ struct P {
     generator: Option<bool>,
     deferred: bool,
     t: Vec<String>,
+    lines: Vec<(usize, usize, usize)>,
+    source: Option<Rc<str>>,
     i: usize,
     depth: usize,
 }
 pub fn parse(s: &str) -> R<Block> {
-    parse_tokens(lex(s)?)
+    parse_tokens(lex(s, false)?)
+}
+pub(super) fn parse_file(s: &str) -> R<Block> {
+    parse_tokens(lex(s, true)?)
 }
 
 pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Block>> {
-    let Some(tokens) = scan(s, !eof)? else {
+    let Some(tokens) = scan(s, !eof, false)? else {
         return Ok(None);
     };
     // An empty physical line terminates an interactive compound statement.
@@ -306,7 +337,7 @@ pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Bloc
     if !eof
         && !*suite
         && matches!(
-            tokens.first().map(String::as_str),
+            tokens.t.first().map(String::as_str),
             Some("if" | "while" | "for" | "try" | "class" | "def" | "with" | "async")
         )
     {
@@ -316,10 +347,12 @@ pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Bloc
     parse_tokens(tokens).map(Some)
 }
 
-fn parse_tokens(t: Vec<String>) -> R<Block> {
+fn parse_tokens(Tokens { t, lines, source }: Tokens) -> R<Block> {
     P {
         generator: None,
         deferred: false,
+        lines,
+        source,
         t,
         i: 0,
         depth: 0,
@@ -628,7 +661,9 @@ impl P {
             let mut p = P {
                 generator: None,
                 deferred: self.deferred,
-                t: lex(src.trim().trim_end_matches("!r"))?,
+                t: lex(src.trim().trim_end_matches("!r"), false)?.t,
+                lines: Vec::new(),
+                source: None,
                 i: 0,
                 depth: self.depth,
             };
@@ -717,6 +752,7 @@ impl P {
             if self.take("\n") {
                 continue;
             }
+            let head = self.i;
             let async_ = self.take("async");
             let st = if !async_ && self.take("class") {
                 let name = self.id()?;
@@ -763,6 +799,14 @@ impl P {
                 }
                 let outer = self.generator.replace(false);
                 let body = self.suite()?;
+                if let Some(source) = &self.source {
+                    let first = self.lines.partition_point(|l| l.0 < head);
+                    let end = self.lines.partition_point(|l| l.0 < self.i);
+                    if first < end {
+                        decl.source =
+                            Some((source.clone(), self.lines[first].1..self.lines[end - 1].2));
+                    }
+                }
                 decl.generator = self.generator == Some(true);
                 self.generator = outer;
                 if decl.generator && async_ {

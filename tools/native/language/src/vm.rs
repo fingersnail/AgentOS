@@ -361,7 +361,14 @@ impl<'a> Vm<'a> {
         };
         self.argv.extend(args.cloned());
         self.define("__name__", V::text("__main__"));
-        let result = syntax::parse(&src).and_then(|block| self.run(&block));
+        let result =
+            if matches!(self.lookup("__file__"), Some(S(path)) if path.as_ref() != "<stdin>") {
+                self.charge(src.len())?;
+                syntax::parse_file(&src)
+            } else {
+                syntax::parse(&src)
+            }
+            .and_then(|block| self.run(&block));
         if interactive {
             match result {
                 Ok(Next) => {}
@@ -458,6 +465,9 @@ impl<'a> Vm<'a> {
         if self.modules.contains_key(m) {
             return Ok(Module(m.into()));
         }
+        if m == "asyncio" {
+            return self.import_asyncio();
+        }
         if self.native_module(m) {
             return Ok(Module(m.into()));
         }
@@ -470,11 +480,36 @@ impl<'a> Vm<'a> {
                 return Ok(Module(m.into()));
             }
         }
-        let block = syntax::parse(&source(self.fs.read(&path)?)?)?;
+        let src = source(self.fs.read(&path)?)?;
+        self.charge(src.len())?;
+        let block = syntax::parse_file(&src)?;
+        self.run_module(m, &path, outer, &block)
+    }
+    fn import_asyncio(&mut self) -> R<V> {
+        let src = include_str!("runner.py");
+        self.charge(src.len() * 8)?;
+        let block = syntax::parse_file(src)?;
+        self.run_module("asyncio", "<native>/asyncio.py", None, &block)
+    }
+    fn run_module(
+        &mut self,
+        m: &str,
+        path: &str,
+        outer: Option<(&str, &str)>,
+        block: &Block,
+    ) -> R<V> {
         let old = self.at;
         self.at = self.scopes.len();
         self.scopes.push(Scope::default());
         self.modules.insert(m.into(), self.at);
+        if m == "asyncio" {
+            for key in
+                "CancelledError Event Semaphore create_task gather get_running_loop sleep _new_loop"
+                    .split_whitespace()
+            {
+                self.define(key, Builtin(format!("asyncio.{key}")));
+            }
+        }
         self.define("__name__", V::text(m));
         let package = if path.ends_with("/__init__.py") {
             m
@@ -483,7 +518,7 @@ impl<'a> Vm<'a> {
         };
         self.define("__package__", V::text(package));
         self.define("__file__", V::text(path));
-        let res = self.run(&block);
+        let res = self.run(block);
         self.at = old;
         if res.is_err() {
             self.modules.remove(m);
@@ -634,17 +669,19 @@ impl<'a> Vm<'a> {
                 }
                 T::With(items, b, false) => {
                     let mut resources = vec![];
-                    for (e, name) in items {
-                        let val = self.eval(e)?;
-                        self.enter(&val)?;
-                        if let Some(a) = name {
-                            self.assign(a, val.clone())?
+                    let mut res = (|| {
+                        for (e, name) in items {
+                            let manager = self.eval(e)?;
+                            let (val, exit) = self.enter(&manager)?;
+                            resources.push((manager, exit));
+                            if let Some(a) = name {
+                                self.assign(a, val)?;
+                            }
                         }
-                        resources.push(val)
-                    }
-                    let res = self.run(b);
-                    for v in resources.into_iter().rev() {
-                        self.close(v)?
+                        self.run(b)
+                    })();
+                    for (manager, exit) in resources.into_iter().rev() {
+                        res = self.exit_context(manager, exit, res);
                     }
                     res?
                 }

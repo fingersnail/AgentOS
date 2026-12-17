@@ -597,8 +597,11 @@ print(fetch.__name__,inspect.iscoroutinefunction(fetch),inspect.isfunction(fetch
         success(src),
         "(rows: 'list[tuple[int, str]]', n: 'int' = 3) -> 'None'\nfetch True True\n"
     );
-    let v = run("import inspect\nprint(inspect.getsource)");
-    assert!(stream(&v, "stderr_b64").contains("AttributeError"));
+    // Interactive code and Rust primitives have no source file.
+    let v = run("import inspect\ndef f(): pass\nprint(inspect.getsource(f))");
+    assert!(stream(&v, "stderr_b64").contains("OSError"));
+    let v = run("import inspect\nprint(inspect.getsource(len))");
+    assert!(stream(&v, "stderr_b64").contains("TypeError"));
 }
 #[test]
 fn generator_suspends_retains_bindings_and_runs_finally() {
@@ -1010,4 +1013,68 @@ fn interactive_transcript_preserves_state_after_failures_and_stops_at_exit() {
     assert_eq!(stream(&reply, "stdout_b64"), "4\n5\n");
     assert!(stream(&reply, "stderr_b64").contains("ValueError"));
     assert_eq!(reply["writes"], json!({}));
+}
+
+#[test]
+fn runner_executes_its_visible_source_and_retains_pending_work() {
+    let src = r#"import asyncio, inspect
+for fn in [asyncio.Runner.run, asyncio.Runner._on_sigint]:
+    print(inspect.getsource(fn),end="")
+async def child():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await asyncio.sleep(0)
+        print("closed")
+async def start():
+    return asyncio.create_task(child())
+async def other():
+    return asyncio.get_running_loop()
+with asyncio.Runner() as r:
+    t=r.run(start())
+    print(r.get_loop() is r.run(other()), t.done())
+print(t.cancelled())"#;
+    let runner = include_str!("runner.py");
+    let run = runner
+        .split_once("    def run(")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    let interrupt = runner
+        .split_once("    def _on_sigint(")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    assert_eq!(
+        success(src),
+        format!("    def run({run}\n    def _on_sigint({interrupt}\nTrue False\nclosed\nTrue\n")
+    );
+}
+#[test]
+fn runner_dispatches_real_signal_callback_and_unwinds_with_on_binding_error() {
+    let code = r#"import signal, asyncio
+real=asyncio.Runner._on_sigint
+def handler(self, signum, frame, main_task):
+    print("signal", signum)
+    return real(self,signum,frame,main_task)
+asyncio.Runner._on_sigint=handler
+async def interrupt():
+    signal.raise_signal(signal.SIGINT)
+    await asyncio.sleep(0)
+try:
+    asyncio.run(interrupt())
+except KeyboardInterrupt:
+    print("handled")
+runner=asyncio.Runner()
+loop=runner.get_loop()
+try:
+    with runner, open("missing"):
+        pass
+except FileNotFoundError:
+    print(loop.is_closed())"#;
+    assert_eq!(success(code), "signal 2\nhandled\nTrue\n");
 }
