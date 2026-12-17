@@ -232,13 +232,13 @@ impl Context<'_> {
                 }
             }
         }
-        let mut script = if python {
+        let mut staged = if python {
             self.python_inputs(argv, stdin, &mut paths)?
         } else {
             if let Some((p, _)) = &executable {
                 paths.insert(p.clone());
             }
-            executable
+            executable.into_iter().collect()
         };
         for (i, s) in argv.iter().enumerate().skip(1).take_while(|_| !sql) {
             if python && matches!(argv[i - 1].as_str(), "-c" | "-m") {
@@ -297,8 +297,8 @@ impl Context<'_> {
                             .checked_add(st.len)
                             .filter(|n| *n <= if python { 2 * MAX_BYTES } else { MAX_BYTES })
                             .ok_or("package input limit")?;
-                        let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
-                            B64.encode(script.take().unwrap().1)
+                        let data_b64 = if let Some(bytes) = staged.remove(&p) {
+                            B64.encode(bytes)
                         } else {
                             let data = self.read(&p)?;
                             if sql && let Ok(script) = core::str::from_utf8(&data) {

@@ -125,8 +125,11 @@ python, python3, pip and pip3. The interpreter gets an activity cancellation
 predicate, stdin, argument files and exact input candidates from literal
 file operations and module names. The v1 bridge checks search, owner permissions
 and byte limits, then validates deltas against the current workspace. It does
-not scan the directory tree. Dynamically constructed input paths and transitive
-imports absent from this sparse view can still fail. The Python implementation
+not scan the directory tree. Literal import hints follow regular packages,
+relative modules and package entry points in the interpreter's search order,
+including `-S` and `-E`. A cyclic import loads each source into the adapter
+once. The limits are 128 sources, 4096 module path probes and 256 hints.
+Dynamic imports and computed input paths may still fail. The Python implementation
 is a subset. The bridge can pass a local wheel and locate installed modules
 under `.native/site-packages`. There is no network package fetch or binary
 extension loader. Each file is limited to 1 MiB and the Python input and

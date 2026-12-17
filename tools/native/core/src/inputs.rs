@@ -4,81 +4,213 @@
 use super::*;
 use alloc::collections::BTreeSet;
 
+/// Sparse lookup follows regular packages. A module path is scanned once,
+/// even with cyclic imports. Work and staged source have independent caps.
+#[derive(Default)]
+struct Imports {
+    roots: Vec<String>,
+    pending: BTreeMap<String, String>,
+    probes: usize,
+    lookups: usize,
+}
+
+impl Imports {
+    fn module(&mut self, ctx: &Context<'_>, name: &str) -> Result<bool> {
+        if name.len() > 255 || name.split('.').count() > 32 || !name.split('.').all(shell::ident) {
+            return Ok(false);
+        }
+        let mut part = String::new();
+        let mut package = false;
+        for field in name.split('.') {
+            if !part.is_empty() {
+                part.push('.');
+            }
+            part.push_str(field);
+            let stem = part.replace('.', "/");
+            package = false;
+            'search: for root in &self.roots {
+                for (suffix, is_package) in [("/__init__.py", true), (".py", false)] {
+                    self.lookups += 1;
+                    if self.lookups > 4096 {
+                        return Err("Python import lookup limit".into());
+                    }
+                    if let Ok(p) = ctx.path(&format!("{root}/{stem}{suffix}"))
+                        && ctx.fs.stat(&p)?.is_some_and(|s| !s.dir)
+                    {
+                        package = is_package;
+                        let parent = if package {
+                            &part
+                        } else {
+                            part.rsplit_once('.').map_or("", |v| v.0)
+                        };
+                        self.pending.entry(p).or_insert_with(|| parent.to_string());
+                        break 'search;
+                    }
+                }
+            }
+            if !package && part != name {
+                break;
+            }
+        }
+        Ok(package)
+    }
+
+    fn statement(&mut self, ctx: &Context<'_>, line: &str, package: &str) -> Result<()> {
+        let (base, names) = if let Some(names) = line.strip_prefix("import ") {
+            (String::new(), names)
+        } else if let Some((name, names)) = line
+            .strip_prefix("from ")
+            .and_then(|s| s.split_once(" import "))
+        {
+            let name = name.trim();
+            let tail = name.trim_start_matches('.');
+            let level = name.len() - tail.len();
+            let mut base = if level == 0 { "" } else { package };
+            if level > 32 || (level > 0 && base.is_empty()) {
+                return Ok(());
+            }
+            for _ in 1..level {
+                let Some((up, _)) = base.rsplit_once('.') else {
+                    return Ok(());
+                };
+                base = up;
+            }
+            let absolute = match (base, tail) {
+                ("", s) | (s, "") => s.to_string(),
+                _ => format!("{base}.{tail}"),
+            };
+            // Only regular packages can contribute child modules. Attributes
+            // on an ordinary .py file are resolved by the interpreter itself.
+            if !self.module(ctx, &absolute)? {
+                return Ok(());
+            }
+            (absolute, names)
+        } else {
+            return Ok(());
+        };
+        for item in names.split(',').take(32) {
+            let Some(name) = item
+                .trim_matches([' ', '(', ')'])
+                .split_ascii_whitespace()
+                .next()
+            else {
+                continue;
+            };
+            self.probes += 1;
+            if self.probes > 256 {
+                return Err("Python file hint limit".into());
+            }
+            let name = name.split([';', '#']).next().unwrap_or("");
+            if !shell::ident(name) && !base.is_empty() {
+                continue;
+            }
+            if base.is_empty() {
+                self.module(ctx, name)?;
+            } else {
+                self.module(ctx, &format!("{base}.{name}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Context<'_> {
     pub(super) fn python_inputs(
         &self,
         argv: &[String],
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
-    ) -> Result<Option<(String, Vec<u8>)>> {
-        let mut args = argv[1..]
-            .iter()
-            .map(String::as_str)
-            .skip_while(|v| matches!(*v, "-B" | "-u" | "-S" | "-E" | "--"));
-        let mut roots = vec![self.session.cwd.clone()];
-        roots.push(resolve(&self.session.cwd, ".native/site-packages")?);
-        if let Some(p) = self.session.env.get("PYTHONPATH") {
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut args = argv[1..].iter().map(String::as_str).peekable();
+        let (mut site, mut use_env) = (true, true);
+        while let Some(opt) = args.peek() {
+            match *opt {
+                "-S" => site = false,
+                "-E" => use_env = false,
+                "-B" | "-u" => {}
+                "--" => {
+                    args.next();
+                    break;
+                }
+                _ => break,
+            }
+            args.next();
+        }
+        let mut imports = Imports::default();
+        let main = args.next();
+        let mut staged = BTreeMap::new();
+        let cwd = &self.session.cwd;
+        if let Some(f) = main.filter(|f| !f.starts_with('-')) {
+            let p = self.path(f)?;
+            imports.roots.push(parent(&p).into());
+            imports.pending.insert(p, String::new());
+        } else {
+            imports.roots.push(cwd.clone());
+        }
+        if use_env && let Some(p) = self.session.env.get("PYTHONPATH") {
             for dir in p.split(':').take(16) {
-                if let Ok(root) = resolve(&self.session.cwd, dir) {
-                    roots.push(root);
+                if let Ok(root) = resolve(cwd, if dir.is_empty() { cwd } else { dir }) {
+                    imports.roots.push(root);
                 }
             }
         }
-        let mut pending = None;
-        let module = |name: &str,
-                      roots: &[String],
-                      paths: &mut BTreeSet<String>|
-         -> Result<Option<String>> {
-            if name.is_empty() || name.len() > 255 || !name.split('.').all(shell::ident) {
-                return Ok(None);
-            }
-            let stem = name.replace('.', "/");
-            for root in roots {
-                for ext in [".py", "/__init__.py"] {
-                    if let Ok(p) = self.path(&format!("{root}/{stem}{ext}"))
-                        && self.fs.stat(&p)?.is_some_and(|s| !s.dir)
-                    {
-                        paths.insert(p.clone());
-                        return Ok(Some(p));
-                    }
-                }
-            }
-            Ok(None)
-        };
-        let inline = match args.next() {
+        if site {
+            imports.roots.push(resolve(cwd, ".native/site-packages")?);
+        }
+        let inline = match main {
             Some("-c") => args.next().unwrap_or("").as_bytes(),
             None | Some("-") => stdin,
             Some("-m") => {
-                pending = module(args.next().unwrap_or(""), &roots, paths)?;
+                let name = args.next().unwrap_or("");
+                if imports.module(self, name)? {
+                    imports.module(self, &format!("{name}.__main__"))?;
+                }
                 &[][..]
             }
-            Some(f) if !f.starts_with('-') => {
-                pending = Some(self.path(f)?);
-                &[][..]
-            }
-            _ => return Ok(None),
+            _ => &[][..],
         };
-        let saved = if let Some(file) = pending {
-            if !self.fs.stat(&file)?.is_some_and(|s| !s.dir) {
-                return Ok(None);
+        self.python_hints(inline, "", paths, &mut imports)?;
+        let mut total = stdin.len();
+        while let Some((p, package)) = imports.pending.pop_first() {
+            if staged.contains_key(&p) {
+                continue;
             }
-            roots.insert(0, parent(&file).into());
-            paths.insert(file.clone());
-            let bytes = self.read(&file)?;
-            Some((file, bytes))
-        } else {
-            None
-        };
-        let source = saved.as_ref().map_or(inline, |s| s.1.as_slice());
+            if staged.len() >= 128 {
+                return Err("Python module limit".into());
+            }
+            if self.fs.cancelled() {
+                return Err("cancelled".into());
+            }
+            if !self.fs.stat(&p)?.is_some_and(|s| !s.dir) {
+                continue;
+            }
+            let bytes = self.read(&p)?;
+            total += bytes.len();
+            if total > 2 * MAX_BYTES {
+                return Err("package input limit".into());
+            }
+            self.python_hints(&bytes, &package, paths, &mut imports)?;
+            paths.insert(p.clone());
+            staged.insert(p, bytes);
+        }
+        Ok(staged)
+    }
+
+    fn python_hints(
+        &self,
+        source: &[u8],
+        package: &str,
+        paths: &mut BTreeSet<String>,
+        imports: &mut Imports,
+    ) -> Result<()> {
         let Ok(text) = core::str::from_utf8(source) else {
-            return Ok(saved);
+            return Ok(());
         };
-        let mut probes = 0;
         for line in text.lines() {
             if self.fs.cancelled() {
                 return Err("cancelled".into());
             }
-            if probes >= 256 || line.len() > MAX_BYTES {
+            if imports.probes >= 256 || line.len() > MAX_BYTES {
                 break;
             }
             let fields = line.trim_start();
@@ -88,7 +220,7 @@ impl Context<'_> {
             // evaluate a Python expression here.
             if !fields.starts_with('#') {
                 for (i, quote) in line.match_indices(['\'', '"']) {
-                    if probes >= 256 {
+                    if imports.probes >= 256 {
                         break;
                     }
                     let literal = &line[i + 1..];
@@ -110,7 +242,7 @@ impl Context<'_> {
                     if p.len() > 4096 || p.contains(['\\', '*', '?']) || p == "/" {
                         continue;
                     }
-                    probes += 1;
+                    imports.probes += 1;
                     let mut names = vec![];
                     if let Some((prefix, rest)) = p.split_once('{') {
                         let Some((variable, suffix)) = rest.split_once('}') else {
@@ -147,21 +279,11 @@ impl Context<'_> {
                     }
                 }
             }
-            if let Some(mods) = fields
-                .strip_prefix("import ")
-                .or_else(|| fields.strip_prefix("from "))
-            {
-                for m in mods.split(',').take(32) {
-                    if let Some(name) = m.split_ascii_whitespace().next() {
-                        probes += 1;
-                        module(name, &roots, paths)?;
-                    }
-                }
-            }
+            imports.statement(self, fields, package)?;
             // Only an explicit literal first argument is a candidate. Do not
             // evaluate expressions, expand globs or run Python during lookup.
             for (i, _) in line.match_indices('(') {
-                if probes >= 256 {
+                if imports.probes >= 256 {
                     break;
                 }
                 let call = line[..i]
@@ -194,7 +316,7 @@ impl Context<'_> {
                 if file.contains('\\') || !tail.trim_start().starts_with([',', ')']) {
                     continue;
                 }
-                probes += 1;
+                imports.probes += 1;
                 if let Ok(p) = self.path(file) {
                     if self.fs.stat(&p)?.is_some() {
                         paths.insert(p);
@@ -204,7 +326,7 @@ impl Context<'_> {
                 }
             }
         }
-        Ok(saved)
+        Ok(())
     }
 
     // Supply only the wheels matching the requested project in the named

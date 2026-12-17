@@ -87,6 +87,7 @@ function* packages() {
   completed(yield run("printf 'one\\nTWO\\n' | grep -n TWO | tr A-Z a-z"),0,'2:two\n');
   completed(yield run("echo 'Goal 6 = 6. Proof. reflexivity. Qed.' > t.v; coqc t.v && coqchk t.vo"),0,'');
   completed(yield run("echo seed > a; python3 -c \"print(open('a').read().strip())\""),0,'seed\n');
+  completed(yield run("mkdir calc; echo 'value=8' > calc/__init__.py; echo 'from . import more' > calc/__main__.py; echo 'from . import value' > calc/more.py; echo 'print(value+5)' >>calc/more.py; python3 -m calc"),0,'13\n');
   const fail = yield run("python3 -c 'import this_module_is_absent'");
   assert.notEqual(fail.exit_code,0);
   assert.match(fail.text,/ModuleNotFoundError/);
@@ -134,7 +135,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,10,5,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,11,5,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

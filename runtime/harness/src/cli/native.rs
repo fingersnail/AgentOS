@@ -303,7 +303,10 @@ impl Workspace for View<'_> {
     }
     fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
         let previous = self.stat(p)?;
-        let op = FileOperation::WriteWithMode { bytes: data.to_vec(), create_mode: mode };
+        let op = FileOperation::WriteWithMode {
+            bytes: data.to_vec(),
+            create_mode: mode,
+        };
         match self.file(p, op)? {
             FileResult::Completed { code: 0, .. } if previous.is_some_and(|s| s.mode != mode) => {
                 self.chmod(p, mode)

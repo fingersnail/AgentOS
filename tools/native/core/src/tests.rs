@@ -183,6 +183,25 @@ fn proof_package_checks_native_objects_and_rejects_false_claims() {
     assert!(bad["writes"].get("/w/num.vo").is_none());
 }
 #[test]
+fn sparse_python_packages_follow_relative_imports_with_a_bounded_read_set() {
+    let s = r#"mkdir -p src/eval/sub
+        echo 'seed=7' > src/eval/__init__.py
+        echo 'from .sub import worker' > src/eval/__main__.py
+        echo 'print(worker.total)' >> src/eval/__main__.py
+        echo '' > src/eval/sub/__init__.py
+        echo 'from .. import seed' > src/eval/sub/worker.py
+        echo 'total=seed+int(open("input").read())' >> src/eval/sub/worker.py
+        echo '12' > input
+        echo unused > src/eval/sub/untouched.py
+        chmod 000 src/eval/sub/untouched.py
+        export PYTHONPATH=src
+        python3 -B -m eval"#;
+    let r = sh(s);
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("19\n"));
+    assert_ne!(sh(&s.replace("-B", "-E"))["status"], 0);
+}
+#[test]
 fn language_package_runs_through_dispatch_and_shell() {
     let src = "print(open('source').read().strip())";
     let mut r = json!({"v":1,"cwd":"/w","argv":["python3","-B","-c",src],
