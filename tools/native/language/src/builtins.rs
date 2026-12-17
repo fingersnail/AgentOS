@@ -415,6 +415,13 @@ impl Vm<'_> {
             Obj(i) => {
                 let (l, r, pairs) = match &self.arena[*i] {
                     Grid(g) => return g.display(),
+                    Data(crate::data::Data::ParquetSchema(layout)) => return layout.render(),
+                    Data(crate::data::Data::Schema(fields)) => {
+                        return crate::parquet::arrow_schema(fields);
+                    }
+                    Data(crate::data::Data::Arrow(frame, fields)) => {
+                        return crate::parquet::show_table(frame, fields);
+                    }
                     Signature(s) => {
                         return Ok(if repr {
                             format!("<Signature {s}>")

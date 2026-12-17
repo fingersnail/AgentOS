@@ -331,7 +331,138 @@ fn column(file: &[u8], meta: &Field, field: &Field, n: usize) -> R<Vec<V>> {
     }
     Ok(out)
 }
-pub(crate) fn read(file: &[u8]) -> R<Frame> {
+/// Field ids and a group's physical name are file metadata, not Arrow types.
+/// Keep both representations so empty and all-null columns preserve their types.
+#[derive(Clone)]
+pub struct Layout {
+    pub fields: Schema,
+    group: String,
+    id: i32,
+    ids: Vec<i32>,
+}
+fn field_id(field: &Field) -> R<i32> {
+    match field.get(9) {
+        Err(_) => Ok(-1),
+        Ok(Field::N(id)) => i32::try_from(*id).map_err(|_| BAD.into()),
+        _ => Err(BAD.into()),
+    }
+}
+fn field_type(f: &Field) -> R<usize> {
+    let ty = f.num(1)?;
+    // Only annotate a byte array as text with the UTF8 converted type or
+    // STRING logical type. Don't report a physical integer as a timestamp.
+    match ty {
+        0 | 1 | 2 | 5 if f.get(6).is_err() && f.get(10).is_err() => Ok(ty),
+        6 if (f.get(6).is_ok() || f.get(10).is_ok())
+            && (f.get(6).is_err() || f.num(6)? == 0)
+            && (f.get(10).is_err() || f.get(10)?.get(1).is_ok()) =>
+        {
+            Ok(ty)
+        }
+        _ => Err(UNSUPPORTED.into()),
+    }
+}
+impl Layout {
+    fn parse(root: &Field, cols: &[Field]) -> R<Self> {
+        let mut fields = vec![];
+        let mut ids = vec![];
+        for field in cols {
+            let name = field.get(4)?.text()?.to_string();
+            let optional = field.num(3)?;
+            if optional > 1 || field.get(5).is_ok() {
+                return Err(UNSUPPORTED.into());
+            }
+            fields.push((name, field_type(field)?, optional != 0));
+            ids.push(field_id(field)?);
+        }
+        Ok(Self {
+            fields,
+            group: root.get(4)?.text()?.into(),
+            id: field_id(root)?,
+            ids,
+        })
+    }
+
+    pub fn render(&self) -> R<String> {
+        use core::fmt::Write;
+        // A native resource has no Python object address to expose.
+        let mut s = format!("required group field_id={} {} {{\n", self.id, self.group);
+        for ((name, ty, nullable), id) in self.fields.iter().zip(&self.ids) {
+            let kind = if *nullable { "optional" } else { "required" };
+            let (physical, annotation) = match ty {
+                0 => ("boolean", ""),
+                1 => ("int32", ""),
+                2 => ("int64", ""),
+                5 => ("double", ""),
+                6 => ("binary", " (String)"),
+                _ => return Err(UNSUPPORTED.into()),
+            };
+            writeln!(s, "  {kind} {physical} field_id={id} {name}{annotation};").unwrap();
+            limited(s.len(), MAX)?;
+        }
+        Ok(s + "}\n")
+    }
+}
+pub fn arrow_schema(fields: &Schema) -> R<String> {
+    let mut s = String::new();
+    for (name, ty, nullable) in fields {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s += name;
+        s += match ty {
+            0 => ": bool",
+            1 => ": int32",
+            2 => ": int64",
+            5 => ": double",
+            6 => ": string",
+            _ => return Err(UNSUPPORTED.into()),
+        };
+        if !nullable {
+            s += " not null";
+        }
+        limited(s.len(), MAX)?;
+    }
+    Ok(s)
+}
+pub fn show_table(f: &Frame, fields: &Schema) -> R<String> {
+    let mut out = format!("pyarrow.Table\n{}\n----", arrow_schema(fields)?);
+    for (j, name) in f.cols.iter().enumerate() {
+        out.push('\n');
+        out += name;
+        out += ": [[";
+        let len = f.rows.len();
+        let mut i = 0;
+        while i < len {
+            if i != 0 {
+                out.push(',');
+            }
+            if len > 11 && i == 5 {
+                out += "...";
+                i = len - 5;
+                continue;
+            }
+            match f.rows[i].get(j).ok_or(BAD)? {
+                Nil => out += "null",
+                B(b) => out += if *b { "true" } else { "false" },
+                I(v) => out += &v.to_string(),
+                F(v) => out += &v.to_string(),
+                S(v) => {
+                    out.push('"');
+                    out += v;
+                    out.push('"');
+                }
+                _ => return Err(UNSUPPORTED.into()),
+            }
+            i += 1;
+            limited(out.len(), MAX)?;
+        }
+        out += "]]";
+        limited(out.len(), MAX)?;
+    }
+    Ok(out)
+}
+pub(crate) fn read(file: &[u8]) -> R<(Frame, Layout)> {
     if file.len() < 12 || !file.starts_with(b"PAR1") || !file.ends_with(b"PAR1") {
         return Err(BAD.into());
     }
@@ -347,11 +478,13 @@ pub(crate) fn read(file: &[u8]) -> R<Frame> {
     }
     let rows = footer.num(3)?;
     limited(rows.saturating_mul(fields.len()), ITEMS)?;
+    let layout = Layout::parse(root, fields)?;
     let mut f = Frame {
-        cols: fields
+        cols: layout
+            .fields
             .iter()
-            .map(|v| Ok(v.get(4)?.text()?.into()))
-            .collect::<R<_>>()?,
+            .map(|(name, ..)| name.clone())
+            .collect(),
         rows: vec![],
     };
     for rg in footer.list(4)? {
@@ -376,7 +509,7 @@ pub(crate) fn read(file: &[u8]) -> R<Frame> {
     if f.rows.len() != rows {
         return Err(BAD.into());
     }
-    Ok(f)
+    Ok((f, layout))
 }
 
 fn var(mut n: usize, b: &mut Vec<u8>) {
@@ -449,6 +582,9 @@ pub fn write(frame: &Frame, fields: &Schema) -> R<Vec<u8>> {
         for row in &frame.rows {
             match (&row[i], ty) {
                 (Nil, _) if *opt => continue,
+                (I(k), 1) => {
+                    body.extend_from_slice(&i32::try_from(*k).map_err(|_| BAD)?.to_le_bytes())
+                }
                 (I(k), 2) => body.extend_from_slice(&k.to_le_bytes()),
                 (F(v), 5) => body.extend_from_slice(&v.to_le_bytes()),
                 (B(v), 0) => {
@@ -507,6 +643,45 @@ pub fn write(frame: &Frame, fields: &Schema) -> R<Vec<u8>> {
     Ok(out)
 }
 
+fn project(frame: &Frame, fields: &Schema) -> R<Frame> {
+    limited(fields.len().saturating_mul(frame.rows.len().max(1)), ITEMS)?;
+    let order = fields
+        .iter()
+        .map(|(name, ..)| frame.pos(name))
+        .collect::<R<Vec<_>>>()?;
+    let mut rows = Vec::with_capacity(frame.rows.len());
+    for input in &frame.rows {
+        let mut row = Vec::with_capacity(order.len());
+        for (&pos, (_, ty, optional)) in order.iter().zip(fields) {
+            let value = match &input[pos] {
+                Nil if *optional => Nil,
+                F(v) if v.is_nan() && *optional => Nil,
+                S(v) if *ty == 6 => S(v.clone()),
+                B(v) if *ty == 0 => B(*v),
+                I(v) if *ty == 2 || (*ty == 1 && i32::try_from(*v).is_ok()) => I(*v),
+                F(v) if matches!(ty, 1 | 2)
+                    && v.is_finite()
+                    && libm::trunc(*v) == *v
+                    && *v >= i64::MIN as f64
+                    && *v < -(i64::MIN as f64)
+                    && (*ty == 2 || i32::try_from(*v as i64).is_ok()) =>
+                {
+                    I(*v as i64)
+                }
+                I(v) if *ty == 5 && v.unsigned_abs() <= 1 << 53 => F(*v as f64),
+                F(v) if *ty == 5 && !v.is_nan() => F(*v),
+                _ => return Err("ValueError: incompatible Arrow field".into()),
+            };
+            row.push(value);
+        }
+        rows.push(row);
+    }
+    Ok(Frame {
+        cols: fields.iter().map(|(name, ..)| name.clone()).collect(),
+        rows,
+    })
+}
+
 use crate::data::Data;
 use Object::Data as D;
 impl Vm<'_> {
@@ -538,6 +713,10 @@ impl Vm<'_> {
                 let mut fields = vec![];
                 for v in self.items(x()?)? {
                     if let D(Data::Schema(s)) = &self.arena[v.id()?] {
+                        limited(fields.len().saturating_add(s.len()), ITEMS)?;
+                        if s.len() != 1 {
+                            return Err("TypeError: expected field".into());
+                        }
                         fields.extend(s.clone())
                     } else {
                         return Err("TypeError: expected fields".into());
@@ -546,17 +725,25 @@ impl Vm<'_> {
                 self.alloc(D(Data::Schema(fields)))
             }
             "pyarrow.Table.from_pandas" => {
-                let f = self.frame(x()?)?.clone();
+                if args.len() != 1
+                    || kw.keys().any(|key| {
+                        key != "schema" && !(key == "preserve_index" && kw[key] == B(false))
+                    })
+                {
+                    return Err(UNSUPPORTED.into());
+                }
+                let f = self.frame(x()?)?;
                 let schema = kw
                     .get("schema")
                     .ok_or("NotImplementedError: explicit schema required")?;
                 let D(Data::Schema(fields)) = &self.arena[schema.id()?] else {
                     return Err("TypeError: schema".into());
                 };
-                self.alloc(D(Data::Arrow(f, fields.clone())))
+                let result = project(f, fields)?;
+                self.alloc(D(Data::Arrow(result, fields.clone())))
             }
             "pyarrow.parquet.write_table" => {
-                if !kw.is_empty() {
+                if !kw.is_empty() || args.len() != 2 {
                     return Err(UNSUPPORTED.into());
                 }
                 let D(Data::Arrow(f, fields)) = &self.arena[x()?.id()?] else {
@@ -570,14 +757,17 @@ impl Vm<'_> {
             "pyarrow.parquet.ParquetFile"
             | "pyarrow.parquet.read_table"
             | "pandas.read_parquet" => {
-                if !kw.is_empty() {
+                if !kw.is_empty() || args.len() != 1 {
                     return Err(UNSUPPORTED.into());
                 }
-                let f = read(self.fs.read(&self.fs.path(x()?.string()?)?)?)?;
-                if n == "pandas.read_parquet" {
-                    self.table(f)
-                } else {
-                    self.alloc(D(Data::Arrow(f, vec![])))
+                let (f, layout) = read(self.fs.read(&self.fs.path(x()?.string()?)?)?)?;
+                match n {
+                    "pandas.read_parquet" => self.table(f),
+                    "pyarrow.parquet.ParquetFile" => {
+                        let table = self.alloc(D(Data::Arrow(f, layout.fields.clone())))?.id()?;
+                        self.alloc(D(Data::ParquetFile(table, Rc::new(layout))))
+                    }
+                    _ => self.alloc(D(Data::Arrow(f, layout.fields))),
                 }
             }
             _ => Err(format!("NotImplementedError: {n}")),

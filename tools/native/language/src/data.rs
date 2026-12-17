@@ -299,13 +299,13 @@ pub struct Frame {
     pub rows: Vec<Vec<V>>,
 }
 impl Frame {
-    fn pos(&self, n: &str) -> R<usize> {
+    pub(super) fn pos(&self, n: &str) -> R<usize> {
         self.cols
             .iter()
             .position(|k| k == n)
             .ok_or_else(|| format!("KeyError: {n}"))
     }
-    fn check(&self) -> R<()> {
+    pub(super) fn check(&self) -> R<()> {
         limited(
             self.rows.len().saturating_mul(self.cols.len().max(1)),
             ITEMS,
@@ -404,6 +404,8 @@ impl Frame {
 pub enum Data {
     Schema(crate::parquet::Schema),
     Arrow(Frame, crate::parquet::Schema),
+    ParquetFile(usize, Rc<crate::parquet::Layout>),
+    ParquetSchema(Rc<crate::parquet::Layout>),
     Frame(Frame),
     Series(Vec<V>),
     Iloc(usize),
@@ -413,6 +415,8 @@ impl Data {
         match self {
             Self::Schema(_) => "Schema",
             Self::Arrow(..) => "Table",
+            Self::ParquetFile(..) => "ParquetFile",
+            Self::ParquetSchema(_) => "ParquetSchema",
             Self::Frame(_) => "DataFrame",
             Self::Series(_) => "Series",
             Self::Iloc(_) => "iloc",
@@ -608,6 +612,31 @@ impl Vm<'_> {
     }
     pub fn data_attr(&mut self, i: usize, n: &str) -> R<V> {
         match &self.arena[i] {
+            D(Data::ParquetFile(_, layout)) if n == "schema" => {
+                return self.alloc(D(Data::ParquetSchema(layout.clone())));
+            }
+            D(Data::ParquetFile(_, layout)) if n == "schema_arrow" => {
+                return self.alloc(D(Data::Schema(layout.fields.clone())));
+            }
+            D(Data::Arrow(f, fields)) => match n {
+                "schema" => return self.alloc(D(Data::Schema(fields.clone()))),
+                "column_names" => return self.list(f.cols.iter().map(V::text).collect()),
+                "num_rows" => return Ok(I(f.rows.len() as i64)),
+                "num_columns" => return Ok(I(f.cols.len() as i64)),
+                _ => {}
+            },
+            D(Data::ParquetSchema(layout)) if n == "names" => {
+                return self.list(
+                    layout
+                        .fields
+                        .iter()
+                        .map(|(name, ..)| V::text(name))
+                        .collect(),
+                );
+            }
+            D(Data::Schema(fields)) if n == "names" => {
+                return self.list(fields.iter().map(|(name, ..)| V::text(name)).collect());
+            }
             D(Data::Frame(f)) => match n {
                 "empty" => return Ok(B(f.rows.is_empty() || f.cols.is_empty())),
                 "iloc" => return self.alloc(D(Data::Iloc(i))),
@@ -809,11 +838,15 @@ impl Vm<'_> {
     }
     pub fn data_method(&mut self, i: usize, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
+        if let D(Data::ParquetFile(table, _)) = &self.arena[i] {
+            return if n == "read" && a.is_empty() && kw.is_empty() {
+                Ok(Obj(*table))
+            } else {
+                Err(format!("NotImplementedError: ParquetFile.{n}"))
+            };
+        }
         if let D(Data::Arrow(f, _)) = &self.arena[i] {
-            if n == "read" {
-                return Ok(Obj(i));
-            }
-            if n == "to_pydict" {
+            if n == "to_pydict" && a.is_empty() && kw.is_empty() {
                 let f = f.clone();
                 let mut items = vec![];
                 for (j, key) in f.cols.iter().enumerate() {

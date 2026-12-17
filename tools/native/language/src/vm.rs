@@ -180,6 +180,23 @@ impl<'a> Vm<'a> {
         Ok(())
     }
     pub fn alloc(&mut self, o: Object) -> R<V> {
+        // Arrow tables and schemas are retained by the arena. Charge the
+        // owned frame and labels even when the input was compressed, or a
+        // caller keeps reading the same file. Schema views share the layout.
+        match &o {
+            Data(data::Data::Arrow(frame, fields)) => {
+                frame.check()?;
+                self.charge((frame.rows.len() + 1) * (frame.cols.len() + 1) * 64)?;
+                self.charge(fields.iter().map(|(name, ..)| name.len() * 2).sum())?;
+            }
+            Data(data::Data::Schema(fields)) => {
+                self.charge(fields.iter().map(|(name, ..)| name.len() + 64).sum())?;
+            }
+            Data(data::Data::ParquetFile(_, layout)) => {
+                self.charge(layout.fields.iter().map(|(name, ..)| name.len() + 64).sum())?;
+            }
+            _ => {}
+        }
         let size = match &o {
             Seq(_, v) | Iter(v, _) => v.len(),
             Map(v) => v.len() * 2,

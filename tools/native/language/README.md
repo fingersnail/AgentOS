@@ -48,7 +48,11 @@ is safe Rust with no_std and alloc. No program stream is generated.
   parsing, normalization, inner joins, filtering, nullable conversions,
   grouping, column mapping and record conversion. The flat Parquet reader
   accepts plain and dictionary V1 pages, uncompressed or raw Snappy. The
-  writer emits uncompressed V1 columns with an explicit schema. Nested
+  writer emits uncompressed V1 columns with an explicit schema.
+  ParquetFile exposes schema, schema_arrow and read for flat boolean,
+  int32, int64, double and UTF-8 string columns. Schema output includes
+  field ids and nullability and omits the CPython object address. Table
+  display uses a single chunk and does not expose user metadata. Nested
   schemas, extension dtypes, full pandas indices, arbitrary formats and
   compression selection are unsupported.
 * An embedding application can own an Interpreter across complete input

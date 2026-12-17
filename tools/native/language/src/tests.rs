@@ -150,7 +150,19 @@ fn round_trip_parquet_and_truncation() {
         ],
     )
     .unwrap();
-    let result = parquet::read(&bytes).unwrap();
+    let (result, layout) = parquet::read(&bytes).unwrap();
+    assert_eq!(layout.fields[0], ("n".into(), 2, false));
+    assert_eq!(layout.fields[1], ("tag".into(), 6, true));
+    assert_eq!(
+        parquet::arrow_schema(&layout.fields).unwrap(),
+        "n: int64 not null\ntag: string\nok: bool not null"
+    );
+    assert!(
+        layout
+            .render()
+            .unwrap()
+            .contains("optional binary field_id=-1 tag (String)")
+    );
     assert_eq!(result.cols, f.cols);
     assert_eq!(result.rows, f.rows);
     for i in 0..bytes.len() {
