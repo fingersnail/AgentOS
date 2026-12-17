@@ -28,7 +28,18 @@ is safe Rust with no_std and alloc. No program stream is generated.
   context-managed files and a subset of builtins. Integers are signed 64 bit.
   This is a Python subset. Unsupported syntax, imports or calls can fail, and
   some signatures, representation details and exceptional behavior differ
-  from CPython. It does not generate Python bytecode.
+  from CPython.
+* python -m py_compile validates the supported grammar and emits the native
+  interpreter's versioned instruction tree in __pycache__/NAME.wagent-1.pyc.
+  It accepts multiple filenames, a list on stdin with - and quiet mode with -q.
+  Running python PATH.pyc loads the compiled instructions without reading
+  the source. Caches carry a SHA-256 checksum for damage detection. Loading
+  also checks opcode tags, lengths, nesting, control flow and memory use.
+  Sparse callers can use py_compile_inputs(argv, stdin) to discover the
+  source, cache directory and target, including existing cache metadata
+  needed for recompilation. Caches are executable code. This ABI cannot read or produce CPython
+  bytecode. Source inspection and automatic source import cache lookup
+  are unavailable in sourceless execution.
 * A class body has its own namespace. Source classes can define methods,
   default arguments, instance attributes, initialization, string conversion
   and direct equality or less-than comparisons. Bound methods keep their

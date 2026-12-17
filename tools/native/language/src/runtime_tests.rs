@@ -694,3 +694,114 @@ fn character_codes_use_scalars_and_single_bytes() {
         assert!(r.stderr.starts_with(kind.as_bytes()), "{expr}");
     }
 }
+
+#[test]
+fn native_cache_compiles_without_running_and_runs_without_source() {
+    let mut r = request(&["python3", "-m", "py_compile", "m.py"]);
+    let src = br#"from math import sqrt
+def squares(n):
+    return [i*i for i in range(n)]
+try:
+    print(squares(4), int(sqrt(36)))
+finally:
+    print('finished')
+"#;
+    r.files.insert(
+        "/work/m.py".into(),
+        NativeFile {
+            mode: 0o644,
+            data: src.to_vec(),
+        },
+    );
+    let mut result = ok(invoke_native(r, Context::default()).unwrap());
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.mkdirs["/work/__pycache__"], 0o755);
+    let path = "/work/__pycache__/m.wagent-1.pyc";
+    let cache = result.writes.remove(path).unwrap();
+    assert!(!cache.data.windows(src.len()).any(|s| s == src));
+    let mut run = request(&["python3", path]);
+    run.dirs.insert("/work/__pycache__".into(), 0o755);
+    run.files.insert(path.into(), cache);
+    let reply = ok(invoke_native(run.clone(), Context::default()).unwrap());
+    assert_eq!(reply.stdout, b"[0, 1, 4, 9] 6\nfinished\n");
+    run.files.get_mut(path).unwrap().data.pop();
+    let broken = invoke_native(run, Context::default()).unwrap();
+    assert_eq!(broken.status, 1);
+    assert!(broken.stderr.starts_with(b"ImportError"));
+}
+
+#[test]
+fn native_compile_checks_syntax_permissions_and_cancellation() {
+    for (src, mode, err) in [
+        ("if :\n pass", 0o755, "SyntaxError"),
+        ("return 1", 0o755, "SyntaxError"),
+        ("1 = 2", 0o755, "SyntaxError"),
+        ("def f(a,a): pass", 0o755, "SyntaxError"),
+        ("while True:\n break\ncontinue", 0o755, "SyntaxError"),
+        ("pass", 0o555, "PermissionError"),
+    ] {
+        let mut r = request(&["python", "-m", "py_compile", "bad.py"]);
+        r.dirs.insert("/work".into(), mode);
+        r.files.insert(
+            "/work/bad.py".into(),
+            NativeFile {
+                data: src.as_bytes().to_vec(),
+                mode: 0o644,
+            },
+        );
+        let x = invoke_native(r, Context::default()).unwrap();
+        assert_eq!(x.status, 1, "{src}");
+        assert!(
+            String::from_utf8_lossy(&x.stderr).contains(err),
+            "{:?}",
+            String::from_utf8_lossy(&x.stderr)
+        );
+        assert!(x.writes.is_empty() && x.mkdirs.is_empty());
+    }
+    let r = request(&["python", "-m", "py_compile", "missing.py"]);
+    let x = invoke_native(
+        r,
+        Context {
+            cancelled: &|| true,
+            ..Context::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(x.status, 130);
+    assert!(x.writes.is_empty());
+}
+
+#[test]
+fn repeated_compile_uses_sparse_inputs_and_preserves_private_permissions() {
+    let mut r = request(&["python3", "-B", "-m", "py_compile", "-"]);
+    r.stdin = b"secret.py\n".to_vec();
+    let hints = py_compile_inputs(&r.argv, &r.stdin).unwrap();
+    let cache = "__pycache__/secret.wagent-1.pyc";
+    assert_eq!(hints, ["__pycache__", cache, "secret.py"]);
+    assert!(
+        py_compile_inputs(
+            &request(&["python", "--", "-m", "py_compile", "x.py"]).argv,
+            b""
+        )
+        .unwrap()
+        .is_empty()
+    );
+    r.files.insert(
+        "/work/secret.py".into(),
+        NativeFile {
+            mode: 0o600,
+            data: b"print(1)\n".to_vec(),
+        },
+    );
+    let one = ok(invoke_native(r.clone(), Context::default()).unwrap());
+    let path = format!("/work/{cache}");
+    assert_eq!(one.writes[&path].mode, 0o600);
+    let first = one.writes[&path].data.clone();
+    r.dirs.extend(one.mkdirs);
+    r.files.extend(one.writes);
+    r.files.get_mut("/work/secret.py").unwrap().data = b"print(2)\n".to_vec();
+    let next = ok(invoke_native(r, Context::default()).unwrap());
+    assert!(next.mkdirs.is_empty());
+    assert_ne!(first, next.writes[&path].data);
+    assert_eq!(next.writes[&path].mode, 0o600);
+}

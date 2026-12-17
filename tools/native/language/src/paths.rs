@@ -170,7 +170,7 @@ impl Fs {
         }
         self.unlink(p, true)
     }
-    fn make_dirs(&mut self, p: &str, mode: u16, recursive: bool, ok: bool) -> R<()> {
+    pub(super) fn make_dirs(&mut self, p: &str, mode: u16, recursive: bool, ok: bool) -> R<()> {
         let mut d = p;
         let mut stack = vec![];
         while !self.dirs.contains_key(d) {

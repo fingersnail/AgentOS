@@ -25,6 +25,8 @@ mod rdf;
 mod tasks;
 
 mod builtins;
+mod bytecode;
+pub use bytecode::py_compile_inputs;
 mod codec;
 mod convex;
 mod data;

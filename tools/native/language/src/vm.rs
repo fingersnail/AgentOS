@@ -310,6 +310,7 @@ impl<'a> Vm<'a> {
             return self.console(!quiet);
         }
         let mut args = argv.iter().skip(i);
+        let mut cache = None;
         let src = match args.next().map(String::as_str) {
             Some("-c") if !opts.literal => {
                 self.argv.push("-c".into());
@@ -318,7 +319,7 @@ impl<'a> Vm<'a> {
             Some("-m") if !opts.literal => {
                 let m = args.next().ok_or("Argument expected for -m")?;
                 if m == "py_compile" {
-                    return Err("NotImplementedError: py_compile bytecode".into());
+                    return self.py_compile(&argv[i + 2..]);
                 }
                 if let Some((base, _)) = m.rsplit_once('.') {
                     self.import(base)?;
@@ -347,6 +348,10 @@ impl<'a> Vm<'a> {
                 self.argv.push(p.into());
                 self.define("__file__", V::text(&path));
                 match self.fs.read(&path) {
+                    Ok(b) if path.ends_with(".pyc") => {
+                        cache = Some(bytecode::load(b)?);
+                        String::new()
+                    }
                     Ok(b) => source(b)?,
                     Err(e) => {
                         push(
@@ -360,14 +365,15 @@ impl<'a> Vm<'a> {
         };
         self.argv.extend(args.cloned());
         self.define("__name__", V::text("__main__"));
-        let result =
-            if matches!(self.lookup("__file__"), Some(S(path)) if path.as_ref() != "<stdin>") {
-                self.charge(src.len())?;
-                syntax::parse_file(&src)
-            } else {
-                syntax::parse(&src)
-            }
-            .and_then(|block| self.run(&block));
+        let result = if let Some(block) = cache {
+            Ok(block)
+        } else if matches!(self.lookup("__file__"), Some(S(path)) if path.as_ref() != "<stdin>") {
+            self.charge(src.len())?;
+            syntax::parse_file(&src)
+        } else {
+            syntax::parse(&src)
+        }
+        .and_then(|block| self.run(&block));
         if interactive {
             match result {
                 Ok(Next) => {}
