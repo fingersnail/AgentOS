@@ -1333,6 +1333,8 @@ impl Builder<'_> {
 
         // Automatic indexes.
         if self.or_set.is_none()
+            && self.p.trig.db_flags & crate::vm::codegen::pragma::db_flags::SQLITE_AutoIndex as u32
+                != 0
             && w.wctrl_flags & (WHERE_RIGHT_JOIN | WHERE_OR_SUBCLAUSE) == 0
             && item.z_indexed_by.is_none()
             && !item.not_indexed
@@ -2274,8 +2276,22 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
         _ => 0,
     };
     let mut a_sort_cost: Vec<LogEst> = vec![0; n_order_by];
+    // The usual 48 LogEst cap (~28 probes) makes a full scan cheaper
+    // than a one-time covering index even for thousands of outer rows.
+    // Allow up to 256 estimated probes for a correlated equality lookup.
+    // Leave local predicates, multi-way joins and small outer loops alone.
+    let correlated = n_loop == 1
+        && p.n_query_loop > 48
+        && w.wc.a.iter().any(|t| {
+            let item = &w.p_tab_list.a[0];
+            t.left_cursor == item.i_cursor
+                && t.e_operator & (WO_EQ | WO_IS) != 0
+                && t.p_expr.p_right.as_deref().is_some_and(|rhs| {
+                    rhs.op == TK_COLUMN && rhs.i_table != item.i_cursor
+                })
+        });
     let mut a_from = vec![WherePath {
-        n_row: p.n_query_loop.min(48),
+        n_row: p.n_query_loop.min(if correlated { 80 } else { 48 }),
         ..WherePath::default()
     }];
     if n_order_by != 0 {

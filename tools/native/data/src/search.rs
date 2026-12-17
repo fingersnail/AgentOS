@@ -650,7 +650,13 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
                         &x[i + 1..]
                     };
                     scripts.push(if k == 'f' {
-                        String::from_utf8(c.read(v)?).map_err(|_| "invalid script")?
+                        match c.read(v) {
+                            Ok(src) => String::from_utf8(src).map_err(|_| "invalid script")?,
+                            Err(e) => {
+                                c.error(4, &format!("sed: {e}"));
+                                return Ok(());
+                            }
+                        }
                     } else {
                         v.to_string()
                     });
@@ -660,18 +666,31 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
             }
         }
     }
-    if scripts.is_empty() || inplace.is_some() && files.is_empty() {
-        return Err("missing expression or file".into());
+    if scripts.is_empty() {
+        return Err("missing expression".into());
     }
     let mut ops = vec![];
     for s in scripts {
         edits(&s, ext, &mut ops)?
     }
+    // Compile the program before checking -i operands. A syntax error
+    // exits 1, an unreadable input 2, and a fatal script/file error 4.
+    if inplace.is_some() && files.is_empty() {
+        c.error(4, "sed: no input files");
+        return Ok(());
+    }
     let files = operands(files);
     let mut n = 0;
     let mut budget = Budget::new(c.cancel);
     for (index, p) in files.iter().enumerate() {
-        let data = c.input(p)?;
+        let data = match c.input(p) {
+            Ok(data) => data,
+            Err(e) => {
+                check_cancel(c.cancel)?;
+                c.error(2, &format!("sed: can't read {e}"));
+                continue;
+            }
+        };
         if inplace.is_some() {
             n = 0;
             for op in &mut ops {
@@ -743,7 +762,8 @@ pub(super) fn sed(c: &mut Context, args: &[&str]) -> Result<()> {
         }
         if let Some(backup) = inplace {
             if *p == "-" {
-                return Err("cannot edit standard input".into());
+                c.error(4, "sed: cannot edit standard input");
+                return Ok(());
             }
             let mode = c.file(&c.path(p)?).ok_or("missing file")?.mode;
             if !backup.is_empty() {

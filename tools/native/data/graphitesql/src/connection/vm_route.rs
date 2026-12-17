@@ -565,6 +565,9 @@ impl Connection {
         if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_CountRows != 0 {
             f |= vm::codegen::trigger::SQLITE_CountRows;
         }
+        if self.automatic_index.get() {
+            f |= vm::codegen::pragma::db_flags::SQLITE_AutoIndex as u32;
+        }
         // `PRAGMA reverse_unordered_selects` (whereReverseScanOrder).
         if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_ReverseOrder != 0 {
             f |= vm::codegen::trigger::SQLITE_ReverseOrder;
@@ -649,12 +652,13 @@ impl Connection {
                 d.schema = d.schema.with_app_vtabs(&mods);
             }
         }
-        let plan = vm::planner::explain::sqlite3_prepare_eqp_db(
+        let plan = vm::planner::explain::prepare_eqp_flags(
             stmt,
             schema,
             a_db,
             self.vm_like_case(),
             Some(self.vm_collations()),
+            Some(self.vm_db_flags()),
         )?;
         Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]

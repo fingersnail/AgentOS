@@ -74,11 +74,31 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 pub fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
     gunzip_checked(bytes, &|| false)
 }
-fn gunzip_checked(mut bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
+fn gunzip_checked(bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    gunzip_into(bytes, LIMIT, cancel, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Inflate gzip members into a bounded sink. Each chunk is at most 16 KiB.
+/// Stage writes until success: the CRC and length follow the payload, and a
+/// later member may fail. The caller supplies the destination's byte budget.
+pub fn gunzip_into(
+    mut bytes: &[u8],
+    max_output: usize,
+    cancelled: &dyn Fn() -> bool,
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
+    check_cancel(cancelled)?;
     if bytes.is_empty() || bytes.len() > LIMIT {
         return Err("invalid gzip input".into());
     }
-    let mut out = Vec::new();
+    const WINDOW: usize = 32768;
+    let mut data = vec![0; WINDOW * 2];
+    let mut total = 0;
     let mut members = 0;
     while !bytes.is_empty() {
         members += 1;
@@ -97,15 +117,27 @@ fn gunzip_checked(mut bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
         }
         for bit in [8, 16] {
             if flags & bit != 0 {
-                let n = bytes
-                    .iter()
-                    .position(|b| *b == 0)
-                    .ok_or("unterminated gzip header")?;
-                take(&mut bytes, n + 1)?;
+                loop {
+                    check_cancel(cancelled)?;
+                    let n = bytes.len().min(BLOCK);
+                    if n == 0 {
+                        return Err("unterminated gzip header".into());
+                    }
+                    if let Some(end) = bytes[..n].iter().position(|b| *b == 0) {
+                        take(&mut bytes, end + 1)?;
+                        break;
+                    }
+                    take(&mut bytes, n)?;
+                }
             }
         }
         if flags & 2 != 0 {
-            let check = crc32fast::hash(&start[..start.len() - bytes.len()]) as u16;
+            let mut crc = crc32fast::Hasher::new();
+            for chunk in start[..start.len() - bytes.len()].chunks(BLOCK) {
+                check_cancel(cancelled)?;
+                crc.update(chunk);
+            }
+            let check = crc.finalize() as u16;
             if check.to_le_bytes() != take(&mut bytes, 2)? {
                 return Err("header crc error".into());
             }
@@ -113,9 +145,16 @@ fn gunzip_checked(mut bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
         let mut d = Box::<DecompressorOxide>::default();
         let mut pos = 0;
         let mut crc = crc32fast::Hasher::new();
-        let mut data = vec![0; 4096.min(LIMIT - out.len() + 1)];
+        let member_start = total;
         loop {
-            check_cancel(cancel)?;
+            check_cancel(cancelled)?;
+            // DEFLATE distances never exceed 32 KiB. Keep non-wrapping
+            // validation (a distance before the start of a member is invalid).
+            if pos == data.len() {
+                data.copy_within(WINDOW.., 0);
+                pos = WINDOW;
+            }
+            let limit = (pos + BLOCK).min(data.len());
             let end = bytes.len().min(BLOCK);
             let more = if end < bytes.len() {
                 inflate_flags::TINFL_FLAG_HAS_MORE_INPUT
@@ -125,40 +164,46 @@ fn gunzip_checked(mut bytes: &[u8], cancel: Cancel) -> Result<Vec<u8>> {
             let (status, consumed, written) = decompress(
                 &mut d,
                 &bytes[..end],
-                &mut data,
+                &mut data[..limit],
                 pos,
                 inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | more,
             );
-            crc.update(&data[pos..pos + written]);
-            pos += written;
             bytes = &bytes[consumed..];
-            if pos + out.len() > LIMIT {
+            if written > max_output - total {
                 return Err("decompression limit".into());
+            }
+            if written > 0 {
+                let chunk = &data[pos..pos + written];
+                crc.update(chunk);
+                check_cancel(cancelled)?;
+                sink(chunk)?;
+                total += written;
+                pos += written;
             }
             match status {
                 TINFLStatus::Done => break,
                 TINFLStatus::NeedsMoreInput if more != 0 && consumed > 0 => continue,
-                TINFLStatus::HasMoreOutput => {
-                    let next = (data.len() + BLOCK).min(LIMIT - out.len() + 1);
-                    if next <= data.len() {
-                        return Err("decompression limit".into());
-                    }
-                    data.resize(next, 0)
-                }
+                TINFLStatus::HasMoreOutput if written > 0 => continue,
                 _ => return Err("corrupt deflate stream".into()),
             }
         }
         if crc.finalize().to_le_bytes() != take(&mut bytes, 4)?
-            || (pos as u32).to_le_bytes() != take(&mut bytes, 4)?
+            || ((total - member_start) as u32).to_le_bytes() != take(&mut bytes, 4)?
         {
             return Err("invalid compressed data: crc or length error".into());
         }
-        extend(&mut out, &data[..pos])?;
-        if bytes.first() == Some(&0) && bytes.iter().all(|b| *b == 0) {
+        check_cancel(cancelled)?;
+        if bytes.first() == Some(&0) {
+            for chunk in bytes.chunks(BLOCK) {
+                check_cancel(cancelled)?;
+                if chunk.iter().any(|b| *b != 0) {
+                    return Err("not in gzip format".into());
+                }
+            }
             break;
         }
     }
-    Ok(out)
+    Ok(total)
 }
 fn archive(c: &mut Context, cmd: &str, a: &[&str]) -> Result<()> {
     let mut decompress = cmd != "gzip";
@@ -201,14 +246,15 @@ fn archive(c: &mut Context, cmd: &str, a: &[&str]) -> Result<()> {
     }
     for path in operands(files) {
         let data = c.input(path)?;
+        if test {
+            gunzip_into(&data, LIMIT, c.cancel, |_| Ok(()))?;
+            continue;
+        }
         let out = if decompress {
             gunzip_checked(&data, c.cancel)?
         } else {
             gzip_checked(&data, level, c.cancel)?
         };
-        if test {
-            continue;
-        }
         if stdout || path == "-" {
             c.emit(&out)?;
             continue;

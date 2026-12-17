@@ -268,10 +268,14 @@ impl Shell {
                 {
                     return Err("attempt to change a readonly database".into());
                 }
-                if !self.readonly {
-                    self.dirty = true
+                if self.readonly {
+                    // A Pages snapshot has no write pager. Use the read VM
+                    // even for parameterized metadata such as index_list(t).
+                    db.query_params_interruptible(s, &params, c.cancel)
+                } else {
+                    self.dirty = true;
+                    db.execute_pragma_interruptible(s, &params, c.cancel)
                 }
-                db.execute_pragma_interruptible(s, &params, c.cancel)
             }
             Stmt::Vacuum { into: Some(_), .. }
             | Stmt::Attach { .. }

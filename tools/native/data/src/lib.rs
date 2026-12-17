@@ -316,7 +316,7 @@ pub fn owns(cmd: &str) -> bool {
 
 impl Tool {
     fn error_status(self) -> i32 {
-        if matches!(self, Tool::Grep | Tool::Sed | Tool::Awk | Tool::Diff) {
+        if matches!(self, Tool::Grep | Tool::Awk | Tool::Diff) {
             2
         } else {
             1

@@ -551,7 +551,11 @@ impl Connection {
     }
 
     /// A row-returning `PRAGMA` run through `query`.
-    pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Result<QueryResult> {
+    pub(super) fn vm_query_pragma(
+        &self,
+        pr: &Pragma,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<QueryResult> {
         let stmt = Statement::Pragma(pr.clone());
         let prog = self.vm_compile_ddl(&stmt, "", false)?;
         // A pragma that writes, or changes what only a mutable connection
@@ -587,8 +591,9 @@ impl Connection {
         exec.ddl.journal_mode = self.vm_journal_mode();
         exec.ddl.journal_dbs = self.vm_journal_dbs();
         let mut rows = alloc::vec::Vec::new();
+        let mut progress = crate::vm::vdbe::exec::Progress::new(cancelled);
         let r = loop {
-            match exec.step(&mut env) {
+            match exec.step_interruptible(&mut env, &mut progress) {
                 // (A row of no columns, `PRAGMA incremental_vacuum`'s, is
                 // not a result.)
                 Ok(StepResult::Row) if exec.result_row().is_empty() => {}

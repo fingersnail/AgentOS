@@ -32,3 +32,11 @@ call, through cached programs, write transactions and read-only page
 access. VM errors follow the existing statement cleanup path. The merge
 keeps the upstream comparison order and reuses its link array for the
 final permutation. The remaining modules come from the upstream release.
+
+For a single-table equality with an outer column, the planner allows up
+to 256 estimated probes when comparing the one-time automatic index cost
+against repeated scans. The usual cap of roughly 28 probes can suppress
+the index even for a large outer loop. Small estimates and other joins
+keep the existing cap. The connection's automatic_index flag applies to
+execution, the statement cache key and EXPLAIN QUERY PLAN. These indexes
+use the existing ephemeral pager and do not mutate the database file.

@@ -81,6 +81,12 @@ filters report compile errors. The wire adapter caps filter size and output.
 It does not preempt evaluation inside the engine. Run untrusted filters only
 with a caller capable of enforcing the execution and memory budget.
 
+For larger destinations, `codec::gunzip_into(input, budget, cancelled, sink)`
+delivers up to 16 KiB per callback and keeps at most 64 KiB of output history
+and scratch space. The sink must stage data until all members validate. An
+error, including cancellation or sink failure, invalidates the staged output.
+The input, command output and ordinary `gunzip` limits remain unchanged.
+
 The public codec module exposes gzip, gunzip and csv_rows. DEFLATE uses
 miniz_oxide. Gzip decodes concatenated members and checks the header, data
 CRC and uncompressed size. Compression uses deterministic metadata. csvcut

@@ -314,7 +314,7 @@ fn sql_snapshot_does_not_copy_the_payload() {
     }
     let mut db = sql::Connection::open_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE t(k INTEGER PRIMARY KEY, p BLOB);INSERT INTO t VALUES(17,zeroblob(1050000));",
+        "CREATE TABLE t(k INTEGER PRIMARY KEY, p BLOB);CREATE INDEX ix ON t(k);INSERT INTO t VALUES(17,zeroblob(1050000));",
     )
     .unwrap();
     let src = Rc::new(Source {
@@ -338,6 +338,14 @@ fn sql_snapshot_does_not_copy_the_payload() {
     let run = |r: &Request, path: &str, mode| sql::execute_snapshot(r, path, mode, src.clone());
     let bytes = src.read.get();
     assert_eq!(out(run(&req, "/work/state", 0o444)), b"17\n");
+    req.argv[2] = "PRAGMA index_list('t'); PRAGMA index_info('ix');".into();
+    let metadata = run(&req, "/work/state", 0o444);
+    assert!(metadata.writes.is_empty());
+    assert_eq!(out(metadata), b"0|ix|0|c|0\n0|0|k\n");
+    req.argv[2] = "PRAGMA user_version=23;".into();
+    let denied = run(&req, "/work/state", 0o644);
+    assert_ne!(denied.status, 0);
+    assert!(denied.writes.is_empty());
     assert!(src.read.get() - bytes < src.bytes.len() / 4);
     let bytes = src.read.get();
     assert_ne!(run(&req, "/work/other", 0o400).status, 0);
@@ -834,4 +842,136 @@ fn returning_a_row_does_not_reset_the_instruction_budget() {
         assert_eq!(row[0], sql::Value::Integer(1024 - i as i64));
     }
     assert!(polls.get() > 1 && polls.get() < rows.len());
+}
+
+#[test]
+fn gzip_sink_retains_only_history_and_checks_each_member() {
+    // The distance crosses both a chunk and the sliding history boundary.
+    let mut seed = 31u32;
+    let pattern: Vec<u8> = (0..30001)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let original = pattern.repeat(90);
+    let mut data = vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 3];
+    data.extend(miniz_oxide::deflate::compress_to_vec(&original, 6));
+    data.extend(crc32fast::hash(&original).to_le_bytes());
+    data.extend((original.len() as u32).to_le_bytes());
+    data.extend(codec::gzip(&pattern, 6).unwrap());
+    data.extend([0, 0]);
+    let expected = pattern.repeat(91);
+    let mut offset = 0;
+    let size = codec::gunzip_into(&data, expected.len(), &|| false, |chunk| {
+        assert!((1..=16384).contains(&chunk.len()));
+        assert_eq!(chunk, &expected[offset..offset + chunk.len()]);
+        offset += chunk.len();
+        Ok(())
+    });
+    assert_eq!(size, Ok(expected.len()));
+    assert_eq!(offset, expected.len());
+    assert_eq!(codec::gunzip(&data).unwrap_err(), "decompression limit");
+    let mut sent = 0;
+    assert_eq!(
+        codec::gunzip_into(&data, expected.len() - 1, &|| false, |chunk| {
+            sent += chunk.len();
+            Ok(())
+        })
+        .unwrap_err(),
+        "decompression limit"
+    );
+    assert!(sent < expected.len());
+    let trailer = data.len() - 10;
+    data[trailer] ^= 1;
+    assert!(codec::gunzip_into(&data, expected.len(), &|| false, |_| Ok(())).is_err());
+    assert!(codec::gunzip_into(&data[..trailer], expected.len(), &|| false, |_| Ok(())).is_err());
+}
+
+#[test]
+fn gzip_sink_failure_or_interrupt_stops_delivery() {
+    use core::cell::Cell;
+    let data = codec::gzip(&vec![7; 120000], 6).unwrap();
+    let chunks = Cell::new(0);
+    let result = codec::gunzip_into(&data, LIMIT, &|| chunks.get() == 2, |_| {
+        chunks.set(chunks.get() + 1);
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert_eq!(chunks.get(), 2);
+    let mut calls = 0;
+    let error = codec::gunzip_into(&data, LIMIT, &|| false, |_| {
+        calls += 1;
+        Err("write failed".into())
+    });
+    assert_eq!(error.unwrap_err(), "write failed");
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn correlated_lookups_reuse_autoindex_and_respect_opt_out() {
+    let init = "CREATE TABLE parent(id INTEGER);
+        INSERT INTO parent VALUES(3),(1),(NULL),(2),(1),(7);
+        CREATE TABLE child(owner INTEGER, tag TEXT);
+        INSERT INTO child VALUES(1,'x'),(2,'y'),(1,'a'),(NULL,'z'),(1,'x'),(3,'a');";
+    let query = "SELECT p.id,
+        (SELECT c.tag FROM child c WHERE c.owner=p.id
+         GROUP BY c.tag ORDER BY count(*) DESC,c.tag LIMIT 1),
+        (SELECT count(*) FROM child c WHERE c.owner=p.id AND c.tag=(
+            SELECT d.tag FROM child d WHERE d.owner=p.id
+            GROUP BY d.tag ORDER BY count(*) DESC,d.tag LIMIT 1))
+        FROM parent p ORDER BY p.rowid";
+    for setting in ["ON", "OFF"] {
+        let setup = format!("{init} PRAGMA automatic_index={setting};");
+        let plan = format!("EXPLAIN QUERY PLAN {query}");
+        let explain =
+            String::from_utf8(pipe(&["sqlite3", ":memory:", &setup, &plan], b"")).unwrap();
+        assert_eq!(
+            explain.matches("USING AUTOMATIC").count(),
+            if setting == "ON" { 3 } else { 0 },
+            "{explain}"
+        );
+        assert_eq!(
+            pipe(&["sqlite3", ":memory:", &setup, query], b""),
+            b"3|a|1\n1|x|2\n||0\n2|y|1\n1|x|2\n7||0\n"
+        );
+    }
+}
+
+#[test]
+fn metadata_scan_keeps_progress_across_rows() {
+    use core::cell::Cell;
+    let mut db = sql::Connection::open_memory().unwrap();
+    let cols = (0..128).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    db.execute(&format!("CREATE TABLE t({})", cols.join(",")))
+        .unwrap();
+    let polls = Cell::new(0);
+    let query = "PRAGMA table_info(t)";
+    let r = db.query_params_interruptible(query, &sql::Params::default(), &|| {
+        polls.set(polls.get() + 1);
+        polls.get() == 2
+    });
+    assert!(r.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(polls.get(), 2);
+    assert_eq!(db.query(query).unwrap().rows.len(), cols.len());
+}
+
+#[test]
+fn sed_distinguishes_script_errors_from_unreadable_inputs() {
+    let files = [("/work/file", 0o644, b"before\n".as_slice())];
+    for (args, code) in [
+        (vec!["sed", "-i", "s/unfinished", "file"], 1),
+        (vec!["sed", "-i", "s/unfinished"], 1),
+        (vec!["sed", "-i", "p"], 4),
+        (vec!["sed", "-f", "absent", "file"], 4),
+        (vec!["sed", "-n", "p", "absent"], 2),
+    ] {
+        let r = run(&args, b"", &files);
+        assert_eq!(r.status, code, "{args:?}");
+        assert!(r.writes.is_empty() && r.removes.is_empty());
+        assert!(!r.stderr_b64.is_empty());
+    }
+    let r = run(&["sed", "-n", "p", "absent", "file"], b"", &files);
+    assert_eq!(r.status, 2);
+    assert_eq!(decode(&r.stdout_b64).unwrap(), b"before\n");
 }

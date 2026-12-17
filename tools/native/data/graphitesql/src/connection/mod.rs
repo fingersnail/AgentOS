@@ -1186,7 +1186,7 @@ impl Connection {
                 self.check_cte_limit(&sel)?;
                 self.vm_query(sql, &sel, params, cancelled)
             }
-            Statement::Pragma(p) => self.vm_query_pragma(&p),
+            Statement::Pragma(p) => self.vm_query_pragma(&p, cancelled),
             Statement::Explain { query_plan, stmt } => {
                 if query_plan {
                     self.vm_explain_query_plan(&stmt, sql)
@@ -4803,7 +4803,7 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
             name: String::from(name),
             value,
         };
-        Some(self.vm_query_pragma(&p).map(|r| r.rows))
+        Some(self.vm_query_pragma(&p, &|| false).map(|r| r.rows))
     }
     fn vtab_prepare(&self, sql: &str) -> Option<Result<crate::vm::vdbe::Vdbe>> {
         Some(self.misc_vtab_prepare(sql))

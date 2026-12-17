@@ -35,7 +35,22 @@ pub fn sqlite3_prepare_eqp_db(
     like_case: Option<bool>,
     colls: Option<Rc<crate::collation::Collations>>,
 ) -> Result<Vec<EqpRow>> {
+    prepare_eqp_flags(stmt, schema, a_db, like_case, colls, None)
+}
+
+/// Match the flags used to compile the executable statement on this connection.
+pub(crate) fn prepare_eqp_flags(
+    stmt: &Statement,
+    schema: Rc<VmSchema>,
+    a_db: Vec<crate::vm::codegen::VmDb>,
+    like_case: Option<bool>,
+    colls: Option<Rc<crate::collation::Collations>>,
+    flags: Option<u32>,
+) -> Result<Vec<EqpRow>> {
     let mut p = Parse::new(schema);
+    if let Some(flags) = flags {
+        p.trig.db_flags = flags;
+    }
     // PRAGMA case_sensitive_like's `like` (PrepareCtx::like_case).
     p.vars.like_case = like_case;
     // The connection's collating sequences (PrepareCtx::colls).

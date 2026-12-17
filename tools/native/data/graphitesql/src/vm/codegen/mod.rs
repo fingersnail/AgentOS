@@ -275,8 +275,9 @@ impl Parse {
             vtab_destroy: Vec::new(),
         };
         p.vars.schema = Some(p.schema.clone());
-        // The default `db->flags` the code generators read: DQS on.
-        p.trig.db_flags = resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL;
+        // The default `db->flags` the code generators read: DQS and automatic indexes on.
+        p.trig.db_flags = resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL
+            | pragma::db_flags::SQLITE_AutoIndex as u32;
         p.v.add_op2(OP_Init, 0, 1);
         p
     }
@@ -479,7 +480,8 @@ fn apply_enc(v: &mut crate::vm::vdbe::Vdbe, enc: u8) {
 /// statement (or part of one) not yet ported.
 pub fn sqlite3_prepare(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vdbe> {
     let ctx = PrepareCtx {
-        db_flags: resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL,
+        db_flags: resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL
+            | pragma::db_flags::SQLITE_AutoIndex as u32,
         ..PrepareCtx::default()
     };
     sqlite3_prepare_ctx(stmt, schema, ctx)
