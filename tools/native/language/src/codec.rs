@@ -128,7 +128,13 @@ impl Vm<'_> {
                 }
                 s.push(r)
             }
-            _ => return Err("TypeError: not JSON serializable".into()),
+            _ => match kw.get("default") {
+                Some(Builtin(n)) if n == "float" => s.push_str(&self.show(&F(v.num()?), false)?),
+                Some(Builtin(n)) if n == "str" => {
+                    s.push_str(&quoted(&self.show(v, false)?, ascii)?)
+                }
+                _ => return Err("TypeError: not JSON serializable".into()),
+            },
         }
         limited(s.len(), MAX)
     }
@@ -163,7 +169,7 @@ impl Vm<'_> {
                 (n, key.as_str()),
                 (
                     "json.dump" | "json.dumps",
-                    "indent" | "ensure_ascii" | "sort_keys" | "separators"
+                    "indent" | "ensure_ascii" | "sort_keys" | "separators" | "default"
                 ) | ("csv.writer" | "csv.reader" | "csv.DictReader", "delimiter")
             ) {
                 return Err(format!("NotImplementedError: {n} {key}"));
@@ -185,6 +191,11 @@ impl Vm<'_> {
                 json::loads(self, b)
             }
             "json.dump" | "json.dumps" => {
+                if let Some(v) = kw.get("default")
+                    && !matches!(v,Builtin(n) if n=="float"||n=="str")
+                {
+                    return Err("NotImplementedError: JSON fallback callable".into());
+                }
                 let mut out = String::new();
                 self.dump_json(x, &kw, 0, &mut out)?;
                 if n == "json.dump" {

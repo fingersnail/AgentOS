@@ -208,6 +208,9 @@ impl Vm<'_> {
             n,
             "fractions"
                 | "decimal"
+                | "random"
+                | "struct"
+                | "binascii"
                 | "itertools"
                 | "functools"
                 | "sqlite3"
@@ -515,6 +518,22 @@ impl Vm<'_> {
             if step == 0 {
                 return Err("ValueError: slice step cannot be zero".into());
             }
+            if let Bytes(buf) = &v
+                && step == 1
+            {
+                let len = buf.len() as i64;
+                let idx = |i: i64| {
+                    if i < 0 {
+                        (i + len).max(0) as usize
+                    } else {
+                        i.min(len) as usize
+                    }
+                };
+                let x = idx(a.unwrap_or(0));
+                let y = idx(b.unwrap_or(len)).max(x);
+                self.charge(y - x)?;
+                return Ok(Bytes(buf[x..y].into()));
+            }
             let values = self.items(&v)?;
             let n = values.len() as i64;
             let pos = step > 0;
@@ -548,6 +567,9 @@ impl Vm<'_> {
             };
         }
         let i = k.int()?;
+        if let Bytes(buf) = &v {
+            return Ok(I(buf[idx(i, buf.len())?] as i64));
+        }
         if let Obj(x) = v
             && let Seq(_, a) = &self.arena[x]
         {
@@ -1210,6 +1232,9 @@ impl Vm<'_> {
                     _ => return Err(format!("AttributeError: str.{n}")),
                 });
             }
+            Bytes(b) if n == "find" && (1..=3).contains(&a.len()) && kw.is_empty() => {
+                return binary::find(b, &a);
+            }
             Bytes(b) if n == "hex" && a.is_empty() => return Ok(V::text(crate::hashing::hex(b)?)),
             Bytes(b) if n == "decode" => return Ok(V::text(source_text(b)?)),
             _ => {}
@@ -1228,6 +1253,8 @@ impl Vm<'_> {
             {
                 return self.path_call(n, a, kw);
             }
+            "random" if kw.is_empty() => return self.random(n, &a),
+            "struct" | "binascii" if kw.is_empty() => return self.binary_struct(n, &a),
             "re" => return self.re_call(n, a, kw),
             "hashlib" => return self.hash_call(n, a, kw),
             "sqlite3" => return self.connect(n, a, kw),

@@ -450,3 +450,22 @@ fn membership_compares_nested_tuple_values_and_cache_respects_flags() {
     );
     assert_eq!(r, "399\n");
 }
+#[test]
+fn random_streams_are_session_local_and_reseedable() {
+    let r = "import random\nrandom.seed(42)\nprint(random.random())\nrandom.seed(-42)\nprint(random.random())";
+    assert_eq!(success(r), "0.6394267984578837\n0.6394267984578837\n");
+    assert!(
+        stream(&run("import random; random.random()"), "stderr_b64")
+            .contains("NotImplementedError")
+    );
+}
+#[test]
+fn binary_sizes_and_search_ranges() {
+    assert_eq!(
+        success(
+            "import struct, binascii\nx=struct.pack('>i2xH',-2,259)\nprint(binascii.hexlify(x).decode(),struct.unpack('<2h', x[4:]))\nz=b'aaaabaaabaa'\nprint(z.find(b'aaab'),z.find(b'aaab',2),z.find(b'aaab',2,8),z.find(b'',12))"
+        ),
+        "fffffffe00000103 (0, 769)\n1 5 -1 -1\n"
+    );
+    assert_ne!(run("import struct; struct.pack('<B',-1)")["status"], 0);
+}

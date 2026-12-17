@@ -14,6 +14,8 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 mod array;
+mod binary;
+mod random;
 mod tasks;
 pub use tasks::Timer;
 mod builtins;

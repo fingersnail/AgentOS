@@ -97,6 +97,7 @@ pub(crate) struct Scope {
 }
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
+    pub rng: Option<random::Generator>,
     pub timer: Option<&'a dyn tasks::Timer>,
     pub tasks: tasks::Scheduler,
     pub arena: Vec<Object>,
@@ -127,6 +128,7 @@ impl<'a> Vm<'a> {
     pub fn new(fs: Fs, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             fs,
+            rng: None,
             cancelled,
             interrupted: false,
             timer: None,

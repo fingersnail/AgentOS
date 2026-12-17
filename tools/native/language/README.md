@@ -147,3 +147,9 @@ python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"
 Run tests/pressure.py with NumPy to check repeated regular expressions,
 tuple membership and long numeric vectors in a guest whose heap does
 not recycle memory within the request.
+
+Use tests/binary.py to compare integer-seeded random streams, explicit
+standard-size byte order, numeric fields, padding and file bytes against
+CPython. The non-cryptographic random generator requires an integer seed.
+Native struct layouts, pointer fields and values outside signed 64-bit
+integers are unsupported.
