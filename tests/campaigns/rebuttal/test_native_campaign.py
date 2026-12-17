@@ -51,6 +51,61 @@ class NativeCampaign(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_events(plan, [row])
 
+    def test_poll_must_follow_its_native_job_in_the_same_lane(self):
+        from q1.native_launch import verify_events
+        plan = {"execution": "native-tools", "guest": [[["native_run", []]], [["file_write", []]]],
+                "terminal_observations": ["0/0"]}
+        events = [{"kind": kind, "tool": tool} for tool in ("native_run", "shell_output", "file_write")
+                  for kind in ("tool-call", "tool")]
+        row = dict(id=0, message="m", mechanisms=dict(tool_audit=dict(serial_complete=True, inputs=[events])))
+        page = dict(round=0, index=0, kind="shell_output", activity="native-job_" + "b"*32,
+                    output="native-output_" + "b"*32)
+        call = dict(message="m", shell_control=page)
+        verify_events(plan, [row], [call])
+        for invalid in ([], [call, call], [dict(call, message="other")],
+                        [dict(call, shell_control=dict(page, activity="activity_" + "b"*32))],
+                        [dict(call, shell_control=dict(page, output="native-output_" + "c"*32))]):
+            with self.assertRaises(ValueError):
+                verify_events(plan, [row], invalid)
+        row["mechanisms"]["tool_audit"]["inputs"].append([])
+        with self.assertRaises(ValueError):
+            verify_events(plan, [row], [call])
+
+    def test_native_expansion_only_schedules_registered_modes(self):
+        args = campaign.parse_args([*self.args, "--native-tools", "--experiment", "E1"])
+        bulk = list(schedule(args, self.points))
+        self.assertEqual(len(bulk), 10)
+        for entry in bulk:
+            args.cell = entry[1]
+            self.assertEqual(list(schedule(args, self.points)), [entry])
+        args.cell = "test-B-1-none"
+        with self.assertRaises(ValueError):
+            list(schedule(args, self.points))
+        args.cell = None
+        with self.assertRaises(ValueError):
+            list(schedule(args, [("test", "recorded", "B", self.root, "0"*64, None)]))
+
+    def test_grading_cannot_relabel_an_arm_or_change_its_launch(self):
+        from types import SimpleNamespace
+        from q1.bundle_gateway import grade_capture
+        args = SimpleNamespace(out=self.root, native_tools=True)
+        task = SimpleNamespace(name="test")
+        plan = self.root / "logical-plans.json"
+        capture = self.root / "capture.json"
+        plan.write_text('{"test":{}}')
+        capture.write_text('{}')
+        with self.assertRaisesRegex(ValueError, "execution mode"):
+            grade_capture(args, task)
+        plan.write_text('{"test":{"execution":"native-tools"}}')
+        args.native_tools = False
+        with self.assertRaisesRegex(ValueError, "execution mode"):
+            grade_capture(args, task)
+        args.native_tools = True
+        capture.write_text('{"execution":"native-tools","launch_sha256":"changed"}')
+        (self.root / "native-launch.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "launch evidence"):
+            grade_capture(args, task)
+
     def test_live_quality_is_never_scheduled(self):
         with self.assertRaisesRegex(ValueError, "frozen"):
             required_inputs(campaign.parse_args([*self.args, "--native-tools", "--experiment", "E2"]))

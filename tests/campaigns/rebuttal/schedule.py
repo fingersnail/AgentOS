@@ -183,6 +183,11 @@ def registered_jobs(a, points):
                         for delay in (["none"] if a.smoke else ["none","uniform"]):
                             key = f"{task}-{mode}-{width}-{delay}"
                             if (task,mode) not in inputs:
+                                # A native inventory may have no B recording for this task.
+                                # Explicit requests and missing A inputs still fail closed.
+                                if (getattr(a, "native_tools", False) and not getattr(a, "cell", None)
+                                        and mode == "B" and (task, "A") in inputs):
+                                    continue
                                 yield experiment, key, []
                                 continue
                             bundle, sha, volume = inputs[task,mode]

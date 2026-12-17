@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Bind an isolated gateway launch to the selected kernel, after accounting wrappers."""
+from collections import Counter, defaultdict
 import hashlib
+import re
 import json
 import os
 from pathlib import Path
@@ -25,20 +27,42 @@ def launch_spec(root, kernel, cpus, memory_mib):
                                receipt=str(root / "native-launch.json"), cpus=cpus, memory_mib=memory_mib))
 
 
-def verify_events(plan, rows):
+def verify_events(plan, rows, physical=()):
     expected = [name for turn in plan["guest"] for name, _ in turn]
     allowed = {"native_run", "work.compute", "work.run_file", "work.declare_delivery", "file_write"}
     if plan.get("execution") != "native-tools" or not expected or not set(expected) <= allowed:
         raise ValueError("unknown or non-native tool in capture plan")
+    # Continuations read a previously started native job. registered_work
+    # verifies the page chain, offsets, terminal status and exact response count.
+    waits = defaultdict(Counter)
+    for call in physical:
+        page = call["shell_control"]
+        turn, index = page["round"], page["index"]
+        activity = page["activity"]
+        if (page["kind"] != "shell_output" or not re.fullmatch(r"native-job_[a-f0-9]{32}", activity)
+                or page["output"] != activity.replace("native-job_", "native-output_")
+                or f"{turn}/{index}" not in plan.get("terminal_observations", [])
+                or plan["guest"][turn][index][0] != "native_run"):
+            raise ValueError("poll does not belong to a native job")
+        waits[call["message"]][turn] += 1
     for row in rows:
+        counts = waits.pop(row.get("message"), {})
+        sequence = expected
+        if counts:
+            sequence = []
+            for i, turn in enumerate(plan["guest"]):
+                sequence.extend(name for name, _ in turn)
+                sequence.extend(["shell_output"] * counts.get(i, 0))
         audit = (row.get("mechanisms") or {}).get("tool_audit") or {}
         events = [event for group in audit.get("inputs", []) for event in group if event["kind"] != "request"]
         # A tool may legitimately return a negative result. Preserve its original
         # outcome separately from evidence that the requested operation ran.
-        if (audit.get("serial_complete") is not True
+        if (audit.get("serial_complete") is not True or len(audit.get("inputs", [])) != 1
                 or [(e["kind"], e.get("tool")) for e in events] !=
-                [(kind, name) for name in expected for kind in ("tool-call", "tool")]):
+                [(kind, name) for name in sequence for kind in ("tool-call", "tool")]):
             raise ValueError(f"missing or substituted native tool events for lane {row['id']}")
+    if waits:
+        raise ValueError("native polling event belongs to an unknown lane")
 
 
 def validate(argv, spec):

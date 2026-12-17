@@ -695,8 +695,8 @@ def replay(args, pack, task):
         from .native_launch import verify_events
         result.update(execution="native-tools", launch_sha256=digest_file(root / "native-launch.json"))
         try:
-            verify_events(plan, rows)
-        except ValueError as error:
+            verify_events(plan, rows, physical)
+        except (KeyError, IndexError, TypeError, ValueError) as error:
             result["native_evidence_error"] = str(error)
     if args.collect_only:
         return write_capture(root, result, args.width)
@@ -750,6 +750,11 @@ def grade_capture(args, task):
     root = args.out.resolve()
     result = json.loads((root / "capture.json").read_bytes())
     plan = json.loads((root / "logical-plans.json").read_bytes())[task.name]
+    if getattr(args, "native_tools", False) != (plan.get("execution") == "native-tools"):
+        raise ValueError("gateway execution mode differs from captured plan")
+    if result.get("execution") == "native-tools":
+        if not args.native_tools or result["launch_sha256"] != digest_file(root / "native-launch.json"):
+            raise ValueError("native capture route or launch evidence changed before grading")
     if (result["bundle_sha256"] != args.sha256 or result["script_sha256"] != plan["sha256"]
             or result["elf_sha256"] != digest_file(args.kernel)
             or result["delay_sha256"] != digest_file(root / "delay.jsonl")):
