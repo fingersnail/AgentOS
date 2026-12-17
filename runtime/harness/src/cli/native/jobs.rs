@@ -23,7 +23,9 @@ struct Reader {
     foreground: bool,
     keep: bool,
 }
-struct Completion {
+#[derive(Clone)]
+struct Snapshot {
+    version: u64,
     state: &'static str,
     code: Option<i64>,
     bytes: Vec<u8>,
@@ -42,12 +44,39 @@ pub(in crate::cli) struct Job {
     alarm: ObjectId,
     worker: ObjectId,
     group: Arc<Group>,
-    done: Option<Arc<Completion>>,
+    output: Arc<Snapshot>,
+}
+
+impl Job {
+    fn observe(&mut self, reader: &Reader) -> Arc<Snapshot> {
+        self.consumed = reader
+            .offset
+            .saturating_add(reader.limit as u64)
+            .min(self.output.bytes.len() as u64);
+        self.output.clone()
+    }
+    // A foreground alarm and completion may race. A reader holds the
+    // revision it observed while the worker resumes with a fresh cursor.
+    fn publish(&mut self, mut part: Output, state: &'static str, code: Option<i64>) {
+        if state == "running" && part.stdout.is_empty() && part.stderr.is_empty() {
+            return;
+        }
+        let next = Arc::make_mut(&mut self.output);
+        next.state = state;
+        next.code = code;
+        next.version += 1;
+        if next.bytes.is_empty() {
+            next.bytes = part.stdout;
+        } else {
+            next.bytes.append(&mut part.stdout);
+        }
+        next.bytes.append(&mut part.stderr);
+    }
 }
 
 fn response(
     id: &ObjectId,
-    result: Option<&Completion>,
+    result: Option<&Snapshot>,
     offset: u64,
     limit: usize,
 ) -> Result<CallOutcome, CallError> {
@@ -62,8 +91,6 @@ fn response(
         file::reply("running", None, 0, 0, &[])
     };
     value["activity"] = json!(id.to_string());
-    // A private job owns one in-memory output buffer. Its two revisions
-    // are the initial empty stream and the sealed completion.
     value["output"] = json!(
         ObjectId {
             kind: "native-output".into(),
@@ -71,7 +98,7 @@ fn response(
         }
         .to_string()
     );
-    value["version"] = json!(u64::from(result.is_some()));
+    value["version"] = json!(result.map_or(0, |s| s.version));
     Ok(answer(value))
 }
 
@@ -168,14 +195,21 @@ impl CommandLine {
         };
         if control {
             if op != "poll" || wait == 0 {
-                return self.native_page(c, &id, offset, op != "poll", op == "interrupt");
+                return self.read_native(
+                    c,
+                    &id,
+                    offset,
+                    op != "poll",
+                    op == "interrupt",
+                    op == "poll",
+                );
             }
             // A poll gets its own foreground alarm, but never a new worker or
             // a new lifetime. Arm while holding the same lock as completion.
             let timer = create(1)?;
             let old = self.native_jobs.with(|all| {
                 let j = all.get_mut(&id)?;
-                if j.reader.is_some() || j.done.is_some() {
+                if j.reader.is_some() || j.output.state != "running" {
                     return None;
                 }
                 j.wait_until = wait_until.min(j.deadline);
@@ -229,7 +263,12 @@ impl CommandLine {
             alarm: alarm.clone(),
             worker: worker.clone(),
             group: Arc::new(Group::new(id.clone(), worker.clone())),
-            done: None,
+            output: Arc::new(Snapshot {
+                version: 0,
+                state: "running",
+                code: None,
+                bytes: vec![],
+            }),
         };
         let inserted = self.native_jobs.with(|all| {
             all.retain(|_, j| j.lifetime.terminal().is_none());
@@ -285,8 +324,11 @@ impl CommandLine {
             if j.caller.agent != c.agent || j.caller.activity != c.activity {
                 return Err(CallError::InvalidArguments);
             }
-            if let Some(done) = &j.done {
-                let done = done.clone();
+            if offset > j.output.bytes.len() as u64 {
+                return Err(CallError::InvalidArguments);
+            }
+            if j.output.state != "running" {
+                let done = j.output.clone();
                 if keep {
                     j.consumed = offset
                         .saturating_add(OUTPUT_CHUNK as u64)
@@ -297,9 +339,6 @@ impl CommandLine {
                     all.remove(id);
                 }
                 return Ok((Some(done), false));
-            }
-            if offset != 0 {
-                return Err(CallError::InvalidArguments);
             }
             if wait && j.reader.is_some() {
                 return Err(CallError::InvalidArguments);
@@ -320,7 +359,12 @@ impl CommandLine {
                     keep,
                 });
             }
-            Ok((None, wait))
+            if keep && !wait {
+                j.consumed = offset
+                    .saturating_add(OUTPUT_CHUNK as u64)
+                    .min(j.output.bytes.len() as u64);
+            }
+            Ok(((!wait).then(|| j.output.clone()), wait))
         })?;
         if let Some((worker, timer)) = wake {
             self.s.activities.interrupt_wait(&worker, &timer);
@@ -364,10 +408,13 @@ impl CommandLine {
             }
             let reader = if now >= j.wait_until
                 && j.wait_until < j.deadline
-                && j.done.is_none()
+                && j.output.state == "running"
                 && j.reader.as_ref().is_some_and(|r| r.foreground)
             {
-                j.reader.take()
+                j.reader.take().map(|r| {
+                    let stream = j.observe(&r);
+                    (r, stream)
+                })
             } else {
                 None
             };
@@ -383,8 +430,12 @@ impl CommandLine {
                     )
                     .map_err(error);
             }
-            if let Some(r) = reader {
-                self.send_native(&owner, r.request, response(id, None, 0, 0))?;
+            if let Some((r, stream)) = reader {
+                self.send_native(
+                    &owner,
+                    r.request,
+                    response(id, Some(&stream), r.offset, r.limit),
+                )?;
             }
             return a
                 .finish(&activity.id, EndState::Completed(None))
@@ -422,14 +473,20 @@ impl CommandLine {
                 .unwrap_or_else(|e| Turn::Ready(Output::error(125, reason(e)))),
             _ => Turn::Ready(Output::error(130, "owner ended")),
         };
-        let mut result = match turn {
+        let result = match turn {
             Turn::Ready(o) => o,
             Turn::Sleep(ns) => {
                 let deadline_ns = self.s.clock.now_ns().saturating_add(ns).min(deadline);
+                let part = command
+                    .saved
+                    .as_mut()
+                    .ok_or(CallError::InvalidArguments)?
+                    .take_output();
                 let armed = self.native_jobs.with(|all| {
                     let Some(j) = all.get_mut(id) else {
                         return false;
                     };
+                    j.publish(part, "running", None);
                     j.command = Some(command);
                     j.sleeping = Some(deadline_ns);
                     true
@@ -450,8 +507,6 @@ impl CommandLine {
             }
         };
         group.close();
-        let mut bytes = result.stdout;
-        bytes.append(&mut result.stderr);
         let finished = self.s.clock.now_ns();
         let mut stop_timer = None;
         // Deciding who owns the first reply and publishing the result are
@@ -466,28 +521,26 @@ impl CommandLine {
             } else {
                 "completed"
             };
-            let done = Arc::new(Completion {
-                bytes,
-                state,
-                code: if j.label.is_some() && state == "cancelled" {
-                    Some(130)
-                } else {
-                    (state == "completed").then_some(result.status as i64)
-                },
-            });
-            j.done = Some(done.clone());
-            let r = j.reader.take()?;
-            let late = r.foreground && finished >= j.wait_until && finished < deadline;
-            if !late {
-                j.consumed = r
-                    .offset
-                    .saturating_add(r.limit as u64)
-                    .min(done.bytes.len() as u64);
-                if !r.keep && j.consumed == done.bytes.len() as u64 {
-                    all.remove(id);
-                }
+            let code = if j.label.is_some() && state == "cancelled" {
+                Some(130)
+            } else {
+                (state == "completed").then_some(result.status as i64)
+            };
+            let reader = j.reader.take();
+            let late = reader
+                .as_ref()
+                .filter(|r| r.foreground && finished >= j.wait_until && finished < deadline)
+                .map(|r| j.observe(r));
+            j.publish(result, state, code);
+            let r = reader?;
+            if let Some(stream) = late {
+                return Some((r, stream));
             }
-            Some((r, (!late).then_some(done)))
+            let stream = j.observe(&r);
+            if !r.keep && j.consumed == stream.bytes.len() as u64 {
+                all.remove(id);
+            }
+            Some((r, stream))
         });
         if let Some(timer) = stop_timer {
             let _ = a.cancel(&timer);
@@ -496,7 +549,7 @@ impl CommandLine {
             self.send_native(
                 &caller.activity,
                 r.request,
-                response(id, done.as_deref(), r.offset, r.limit),
+                response(id, Some(&done), r.offset, r.limit),
             )?;
         }
         a.finish(&activity.id, EndState::Completed(None))

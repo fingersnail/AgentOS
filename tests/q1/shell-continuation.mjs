@@ -36,7 +36,12 @@ export function shellPage(previous, job, source, native = false) {
   if (native) {
     assert.match(job.activity,/^native-job_[0-9a-f]{32}$/);
     assert.equal(job.output,job.activity.replace(/^native-job_/, 'native-output_'));
-    assert.equal(job.version, job.state === 'running' ? 0 : 1);
+    if (job.state === 'running') {
+      assert.equal(job.version === 0, job.total_bytes === 0);
+    } else {
+      assert(job.version > 0);
+      if (previous?.state === 'running') assert(job.version > previous.version);
+    }
   } else {
     assert.match(job.activity,/^activity_[0-9a-f]{32}$/);
     assert.match(job.output,/^environment-region_[0-9a-f]{32}$/);

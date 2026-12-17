@@ -132,6 +132,25 @@ fn scheduler_parks_before_side_effects_and_resumes_once() {
     }
 }
 #[test]
+fn sleep_releases_each_output_chunk_once() {
+    let mut fs = Memory::default();
+    fs.load(&mut Request {
+        cwd: "/w".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let script = Script::new(Session::new("/w").unwrap(), "echo head; sleep 1; echo tail").unwrap();
+    let Step::Sleep { mut script, .. } = script.advance(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(script.take_output().stdout, b"head\n");
+    assert!(script.take_output().stdout.is_empty());
+    let Step::Done(_, done) = script.advance(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(done.stdout, b"tail\n");
+}
+#[test]
 fn loops_and_file_filters() {
     let r = sh(
         "set -eu; for f in 'file a' fileB; do echo ok > \"$f\"; done; find . -name 'file*' -size 3c; if false; then exit 1; fi",

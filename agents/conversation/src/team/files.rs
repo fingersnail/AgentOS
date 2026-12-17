@@ -422,6 +422,14 @@ impl Desk {
             .map_err(err)?;
         let trial = CandidateTrial::new(self, view);
         self.attach_files(&trial.view, &attachments)?;
+        // A toolbox-free native worker still has a private HOME and TMPDIR.
+        // Create it once per assignment, after attaching the input tree.
+        // Never replace an existing directory, file or its permissions.
+        if model_harness::cli::NATIVE_TOOLS && self.toolbox.is_none()
+            && self.env.observe_native_file(&trial.view, "/tmp").map_err(err)? == FileEntry::Absent
+        {
+            self.env.mkdir(&trial.view, "/tmp", 0o700).map_err(err)?;
+        }
         trial.watch_missing(self.trace_enabled, |view, delivery| {
             self.subscribe(
                 &worker.agent,

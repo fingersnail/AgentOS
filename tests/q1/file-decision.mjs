@@ -87,6 +87,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
   let round = 0, pending = [], awaiting;
   const completedReads = [];
   const terminals = new Map();
+  const nativePages = [];
   const previews = [];
   if (first) {
     // A long earlier tool argument can fall out of the worker's context.
@@ -162,7 +163,24 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
             assert.equal(job.offset,previous.next_offset);
           }
           assert.equal(job.truncated,false,'terminal observation exceeds page');
-          assert.equal(shellPageBytes(job).length,job.next_offset-job.offset);
+          const page = shellPageBytes(job);
+          assert.equal(page.length,job.next_offset-job.offset);
+          assert(Number.isSafeInteger(job.version) && job.version >= 0);
+          if (previous) {
+            assert(job.version >= previous.version);
+            if (job.version === previous.version) {
+              assert.equal(job.total_bytes,previous.total_bytes);
+              assert.equal(job.state,previous.state);
+            }
+          }
+          // Timing can move bytes between observations. Keep exact per-call
+          // differences visible, alongside the original state and exit tests.
+          const sha = createHash('sha256').update(page).digest('hex');
+          nativePages.push({round,index,session:event.session,action:event.action,
+            version:job.version,offset:job.offset,state:job.state,exit_code:job.exit_code,
+            bytes:page.length,sha256:sha,original_bytes:event.original_bytes,
+            original_sha256:event.original_sha256,identical:event.original_sha256 == null ? null :
+              event.original_bytes === page.length && event.original_sha256 === sha});
           assert.equal(job.next_offset,job.total_bytes);
           if (event.expected === 'running') {
             assert(job.state === 'running' || (event.readonly_tail && job.state === 'completed'),
@@ -290,6 +308,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
     script_sha256:plan.sha256,...(control ? {shell_control:control} : {
       logical_sha256:plan.round_sha256[round],logical_bytes:logicalBytes,output_tokens:tokens,recorded_ns:plan.recorded_ns?.[round]}),
     ...(completedReads.length ? {shell_terminals:completedReads} : {}),
+    ...(nativePages.length ? {native_terminal_pages:nativePages} : {}),
     ...(previews.length ? {shell_previews:previews} : {}),
     begin_ns:begin}};
 }

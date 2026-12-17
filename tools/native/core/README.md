@@ -44,7 +44,9 @@ command. An independent timer releases the foreground waiter. A zero wait
 returns a ticket immediately. The same caller can use shell_output to poll
 or wait for the final bytes, or shell_cancel to request interruption.
 Cancellation and lifetime checks are cooperative between commands and at
-file operations. Output becomes visible on completion. A missing package
+file operations. A suspension publishes the bytes produced so far. The
+output version advances once per nonempty publication and once when
+the job ends. Reads use byte offsets across revisions. A missing package
 or unsupported syntax is an error. The shell does not execute machine code
 or consult the host.
 
@@ -58,7 +60,10 @@ starts a replacement process. The terminal variant currently accepts polls
 and interrupts only. Run `node tools/native/core/tests/terminal.mjs PATH`
 under the same exclusive guest lease as the worker challenge below.
 
-The OS shell starts with PATH=/usr/bin:/bin. Native inspection and transfer
+In a toolbox-free guest the assignment owns a private `/tmp` directory
+used for HOME and TMPDIR. New directories have mode 0700. An attached
+entry retains its mode and contents. The OS shell starts with PATH=/usr/bin:/bin.
+Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
 command discovery use the same installation directories.

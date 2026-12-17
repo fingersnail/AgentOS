@@ -21,6 +21,7 @@ pub enum Step {
 }
 struct Cursor {
     out: Output,
+    published: usize,
     flow: &'static str,
     branches: Vec<(bool, bool, bool)>,
     active: bool,
@@ -30,6 +31,7 @@ impl Default for Cursor {
     fn default() -> Self {
         Self {
             out: Output::default(),
+            published: 0,
             flow: ";",
             branches: vec![],
             active: true,
@@ -48,6 +50,14 @@ impl Script {
             cursor: Cursor::default(),
             fuel: 4096,
         })
+    }
+    /// Hand the activity owner only the bytes since the previous suspension.
+    /// Removing bytes never replenishes the script's output budget.
+    pub fn take_output(&mut self) -> Output {
+        let out = core::mem::take(&mut self.cursor.out);
+        self.cursor.published += out.stdout.len() + out.stderr.len();
+        self.cursor.out.status = out.status;
+        out
     }
     pub fn advance(mut self, fs: &mut dyn Workspace) -> Step {
         let mut ctx = Context {
@@ -606,6 +616,7 @@ impl Context<'_> {
     ) -> Result<Output> {
         let Cursor {
             mut out,
+            published,
             mut flow,
             mut branches,
             mut active,
@@ -652,7 +663,7 @@ impl Context<'_> {
                             out.status = part.status;
                             out.stdout.append(&mut part.stdout);
                             out.stderr.append(&mut part.stderr);
-                            if out.stdout.len() + out.stderr.len() > MAX_BYTES {
+                            if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                                 return Err("output limit".into());
                             }
                             if self.session.errexit && out.status != 0 {
@@ -775,6 +786,9 @@ impl Context<'_> {
                 } else {
                     out.stdout.append(&mut r.stdout)
                 }
+                if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
+                    return Err("output limit".into());
+                }
                 if exit
                     || self.left == 0
                     || self.fs.cancelled()
@@ -785,12 +799,10 @@ impl Context<'_> {
                 {
                     return Ok(out);
                 }
-                if out.stdout.len() + out.stderr.len() > MAX_BYTES {
-                    return Err("output limit".into());
-                }
                 if let (Some(owner), Some(ns)) = (resume.as_deref_mut(), delay) {
                     *owner = Cursor {
                         out,
+                        published,
                         flow: next,
                         branches,
                         active,
