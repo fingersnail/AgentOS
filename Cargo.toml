@@ -2,6 +2,7 @@
 resolver = "3"
 members = ["agents/*", "components/*", "iface/*", "runtime/*", "base", "base/assembly", "base/stream-entry", "kernel",
     "tools/native/core", "tools/native/language", "tools/native/build", "tools/native/data"]
+exclude = ["tools/native/data/graphitesql"]
 
 [workspace.package]
 version = "0.1.0"

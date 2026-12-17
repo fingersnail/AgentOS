@@ -4,18 +4,8 @@
 use super::*;
 use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
-use core::sync::atomic::{AtomicBool, Ordering};
 type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
 
-// The no_std SQL engine keeps one stack marker. Never spin in a worker
-// waiting for a different command to finish, or hold a file lock in SQL.
-static SQL_ACTIVE: AtomicBool = AtomicBool::new(false);
-struct SqlGuard;
-impl Drop for SqlGuard {
-    fn drop(&mut self) {
-        SQL_ACTIVE.store(false, Ordering::Release)
-    }
-}
 struct Database {
     path: String,
     mode: u16,
@@ -46,10 +36,8 @@ fn execute_sql(req: Request, db: Option<Database>) -> Result<Response> {
             })
             .collect(),
     };
-    SQL_ACTIVE
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .map_err(|_| "sqlite3: engine busy")?;
-    let _guard = SqlGuard;
+    // The native SQL port accounts for recursion within each parser and
+    // generator. Independent workers do not contend on a global engine lock.
     let reply = match db {
         Some(d) => data::sql::execute_snapshot(&req, &d.path, d.mode, d.pages),
         None => data::execute(&req).ok_or("sqlite3: command unavailable")?,

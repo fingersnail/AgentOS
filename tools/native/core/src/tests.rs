@@ -2,6 +2,25 @@ use super::*;
 use serde_json::{Value, json};
 
 #[test]
+fn independent_sql_workers_have_private_connections_and_stack_budgets() {
+    extern crate std;
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|workers| {
+        for i in 0..8 {
+            let start = &start;
+            workers.spawn(move || {
+                let cmd = format!(
+                    "sqlite3 :memory: 'CREATE TABLE t(id); INSERT INTO t VALUES ({i}); SELECT id FROM (SELECT * FROM t);'"
+                );
+                start.wait();
+                let output = sh(&cmd);
+                assert_eq!(output["status"], 0, "{output}");
+                assert_eq!(output["stdout_b64"], B64.encode(format!("{i}\n")));
+            });
+        }
+    });
+}
+#[test]
 fn sqlite_crosses_the_wire_limit_without_reading_the_whole_file() {
     use alloc::rc::Rc;
     use core::cell::Cell;

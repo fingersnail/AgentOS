@@ -144,7 +144,7 @@ length on each page, and transmits no database bytes through JSON. The
 shell uses this read-only path for `-readonly`, files without owner write
 permission and files over 1 MiB. It resolves nested `.read` scripts within
 the workspace. Smaller writable databases use the data package's in-memory
-adapter. The CLI admits one SQL engine invocation at a time and reports
-busy on contention. This restriction covers the CLI only. Python sqlite3
-currently has a separate in-memory interface. Paging does not impose a
+adapter. Independent invocations have private connections and per-parse
+stack budgets. Python sqlite3 currently has a separate in-memory interface.
+Paging does not impose a
 time or memory bound on work the SQL engine performs between reads.

@@ -117,6 +117,7 @@ const tasks = [
   {title:'children',recipe:children(),expected:'children'},
   {title:'input',recipe:input(),expected:'stdin'},
   {title:'database',recipe:database(),expected:'pages'},
+  {title:'independent database',recipe:database(),expected:'pages'},
 ];
 assert.equal(process.env.AGENT_OS_VM_RESERVED,'1');
 assert(!process.env.AGENT_OS_TOOL_VOLUME);
@@ -124,7 +125,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,6,5,7,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,6,5,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});
