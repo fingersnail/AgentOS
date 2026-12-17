@@ -863,6 +863,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphitesql"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85f0d18d3d07448c8e21d7468db625533ebbc53eb514dfe5e34b8d623e31f0de"
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2017,6 +2023,7 @@ dependencies = [
  "base64",
  "crc32fast",
  "csv-core",
+ "graphitesql",
  "jaq-core",
  "jaq-json",
  "jaq-std",
@@ -2031,9 +2038,12 @@ name = "wagent-native-language"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "crc32fast",
  "libm",
+ "miniz_oxide",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

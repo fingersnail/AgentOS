@@ -67,6 +67,16 @@ Top-level shell jobs use `Script::advance`. Sleep suspends the activity on
 the OS timer, saving the instruction position, branches, output and remaining
 command budget. The synchronous v1 entry point rejects a positive sleep when
 no scheduler is present. Nested scripts and pipelines cannot suspend yet.
+In a guest, a background command gets its own activity, a copy of the
+shell state and access to the same private workspace. `$!`, `jobs`, `ps`,
+`kill` and `wait` are scoped to that command group. There are at most 16
+outstanding children and 1024 starts per invocation. Children cannot spawn
+more children. Wait collects output and status, and leaving the group
+signals remaining children. Python timer waits use the same guest clock
+and observe cancellation. In reference sessions a program stream can
+publish a variable via its declared output file. The next shell turn
+reads and removes that file using the ordinary workspace commands.
+
 The image viewer reads one named file, validates and decodes PNG or JPEG
 pixels, and returns the original bytes. Use `view_image --metadata -- path`
 for format, dimensions and SHA-256. Limits are 1 MiB of input, 4096 pixels
@@ -85,7 +95,10 @@ file operations and module names. The v1 bridge checks search, owner permissions
 and byte limits, then validates deltas against the current workspace. It does
 not scan the directory tree. Dynamically constructed input paths and transitive
 imports absent from this sparse view can still fail. The Python implementation
-is a subset and package installation reports an error.
+is a subset. The bridge can pass a local wheel and locate installed modules
+under `.native/site-packages`. There is no network package fetch or binary
+extension loader. Each file is limited to 1 MiB and the Python input and
+write sets to 2 MiB each. Directory hints for computed names are bounded.
 
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.
@@ -94,5 +107,5 @@ until the input set stops growing, limited to 16 passes and 1024 paths.
 After checking execute permission, a linked native Fortran program is passed
 to the build package's checked interpreter. ELF files are rejected.
 The [data package](../data/README.md) provides filters, search, edits, jq,
-CSV utilities, base64 and gzip.
+CSV utilities, base64, gzip, AWK, SQLite and SPARQL.
 Each package owns its commands once. No fallback interpreter is invoked.

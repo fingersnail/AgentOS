@@ -65,6 +65,23 @@ impl Context<'_> {
         let name = argv[0].rsplit('/').next().unwrap();
         let build = executable.is_none() && wagent_native_build::owns(name);
         let python = executable.is_none() && matches!(name, "python" | "python3");
+        if matches!(name, "pip" | "pip3") {
+            self.wheel_inputs(&argv[1..], &mut paths)?;
+        } else if python && matches!(&argv[1..],[m,p,..] if m=="-m" && p=="pip") {
+            self.wheel_inputs(&argv[3..], &mut paths)?;
+        }
+        if matches!(name, "vim" | "nvim") {
+            for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(p) = self.path(d)
+                    && self.fs.stat(&p)?.is_some_and(|s| s.dir)
+                {
+                    paths.insert(p);
+                }
+            }
+        }
         let mut script = if python {
             self.python_inputs(argv, stdin, &mut paths)?
         } else {
@@ -80,10 +97,12 @@ impl Context<'_> {
             if s == "-" || s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
             }
-            if let Ok(p) = self.path(s)
-                && self.fs.stat(&p)?.is_some()
-            {
-                paths.insert(p);
+            if let Ok(p) = self.path(s) {
+                if self.fs.stat(&p)?.is_some() {
+                    paths.insert(p);
+                } else if s.contains('/') {
+                    paths.insert(parent(&p).into());
+                }
             }
         }
         // Ask the build parser for its actual prerequisites. A negative
@@ -123,7 +142,7 @@ impl Context<'_> {
                     } else if st.mode & 0o400 != 0 {
                         size = size
                             .checked_add(st.len)
-                            .filter(|n| *n <= MAX_BYTES)
+                            .filter(|n| *n <= if python { 2 * MAX_BYTES } else { MAX_BYTES })
                             .ok_or("package input limit")?;
                         let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
                             B64.encode(script.take().unwrap().1)
@@ -146,7 +165,7 @@ impl Context<'_> {
             if bytes.len() > 3 * MAX_BYTES {
                 return Err("package input limit".into());
             }
-            if !build || !matches!(name, "make" | "gfortran") {
+            if !build || !matches!(name, "make" | "gfortran" | "vim" | "nvim") {
                 break bytes;
             }
             if self.fs.cancelled() {
@@ -180,7 +199,13 @@ impl Context<'_> {
         };
         drop(req);
         for invoke in packages {
-            if let Some(reply) = invoke(&bytes, &|| self.fs.cancelled()) {
+            let cancel = || self.fs.cancelled() || self.fs.interrupted();
+            let reply = if python {
+                wagent_native_language::invoke_timed(&bytes, &cancel, self.fs.timer())
+            } else {
+                invoke(&bytes, &cancel)
+            };
+            if let Some(reply) = reply {
                 if reply.len() > 3 * MAX_BYTES {
                     return Err("package reply limit".into());
                 }
@@ -258,8 +283,8 @@ impl Context<'_> {
             }
             let data = decode(&f.data_b64)?;
             size += data.len();
-            if size > MAX_BYTES {
-                return Err("package output limit".into());
+            if data.len() > 2 * MAX_BYTES || size > 2 * MAX_BYTES {
+                return Err("package file delta exceeds 2 MiB".into());
             }
             writes.push((p, data, f.mode));
         }

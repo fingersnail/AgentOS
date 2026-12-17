@@ -16,6 +16,7 @@ impl Context<'_> {
             .map(String::as_str)
             .skip_while(|v| matches!(*v, "-B" | "-u" | "-S" | "-E" | "--"));
         let mut roots = vec![self.session.cwd.clone()];
+        roots.push(resolve(&self.session.cwd, ".native/site-packages")?);
         if let Some(p) = self.session.env.get("PYTHONPATH") {
             for dir in p.split(':').take(16) {
                 if let Ok(root) = resolve(&self.session.cwd, dir) {
@@ -81,6 +82,62 @@ impl Context<'_> {
                 break;
             }
             let fields = line.trim_start();
+            // Path constants also occur in configuration dictionaries and
+            // f-strings. Only look up absolute constants, or one explicitly
+            // named directory and a constrained filename template. Never
+            // recurse or evaluate a Python expression here.
+            if !fields.starts_with('#') {
+                for (i, quote) in line.match_indices(['\'', '"']) {
+                    if probes >= 256 {
+                        break;
+                    }
+                    let literal = &line[i + 1..];
+                    if !literal.starts_with('/') {
+                        continue;
+                    }
+                    let Some((p, _)) = literal.split_once(quote) else {
+                        continue;
+                    };
+                    if p.len() > 4096 || p.contains(['\\', '*', '?']) || p == "/" {
+                        continue;
+                    }
+                    probes += 1;
+                    let mut names = vec![];
+                    if let Some((prefix, rest)) = p.split_once('{') {
+                        let Some((variable, suffix)) = rest.split_once('}') else {
+                            continue;
+                        };
+                        if !line[..i].ends_with(['F', 'f'])
+                            || !shell::ident(variable)
+                            || suffix.contains(['{', '/', '}'])
+                            || !suffix.contains('.')
+                            || suffix.len() < 3
+                            || prefix == "/"
+                        {
+                            continue;
+                        }
+                        if let Ok(entries) = self.glob(&format!("{prefix}*{suffix}"))
+                            && entries.len() <= 64
+                        {
+                            names = entries;
+                        }
+                    } else {
+                        names.push(p.into());
+                    }
+                    for candidate in names {
+                        if paths.len() >= 256 {
+                            return Err("Python file hint limit".into());
+                        }
+                        if let Ok(p) = self.path(&candidate)
+                            && self.fs.stat(&p)?.is_some_and(|s| {
+                                !s.dir && s.mode & 0o400 != 0 && s.len <= MAX_BYTES
+                            })
+                        {
+                            paths.insert(p);
+                        }
+                    }
+                }
+            }
             if let Some(mods) = fields
                 .strip_prefix("import ")
                 .or_else(|| fields.strip_prefix("from "))
@@ -139,5 +196,70 @@ impl Context<'_> {
             }
         }
         Ok(saved)
+    }
+
+    // Supply only the wheels matching the requested project in the named
+    // offline directory. The installer validates versions, archive layout,
+    // hashes and compatibility. Nothing here declares a package installed.
+    pub(super) fn wheel_inputs(&self, args: &[String], paths: &mut BTreeSet<String>) -> Result<()> {
+        let mut links = self
+            .session
+            .env
+            .get("PIP_FIND_LINKS")
+            .map_or(".", String::as_str);
+        let mut target = self.session.env.get("PIP_TARGET").map(String::as_str);
+        let mut spec = None;
+        let mut it = args.iter().map(String::as_str);
+        if it.next() != Some("install") {
+            return Ok(());
+        }
+        while let Some(s) = it.next() {
+            match s {
+                "--target" | "-t" => target = it.next(),
+                "--find-links" | "-f" => links = it.next().unwrap_or(""),
+                _ if s.starts_with("--find-links=") => links = &s[13..],
+                _ if s.starts_with("--target=") => target = Some(&s[9..]),
+                _ if !s.starts_with('-') => spec = Some(s),
+                _ => {}
+            }
+        }
+        if let Some(t) = target
+            && let Ok(p) = self.path(t)
+        {
+            paths.insert(p);
+        }
+        let Some(spec) = spec.filter(|s| !s.ends_with(".whl")) else {
+            return Ok(());
+        };
+        let name = spec.split("==").next().unwrap_or("");
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        {
+            return Ok(());
+        }
+        let normalize = |s: &str| s.to_ascii_lowercase().replace(['.', '-'], "_");
+        let want = normalize(name);
+        let dir = self.path(links)?;
+        if !self
+            .fs
+            .stat(&dir)?
+            .is_some_and(|s| s.dir && s.mode & 0o500 == 0o500)
+        {
+            return Ok(());
+        }
+        for item in self.fs.list(&dir)? {
+            if item.ends_with(".whl")
+                && !item.contains('/')
+                && normalize(item.split('-').next().unwrap_or("")) == want
+            {
+                paths.insert(resolve(&dir, &item)?);
+                if paths.len() > 64 {
+                    return Err("offline wheel candidate limit".into());
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -19,6 +19,7 @@ mod inputs;
 mod packages;
 mod shell;
 pub use shell::{Script, Step};
+pub use wagent_native_language::Timer;
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
 pub type Result<T> = core::result::Result<T, String>;
@@ -29,6 +30,26 @@ pub struct Stat {
     pub len: usize,
 }
 pub trait Workspace {
+    // Scheduling and process identifiers belong to the owner of the view.
+    // The stateless v1 adapter provides no clock or process namespace.
+    fn timer(&self) -> Option<&dyn Timer> {
+        None
+    }
+    fn spawn(&self, _name: &str, _script: Script) -> Result<u32> {
+        Err("background jobs unavailable".into())
+    }
+    fn signal(&self, _pid: u32, _sig: u8) -> Result<()> {
+        Err("no such process".into())
+    }
+    fn reap(&self, _pid: Option<u32>) -> Result<Output> {
+        Err("not a child process".into())
+    }
+    fn processes(&self) -> Result<Vec<(u32, String, bool)>> {
+        Err("process table unavailable".into())
+    }
+    fn interrupted(&self) -> bool {
+        false
+    }
     fn stat(&self, path: &str) -> Result<Option<Stat>>;
     fn read(&self, path: &str) -> Result<Vec<u8>>;
     fn list(&self, path: &str) -> Result<Vec<String>>;
@@ -79,6 +100,7 @@ pub struct Session {
     errexit: bool,
     pipefail: bool,
     nounset: bool,
+    last_pid: Option<u32>,
 }
 impl Session {
     pub fn new(cwd: &str) -> Result<Self> {
@@ -91,6 +113,7 @@ impl Session {
             errexit: false,
             pipefail: false,
             nounset: false,
+            last_pid: None,
         })
     }
     pub fn run(&mut self, fs: &mut dyn Workspace, argv: &[String], stdin: &[u8]) -> Output {
@@ -317,7 +340,7 @@ impl Workspace for Memory {
             .filter(|(k, _)| k.as_str() != p)
             .map(|(_, v)| v.1.len())
             .sum();
-        if used + d.len() > MAX_BYTES || self.dirty.len() >= 4096 {
+        if used + d.len() > 2 * MAX_BYTES || self.dirty.len() >= 4096 {
             return Err("workspace limit".into());
         }
         self.files.insert(p.into(), (mode, d.to_vec()));

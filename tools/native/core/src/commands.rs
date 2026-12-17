@@ -19,6 +19,9 @@ fn builtin(s: &str) -> bool {
             | "."
             | "source"
             | "command"
+            | "wait"
+            | "kill"
+            | "jobs"
             | ":"
     )
 }
@@ -31,9 +34,8 @@ fn installed(dir: &str, name: &str) -> bool {
     }
     match name {
         "file" | "write_file" | "view_image" => dir == "/native/bin",
-        "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command" | ":" => {
-            false
-        }
+        "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command"
+        | "wait" | "jobs" | ":" => false,
         _ => matches!(dir, "/usr/bin" | "/bin"),
     }
 }
@@ -46,6 +48,10 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "pwd"
             | "date"
             | "sleep"
+            | "wait"
+            | "kill"
+            | "jobs"
+            | "ps"
             | "cd"
             | "true"
             | "false"
@@ -301,6 +307,58 @@ impl Context<'_> {
                 [file, args @ ..] => return self.script_file(file, args, stdin, false),
             },
             "true" | ":" => {}
+            "wait" => {
+                let pid = match a {
+                    [] => None,
+                    [p] => Some(p.parse().map_err(|_| "wait: invalid pid")?),
+                    _ => return Err("wait: expected one pid or none".into()),
+                };
+                return Ok(self.fs.reap(pid).unwrap_or_else(|e| Output::error(127, e)));
+            }
+            "kill" => {
+                let (sig, ids) = match a {
+                    [s, rest @ ..] if s.starts_with('-') => (
+                        match s.as_str() {
+                            "-0" => 0,
+                            "-INT" | "-SIGINT" | "-2" => 2,
+                            "-TERM" | "-SIGTERM" | "-15" => 15,
+                            _ => return Err("kill: unsupported signal".into()),
+                        },
+                        rest,
+                    ),
+                    ids => (15, ids),
+                };
+                if ids.is_empty() {
+                    return Err("kill: missing pid".into());
+                }
+                for id in ids {
+                    self.fs
+                        .signal(id.parse().map_err(|_| "kill: invalid pid")?, sig)?;
+                }
+            }
+            "jobs" | "ps" => {
+                let long = matches!(a,[f] if name=="ps" && f=="-ef");
+                if !long && !a.is_empty() {
+                    return Err(format!("{name}: unsupported options"));
+                }
+                if name == "ps" {
+                    out.extend_from_slice(if long {
+                        b"UID PID PPID CMD\nworker 1 0 sh\n"
+                    } else {
+                        b"PID CMD\n1 sh\n"
+                    });
+                }
+                for (pid, cmd, done) in self.fs.processes()? {
+                    let line = if name == "jobs" {
+                        format!("[{pid}] {} {cmd}\n", if done { "Done" } else { "Running" })
+                    } else if long {
+                        format!("worker {pid} 1 {cmd}\n")
+                    } else {
+                        format!("{pid} {cmd}\n")
+                    };
+                    out.extend_from_slice(line.as_bytes())
+                }
+            }
             "sleep" => {
                 let ns = shell::duration(a)?;
                 if ns != 0 {

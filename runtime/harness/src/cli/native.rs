@@ -2,10 +2,12 @@
 //! regions. Never hold the session lock while dispatching or accessing a file.
 use super::*;
 mod jobs;
+mod processes;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iface_activity::{ReclamationResult, Start};
 use iface_harness::FileResult;
 pub(super) use jobs::{Job, TOKEN};
+use processes::Group;
 use wagent_native_core::{MAX_BYTES, Result as CmdResult, Session, Stat, Workspace};
 
 pub(super) const SPEC: CallSpec = CallSpec {
@@ -36,6 +38,8 @@ struct View<'a> {
     start: &'a Start,
     deadline: u64,
     interrupted: &'a AtomicBool,
+    group: &'a Group,
+    signal: Option<&'a core::sync::atomic::AtomicU8>,
 }
 fn reason(e: impl core::fmt::Debug) -> String {
     format!("{e:?}")
@@ -66,9 +70,41 @@ impl View<'_> {
     }
 }
 
+impl wagent_native_core::Timer for View<'_> {
+    fn now_ns(&self) -> u64 {
+        self.cli.s.clock.now_ns()
+    }
+    fn wait_until_ns(&self, deadline: u64) {
+        let observed = self.group.changed.generation();
+        if !self.cancelled() && !self.interrupted() {
+            self.group
+                .changed
+                .wait_until_ns(observed, deadline.min(self.deadline));
+        }
+    }
+}
 impl Workspace for View<'_> {
+    fn timer(&self) -> Option<&dyn wagent_native_core::Timer> {
+        Some(self)
+    }
+    fn interrupted(&self) -> bool {
+        self.signal.is_some_and(|s| s.load(Ordering::Acquire) != 0)
+    }
+    fn spawn(&self, name: &str, script: wagent_native_core::Script) -> CmdResult<u32> {
+        self.spawn_child(name, script)
+    }
+    fn signal(&self, pid: u32, sig: u8) -> CmdResult<()> {
+        self.group.signal(pid, sig)
+    }
+    fn reap(&self, pid: Option<u32>) -> CmdResult<wagent_native_core::Output> {
+        self.wait_child(pid)
+    }
+    fn processes(&self) -> CmdResult<Vec<(u32, String, bool)>> {
+        Ok(self.group.list())
+    }
     fn cancelled(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
+            || self.group.closed.load(Ordering::Acquire)
             || self.cli.s.clock.now_ns() >= self.deadline
             || !self
                 .cli
@@ -216,6 +252,7 @@ impl CommandLine {
         command: &mut jobs::Command,
         deadline: u64,
         interrupted: &AtomicBool,
+        group: &Group,
     ) -> Result<jobs::Turn, CallError> {
         use jobs::Turn;
         use wagent_native_core::{Output, Script, Step};
@@ -227,6 +264,8 @@ impl CommandLine {
             start,
             deadline,
             interrupted,
+            group,
+            signal: None,
         };
         let script = if let Some(saved) = command.saved.take() {
             *saved
@@ -242,6 +281,7 @@ impl CommandLine {
                         return Ok(Turn::Ready(Output::error(1, "invalid working dir")));
                     }
                     session.env.insert("HOME".into(), "/tmp".into());
+                    session.env.insert("TMPDIR".into(), "/tmp".into());
                     session.env.insert("PATH".into(), "/usr/bin:/bin".into());
                     if mode == "start" {
                         let lifetime = self

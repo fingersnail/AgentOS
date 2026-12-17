@@ -41,6 +41,7 @@ pub(in crate::cli) struct Job {
     interrupted: Arc<AtomicBool>,
     alarm: ObjectId,
     worker: ObjectId,
+    group: Arc<Group>,
     done: Option<Arc<Completion>>,
 }
 
@@ -227,6 +228,7 @@ impl CommandLine {
             interrupted: Arc::new(AtomicBool::new(false)),
             alarm: alarm.clone(),
             worker: worker.clone(),
+            group: Arc::new(Group::new(id.clone(), worker.clone())),
             done: None,
         };
         let inserted = self.native_jobs.with(|all| {
@@ -304,6 +306,7 @@ impl CommandLine {
             }
             if cancel {
                 j.interrupted.store(true, Ordering::Release);
+                j.group.changed.signal();
                 wake = j
                     .sleeping
                     .map(|deadline_ns| (j.worker.clone(), WaitCondition::Timer { deadline_ns }));
@@ -337,6 +340,23 @@ impl CommandLine {
             .ok_or(CallError::InvalidArguments)?;
         let a = &self.s.activities;
         let now = self.s.clock.now_ns();
+        if matches!(activity.resume, ResumeState::System { step: 2, .. }) {
+            let parent = self.native_jobs.with(|all| {
+                let j = all.get(id)?;
+                Some((
+                    j.caller.clone(),
+                    j.deadline,
+                    j.interrupted.clone(),
+                    j.group.clone(),
+                ))
+            });
+            if let Some((c, deadline, stop, group)) = parent {
+                group.execute(self, activity, &c, deadline, &stop);
+            }
+            return a
+                .finish(&activity.id, EndState::Completed(None))
+                .map_err(error);
+        }
         let alarm = self.native_jobs.with(|all| {
             let j = all.get_mut(id)?;
             if activity.id != j.alarm {
@@ -381,16 +401,24 @@ impl CommandLine {
                 j.command.take()?,
                 j.deadline,
                 j.interrupted.clone(),
+                j.group.clone(),
             ))
         });
-        let Some((caller, mut command, deadline, interrupted)) = task else {
+        let Some((caller, mut command, deadline, interrupted, group)) = task else {
             return a
                 .finish(&activity.id, EndState::Completed(None))
                 .map_err(error);
         };
         let turn = match a.get_shared(&caller.activity) {
             Ok(parent) if !matches!(parent.state, State::Ended(_)) => self
-                .execute_native(&caller, &parent.start, &mut command, deadline, &interrupted)
+                .execute_native(
+                    &caller,
+                    &parent.start,
+                    &mut command,
+                    deadline,
+                    &interrupted,
+                    &group,
+                )
                 .unwrap_or_else(|e| Turn::Ready(Output::error(125, reason(e)))),
             _ => Turn::Ready(Output::error(130, "owner ended")),
         };
@@ -421,6 +449,7 @@ impl CommandLine {
                 return Ok(());
             }
         };
+        group.close();
         let mut bytes = result.stdout;
         bytes.append(&mut result.stderr);
         let finished = self.s.clock.now_ns();

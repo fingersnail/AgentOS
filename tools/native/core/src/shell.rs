@@ -1,5 +1,5 @@
 use super::*;
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone)]
 enum Token {
     Word(String),
     Op(&'static str),
@@ -328,7 +328,15 @@ impl Context<'_> {
             if let Some(body) = raw.strip_prefix('(') {
                 let i = close(body)?;
                 let old = self.session.clone();
-                let result = self.run(&["sh".into(), "-c".into(), body[..i].into()], &[]);
+                // Bash's redirection-only substitution reads the named file.
+                // The same redirection outside a substitution emits no bytes.
+                let sub = body[..i].trim();
+                let result =
+                    if sub.starts_with('<') && matches!(lex(sub)?.as_slice(), [Op("<"), Word(_)]) {
+                        self.run(&["sh".into(), "-c".into(), format!("cat {sub}")], &[])
+                    } else {
+                        self.run(&["sh".into(), "-c".into(), sub.into()], &[])
+                    };
                 *self.session = old;
                 if result.status != 0 {
                     return Err(String::from_utf8_lossy(&result.stderr).into_owned());
@@ -341,6 +349,13 @@ impl Context<'_> {
                 raw = &body[i + 1..];
             } else if let Some(t) = raw.strip_prefix('?') {
                 out.push_str(&self.session.status.to_string());
+                raw = t
+            } else if let Some(t) = raw.strip_prefix('!') {
+                if let Some(pid) = self.session.last_pid {
+                    out.push_str(&pid.to_string());
+                } else if self.session.nounset {
+                    return Err("!: unbound variable".into());
+                }
                 raw = t
             } else {
                 let key = if let Some(s) = raw.strip_prefix('{') {
@@ -602,8 +617,9 @@ impl Context<'_> {
         let mut pipe = None;
         let mut pipe_error = 0;
         while i < tokens.len() {
-            if self.fs.cancelled() {
-                return Ok(Output::error(130, "cancelled"));
+            if self.fs.cancelled() || self.fs.interrupted() {
+                out.status = 130;
+                return Ok(out);
             }
             if self.session.env.len() > MAX_ARGS
                 || self
@@ -686,7 +702,7 @@ impl Context<'_> {
                 }
             }
             let start = i;
-            while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||" | "|")) {
+            while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||" | "|" | "&")) {
                 i += 1
             }
             if start == i {
@@ -696,8 +712,30 @@ impl Context<'_> {
                 Some(Op(op)) => *op,
                 _ => ";",
             };
-            if next != ";" && i + 1 >= tokens.len() {
+            if !matches!(next, ";" | "&") && i + 1 >= tokens.len() {
                 return Err("unfinished pipeline".into());
+            }
+            if next == "&" {
+                if flow != ";" || self.depth != 1 || resume.is_none() {
+                    return Err("background compound list unsupported".into());
+                }
+                if active {
+                    let Word(name) = &tokens[start] else {
+                        return Err("missing background command".into());
+                    };
+                    self.left = self.left.checked_sub(1).ok_or("command limit")?;
+                    let child = Script {
+                        session: self.session.clone(),
+                        tokens: tokens[start..i].to_vec(),
+                        cursor: Cursor::default(),
+                        fuel: self.left,
+                    };
+                    self.session.last_pid = Some(self.fs.spawn(name, child)?);
+                    self.session.status = 0;
+                    out.status = 0;
+                }
+                i += 1;
+                continue;
             }
             if active
                 && match flow {

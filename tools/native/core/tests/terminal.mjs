@@ -8,7 +8,7 @@ import {shellPage} from '../../../../tests/q1/shell-continuation.mjs';
 const run = (cmd, mode = 'once', wait = 30000) => ['native_run',[cmd, '/', mode, wait, 30000]];
 function completed(result, code, text) {
   assert.equal(result.state,'completed');
-  assert.equal(result.exit_code,code);
+  assert.equal(result.exit_code,code,`expected ${code} and ${JSON.stringify(text)}. Received ${result.exit_code} and ${JSON.stringify(result.text)}`);
   assert.equal(result.text,text);
 }
 
@@ -50,11 +50,27 @@ function* packages() {
   assert.match(fail.text,/ModuleNotFoundError/);
   return 'linked';
 }
+function* children() {
+  completed(yield run('sleep 8 & p=$!; kill -0 "$p" && kill -INT "$p"; wait "$p"; echo "$?"'),0,'130\n');
+  completed(yield run('printf child > child.log & p=$!; wait "$p" && cat child.log'),0,'child');
+  completed(yield run('sleep 8 & p=$!; ps -ef | grep -c sleep; kill "$p"; wait "$p"'),143,'1\n');
+  const missing = yield run('kill -INT 2');
+  assert.equal(missing.exit_code,1);
+  completed(yield run(`python3 - <<'PY'
+import asyncio
+async def once():
+    await asyncio.sleep(0.02)
+    print("awake")
+asyncio.run(once())
+PY`),0,'awake\n');
+  return 'children';
+}
 const tasks = [
   {title:'interrupt',recipe:terminal(),expected:'interrupted'},
   {title:'join',recipe:join(),expected:'joined'},
   {title:'pages',recipe:pages(),expected:'resumed'},
   {title:'packages',recipe:packages(),expected:'linked'},
+  {title:'children',recipe:children(),expected:'children'},
 ];
 assert.equal(process.env.AGENT_OS_VM_RESERVED,'1');
 assert(!process.env.AGENT_OS_TOOL_VOLUME);
@@ -62,7 +78,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,4]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,4,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

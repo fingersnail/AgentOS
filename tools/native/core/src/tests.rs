@@ -1,6 +1,22 @@
 use super::*;
 use serde_json::{Value, json};
 #[test]
+fn typed_paths_from_templates_and_dictionaries_are_sparse() {
+    let r = json!({"v":1,"cwd":"/w","argv":["python3","-c",
+        "source = {'value':'/d/config.txt'}\nk = 'blue'\nprint(open(source['value']).read(),open(f'/d/color_{k}.txt').read())"],
+        "files":{"/d/config.txt":{"data_b64":B64.encode("X"),"mode":420},
+        "/d/color_blue.txt":{"data_b64":B64.encode("Y"),"mode":420},
+        "/d/unrelated":{"data_b64":"","mode":0}}});
+    let o: Value = serde_json::from_slice(&dispatch(&serde_json::to_vec(&r).unwrap())).unwrap();
+    assert_eq!(o["stdout_b64"], B64.encode("X Y\n"), "{o}");
+}
+#[test]
+fn stateless_shell_rejects_unavailable_jobs() {
+    for command in ["true &", "jobs", "wait 2", "kill -INT 5", "ps -ef"] {
+        assert_ne!(sh(command)["status"], 0, "{command}");
+    }
+}
+#[test]
 fn build_from_sparse_prerequisites_and_execute_only_checked_programs() {
     for input in [-9, 15] {
         let result = sh(&format!(

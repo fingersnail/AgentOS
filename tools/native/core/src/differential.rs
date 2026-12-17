@@ -15,6 +15,7 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        "printf 'from a file\\n\\n' > 'a b'; v=$(< 'a b'); rm -- 'a b' || exit 5; echo \"$v!\" >dest; cat dest",
         "printf '星\\t\\nα' > first; printf 'β\\n' > second; cat -nA first second >dest; cat dest",
         "printf 'red\\r\\nblue\\n' > seed; sed -i 's/\\r$//' seed; sed -i '1s|red|green|' seed; head -2 seed | tr a-z A-Z > dest; cat dest",
         "printf '%s\\n' \"$V\" > dest; chmod +x dest; cat dest; exit 19",
