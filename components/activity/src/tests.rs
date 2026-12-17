@@ -1489,6 +1489,79 @@ fn subscription_choices_need_contention_and_count_only_changed_dispatches() {
 }
 
 #[test]
+fn ready_population_does_not_take_lane_locks_or_rank_uncontested_work() {
+    use iface_event::AgentSubscriptions;
+    struct Counted(Mutex<ready::ReadyLane>, Arc<AtomicUsize>);
+    impl Locked<ready::ReadyLane> for Counted {
+        fn with<R>(&self, f: impl FnOnce(&mut ready::ReadyLane) -> R) -> R {
+            self.1.fetch_add(1, SeqCst);
+            f(&mut self.0.lock().unwrap())
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let graph = subscriptions::SubscriptionGraph::new();
+    let publisher = id("agent", 2);
+    graph.route(&publisher, &id("agent", 3), true);
+    let pools = ready::Pools::new(2, |q| Counted(Mutex::new(q), calls.clone()), Some(graph));
+    let mut queue = ready::Ready::default();
+    queue.pools = Some(pools.clone());
+    let sample = |expected| {
+        let before = calls.load(SeqCst);
+        assert_eq!(pools.len(), expected);
+        assert_eq!(calls.load(SeqCst), before);
+    };
+    sample(0);
+    let first = queue.push(0, ready::Queued::new(1, &id("agent", 1)), 0, true, Default::default());
+    sample(1);
+    let item = ready::Queued::new(2, &publisher);
+    let second = queue.push(1, item, 0, false, Default::default());
+    sample(2);
+    queue.promote(second.0, second.1, item);
+    sample(2);
+    assert_eq!(pools.select(0, ready::STEAL_AGE_NS, true, None).unwrap().2, 1);
+    assert_eq!(pools.rank_scans(), 0);
+    assert_eq!(queue.take(first.0, first.1), Some(1));
+    assert_eq!(queue.take(first.0, first.1), None);
+    sample(1);
+    queue.retain(|_| false);
+    sample(0);
+}
+
+#[test]
+fn ranked_wake_drains_older_peers_once_and_releases_only_the_live_waiter() {
+    let (d, _) = setup();
+    let hub = id("agent", 42);
+    d.agent_subscriptions().unwrap().route(&hub, &id("agent", 43), true);
+    let waiter = d.create(start(None)).unwrap();
+    let cancelled = d.create(start(None)).unwrap();
+    let mut publisher = start(None);
+    publisher.agent = hub;
+    // Block both waiters before there is any contention.
+    let active = [d.next(0).unwrap().id, d.next(1).unwrap().id];
+    assert_eq!(active, [waiter.clone(), cancelled.clone()]);
+    let peers: Vec<_> = (0..10).map(|_| d.create(start(None)).unwrap()).collect();
+    let dependency = d.create(publisher).unwrap();
+    for w in &active {
+        d.wait(w, position(1), WaitCondition::Activity(dependency.clone())).unwrap();
+    }
+    d.cancel(&cancelled).unwrap();
+    d.cancel(&peers[4]).unwrap();
+    assert_eq!(d.ready_count(), 10);
+    assert_eq!(d.next(0).unwrap().id, dependency);
+    assert_eq!(d.subscription_reorders(), 1);
+    assert_eq!(d.ready_count(), 9);
+    d.finish(&dependency, EndState::Completed(None)).unwrap();
+    assert_eq!(d.ready_count(), 10);
+    for expected in peers.iter().filter(|id| **id != peers[4]).chain([&waiter]) {
+        assert_eq!(d.next(7).unwrap().id, *expected);
+        d.finish(expected, EndState::Completed(None)).unwrap();
+    }
+    assert_eq!(d.ready_count(), 0);
+    assert!(d.next(7).is_none());
+    assert_eq!(d.subscription_reorders(), 1);
+}
+
+#[test]
 fn coarse_owner_priority_keeps_ready_tickets_on_their_lanes() {
     let (d, _) = setup();
     let older = d.create(start(None)).unwrap();

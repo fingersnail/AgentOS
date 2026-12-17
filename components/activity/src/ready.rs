@@ -589,6 +589,10 @@ impl Pools {
     }
     fn update_head(&self, lane: &Lane, q: &mut ReadyLane, before: usize, after: usize) {
         if before != after {
+            // The lane lock serializes writers. Bracket publication of the head
+            // and population so observers need never queue behind a ranking scan.
+            let revision = lane.revision.load(Ordering::Relaxed);
+            lane.revision.store(revision.wrapping_add(1), Ordering::Release);
             // Removal and promotion only select from the certified set. Clear
             // its proof before a new admission becomes visible to a consumer.
             if after > before && q.unweighted_revision != 0 {
@@ -604,9 +608,7 @@ impl Pools {
                 .store(q.first(true).map_or(u64::MAX, |x| x.0), Ordering::Release);
             lane.ready.store(q.live, Ordering::Release);
             lane.automatic.store(q.automatic.len(), Ordering::Release);
-            // The revision covers both snapshots and exact population queries.
-            let revision = lane.revision.load(Ordering::Relaxed).wrapping_add(1);
-            lane.revision.store(revision, Ordering::Release);
+            lane.revision.store(revision.wrapping_add(2), Ordering::Release);
         }
     }
 
@@ -639,17 +641,21 @@ impl Pools {
     }
 
     pub fn len(&self) -> usize {
-        // Each lane is counted under its own lock. Revisions only advance,
-        // so an unchanged sum means every lane stayed stable from its sample
-        // to the end of the first pass. Enqueue and claim write only their lane.
-        loop {
+        // Acquire the count after its even revision. Observing a newer count
+        // also observes its preceding odd store on the validation pass. Each
+        // revision only advances, so an unchanged sum certifies a common cut
+        // at the end of the first pass (barring a full u64 wrap during a read).
+        'retry: loop {
             let mut total = 0;
             let mut sampled = 0u64;
             for lane in &self.lanes {
-                lane.data.with(|q| {
-                    total += q.live;
-                    sampled = sampled.wrapping_add(lane.revision.load(Ordering::Relaxed));
-                });
+                let revision = lane.revision.load(Ordering::Acquire);
+                if revision & 1 != 0 {
+                    core::hint::spin_loop();
+                    continue 'retry;
+                }
+                total += lane.ready.load(Ordering::Acquire);
+                sampled = sampled.wrapping_add(revision);
             }
             let observed = self.lanes.iter().fold(0u64, |sum, lane| {
                 sum.wrapping_add(lane.revision.load(Ordering::Acquire))
@@ -987,7 +993,9 @@ impl Pools {
             if lanes
                 .iter()
                 .zip(&self.lanes)
-                .all(|((revision, _), lane)| *revision == lane.revision.load(Ordering::Acquire))
+                .all(|((revision, _), lane)| {
+                    *revision & 1 == 0 && *revision == lane.revision.load(Ordering::Acquire)
+                })
             {
                 break lanes;
             }

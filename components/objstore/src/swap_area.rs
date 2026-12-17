@@ -42,6 +42,12 @@ pub(super) trait BlockSwap: Send + Sync {
 const HEAD_READAHEAD: usize = 32 * 1024;
 const PAYLOAD_PAGE: usize = 64 * 1024;
 const CACHED_PAGES: usize = 4;
+// A burst of wakes can fault distinct, just-parked descriptors concurrently.
+// Keep at most one sector tag and 256 encoded bytes per slot (32 KiB of data).
+// Payloads, decoded objects and extent leases never enter this write cache.
+const RECORD_SLOTS: usize = 128;
+const SMALL_RECORD: usize = 256;
+type RecordHint = (u64, Arc<iface_object::ResidentBlock>);
 
 const MAGIC: &[u8; 8] = b"SWAPIMG1";
 
@@ -79,7 +85,8 @@ pub struct Allocator {
     head_window: Option<HeadWindow>,
     // Cache one small immutable revision. The extent holder invalidates this
     // hint before its sector can be allocated to a different record.
-    last_record: Option<(u64, Arc<iface_object::ResidentBlock>)>,
+    last_record: Option<RecordHint>,
+    written: Vec<Option<RecordHint>>,
     payload_pages: VecDeque<(u64, Arc<Vec<u8>>)>,
 }
 
@@ -277,6 +284,9 @@ impl<L: Locked<Allocator> + Send + Sync> SwapArea<L> {
             return Err(ObjectError::Storage);
         }
         let mut allocator = Allocator::default();
+        if allocator.written.try_reserve_exact(RECORD_SLOTS).is_ok() {
+            allocator.written.resize(RECORD_SLOTS, None);
+        }
         allocator.free.insert(0, device.block_count());
         Ok(Self {
             device,
@@ -531,9 +541,11 @@ impl<L: Locked<Allocator> + Send + Sync> SwapBlock for RecordExtent<L> {
     fn read(&self) -> Result<Arc<iface_object::ResidentBlock>, ObjectError> {
         let first = self.extent.first;
         if let Some(bytes) = self.area.allocator.with(|a| {
-            a.last_record
-                .as_ref()
+            a.written
+                .get(first as usize % RECORD_SLOTS)
+                .and_then(Option::as_ref)
                 .filter(|(key, _)| *key == first)
+                .or_else(|| a.last_record.as_ref().filter(|(key, _)| *key == first))
                 .map(|(_, v)| v.clone())
         }) {
             return Ok(bytes);
@@ -551,6 +563,12 @@ impl<L: Locked<Allocator> + Send + Sync> SwapBlock for RecordExtent<L> {
 impl<L: Locked<Allocator>> Drop for RecordExtent<L> {
     fn drop(&mut self) {
         self.area.allocator.with(|a| {
+            let sector = self.extent.first;
+            if let Some(slot) = a.written.get_mut(sector as usize % RECORD_SLOTS)
+                && slot.as_ref().is_some_and(|(first, _)| *first == sector)
+            {
+                *slot = None;
+            }
             if a.last_record
                 .as_ref()
                 .is_some_and(|(first, _)| *first == self.extent.first)
@@ -660,7 +678,21 @@ impl<L: Locked<Allocator> + Send + Sync + 'static> BlockSwap for SwapArea<L> {
         Ok(self
             .write_extents(&data, ExtentKind::Record)?
             .into_iter()
-            .map(|extent| {
+            .zip(data)
+            .map(|(extent, bytes)| {
+                // Install only after successful I/O, before publishing the extent.
+                // A right-sized copy prevents a small slice retaining a larger
+                // allocation. Cache allocation failure falls back to normal I/O.
+                if bytes.len() <= SMALL_RECORD
+                    && let Ok(copy) = iface_object::ResidentBlock::try_copy(bytes)
+                {
+                    let first = extent.first;
+                    self.allocator.with(|a| {
+                        if let Some(slot) = a.written.get_mut(first as usize % RECORD_SLOTS) {
+                            *slot = Some((first, copy));
+                        }
+                    });
+                }
                 Arc::new(RecordExtent {
                     area: self.clone(),
                     extent,

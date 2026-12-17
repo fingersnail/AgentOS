@@ -2170,6 +2170,54 @@ fn parked_versions_survive_failed_io_and_release_extents_after_retirement() {
 }
 
 #[test]
+fn small_parked_records_survive_a_wake_burst_and_collisions_fall_back_to_disk() {
+    use crate::BlockSwap;
+    use iface_object::ResidentBlock;
+
+    let disk = Arc::new(RamDisk::new(256));
+    let area = Arc::new(SwapArea::new(disk.clone(), HostLock::new).unwrap());
+    // One more than the direct-mapped capacity, in consecutive sectors.
+    let data: Vec<_> = (0..=128u8)
+        .map(|byte| ResidentBlock::try_copy(&[byte; 100]).unwrap())
+        .collect();
+    let mut saved = area.clone().save_records(&data).unwrap();
+    assert_eq!(disk.writes.load(Ordering::Relaxed), 1);
+    for i in 1..saved.len() {
+        assert_eq!(&saved[i].read().unwrap()[..], &data[i][..]);
+    }
+    assert_eq!(disk.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(&saved[0].read().unwrap()[..], &data[0][..]);
+    assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+    drop(saved.remove(0));
+    // Retiring the displaced extent must not evict the newer colliding tag.
+    assert_eq!(&saved.last().unwrap().read().unwrap()[..], &data[128][..]);
+    assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+    drop(saved);
+    assert_eq!(area.used_bytes(), 0);
+}
+
+#[test]
+fn released_record_tag_cannot_mask_a_failed_write_or_a_larger_reused_extent() {
+    use crate::BlockSwap;
+    use iface_object::ResidentBlock;
+
+    let disk = ControlledDisk::new(3);
+    let area = Arc::new(SwapArea::new(disk.clone(), HostLock::new).unwrap());
+    let small = ResidentBlock::try_copy(&[1; 256]).unwrap();
+    let write = |bytes| area.clone().save_records(&[bytes]);
+    // Fill all three sectors so both record sizes start at sector zero.
+    let saved = area.clone().save_records(&[small.clone(), ResidentBlock::try_copy(&[0]).unwrap()]).unwrap();
+    assert_eq!(&saved[0].read().unwrap()[..], &small[..]);
+    drop(saved);
+    disk.fail_next_write.store(true, Ordering::Relaxed);
+    assert!(write(small).is_err());
+    assert_eq!(area.used_bytes(), 0);
+    let saved = write(ResidentBlock::try_copy(&[2; 257]).unwrap()).unwrap();
+    assert_eq!(&saved[0].read().unwrap()[..], &[2; 257]);
+    assert_eq!(disk.disk.reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn shared_idle_agent_description_keeps_separate_identities_and_versions() {
     let disk = Arc::new(RamDisk::new(256));
     let area = Arc::new(SwapArea::new(disk.clone(), HostLock::new).unwrap());

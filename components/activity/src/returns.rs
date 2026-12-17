@@ -115,7 +115,8 @@ impl<L: Locked<ActivityState>> Dispatcher<L> {
         } else {
             self.update_and_sweep_activity(
                 id,
-                |s| s.finish_rows(id) | s.release_rows_mask_for(id),
+                // The activity sweep already includes the release tree in this transaction.
+                |s| s.finish_rows(id),
                 |s, stamp| s.finish(id, result.unwrap(), stamp),
             )
         }

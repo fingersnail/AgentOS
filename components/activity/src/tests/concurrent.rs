@@ -233,6 +233,11 @@ fn prolonged_parallel_dispatch_preserves_fifo_within_priority_and_cpu() {
                     }
                     let a = d.next(lane as CpuId).unwrap();
                     assert_eq!(a.id, ids[round % ids.len()]);
+                    // This carrier owns one claim. Each peer can have at most
+                    // one claim missing from the fixed population as we sample.
+                    if round % 17 == 0 {
+                        assert!((LANES * 2..LANES * 3).contains(&d.ready_count()));
+                    }
                     assert_eq!(
                         d.get(&a.id).unwrap().state,
                         State::Running { cpu: lane as CpuId }
@@ -243,6 +248,7 @@ fn prolonged_parallel_dispatch_preserves_fifo_within_priority_and_cpu() {
         }
     });
     assert_eq!(d.ready_queue().len(), LANES * 3);
+    assert_eq!(d.ready_count(), LANES * 3);
 }
 
 #[test]
