@@ -8,7 +8,7 @@ from statistics import median
 
 from cases import require
 from evidence import CATEGORIES, failure_route, read, review_pair
-from receipts import require_group
+from receipts import require_group, retry_free
 
 
 def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
@@ -19,8 +19,12 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
     lanes = Counter({k: 0 for k in CATEGORIES})
     seen, passed = set(), set()
     unverified = 0
-    for directory in directories:
+    for position, directory in enumerate(directories):
+        require(not directory.is_symlink(), "reused report directory")
         report = read(directory / "report.json")
+        retry_free(report)
+        if pins:
+            require(report["line"] == items[position]["line"], "report line mismatch")
         require(report.get("repeat", 1) == repeat, "retry substituted as a registered repetition")
         line = report["line"]
         bundle = by_line[line]
@@ -32,6 +36,7 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
         for folder in folders:
             root = folder.parent
             config = read(folder)
+            retry_free(config)
             width, delay = config["width"], config["delay"]
             key = (line, width, delay)
             require(key in requested and key not in seen and root.name == f"w{width}-{delay}", "wrong or repeated point")

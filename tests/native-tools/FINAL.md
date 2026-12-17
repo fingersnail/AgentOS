@@ -144,7 +144,11 @@ of the exact UTF-8 source. A job has a nonempty stack-balanced `events` list.
 Each `enter` needs a fresh integer id, parent id (null at root), tool, route
 (core, data, language, build, program or workspace), interface (bytes, program
 or workspace), attempt 1 and implemented true. Each `return` needs the matching
-id and integer status. A missing child return, internal v1 call, retry, host
+id and integer status. Each return must preserve any repeated tool, route and interface fields.
+The same retry and fallback checks apply to both ends and the enclosing job.
+A script may handle a genuine nonzero status with a separately identified
+command. An incomplete output poll alone leaves the route unidentified.
+A missing child return, internal v1 call, retry, host
 result, simulated event, fallback or status 126/127 fails. Synthetic records
 exercise the checker only. Never reconstruct this evidence from static edges.
 

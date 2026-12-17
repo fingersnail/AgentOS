@@ -10,12 +10,13 @@ import traceback
 
 from cases import cases, require
 from coverage_report import matrix
-from evidence import digest, read
+from evidence import digest, read, records
 from isolation import private_output
 from protocol_build import PACKAGES
 from protocol_cases import matrix as probes
 from protocol_check import activities
 from registration import catalogue, fingerprint, points
+from receipts import retry_free
 
 
 def checklist():
@@ -78,9 +79,6 @@ def reopen(root, items, pins):
     results = []
     for repeat in (1, 2, 3):
         group = [directory(root, item["line"], repeat) for item in items]
-        for b, folder in zip(items, group, strict=True):
-            require(not folder.is_symlink() and read(folder/"report.json")["line"] == b["line"],
-                    "reused report or line mismatch")
         widths = (1, 16, 128) if repeat == 1 else (1,)
         results.append(matrix(items, group, widths, ("none", "uniform"), repeat=repeat, pins=pins))
     return summarize(results)
@@ -143,7 +141,9 @@ def main():
         root = args.batch
         require(read(root/"batch.json") == spec, "registration or binaries changed")
     try:
-        attempts = [json.loads(s) for s in (root/"attempts.jsonl").read_text().splitlines()]
+        attempts = list(records(root/"attempts.jsonl"))
+        for attempt in attempts:
+            retry_free(attempt)
         require([(r["line"], r["repeat"], r["stage"]) for r in attempts] ==
                 [(line, repeat, stage) for line, repeat, _ in batches(items) for stage in ("start", "end")],
                 "missing, duplicated or retried batch stage")

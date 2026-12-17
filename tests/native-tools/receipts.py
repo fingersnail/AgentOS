@@ -13,6 +13,21 @@ from cases import require, unique
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+FLOW = {"work.compute", "work.run_file"}
+WORKSPACE = {"work.declare_delivery", "file_write"}
+NATIVE = FLOW | WORKSPACE | {"native_run"}
+ORIGINAL = FLOW | WORKSPACE | {"shell_run"}
+
+
+def fallback_marker(data):
+    return any(data.get(k) for k in ("host_compute", "host_fallback", "fallback"))
+
+
+def fallback_tool(name):
+    # shell_output is a transport for either job type. pages() binds it to its job.
+    return isinstance(name, str) and name.startswith(("linux.", "shell_run", "shell_cancel", "host."))
+
+
 class CommandUnavailable(ValueError):
     """The guest could not execute a command. Separate from a checker rejection."""
 
@@ -24,30 +39,51 @@ def require_group(settings):
             "wrong CPU group or topology")
 
 
-def audit(row, plan, controls, native):
-    """Only a linked native job may use the historical output polling API."""
+def retry_free(data):
+    """Check the same execution markers at each independent evidence boundary."""
+    attempt = data.get("attempt", 1)
+    require(type(attempt) is int and attempt == 1 and not fallback_marker(data) and not any(data.get(k) for k in (
+        "retry", "retries", "retry_count", "reassignments", "observer_error", "observer_reconnects",
+        "observer_disconnects", "timing_unavailable", "diagnostic_early_stop", "fixed_divergence_files",
+        "simulated", "tool_effects")),
+        "retry, simulation, fallback or incomplete observation")
+
+
+def audit(row, plan, calls, native, wanted):
+    """Bind serial pairs and gateway IDs together in the registered order."""
     log = row["mechanisms"]["tool_audit"]
+    retry_free(log)
     require(log["serial_complete"] is True and len(log["inputs"]) == 1, "incomplete or retried worker")
+    events = []
+    for event in log["inputs"][0]:
+        retry_free(event)
+        if event["kind"] != "request":
+            events.append(event)
+    controls = defaultdict(list)
+    for call in calls:
+        if control := call.get("shell_control"):
+            controls[control["round"]].append(control)
+    allowed = NATIVE if native else ORIGINAL
     planned = []
+    names = []
     for i, group in enumerate(plan["guest"]):
-        planned.extend(tool for tool, args in group)
-        planned.extend("shell_output" for c in controls if c["round"] == i)
-    allowed = {"work.run_file", "work.compute", "work.declare_delivery", "file_write",
-               "native_run" if native else "shell_run"}
-    require(all(t in allowed for group in plan["guest"] for t, _ in group), "unexpected execution route")
-    events = [event for event in log["inputs"][0] if event["kind"] != "request"]
-    require(planned and len(events) == 2*len(planned), "serial retry or missing completion")
-    for i, tool in enumerate(planned):
-        start, end = events[2*i:2*i+2]
+        for j, (tool, _) in enumerate(group):
+            require(tool in allowed, "unexpected execution route")
+            planned.append((f"file_{row['message'][8:]}_{i}_{j}", i, j, 0, tool))
+            names.append(tool)
+        for c in controls.pop(i, []):
+            planned.append((c["id"], i, c["index"], c["number"]+1, "shell_output"))
+    require(not controls and planned and len(events) == 2*len(planned), "serial retry or missing completion")
+    for pos, (name, i, j, page, tool) in enumerate(planned):
+        start, end = events[2*pos:2*pos+2]
         require(start["kind"] == "tool-call" and end["kind"] == "tool"
-                and start["tool"] == end["tool"] == tool, "serial order or route mismatch")
-        require(not any(event.get(k) for event in (start, end) for k in
-                        ("retry", "host_compute", "fallback", "tool_effects", "simulated"))
-                and start.get("tool_id") == end.get("tool_id"), "replaced, retried or simulated execution")
+                and start["tool"] == end["tool"] == tool and start.get("tool_id") == end.get("tool_id"),
+                "serial order or route mismatch")
         require(end["success"] is True and not end.get("error_class")
                 and end.get("state") not in ("failed", "timed_out"), "failed tool completion")
-    # A page read is bound to an existing activity in pages().
-    return events[1::2]
+        require(name not in wanted, "reused gateway call ID")
+        wanted[name] = row["id"], i, j, page, end
+    return names
 
 
 def payload(job):
@@ -77,34 +113,39 @@ def dispatch(row, plan, jobs):
         return dict(state="no-command", events=0)
     if detail is None:
         return dict(state="unverified", events=0)
+    retry_free(detail)
     require(detail["complete"] is True and len(detail["jobs"]) == len(calls), "incomplete dispatch evidence")
     count = 0
     for (i, j, args), trace in zip(calls, detail["jobs"], strict=True):
+        retry_free(trace)
         require(trace["coordinate"] == [i, j] and trace["activity"] == jobs[i, j]
                 and trace["command_sha256"] == sha256(args[0].encode()).hexdigest(),
                 "wrong dispatch activity, command or coordinate")
         stack = []
         opened = set()
         for e in trace["events"]:
+            retry_free(e)
             require(e["kind"] in ("enter", "return") and type(e["id"]) is int,
                     "missing native execution stage")
             if e["kind"] == "enter":
                 require((stack or not opened) and e["id"] not in opened
-                        and e["parent"] == (stack[-1] if stack else None),
+                        and e["parent"] == (stack[-1]["id"] if stack else None),
                         "orphan or repeated dispatch")
                 require(e["route"] in ("core", "data", "language", "build", "program", "workspace")
                         and e["tool"] and not e["tool"].startswith(("linux.", "shell_", "host."))
-                        and type(e["attempt"]) is int and e["attempt"] == 1 and e["implemented"] is True
-                        and e["interface"] in ("bytes", "program", "workspace")
-                        and not any(e.get(key) for key in ("retry", "fallback", "host_compute", "simulated")),
-                        "old interface, fallback, retry or missing tool")
-                stack.append(e["id"])
+                        and "attempt" in e and e["implemented"] is True
+                        and e["interface"] in ("bytes", "program", "workspace"),
+                        "old interface, fallback or missing tool")
+                stack.append(e)
                 opened.add(e["id"])
                 count += 1
             else:
-                require(stack and stack.pop() == e["id"] and type(e["status"]) is int
+                require(stack and stack[-1]["id"] == e["id"] and type(e["status"]) is int
                         and 0 <= e["status"] <= 255 and e["status"] not in (126, 127),
                         "unmatched or unsupported child result")
+                start = stack.pop()
+                require(all(e[k] == start[k] for k in ("tool", "interface", "route") if k in e)
+                        and e.get("implemented", True) is True, "dispatch changed before return")
         require(not stack and opened, "missing dispatch or child completion")
     return dict(state="observed", events=count)
 
@@ -153,21 +194,11 @@ def pages(root, rows, plan, native, records):
     for lane, row in enumerate(rows):
         message = row["message"]
         calls = sorted(trace[message], key=lambda e: e["start_ns"])
-        controls = [e["shell_control"] for e in calls if "shell_control" in e]
-        serial = iter(audit(row, plan, controls, native))
-        names = []
-        for i, group in enumerate(plan["guest"]):
-            for j, (tool, _) in enumerate(group):
-                name = f"file_{message[8:]}_{i}_{j}"
-                wanted[name] = lane, i, j, 0, next(serial)
-                names.append(tool)
-            for c in controls:
-                if c["round"] == i:
-                    wanted[c["id"]] = lane, i, c["index"], c["number"]+1, next(serial)
-        observations_by_lane[lane] = names
+        observations_by_lane[lane] = audit(row, plan, calls, native, wanted)
         samples[lane] = calls
     seen, pieces = {}, defaultdict(dict)
     for item in records(root/"tool-results.jsonl"):
+        retry_free(item)
         name = item["call"]
         require(name in wanted, "unregistered result or extra execution")
         remember_page(item, ids, physical)
@@ -183,6 +214,7 @@ def pages(root, rows, plan, native, records):
             require(not body.startswith(b"tool error:"), "worker rejected tool")
             if tool in ("shell_run", "native_run", "shell_output", "file_write"):
                 job = json.loads(body, object_pairs_hook=unique)
+                retry_free(job)
                 if job.get("exit_code") in (126, 127):
                     raise CommandUnavailable("command unavailable or not executable")
                 require(all(completion[k] == job[k] for k in ("state", "exit_code", "truncated")

@@ -8,13 +8,9 @@ import shlex
 
 from cases import require, unique
 from guard import inspect_argv
-from receipts import pages, require_group
+from receipts import FLOW, NATIVE, fallback_marker, fallback_tool, pages, require_group, retry_free
 
 
-FLOW = {"work.compute", "work.run_file"}
-WORKSPACE = {"work.declare_delivery", "file_write"}
-NATIVE = FLOW | WORKSPACE | {"native_run"}
-ORIGINAL = FLOW | WORKSPACE | {"shell_run", "shell_output", "shell_cancel"}
 CATEGORIES = ("stream", "library", "mixed", "fallback", "workspace", "unidentified")
 
 
@@ -38,7 +34,7 @@ def records(path):
 
 def category(names):
     names = set(names)
-    if names & {"shell_run", "shell_output", "shell_cancel", "linux.run", "linux.mount_tools"}:
+    if any(map(fallback_tool, names)):
         return "fallback"
     if not names or names - NATIVE:
         return "unidentified"
@@ -47,20 +43,33 @@ def category(names):
     return "stream" if names & FLOW else "workspace"
 
 
+def execution_records(data):
+    """Inspect partial receipts only for positive evidence of a forbidden route."""
+    yield data
+    for row in data.get("rows", []):
+        yield row
+        audit = (row.get("mechanisms") or {}).get("tool_audit") or {}
+        yield audit
+        for group in audit.get("inputs", []):
+            yield from group
+        detail = audit.get("native_dispatch") or {}
+        yield detail
+        for job in detail.get("jobs", []):
+            yield job
+            yield from job.get("events", [])
+
+
 def failure_route(directory):
     """Preserve an observed or attempted fallback even if it prevented a grade."""
-    for name in ("capture.json", "trial.json", "logical-plans.json"):
+    for name in ("capture.json", "trial.json", "native-launch.json", "logical-plans.json"):
         try:
             data = read(directory / name)
             if name == "logical-plans.json":
-                tools = [t for plan in data.values() for calls in plan["guest"] for t, _ in calls]
-            else:
-                if data.get("toolbox_sha256"):
+                if any(fallback_tool(t) for plan in data.values() for calls in plan["guest"] for t, _ in calls):
                     return "fallback"
-                tools = [e.get("tool") for row in data["rows"]
-                         for events in row.get("mechanisms", {}).get("tool_audit", {}).get("inputs", [])
-                         for e in events]
-            if any(isinstance(t, str) and t.startswith(("linux.", "shell_")) for t in tools):
+            elif data.get("toolbox_sha256") or any(
+                    fallback_marker(e) or fallback_tool(e.get("tool")) or e.get("route") in ("host", "linux")
+                    for e in execution_records(data)):
                 return "fallback"
         except (OSError, ValueError, KeyError, AttributeError, TypeError):
             continue
@@ -178,14 +187,6 @@ def delays(samples, plan, delay, seed):
     return result
 
 
-def retry_free(data):
-    require(not any(data.get(k) for k in ("retry", "retries", "retry_count", "reassignments",
-            "observer_error", "observer_reconnects", "observer_disconnects", "timing_unavailable",
-            "diagnostic_early_stop", "fixed_divergence_files", "host_compute", "host_fallback",
-            "simulated", "tool_effects")) and data.get("attempt", 1) == 1,
-            "retry, simulation, fallback or incomplete observation")
-
-
 class CheckerRejected(ValueError):
     """A genuine submission failed the original first check."""
 
@@ -264,13 +265,13 @@ def review(root, native, settings):
                     for value in (trial, capture)), "missing or failed native launch stage")
         require(boot["elf_sha256"] == settings["native"]
                 and boot["guard_sha256"] == digest(Path(__file__).with_name("guard.py"))
-                and all(boot[k] == v for k, v in observed.items())
+                and boot["drives"] == observed["drives"] and boot["boot_files"] == observed["boot_files"]
                 and boot["argv"].count("-kernel") == 1 and len(boot["multiboot_sha256"]) == 64,
                 "kernel or emulator proof mismatch")
         require(plan["execution"] == "native-tools" and not trial["toolbox_sha256"] and
                 not any(data.get(k) for data in (capture, trial, boot) for k in
-                        ("tool_volume", "tool_volume_sha256", "linux", "toolbox", "external_tools")) and
-                boot["drives"] == ["d0", "d1"] and boot["boot_files"] == 0, "Linux toolbox or disk present")
+                        ("tool_volume", "tool_volume_sha256", "linux", "toolbox", "external_tools")),
+                "Linux toolbox or disk present")
     else:
         require(plan.get("execution") != "native-tools", "missing original arm")
     reply, samples, observations, inner, actual = pages(root, rows, plan, native, records)
@@ -341,6 +342,8 @@ def review_pair(root, settings, script):
     expected = [(phase, arm, stage) for phase in ("collect", "grade")
                 for arm in settings["order"] for stage in ("start", "end")]
     events = list(records(root/"stages.jsonl"))
+    for event in events:
+        retry_free(event)
     require([(e["phase"], e["arm"], e["stage"]) for e in events] == expected
             and all(e["rc"] == 0 for e in events if e["stage"] == "end"),
             "missing, failed, reordered or retried stage")
