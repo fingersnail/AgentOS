@@ -521,7 +521,7 @@ impl<'a> Vm<'a> {
                             return res;
                         }
                         if let Some((_, n, handler)) =
-                            catches.iter().find(|(v, _, _)| tasks::catches(v, e))
+                            catches.iter().find(|(v, _, _)| tasks::catches(self, v, e))
                         {
                             if !n.is_empty() {
                                 self.define(n, Exc(e.clone()))

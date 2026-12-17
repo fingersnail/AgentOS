@@ -26,6 +26,8 @@ mod decimal;
 mod grid;
 mod hashing;
 mod json;
+mod least_squares;
+mod npy;
 mod numbers;
 mod parquet;
 mod paths;

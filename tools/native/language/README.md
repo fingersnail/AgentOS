@@ -20,9 +20,13 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * Native math and numpy subsets provide dense one- and two-dimensional f64
   arrays, scalar arithmetic, elementary functions, reductions, vector slice
   fills, Euclidean and vector infinity norms, square systems via pivoted
-  elimination, and little-endian NPY output. There is no dependency on a
-  Python installation. Unsupported shapes and operations such as lstsq
-  return errors. Floating-point results can differ in the low bits.
+  elimination, vector dot products and least squares with one right side.
+  The thin Jacobi SVD handles rank-deficient and wide matrices within
+  limits of 64 on the shorter dimension, 4096 on the longer and 2^20
+  on their product times the shorter dimension. NPY input accepts float64
+  vectors and matrices in either byte order and C or Fortran storage.
+  NPY output uses little-endian C order. Text output uses the default
+  numeric format. Object data and pickle loading are rejected. Floating-point results can differ in the low bits.
 * Allocation and step guards apply to each invocation. The adapter bounds
   request bytes at 4 MiB and combined decoded file input plus stdin at 2 MiB.
   Files total at most 2 MiB after writes. The outer workspace can impose a
@@ -153,3 +157,6 @@ standard-size byte order, numeric fields, padding and file bytes against
 CPython. The non-cryptographic random generator requires an integer seed.
 Native struct layouts, pointer fields and values outside signed 64-bit
 integers are unsupported.
+
+Use tests/linear.py with NumPy for least squares, norm selection, singular
+errors and binary and text array files.

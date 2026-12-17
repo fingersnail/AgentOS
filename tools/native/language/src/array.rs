@@ -3,7 +3,7 @@
 use super::*;
 use crate::builtins::arg;
 use V::*;
-const CELLS: usize = MAX / 8 - 128;
+pub(super) const CELLS: usize = MAX / 8 - 128;
 pub(crate) struct Array {
     cols: Option<usize>,
     pub data: Vec<f64>,
@@ -181,6 +181,49 @@ impl Vm<'_> {
         }
         self.dense(arr.cols, data)
     }
+    fn least_squares(&mut self, args: &[V], kw: &Kw) -> R<V> {
+        if args.len() > 3 || (args.len() == 3 && !kw.is_empty()) {
+            return Err("TypeError: lstsq arguments".into());
+        }
+        let cutoff = match kw.get("rcond").or_else(|| args.get(2)) {
+            None | Some(Nil) => None,
+            Some(v) => Some(v.num()?),
+        };
+        let a = self.arr(arg(args, 0)?)?;
+        let n = a.cols.ok_or("LinAlgError: expected matrix")?;
+        let b = self.arr(arg(args, 1)?)?;
+        if b.cols.is_some() {
+            return Err("NotImplementedError: lstsq requires a vector right side".into());
+        }
+        let scratch = (a.data.len() * 2 + b.data.len() + n.min(b.len()).pow(2)) * 8;
+        self.charge(scratch)?;
+        let a = &self.arr(&args[0])?.data.clone();
+        let b = &self.arr(&args[1])?.data.clone();
+        let fit = least_squares::fit(a, n, b, cutoff, || self.tick())?;
+        let x = self.dense(None, fit.x)?;
+        let residuals = self.dense(None, fit.residuals)?;
+        let s = self.dense(None, fit.singular)?;
+        self.alloc(Object::Seq('(', vec![x, residuals, I(fit.rank as i64), s]))
+    }
+    fn array_dot(&mut self, x: &V, y: &V) -> R<V> {
+        let (a, b) = (self.arr(x)?, self.arr(y)?);
+        if b.cols.is_some() {
+            return Err("NotImplementedError: dot requires a vector right side".into());
+        }
+        let width = a.cols.unwrap_or(a.len());
+        if width != b.len() {
+            return Err("ValueError: shapes not aligned".into());
+        }
+        if a.cols.is_none() {
+            return Ok(F(least_squares::dot(&a.data, &b.data)));
+        }
+        let data = a
+            .data
+            .chunks_exact(width)
+            .map(|r| least_squares::dot(r, &b.data))
+            .collect();
+        self.dense(None, data)
+    }
     pub fn numpy(&mut self, n: &str, args: Vec<V>, kw: Kw) -> R<V> {
         let x = arg(&args, 0)?;
         if let Obj(i) = x
@@ -198,7 +241,8 @@ impl Vm<'_> {
             match (k.as_str(), n) {
                 ("dtype", "numpy.array" | "numpy.empty" | "numpy.zeros") if matches!(v,Builtin(s)if s=="float"||s=="numpy.float64") =>
                     {}
-                ("ord", "numpy.linalg.norm") => {}
+                ("allow_pickle", "numpy.load" | "numpy.save") if *v == B(false) => {}
+                ("ord", "numpy.linalg.norm") | ("rcond", "numpy.linalg.lstsq") => {}
                 _ => return Err(format!("NotImplementedError: {n} keyword {k}")),
             }
         }
@@ -273,7 +317,38 @@ impl Vm<'_> {
             }
             "numpy.float64" => Ok(F(x.num()?)),
             "numpy.isfinite" => Ok(B(x.num()?.is_finite())),
-            "numpy.linalg.solve" => {
+            "numpy.linalg.lstsq" => self.least_squares(&args, &kw),
+            "numpy.dot" if args.len() == 2 => self.array_dot(x, &args[1]),
+            "numpy.zeros_like" | "numpy.ones_like" if args.len() == 1 => {
+                let a = self.arr(x)?;
+                self.dense(
+                    a.cols,
+                    vec![if n == "numpy.ones_like" { 1. } else { 0. }; a.data.len()],
+                )
+            }
+            "numpy.copy" if args.len() == 1 => {
+                let a = self.arr(x)?;
+                self.dense(a.cols, a.data.clone())
+            }
+            "numpy.tolist" if args.len() == 1 => {
+                let a = self.arr(x)?;
+                limited(a.data.len(), ITEMS)?;
+                if let Some(width) = a.cols {
+                    let rows = a
+                        .data
+                        .chunks_exact(width)
+                        .map(|r| r.iter().copied().map(F).collect::<Vec<_>>())
+                        .collect::<Vec<_>>();
+                    let out = rows
+                        .into_iter()
+                        .map(|r| self.list(r))
+                        .collect::<R<Vec<_>>>()?;
+                    self.list(out)
+                } else {
+                    self.list(a.values()?)
+                }
+            }
+            "numpy.linalg.solve" if args.len() == 2 => {
                 self.dense(None, solve(self.arr(x)?, self.arr(arg(&args, 1)?)?)?)
             }
             "numpy.linalg.norm" => {
@@ -288,7 +363,35 @@ impl Vm<'_> {
                     Ok(F(libm::sqrt(v.iter().map(|x| x * x).sum())))
                 }
             }
-            "numpy.save" => {
+            "numpy.load" if args.len() == 1 => {
+                let p = self.fs.path(x.filename()?)?;
+                let (cols, data) = npy::load(self.fs.read(&p)?)?;
+                self.dense(cols, data)
+            }
+            "numpy.savetxt" if args.len() == 2 => {
+                let p = self.fs.path(x.filename()?)?;
+                if p.ends_with(".gz") {
+                    return Err("NotImplementedError: compressed text".into());
+                }
+                let a = self.arr(&args[1])?;
+                let mut out = Vec::new();
+                for row in a.data.chunks_exact(a.cols.unwrap_or(1)) {
+                    for (i, &v) in row.iter().enumerate() {
+                        if i != 0 {
+                            push(&mut out, b" ")?
+                        }
+                        if v.is_nan() {
+                            push(&mut out, b"nan")?
+                        } else {
+                            push(&mut out, self.format(&F(v), ".18e")?.as_bytes())?
+                        }
+                    }
+                    push(&mut out, b"\n")?;
+                }
+                self.fs.write(&p, &out, 0, true)?;
+                Ok(Nil)
+            }
+            "numpy.save" if args.len() == 2 => {
                 let mut p = self.fs.path(x.filename()?)?;
                 if !p.ends_with(".npy") {
                     p += ".npy"

@@ -469,3 +469,49 @@ fn binary_sizes_and_search_ranges() {
     );
     assert_ne!(run("import struct; struct.pack('<B',-1)")["status"], 0);
 }
+#[test]
+fn singular_solve_uses_imported_error_and_minimum_norm_fit() {
+    let src = r#"import numpy as numeric
+from numpy.linalg import LinAlgError as Singular
+a=numeric.array([[1.,2.],[2.,4.]])
+b=numeric.array([3.,6.])
+try:
+    numeric.linalg.solve(a,b)
+except numeric.linalg.LinAlgError:
+    x,r,k,s=numeric.linalg.lstsq(a,b,rcond=None)
+    assert abs(x[0]-0.6)<1e-12
+    assert abs(x[1]-1.2)<1e-12
+    print(k,r.tolist(),abs(s[0]-5.)<1e-12)
+try:
+    numeric.linalg.solve(a,b)
+except Singular:
+    print('caught')
+"#;
+    assert_eq!(success(src), "1 [] True\ncaught\n");
+}
+#[test]
+fn fit_rejects_nonfinite_input_and_observes_interruption() {
+    assert!(least_squares::fit(&[f64::INFINITY], 1, &[3.], None, || Ok(())).is_err());
+    assert!(
+        matches!(least_squares::fit(&[2.,3.,4.,5.],2,&[1.,2.],None,||Err("KeyboardInterrupt".into())), Err(e) if e=="KeyboardInterrupt")
+    );
+    let bad = "import numpy as np\nnp.linalg.lstsq(np.eye(66),np.ones(66))";
+    assert!(stream(&run(bad), "stderr_b64").contains("MemoryError"));
+}
+#[test]
+fn npy_read_is_literal_only_and_checks_payload_before_use() {
+    let a = success(
+        "import numpy as np\nnp.save('a',np.array([[2.,-3.],[4.,5.]]))\nprint(np.load('a.npy', allow_pickle=False).tolist())",
+    );
+    assert_eq!(a, "[[2.0, -3.0], [4.0, 5.0]]\n");
+    for h in [
+        "{'descr': '<f8', 'shape': (2,), 'fortran_order': False}",
+        "{'descr': '<f8', 'shape': (0,), 'fortran_order': print('x')}",
+        "{'descr': '|O', 'shape': (0,), 'fortran_order': False}",
+    ] {
+        let mut file = b"\x93NUMPY\x01\x00".to_vec();
+        file.extend((h.len() as u16).to_le_bytes());
+        file.extend(h.as_bytes());
+        assert!(npy::load(&file).is_err());
+    }
+}

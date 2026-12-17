@@ -65,11 +65,28 @@ enum Op {
     Resume(R<Flow>),
 }
 
-pub(super) fn catches(names: &[String], error: &str) -> bool {
+pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &str) -> bool {
     let kind = error.split(':').next().unwrap();
     names.is_empty()
         || names.iter().any(|name| {
-            let x = name.strip_prefix("asyncio.").unwrap_or(name);
+            // Resolve imports in the handler's lexical scope, including aliases.
+            let resolved = match name.split_once('.') {
+                Some((base, tail)) => match vm.lookup(base) {
+                    Some(Module(m)) => Some(format!("{m}.{tail}")),
+                    _ => None,
+                },
+                None => match vm.lookup(name) {
+                    Some(Builtin(n)) => Some(n),
+                    _ => None,
+                },
+            };
+            let qualified = resolved.as_deref().unwrap_or(name);
+            let x = match qualified {
+                "asyncio.CancelledError" => "CancelledError",
+                "numpy.linalg.LinAlgError" => "LinAlgError",
+                "re.error" => "error",
+                other => other,
+            };
             x == kind
                 || x == "BaseException"
                 || x == "Exception"
@@ -323,8 +340,9 @@ impl Vm<'_> {
                 };
                 match &t.flow {
                     Err(e) => {
-                        if let Some((_, name, block)) =
-                            handlers.iter().find(|(types, _, _)| catches(types, e))
+                        if let Some((_, name, block)) = handlers
+                            .iter()
+                            .find(|(types, _, _)| catches(self, types, e))
                         {
                             if !name.is_empty() {
                                 self.define(name, Exc(e.clone()))
