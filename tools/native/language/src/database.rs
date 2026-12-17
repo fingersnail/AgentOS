@@ -93,7 +93,7 @@ impl Vm<'_> {
         };
         let store = Store::open(main, writable, &|| !self.interrupted && (self.cancelled)())
             .map_err(|e| {
-                if e == "KeyboardInterrupt" {
+                if e.kind() == "KeyboardInterrupt" {
                     self.interrupt()
                 } else {
                     e
@@ -295,7 +295,7 @@ impl Vm<'_> {
             }
         }
         if n != "execute" || a.len() > 2 {
-            return Err(format!("NotImplementedError: SQLite {n}"));
+            return Err(format!("NotImplementedError: SQLite {n}").into());
         }
         let sql = arg(&a, 0)?.string()?;
         limited(sql.len(), 65536)?;
@@ -322,7 +322,7 @@ impl Vm<'_> {
             }
             Ok(Outcome::Pending) => (Batch::default(), Vec::new()),
             Err(e) => {
-                if e == "KeyboardInterrupt" {
+                if e.kind() == "KeyboardInterrupt" {
                     return Err(self.interrupt());
                 }
                 return Err(e);

@@ -510,7 +510,7 @@ except Singular:
 fn fit_rejects_nonfinite_input_and_observes_interruption() {
     assert!(least_squares::fit(&[f64::INFINITY], 1, &[3.], None, || Ok(())).is_err());
     assert!(
-        matches!(least_squares::fit(&[2.,3.,4.,5.],2,&[1.,2.],None,||Err("KeyboardInterrupt".into())), Err(e) if e=="KeyboardInterrupt")
+        matches!(least_squares::fit(&[2.,3.,4.,5.],2,&[1.,2.],None,||Err("KeyboardInterrupt".into())), Err(Exception::Error(e)) if e=="KeyboardInterrupt")
     );
     let bad = "import numpy as np\nnp.linalg.lstsq(np.eye(66),np.ones(66))";
     assert!(stream(&run(bad), "stderr_b64").contains("MemoryError"));

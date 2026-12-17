@@ -175,7 +175,7 @@ impl Vm<'_> {
                 let (rows, cols) =
                     self.frame_select(&tables, sql.string()?, params)
                         .map_err(|e| {
-                            if e == "KeyboardInterrupt" {
+                            if e.kind() == "KeyboardInterrupt" {
                                 self.interrupt()
                             } else {
                                 e

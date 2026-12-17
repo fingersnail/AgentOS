@@ -150,7 +150,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
   stdin transcript continues in the namespace of the startup script or
   -c command. Use -iq to omit the banner. Prompts use stderr, expression
   results use stdout, and an empty physical line ends a compound suite.
-  Exceptions are reported without CPython traceback frames. An exhausted
+  Exceptions are reported without CPython traceback frames. SystemExit
+  keeps the distinction between a numeric status and a message when an
+  exception is caught, suspended or raised again. A string such as "5"
+  is printed to stderr and exits with status 1. An exhausted
   budget or an external cancellation ends the session. The v1 transcript
   owns stdin and provides no live terminal or line editor.
 * Coroutines support async def, await as a statement or direct assignment

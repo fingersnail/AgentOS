@@ -36,7 +36,7 @@ pub(crate) struct Scheduler {
 pub(crate) struct Task {
     yielded: Option<V>,
     scope: usize,
-    exc: String,
+    exc: Option<Exception>,
     stack: Vec<Op>,
     flow: R<Flow>,
     wait: Option<(Wait, Dest)>,
@@ -61,13 +61,13 @@ enum Op {
     Release(usize),
     Close(V, Option<V>),
     Try(Block, usize),
-    RestoreExc(String),
+    RestoreExc(Option<Exception>),
     Finally(Block),
     Resume(R<Flow>),
 }
 
-pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &str) -> bool {
-    let kind = error.split(':').next().unwrap();
+pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &Exception) -> bool {
+    let kind = error.kind();
     names.is_empty()
         || names.iter().any(|name| {
             // Resolve imports in the handler's lexical scope, including aliases.
@@ -136,7 +136,7 @@ impl Vm<'_> {
         self.tasks.jobs.push(Some(Task {
             yielded: None,
             scope,
-            exc: String::new(),
+            exc: None,
             stack: vec![Op::Block(b, 0)],
             flow: Ok(Next),
             wait: None,
@@ -168,7 +168,7 @@ impl Vm<'_> {
         use Awaitable as A;
         if !kw.is_empty() && (n != "asyncio.gather" || kw.keys().any(|k| k != "return_exceptions"))
         {
-            return Err(format!("TypeError: unsupported keyword for {n}"));
+            return Err(format!("TypeError: unsupported keyword for {n}").into());
         }
         let arg = || a.first().ok_or("TypeError: missing argument");
         let future = match n {
@@ -241,7 +241,7 @@ impl Vm<'_> {
             "time.monotonic" if a.is_empty() => {
                 return Ok(F(self.timer.ok_or(NO_TIMER)?.now_ns() as f64 / 1e9));
             }
-            _ => return Err(format!("NotImplementedError: {n} or its arguments")),
+            _ => return Err(format!("NotImplementedError: {n} or its arguments").into()),
         };
         self.alloc(Async(future))
     }
@@ -265,7 +265,7 @@ impl Vm<'_> {
                 "create_task" if current => self.async_call("asyncio.create_task", a, Kw::new()),
                 "create_task" if closed => Err("RuntimeError: event loop is closed".into()),
                 "create_task" => Err("NotImplementedError: scheduling on a stopped loop".into()),
-                _ => Err(format!("NotImplementedError: loop.{n} or its arguments")),
+                _ => Err(format!("NotImplementedError: loop.{n} or its arguments").into()),
             };
         }
         if !a.is_empty() {
@@ -288,12 +288,12 @@ impl Vm<'_> {
             }
             (Async(A::Task(id)), "done") => Ok(B(self.tasks.results[*id].is_some())),
             (Async(A::Task(id)), "cancelled") => Ok(B(
-                matches!(&self.tasks.results[*id],Some(Err(e)) if e==CANCEL),
+                matches!(&self.tasks.results[*id],Some(Err(e)) if e.kind()==CANCEL),
             )),
             (Async(A::Task(id)), "result") => self.tasks.results[*id]
                 .clone()
                 .ok_or("InvalidStateError: result is not set")?,
-            _ => Err(format!("AttributeError: {n}")),
+            _ => Err(format!("AttributeError: {n}").into()),
         }
     }
     fn task_on_loop(&self, id: usize) -> R<()> {
@@ -450,8 +450,7 @@ impl Vm<'_> {
                             if !name.is_empty() {
                                 self.define(name, Exc(e.clone()))
                             }
-                            t.stack
-                                .push(Op::RestoreExc(core::mem::replace(&mut self.exc, e.clone())));
+                            t.stack.push(Op::RestoreExc(self.exc.replace(e.clone())));
                             t.stack.push(Op::Block(block.clone(), 0));
                             t.flow = Ok(Next);
                         }
@@ -735,9 +734,9 @@ impl Vm<'_> {
                     // Cancellation fixes the exit status, but a failed
                     // finally clause must remain observable to its caller.
                     if let Err(e) = result
-                        && !matches!(e.as_str(), CANCEL | "KeyboardInterrupt")
+                        && !matches!(e.kind(), CANCEL | "KeyboardInterrupt")
                     {
-                        let kind = e.split(':').next().unwrap_or("");
+                        let kind = e.kind();
                         let label = if kind.len() < 64
                             && kind.ends_with("Error")
                             && kind.bytes().all(|c| c.is_ascii_alphabetic())
@@ -882,7 +881,7 @@ impl Vm<'_> {
         self.tick()?;
         match self.call(f, vec![], Kw::new()) {
             Ok(v) if !self.equal(&sentinel, &v, 0)? => return Ok(Some(v)),
-            Err(e) if e.split(':').next() != Some("StopIteration") => return Err(e),
+            Err(e) if e.kind() != "StopIteration" => return Err(e),
             _ => {}
         }
         self.arena[id] = Object::Until(None);
@@ -947,7 +946,7 @@ impl Vm<'_> {
         self.charge(512)?;
         let frame = Task {
             scope,
-            exc: String::new(),
+            exc: None,
             stack: vec![match first {
                 Some(it) => Op::Loop(body, 0, Some(it)),
                 None => Op::Block(body, 0),
@@ -998,8 +997,8 @@ impl Vm<'_> {
             return Err("RuntimeError: generator ignored GeneratorExit".into());
         }
         match task.flow {
-            Err(e) if close && e == "GeneratorExit" => Ok(None),
-            Err(e) if e == "StopIteration" => {
+            Err(e) if close && e.kind() == "GeneratorExit" => Ok(None),
+            Err(e) if e.kind() == "StopIteration" => {
                 Err("RuntimeError: generator raised StopIteration".into())
             }
             Err(e) => Err(e),

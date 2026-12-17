@@ -354,7 +354,7 @@ impl Frame {
         self.cols
             .iter()
             .position(|k| k == n)
-            .ok_or_else(|| format!("KeyError: {n}"))
+            .ok_or_else(|| format!("KeyError: {n}").into())
     }
     pub(super) fn check(&self) -> R<()> {
         limited(
@@ -954,7 +954,7 @@ impl Vm<'_> {
                     Ok(out.remove(0))
                 }
             }
-            _ => Err(format!("NotImplementedError: {n}")),
+            _ => Err(format!("NotImplementedError: {n}").into()),
         }
     }
     pub fn data_method(&mut self, i: usize, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
@@ -963,7 +963,7 @@ impl Vm<'_> {
             return if n == "read" && a.is_empty() && kw.is_empty() {
                 Ok(Obj(*table))
             } else {
-                Err(format!("NotImplementedError: ParquetFile.{n}"))
+                Err(format!("NotImplementedError: ParquetFile.{n}").into())
             };
         }
         if let D(Data::Arrow(f, _)) = &self.arena[i] {
@@ -976,11 +976,11 @@ impl Vm<'_> {
                 }
                 return self.alloc(Map(items));
             }
-            return Err(format!("NotImplementedError: Arrow.{n}"));
+            return Err(format!("NotImplementedError: Arrow.{n}").into());
         }
         if let D(Data::Groups(None, pairs)) = &self.arena[i] {
             if n != "apply" || a.len() != 1 || !kw.is_empty() {
-                return Err(format!("NotImplementedError: SeriesGroupBy.{n}"));
+                return Err(format!("NotImplementedError: SeriesGroupBy.{n}").into());
             }
             let pairs = pairs.clone();
             self.charge(pairs.len() * size_of::<(V, V)>())?;
@@ -996,7 +996,7 @@ impl Vm<'_> {
             if n == "to_dict" && a.is_empty() && kw.is_empty() {
                 return self.alloc(Map(entries.clone()));
             }
-            return Err(format!("NotImplementedError: indexed Series.{n}"));
+            return Err(format!("NotImplementedError: indexed Series.{n}").into());
         }
         if let Some(s) = self.series(&Obj(i)) {
             if n == "nunique" {
@@ -1074,7 +1074,7 @@ impl Vm<'_> {
                             arg(&a, 1)?.clone()
                         }
                     }
-                    _ => return Err(format!("NotImplementedError: Series.{n}")),
+                    _ => return Err(format!("NotImplementedError: Series.{n}").into()),
                 };
                 out.push(result)
             }
@@ -1153,7 +1153,11 @@ impl Vm<'_> {
                     match (key.as_str(), value) {
                         ("dropna", B(b)) => dropna = *b,
                         ("sort", B(b)) => sort = *b,
-                        _ => return Err(format!("TypeError: unsupported groupby argument {key}")),
+                        _ => {
+                            return Err(
+                                format!("TypeError: unsupported groupby argument {key}").into()
+                            );
+                        }
                     }
                 }
                 // Match the order of first appearance when sort=False. Keep
@@ -1245,7 +1249,7 @@ impl Vm<'_> {
                         .join("\n"),
                 ))
             }
-            _ => Err(format!("NotImplementedError: DataFrame.{n}")),
+            _ => Err(format!("NotImplementedError: DataFrame.{n}").into()),
         }
     }
 }

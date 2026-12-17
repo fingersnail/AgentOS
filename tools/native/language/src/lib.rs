@@ -55,7 +55,9 @@ mod vm;
 mod wheel;
 use vm::*;
 pub use wheel::{WheelPlan, wheel_plan};
-type R<T> = Result<T, String>;
+mod exception;
+use exception::{Exception, Exit};
+type R<T> = Result<T, Exception>;
 const MAX: usize = 2 * 1024 * 1024;
 const ITEMS: usize = 65536;
 
@@ -172,9 +174,7 @@ impl Fs {
             }
             let dir = if a.is_empty() { "/" } else { &a };
             if self.dirs.get(dir).is_some_and(|m| m & 0o100 == 0) {
-                return Err(format!(
-                    "PermissionError: [Errno 13] Permission denied: '{p}'"
-                ));
+                return Err(format!("PermissionError: [Errno 13] Permission denied: '{p}'").into());
             }
             if self.is_file(dir) {
                 return Err("NotADirectoryError".into());
@@ -212,7 +212,7 @@ impl Fs {
             .into());
         }
         if self.dirs.contains_key(p) {
-            return Err(format!("IsADirectoryError: '{p}'"));
+            return Err(format!("IsADirectoryError: '{p}'").into());
         }
         let mode = match self.files.get(p) {
             Some((m, _)) if (!read || m & 0o400 != 0) && (!write || m & 0o200 != 0) => {
@@ -227,10 +227,11 @@ impl Fs {
             None => {
                 return Err(format!(
                     "FileNotFoundError: [Errno 2] No such file or directory: '{p}'"
-                ));
+                )
+                .into());
             }
         };
-        mode.ok_or_else(|| format!("PermissionError: [Errno 13] Permission denied: '{p}'"))
+        mode.ok_or_else(|| format!("PermissionError: [Errno 13] Permission denied: '{p}'").into())
     }
     fn read(&self, p: &str) -> R<&[u8]> {
         Ok(self.readable(p)?)

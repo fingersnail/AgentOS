@@ -88,7 +88,7 @@ impl Vm<'_> {
                 return Ok(V::text(&src[span]));
             }
             "inspect.signature" => {}
-            _ => return Err(format!("NotImplementedError: {n}")),
+            _ => return Err(format!("NotImplementedError: {n}").into()),
         }
         let mut s = String::from("(");
         let decl = &f.decl;

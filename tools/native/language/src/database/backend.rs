@@ -63,7 +63,9 @@ impl Store {
         })
     }
     pub(super) fn revision(&self) -> R<Rc<Vec<u8>>> {
-        self.main.revision(&self.conn).map_err(problem)
+        self.main
+            .revision(&self.conn)
+            .map_err(|e| problem(e).into())
     }
     pub(super) fn finish(&mut self, commit: bool) -> R<bool> {
         if self.conn.is_autocommit() {

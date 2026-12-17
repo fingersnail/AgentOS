@@ -372,3 +372,97 @@ fn staging_consumes_the_selected_command_and_rechecks_workspace_state() {
     assert_ne!(bad.status, 0);
     assert!(bad.stdout.is_empty());
 }
+
+#[test]
+fn process_exit_is_typed_before_display_or_unwinding() {
+    for (value, code, err) in [
+        ("None", 0, ""),
+        ("False", 0, ""),
+        ("True", 1, ""),
+        ("7", 7, ""),
+        ("-1", 255, ""),
+        ("263", 7, ""),
+        ("'7'", 1, "7\n"),
+        ("'0'", 1, "0\n"),
+        ("'bad'", 1, "bad\n"),
+        ("''", 1, "\n"),
+    ] {
+        for how in ["sys.exit", "raise SystemExit"] {
+            let src = format!("import sys\n{how}({value})\nprint('unreachable')");
+            let r = run(input(&["python3", "-c", &src], &[]));
+            assert_eq!(
+                (r.status, r.stderr.as_slice()),
+                (code, err.as_bytes()),
+                "{src}"
+            );
+            assert!(r.stdout.is_empty());
+        }
+    }
+    let mut handle = Interpreter::new_native(input(&["python"], &[]), Context::default()).unwrap();
+    let r = handle.execute_native(
+        "try:\n    raise SystemExit('23')\nexcept SystemExit as e:\n    saved=e\n    print(str(e))",
+        &[],
+    );
+    assert_eq!(r.stdout, b"23\n");
+    assert!(!handle.is_closed());
+    let r = handle.execute_native(
+        "try:\n    raise SystemExit(23)\nexcept SystemExit:\n    raise saved",
+        &[],
+    );
+    assert_eq!((r.status, r.stderr.as_slice()), (1, b"23\n".as_slice()));
+    assert!(handle.is_closed());
+}
+#[test]
+fn text_exit_survives_async_cleanup() {
+    let r = run(input(
+        &[
+            "python3",
+            "-c",
+            r#"import asyncio,sys
+async def main():
+    try:
+        sys.exit("42")
+    finally:
+        print("cleanup")
+asyncio.run(main())
+"#,
+        ],
+        &[],
+    ));
+    assert_eq!(r.stdout, b"cleanup\n");
+    assert_eq!(r.status, 1);
+    assert_eq!(r.stderr, b"42\n");
+}
+
+#[test]
+fn external_cancel_has_priority_over_a_cleanup_exit() {
+    let n = core::cell::Cell::new(0usize);
+    let cancel = || {
+        n.set(n.get() + 1);
+        n.get() > 20
+    };
+    let r = invoke_native(
+        input(
+            &[
+                "python3",
+                "-c",
+                r#"try:
+    while True:
+        pass
+finally:
+    print("cleanup")
+    raise SystemExit(0)
+"#,
+            ],
+            &[],
+        ),
+        Context {
+            cancelled: &cancel,
+            ..Context::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130);
+    assert_eq!(r.stdout, b"cleanup\n");
+    assert_eq!(r.stderr, b"KeyboardInterrupt\n");
+}

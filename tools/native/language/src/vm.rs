@@ -26,7 +26,7 @@ pub(crate) enum V {
     Module(String),
     Builtin(String),
     Method(Box<V>, String),
-    Exc(String),
+    Exc(Exception),
     Slice(Option<i64>, Option<i64>, i64),
 }
 use V::*;
@@ -143,7 +143,7 @@ pub(crate) struct Vm<'a> {
     pub patterns: BTreeMap<String, Rc<fancy_regex::Regex>>,
     pub argv: V,
     pub search: V,
-    pub exc: String,
+    pub exc: Option<Exception>,
     pub left: usize,
     pub depth: usize,
     pub budget: usize,
@@ -181,14 +181,14 @@ impl<'a> Vm<'a> {
             patterns: BTreeMap::new(),
             search: Nil,
             argv: Nil,
-            exc: String::new(),
+            exc: None,
             left: 5_000_000,
             depth: 0,
             budget: 32 * MAX,
             reclaimed: Default::default(),
         }
     }
-    pub(super) fn interrupt(&mut self) -> String {
+    pub(super) fn interrupt(&mut self) -> Exception {
         self.interrupted = true;
         self.left = self.left.min(65536);
         "KeyboardInterrupt".into()
@@ -595,20 +595,22 @@ impl<'a> Vm<'a> {
                         } else {
                             String::new()
                         };
-                        return Err(format!("AssertionError{msg}"));
+                        return Err(format!("AssertionError{msg}").into());
                     }
                     Next
                 }
                 T::Raise(e) => {
                     return Err(if let Some(e) = e {
                         match self.eval(e)? {
-                            Exc(s) | Builtin(s) => s,
+                            Exc(e) => e,
+                            Builtin(s) if s == "SystemExit" => Exception::SystemExit(Exit::None),
+                            Builtin(s) => s.into(),
                             _ => "TypeError: exceptions must derive from BaseException".into(),
                         }
-                    } else if self.exc.is_empty() {
-                        "RuntimeError: No active exception".into()
                     } else {
-                        self.exc.clone()
+                        self.exc
+                            .clone()
+                            .unwrap_or_else(|| "RuntimeError: No active exception".into())
                     });
                 }
                 T::Try(b, catches, other, fin) => {
@@ -623,7 +625,7 @@ impl<'a> Vm<'a> {
                             if !n.is_empty() {
                                 self.define(n, Exc(e.clone()))
                             }
-                            let old = core::mem::replace(&mut self.exc, e.clone());
+                            let old = self.exc.replace(e.clone());
                             res = self.run(handler);
                             self.exc = old;
                         }
@@ -696,7 +698,7 @@ impl<'a> Vm<'a> {
     fn load_name(&self, n: &str) -> R<V> {
         self.lookup(n)
             .or_else(|| builtin(n).then(|| Builtin(n.into())))
-            .ok_or_else(|| format!("NameError: name '{n}' is not defined"))
+            .ok_or_else(|| format!("NameError: name '{n}' is not defined").into())
     }
     fn operand(&mut self, operand: &syntax::Operand) -> R<V> {
         use syntax::Operand::*;

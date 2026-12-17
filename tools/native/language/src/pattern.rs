@@ -68,7 +68,7 @@ impl Vm<'_> {
     }
     pub fn matches(&mut self, r: &Regex, cmd: &str, s: &str) -> R<V> {
         if !matches!(cmd, "search" | "match" | "fullmatch" | "findall") {
-            return Err(format!("NotImplementedError: re.{cmd}"));
+            return Err(format!("NotImplementedError: re.{cmd}").into());
         }
         let mut out = Vec::new();
         for group in r.captures_iter(s) {

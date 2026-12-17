@@ -8,8 +8,8 @@ struct Location {
     package: bool,
 }
 
-fn missing(name: &str) -> String {
-    format!("ModuleNotFoundError: No module named '{name}'")
+fn missing(name: &str) -> Exception {
+    format!("ModuleNotFoundError: No module named '{name}'").into()
 }
 
 impl Vm<'_> {
@@ -21,9 +21,9 @@ impl Vm<'_> {
         let mut path = self.fs.path(&format!("{root}/{leaf}"))?;
         if let Some(mode) = self.fs.dirs.get(&path) {
             if mode & 0o100 == 0 {
-                return Err(format!(
-                    "PermissionError: [Errno 13] Permission denied: '{path}'"
-                ));
+                return Err(
+                    format!("PermissionError: [Errno 13] Permission denied: '{path}'").into(),
+                );
             }
             let stem = path.len();
             path.push_str("/__init__.py");
@@ -147,7 +147,7 @@ impl Vm<'_> {
         limited(main.split('.').count(), 32)?;
         let src = self.find(&main)?.ok_or_else(|| missing(&main))?;
         if src.package {
-            return Err(format!("ImportError: cannot execute package {main}"));
+            return Err(format!("ImportError: cannot execute package {main}").into());
         }
         Ok((src.path, name))
     }
@@ -202,8 +202,6 @@ impl Vm<'_> {
                 return Ok(Module(child));
             }
         }
-        Err(format!(
-            "ImportError: cannot import name '{member}' from '{from}'"
-        ))
+        Err(format!("ImportError: cannot import name '{member}' from '{from}'").into())
     }
 }

@@ -99,7 +99,7 @@ impl Vm<'_> {
                 key.truncate(len as usize);
                 Ok(Bytes(key.into()))
             }
-            _ => Err(format!("NotImplementedError: {n} or its arguments")),
+            _ => Err(format!("NotImplementedError: {n} or its arguments").into()),
         }
     }
     pub fn hash_method(&mut self, i: usize, n: &str, a: &[V]) -> R<V> {
@@ -115,7 +115,7 @@ impl Vm<'_> {
                 Ok(Bytes(hash.as_ref().clone().finalize().as_slice().into()))
             }
             "hexdigest" if a.is_empty() => Ok(V::text(hex(&hash.as_ref().clone().finalize())?)),
-            _ => Err(format!("AttributeError: sha256.{n}")),
+            _ => Err(format!("AttributeError: sha256.{n}").into()),
         }
     }
 }

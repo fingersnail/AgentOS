@@ -468,7 +468,7 @@ impl P {
         if self.take(x) {
             Ok(())
         } else {
-            Err(format!("SyntaxError: expected {x} at token {}", self.i))
+            Err(format!("SyntaxError: expected {x} at token {}", self.i).into())
         }
     }
     fn next(&mut self) -> R<String> {
@@ -716,7 +716,7 @@ impl P {
                 }
             }
             x if name(x) || x.as_bytes()[0].is_ascii_digit() || x.starts_with('.') => E::Atom(s),
-            _ => return Err(format!("SyntaxError: invalid syntax at token {}", self.i)),
+            _ => return Err(format!("SyntaxError: invalid syntax at token {}", self.i).into()),
         }))
     }
     fn format(&self, s: &str) -> R<E> {

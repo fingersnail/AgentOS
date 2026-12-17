@@ -124,7 +124,7 @@ impl Vm<'_> {
                 let rng = self.rng.as_mut().ok_or("RuntimeError: missing seed")?;
                 vals[rng.below(vals.len() as u64)? as usize].clone()
             }
-            _ => return Err(format!("NotImplementedError: {n} arguments")),
+            _ => return Err(format!("NotImplementedError: {n} arguments").into()),
         })
     }
 }

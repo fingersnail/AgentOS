@@ -254,20 +254,20 @@ impl<'a> Vm<'a> {
     }
     fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
         let (result, keep) = match result {
-            _ if self.interrupted || matches!(&result,Err(e) if e=="KeyboardInterrupt") => {
+            _ if self.interrupted
+                || matches!(&result, Err(e) if e.kind() == "KeyboardInterrupt") =>
+            {
                 let _ = push(&mut self.fs.err, b"KeyboardInterrupt\n");
                 (Ok(130), false)
             }
-            Err(e) if e == "SystemExit" => (Ok(0), false),
-            Err(e) if e.starts_with("SystemExit: ") => {
-                let value = &e[12..];
-                (
-                    value
-                        .parse::<i32>()
-                        .map(|v| v & 255)
-                        .map_err(|_| value.into()),
-                    false,
-                )
+            Err(Exception::SystemExit(exit)) => {
+                let status = match exit {
+                    Exit::None => Ok(0),
+                    Exit::Integer(n) => Ok(i32::from(n as u8)),
+                    Exit::Boolean(b) => Ok(i32::from(b)),
+                    Exit::Message(text) => Err(Exception::Error(text)),
+                };
+                (status, false)
             }
             other => (other, interactive),
         };
@@ -315,7 +315,7 @@ impl Command<'_> {
     }
 }
 
-fn failure(err: String) -> NativeResponse {
+fn failure(err: Exception) -> NativeResponse {
     Fs::default().finish(Err(err), false)
 }
 
@@ -368,10 +368,10 @@ impl<'a> Interpreter<'a> {
         request: &[u8],
         cancelled: &'a dyn Fn() -> bool,
         timer: Option<&'a dyn Timer>,
-    ) -> R<Self> {
-        let req = parse(request)?;
+    ) -> Result<Self, String> {
+        let req = parse(request).map_err(Exception::into_text)?;
         Self::new_native(
-            decode_request(req)?,
+            decode_request(req).map_err(Exception::into_text)?,
             Context {
                 cancelled,
                 timer,
@@ -379,13 +379,14 @@ impl<'a> Interpreter<'a> {
             },
         )
     }
-    pub fn new_native(mut req: NativeRequest, ctx: Context<'a>) -> R<Self> {
+    pub fn new_native(mut req: NativeRequest, ctx: Context<'a>) -> Result<Self, String> {
         let argv = core::mem::take(&mut req.argv);
         let opts = python_options(&argv)
             .filter(|_| argv.len() == 1)
             .ok_or("expected a Python session")?;
-        let mut vm = Vm::start(req, ctx)?;
-        vm.start_main(&opts, "", None)?;
+        let mut vm = Vm::start(req, ctx).map_err(Exception::into_text)?;
+        vm.start_main(&opts, "", None)
+            .map_err(Exception::into_text)?;
         vm.echo = Echo::TopLevel;
         Ok(Self { vm: Some(vm) })
     }

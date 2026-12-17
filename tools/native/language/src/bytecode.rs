@@ -368,19 +368,19 @@ pub fn py_compile_inputs(argv: &[String], stdin: &[u8]) -> Result<Vec<String>, S
 }
 
 impl PythonOptions<'_> {
-    pub fn compile_inputs(&self, stdin: &[u8]) -> R<Vec<String>> {
+    pub fn compile_inputs(&self, stdin: &[u8]) -> Result<Vec<String>, String> {
         if self.input != PythonInput::Compile {
             return Ok(vec![]);
         }
-        let Some((_, files)) = operands(self.args, stdin)? else {
+        let Some((_, files)) = operands(self.args, stdin).map_err(Exception::into_text)? else {
             return Ok(vec![]);
         };
         let mut result = BTreeSet::new();
         let mut bytes = 0;
         for f in files {
-            let (dir, target) = cache_paths(&f)?;
+            let (dir, target) = cache_paths(&f).map_err(Exception::into_text)?;
             bytes += f.len() + dir.len() + target.len();
-            limited(bytes, MAX)?;
+            limited(bytes, MAX).map_err(Exception::into_text)?;
             result.extend([f, dir, target]);
         }
         Ok(result.into_iter().collect())
@@ -417,10 +417,10 @@ impl Vm<'_> {
         let mut status = 0;
         for path in &args {
             if let Err(e) = self.compile_file(path) {
-                if e.starts_with("KeyboardInterrupt")
-                    || e.starts_with("TimeoutError")
-                    || e.starts_with("MemoryError")
-                {
+                if matches!(
+                    e.kind(),
+                    "KeyboardInterrupt" | "TimeoutError" | "MemoryError"
+                ) {
                     return Err(e);
                 }
                 status = 1;

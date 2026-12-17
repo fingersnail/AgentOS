@@ -129,7 +129,7 @@ impl Pages for Source {
     fn size(&self) -> u64 {
         self.data.len() as u64
     }
-    fn read_exact_at(&self, off: u64, dst: &mut [u8]) -> R<()> {
+    fn read_exact_at(&self, off: u64, dst: &mut [u8]) -> Result<(), String> {
         if self.fail.get() {
             return Err("unavailable".into());
         }
@@ -367,7 +367,7 @@ fn cursor_budget_tracks_only_outstanding_rows_and_tuple_conversions() {
         .sql_method(db, "execute", query(), Kw::new())
         .err()
         .unwrap();
-    assert!(error.starts_with("MemoryError"));
+    assert_eq!(error.kind(), "MemoryError");
     assert_eq!(vm.budget, cost - 1);
     let other = vm
         .sql_method(db, "execute", vec![V::text("select 12")], Kw::new())

@@ -300,7 +300,7 @@ impl Vm<'_> {
                 }
                 self.fs.make_dirs(&p, m, parents, ok)?
             }
-            _ => return Err(format!("NotImplementedError: {n} arguments")),
+            _ => return Err(format!("NotImplementedError: {n} arguments").into()),
         }
         Ok(Nil)
     }
@@ -340,7 +340,7 @@ impl Vm<'_> {
             }
         }
         if !kw.is_empty() {
-            return Err(format!("TypeError: Path.{n} keywords"));
+            return Err(format!("TypeError: Path.{n} keywords").into());
         }
         Ok(match (n, a.as_slice()) {
             ("read_text", []) => V::text(
@@ -377,7 +377,7 @@ impl Vm<'_> {
                 }
                 self.list(out)?
             }
-            _ => return Err(format!("NotImplementedError: Path.{n} arguments")),
+            _ => return Err(format!("NotImplementedError: Path.{n} arguments").into()),
         })
     }
 }

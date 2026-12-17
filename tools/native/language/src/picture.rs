@@ -188,7 +188,7 @@ impl Picture {
 impl Vm<'_> {
     pub fn picture(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         if n != "PIL.Image.open" || !kw.is_empty() || a.len() != 1 {
-            return Err(format!("NotImplementedError: {n}"));
+            return Err(format!("NotImplementedError: {n}").into());
         }
         let p = self.fs.path(arg(&a, 0)?.string()?)?;
         self.charge(2 * MAX)?;
@@ -210,7 +210,7 @@ impl Vm<'_> {
                 vec![I(img.width as i64), I(img.height as i64)],
             ))?,
             "convert" | "save" | "getpixel" | "tobytes" => Method(Box::new(Obj(i)), n.into()),
-            _ => return Err(format!("AttributeError: Image.{n}")),
+            _ => return Err(format!("AttributeError: Image.{n}").into()),
         })
     }
     pub fn pic_method(&mut self, i: usize, n: &str, a: Vec<V>, mut kw: Kw) -> R<V> {
@@ -261,7 +261,7 @@ impl Vm<'_> {
                 self.fs.write(&path, &bytes, 0, true)?;
                 Ok(Nil)
             }
-            _ => Err(format!("NotImplementedError: Image.{n} or its arguments")),
+            _ => Err(format!("NotImplementedError: Image.{n} or its arguments").into()),
         }
     }
 }

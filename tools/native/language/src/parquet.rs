@@ -770,7 +770,7 @@ impl Vm<'_> {
                     _ => self.alloc(D(Data::Arrow(f, layout.fields))),
                 }
             }
-            _ => Err(format!("NotImplementedError: {n}")),
+            _ => Err(format!("NotImplementedError: {n}").into()),
         }
     }
 }

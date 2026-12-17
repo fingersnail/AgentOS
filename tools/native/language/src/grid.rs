@@ -124,7 +124,7 @@ impl Vm<'_> {
                 g.shape()?.into_iter().map(|n| I(n as i64)).collect(),
             )),
             "reshape" | "sum" | "tolist" => Ok(Method(Box::new(Obj(i)), n.into())),
-            _ => Err(format!("AttributeError: ndarray.{n}")),
+            _ => Err(format!("AttributeError: ndarray.{n}").into()),
         }
     }
     pub fn ogrid(&mut self, key: V) -> R<V> {
@@ -262,7 +262,7 @@ impl Vm<'_> {
                 }
             }
             "numpy.tolist" if a.len() == 1 && kw.is_empty() => self.list(g.items()?),
-            _ => Err(format!("NotImplementedError: {n} on integer grid")),
+            _ => Err(format!("NotImplementedError: {n} on integer grid").into()),
         }
     }
     pub fn grid_bin(&mut self, op: &str, x: &V, y: &V) -> R<V> {

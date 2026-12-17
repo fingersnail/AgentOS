@@ -79,7 +79,7 @@ impl Vm<'_> {
                 .or_else(|| self.special(&Obj(id), name)),
             _ => None,
         }
-        .ok_or_else(|| format!("AttributeError: {name}"))
+        .ok_or_else(|| format!("AttributeError: {name}").into())
     }
 
     pub(super) fn assign_attr(&mut self, id: usize, name: &str, value: V) -> R<()> {

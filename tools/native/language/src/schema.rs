@@ -290,7 +290,7 @@ impl Vm<'_> {
             .schema(&schema, 0)
             .and_then(|()| check.check(&instance, &schema, 0));
         self.left = check.left;
-        if matches!(&result,Err(s) if s=="KeyboardInterrupt") {
+        if matches!(&result,Err(s) if s.kind()=="KeyboardInterrupt") {
             return Err(self.interrupt());
         }
         result?;

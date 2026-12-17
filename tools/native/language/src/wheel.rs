@@ -259,7 +259,10 @@ impl WheelPlan<'_> {
         })
     }
 }
-pub fn wheel_plan<'a>(args: &'a [String], env: &'a BTreeMap<String, String>) -> R<WheelPlan<'a>> {
+pub fn wheel_plan<'a>(
+    args: &'a [String],
+    env: &'a BTreeMap<String, String>,
+) -> Result<WheelPlan<'a>, String> {
     let mut args = args.iter().map(String::as_str);
     if args.next() != Some("install") {
         return Err("NotImplementedError: expected pip install".into());

@@ -161,7 +161,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Symbol(s) => s.name(),
             File { .. } => "TextIOWrapper",
         },
-        Exc(e) => e.split(':').next().unwrap(),
+        Exc(e) => e.kind(),
         Numeric(_) => "ndarray",
         Module(_) => "module",
         Builtin(_) => "type",
@@ -485,7 +485,7 @@ impl Vm<'_> {
                 }
                 s + r
             }
-            Exc(s) => s.split_once(": ").map_or("", |p| p.1).into(),
+            Exc(e) => e.message(),
             Builtin(n) => format!("<class '{n}'>"),
             _ => return Err("NotImplementedError: representation".into()),
         })
@@ -519,7 +519,7 @@ impl Vm<'_> {
                 return Ok(s);
             }
         }
-        Err(format!("NotImplementedError: format {fmt}"))
+        Err(format!("NotImplementedError: format {fmt}").into())
     }
     pub fn items(&self, v: &V) -> R<Vec<V>> {
         if let Range(r) = v {
@@ -1042,7 +1042,7 @@ impl Vm<'_> {
                 "^" => Some(a ^ b),
                 "<<" => u32::try_from(b).ok().and_then(|n| a.checked_shl(n)),
                 ">>" => u32::try_from(b).ok().and_then(|n| a.checked_shr(n)),
-                _ => return Err(format!("NotImplementedError: {op}")),
+                _ => return Err(format!("NotImplementedError: {op}").into()),
             }
             .map(I)
             .ok_or_else(|| "OverflowError: integer".into());
@@ -1062,7 +1062,7 @@ impl Vm<'_> {
                 return Err("ZeroDivisionError: zero to negative power".into());
             }
             "**" => numbers::power(a, b),
-            _ => return Err(format!("NotImplementedError: {op}")),
+            _ => return Err(format!("NotImplementedError: {op}").into()),
         }))
     }
     pub(super) fn module_attr(&mut self, m: &str, name: &str) -> R<Option<V>> {
@@ -1113,7 +1113,7 @@ impl Vm<'_> {
                 "stop" => I(r.stop),
                 "step" => I(r.step),
                 "count" | "index" => Method(Box::new(v), name.into()),
-                _ => return Err(format!("AttributeError: range.{name}")),
+                _ => return Err(format!("AttributeError: range.{name}").into()),
             });
         }
         if name == "description"
@@ -1129,7 +1129,7 @@ impl Vm<'_> {
                 (convex::Node::Variable(_, x), "value") => Ok(x.clone().unwrap_or(Nil)),
                 (convex::Node::Problem { value, .. }, "value") => Ok(value.map_or(Nil, F)),
                 (convex::Node::Problem { .. }, "solve") => Ok(Method(Box::new(v), name.into())),
-                _ => Err(format!("AttributeError: {name}")),
+                _ => Err(format!("AttributeError: {name}").into()),
             };
         }
         if let Obj(i) = v
@@ -1202,7 +1202,7 @@ impl Vm<'_> {
         if let Module(m) = v {
             return self
                 .module_attr(&m, name)?
-                .ok_or_else(|| format!("AttributeError: {m}.{name}"));
+                .ok_or_else(|| format!("AttributeError: {m}.{name}").into());
         }
         if let Builtin(k) = &v
             && name == "__name__"
@@ -1240,15 +1240,12 @@ impl Vm<'_> {
             return flow;
         };
         let args = if let Err(error) = &flow {
-            let kind = error.split(':').next().unwrap_or("");
+            let kind = error.kind();
             vec![Builtin(kind.into()), Exc(error.clone()), Nil]
         } else {
             vec![Nil, Nil, Nil]
         };
-        let old = flow
-            .as_ref()
-            .err()
-            .map(|e| core::mem::replace(&mut self.exc, e.clone()));
+        let old = flow.as_ref().err().map(|e| self.exc.replace(e.clone()));
         let value = self.call(method, args, Kw::new());
         if let Some(previous) = old {
             self.exc = previous;
@@ -1408,7 +1405,7 @@ impl Vm<'_> {
                                 q.clear();
                                 return Ok(Nil);
                             }
-                            _ => return Err(format!("NotImplementedError: deque.{n}")),
+                            _ => return Err(format!("NotImplementedError: deque.{n}").into()),
                         };
                         return item.ok_or_else(|| "IndexError: pop from an empty deque".into());
                     }
@@ -1514,7 +1511,7 @@ impl Vm<'_> {
                             offset = x()?.int()?.try_into().map_err(|_| "ValueError: seek")?;
                             I(offset as i64)
                         }
-                        _ => return Err(format!("AttributeError: file.{n}")),
+                        _ => return Err(format!("AttributeError: file.{n}").into()),
                     };
                     if let File { pos, .. } = &mut self.arena[*i] {
                         pos.set(offset)
@@ -1746,7 +1743,7 @@ impl Vm<'_> {
                     }
                     "isdigit" => B(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit())),
                     "encode" => Bytes(s.as_bytes().into()),
-                    _ => return Err(format!("AttributeError: str.{n}")),
+                    _ => return Err(format!("AttributeError: str.{n}").into()),
                 });
             }
             Bytes(b) if n == "find" && (1..=3).contains(&a.len()) && kw.is_empty() => {
@@ -1774,7 +1771,7 @@ impl Vm<'_> {
             Bytes(b) if n == "decode" => return Ok(V::text(source_text(b)?)),
             _ => {}
         }
-        Err(format!("AttributeError: {}.{n}", typename(self, &v)))
+        Err(format!("AttributeError: {}.{n}", typename(self, &v)).into())
     }
     pub fn builtin(&mut self, n: &str, a: Vec<V>, mut kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
@@ -1815,7 +1812,7 @@ impl Vm<'_> {
             )
             && !n.starts_with("numpy.")
         {
-            return Err(format!("TypeError: unsupported keyword for {n}"));
+            return Err(format!("TypeError: unsupported keyword for {n}").into());
         }
         let value = match n {
             "collections.deque" if a.len() <= 1 => {
@@ -1951,7 +1948,7 @@ impl Vm<'_> {
                 Nil
             }
             "chr" | "ord" if a.len() != 1 => {
-                return Err(format!("TypeError: {n} expects exactly one argument"));
+                return Err(format!("TypeError: {n} expects exactly one argument").into());
             }
             "chr" => {
                 let value = x()?.int()?;
@@ -2258,13 +2255,25 @@ impl Vm<'_> {
                 )?;
                 I(s.chars().count() as i64)
             }
-            "sys.exit" | "exit" => {
-                let status = if a.is_empty() || x()? == &Nil {
-                    String::from("0")
-                } else {
-                    self.show(x()?, false)?
+            "sys.exit" | "exit" | "SystemExit" => {
+                let exit = match a.as_slice() {
+                    [] | [Nil] => Exit::None,
+                    [I(i)] => Exit::Integer(*i),
+                    [B(b)] => Exit::Boolean(*b),
+                    [value] => Exit::Message(self.show(value, false)?),
+                    _ if n != "SystemExit" => {
+                        return Err("TypeError: sys.exit expected at most 1 argument".into());
+                    }
+                    _ => {
+                        let tuple = self.alloc(Seq('(', a))?;
+                        Exit::Message(self.show(&tuple, false)?)
+                    }
                 };
-                return Err(format!("SystemExit: {status}"));
+                let e = Exception::SystemExit(exit);
+                if n != "SystemExit" {
+                    return Err(e);
+                }
+                Exc(e)
             }
             "open" => {
                 let mode = a
@@ -2315,15 +2324,15 @@ impl Vm<'_> {
             }
             xname
                 if xname.ends_with("Error")
-                    || matches!(xname, "Exception" | "KeyboardInterrupt" | "SystemExit") =>
+                    || matches!(xname, "Exception" | "KeyboardInterrupt") =>
             {
                 Exc(if a.is_empty() {
                     n.into()
                 } else {
-                    format!("{n}: {}", self.show(x()?, false)?)
+                    format!("{n}: {}", self.show(x()?, false)?).into()
                 })
             }
-            _ => return Err(format!("NotImplementedError: {n}")),
+            _ => return Err(format!("NotImplementedError: {n}").into()),
         };
         Ok(value)
     }

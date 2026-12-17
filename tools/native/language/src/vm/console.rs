@@ -14,17 +14,18 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn console_error(&mut self, err: String) -> R<()> {
+    pub(super) fn console_error(&mut self, err: Exception) -> R<()> {
         // Parsing errors are local to a statement. Process cancellation and
         // exhausted budgets must not be converted to successful EOF.
         if self.interrupted
-            || err == "KeyboardInterrupt"
-            || err.starts_with("MemoryError")
-            || err.starts_with("TimeoutError")
+            || matches!(
+                err.kind(),
+                "KeyboardInterrupt" | "MemoryError" | "TimeoutError"
+            )
         {
             return Err(err);
         }
-        push(&mut self.fs.err, err.as_bytes())?;
+        push(&mut self.fs.err, err.into_text().as_bytes())?;
         push(&mut self.fs.err, b"\n")
     }
 
@@ -75,7 +76,7 @@ impl Vm<'_> {
             suite = false;
             match result {
                 Ok(()) => {}
-                Err(e) if e == "SystemExit" || e.starts_with("SystemExit: ") => return Err(e),
+                Err(e @ Exception::SystemExit(_)) => return Err(e),
                 Err(e) => self.console_error(e)?,
             }
         }

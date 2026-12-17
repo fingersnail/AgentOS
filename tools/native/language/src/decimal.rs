@@ -144,7 +144,7 @@ impl Number {
                     _ => !ord.is_lt(),
                 })
             }
-            _ => return Err(format!("NotImplementedError: Decimal {op}")),
+            _ => return Err(format!("NotImplementedError: Decimal {op}").into()),
         })
     }
 }

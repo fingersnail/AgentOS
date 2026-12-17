@@ -267,7 +267,7 @@ impl Vm<'_> {
                     {}
                 ("allow_pickle", "numpy.load" | "numpy.save") if *v == B(false) => {}
                 ("ord", "numpy.linalg.norm") | ("rcond", "numpy.linalg.lstsq") => {}
-                _ => return Err(format!("NotImplementedError: {n} keyword {k}")),
+                _ => return Err(format!("NotImplementedError: {n} keyword {k}").into()),
             }
         }
         match n {
@@ -424,7 +424,7 @@ impl Vm<'_> {
                 self.fs.write(&p, &buf, 0, true)?;
                 Ok(Nil)
             }
-            _ => Err(format!("NotImplementedError: {n}")),
+            _ => Err(format!("NotImplementedError: {n}").into()),
         }
     }
 }

@@ -224,7 +224,7 @@ impl Vm<'_> {
                 ) | ("csv.writer" | "csv.reader" | "csv.DictReader", "delimiter")
                     | ("base64.b64decode", "validate")
             ) {
-                return Err(format!("NotImplementedError: {n} {key}"));
+                return Err(format!("NotImplementedError: {n} {key}").into());
             }
         }
         match n {
@@ -323,7 +323,7 @@ impl Vm<'_> {
                 }
                 self.list(values)
             }
-            _ => Err(format!("NotImplementedError: {n}")),
+            _ => Err(format!("NotImplementedError: {n}").into()),
         }
     }
 }
