@@ -1,0 +1,731 @@
+//! Native column and date operators. Labels are ordered and distinct, and
+//! all materialised columns of a table always have the same length.
+use super::*;
+use crate::builtins::{arg, cmp};
+use crate::codec::csv_rows;
+use Object::{Data as D, Map, Seq};
+use V::*;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Date([u32; 6]);
+impl Date {
+    fn checked(a: [u32; 6]) -> R<Self> {
+        let [y, m, d, h, i, s] = a;
+        let max = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => 28 + u32::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)),
+            _ => 0,
+        };
+        if !(1..10000).contains(&y) || d == 0 || d > max || h >= 24 || i >= 60 || s >= 60 {
+            return Err("ValueError: date out of range".into());
+        }
+        Ok(Self(a))
+    }
+    fn parse(s: &str, fmt: Option<&str>) -> R<Self> {
+        let s = s.trim();
+        let Some(fmt) = fmt else {
+            for f in [
+                "%Y-%m-%d",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S",
+                "%m/%d/%Y",
+                "%Y/%m/%d",
+                "%m-%d-%Y",
+            ] {
+                if let Ok(d) = Self::parse(s, Some(f)) {
+                    return Ok(d);
+                }
+            }
+            return Err("ValueError: invalid date".into());
+        };
+        let mut a = [1900, 1, 1, 0, 0, 0];
+        let mut chars = fmt.chars();
+        let mut rest = s;
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                rest = rest
+                    .strip_prefix(c)
+                    .ok_or("ValueError: date format mismatch")?;
+                continue;
+            }
+            let code = chars.next().ok_or("ValueError: incomplete directive")?;
+            let j = "YmdHMS"
+                .find(code)
+                .ok_or("NotImplementedError: date directive")?;
+            let n = rest
+                .bytes()
+                .take(if j == 0 { 4 } else { 2 })
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if n == 0 || j == 0 && n < 4 {
+                return Err("ValueError: date format mismatch".into());
+            }
+            a[j] = rest[..n].parse().map_err(|_| "ValueError: date part")?;
+            rest = &rest[n..];
+        }
+        if !rest.is_empty() {
+            return Err("ValueError: unconverted date data".into());
+        }
+        Self::checked(a)
+    }
+    pub fn format(&self, fmt: &str) -> R<String> {
+        let mut chars = fmt.chars();
+        let mut s = String::new();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                s.push(c);
+                continue;
+            }
+            let x = chars.next().ok_or("ValueError: incomplete directive")?;
+            if x == '%' {
+                s.push('%');
+                continue;
+            }
+            let i = "YmdHMS"
+                .find(x)
+                .ok_or("NotImplementedError: date directive")?;
+            s += &format!("{:0w$}", self.0[i], w = if i == 0 { 4 } else { 2 });
+            limited(s.len(), MAX)?;
+        }
+        Ok(s)
+    }
+}
+#[derive(Clone, Default)]
+pub struct Frame {
+    pub cols: Vec<String>,
+    pub rows: Vec<Vec<V>>,
+}
+impl Frame {
+    fn pos(&self, n: &str) -> R<usize> {
+        self.cols
+            .iter()
+            .position(|k| k == n)
+            .ok_or_else(|| format!("KeyError: {n}"))
+    }
+    fn check(&self) -> R<()> {
+        limited(
+            self.rows.len().saturating_mul(self.cols.len().max(1)),
+            ITEMS,
+        )?;
+        if self.rows.iter().any(|r| r.len() != self.cols.len())
+            || self.cols.iter().collect::<BTreeSet<_>>().len() != self.cols.len()
+        {
+            return Err("ValueError: invalid frame shape or duplicate labels".into());
+        }
+        Ok(())
+    }
+    fn read_csv(text: &str, sep: char) -> R<Self> {
+        let mut lines = csv_rows(text, sep)?
+            .into_iter()
+            .filter(|r| r.len() != 1 || !r[0].is_empty());
+        let cols = lines.next().ok_or("EmptyDataError")?;
+        let mut rows = vec![];
+        for fields in lines {
+            if fields.len() != cols.len() {
+                return Err("ParserError: wrong number of columns".into());
+            }
+            rows.push(
+                fields
+                    .into_iter()
+                    .map(|s| {
+                        if matches!(s.as_str(), "" | "NA" | "NaN" | "N/A" | "NULL" | "null") {
+                            Nil
+                        } else {
+                            V::text(s)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        for i in 0..cols.len() {
+            let values = rows.iter().filter_map(|r| r[i].string().ok());
+            let integer = values.clone().all(|v| v.trim().parse::<i64>().is_ok())
+                && rows.iter().all(|r| r[i] != Nil);
+            let numeric = values.clone().all(|v| v.trim().parse::<f64>().is_ok());
+            if !numeric {
+                continue;
+            }
+            for row in &mut rows {
+                if let S(s) = &row[i] {
+                    row[i] = if integer {
+                        I(s.trim().parse().unwrap())
+                    } else {
+                        F(s.trim().parse().unwrap())
+                    }
+                }
+            }
+        }
+        Ok(Self { cols, rows })
+    }
+    fn merge(&self, right: &Self, keys: &[String]) -> R<Self> {
+        if keys.is_empty() {
+            return Err("ValueError: no keys".into());
+        }
+        let join = keys
+            .iter()
+            .map(|k| Ok((self.pos(k)?, right.pos(k)?)))
+            .collect::<R<Vec<_>>>()?;
+        let mut cols = self.cols.clone();
+        for c in &mut cols {
+            if !keys.contains(c) && right.cols.contains(c) {
+                *c += "_x"
+            }
+        }
+        let mut append = vec![];
+        for (i, c) in right.cols.iter().enumerate() {
+            if !keys.contains(c) {
+                cols.push(if self.cols.contains(c) {
+                    format!("{c}_y")
+                } else {
+                    c.clone()
+                });
+                append.push(i)
+            }
+        }
+        limited(self.rows.len() * right.rows.len(), 8 * MAX)?;
+        let mut rows = vec![];
+        for a in &self.rows {
+            for b in &right.rows {
+                if join.iter().all(|(i, j)| a[*i] == b[*j]) {
+                    limited((rows.len() + 1) * cols.len(), ITEMS)?;
+                    let mut row = a.clone();
+                    row.extend(append.iter().map(|&j| b[j].clone()));
+                    rows.push(row)
+                }
+            }
+        }
+        Ok(Self { cols, rows })
+    }
+}
+#[derive(Clone)]
+pub enum Data {
+    Schema(crate::parquet::Schema),
+    Arrow(Frame, crate::parquet::Schema),
+    Frame(Frame),
+    Series(Vec<V>),
+    Iloc(usize),
+}
+impl Data {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Schema(_) => "Schema",
+            Self::Arrow(..) => "Table",
+            Self::Frame(_) => "DataFrame",
+            Self::Series(_) => "Series",
+            Self::Iloc(_) => "iloc",
+        }
+    }
+    pub fn values(&self) -> R<Vec<V>> {
+        match self {
+            Self::Frame(f) => Ok(f.cols.iter().map(V::text).collect()),
+            Self::Series(v) => Ok(v.clone()),
+            _ => Err("TypeError: not iterable".into()),
+        }
+    }
+}
+fn na(x: &V) -> bool {
+    matches!(x, Nil) || matches!(x,F(n) if n.is_nan())
+}
+fn number(v: &V) -> R<V> {
+    match v {
+        Nil | I(_) | F(_) => Ok(v.clone()),
+        S(s) => s
+            .trim()
+            .parse::<i64>()
+            .map(I)
+            .or_else(|_| s.trim().parse::<f64>().map(F))
+            .map_err(|_| "ValueError: not numeric".into()),
+        _ => Err("TypeError: not numeric".into()),
+    }
+}
+impl Vm<'_> {
+    fn labels(&self, v: &V) -> R<Vec<String>> {
+        if let S(s) = v {
+            return Ok(vec![s.to_string()]);
+        }
+        self.items(v)?
+            .iter()
+            .map(|x| Ok(x.string()?.into()))
+            .collect()
+    }
+    pub fn series(&self, v: &V) -> Option<&[V]> {
+        if let Obj(i) = v
+            && let D(Data::Series(s)) = &self.arena[*i]
+        {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    fn column(&mut self, v: Vec<V>) -> R<V> {
+        limited(v.len(), ITEMS)?;
+        self.charge(v.len() * 64)?;
+        self.alloc(D(Data::Series(v)))
+    }
+    pub fn table(&mut self, f: Frame) -> R<V> {
+        f.check()?;
+        self.charge((f.cols.len() + 1) * (f.rows.len() + 1) * 64)?;
+        self.alloc(D(Data::Frame(f)))
+    }
+    pub fn frame(&self, v: &V) -> R<&Frame> {
+        if let D(Data::Frame(f)) = &self.arena[v.id()?] {
+            Ok(f)
+        } else {
+            Err("TypeError: expected DataFrame".into())
+        }
+    }
+    fn records(&mut self, data: &V, mut cols: Vec<String>) -> R<V> {
+        let mut rows = vec![];
+        if let Obj(i) = data
+            && let Map(p) = &self.arena[*i]
+        {
+            if cols.is_empty() {
+                cols = p
+                    .iter()
+                    .map(|(k, _)| Ok(k.string()?.into()))
+                    .collect::<R<_>>()?
+            }
+            let vectors = cols
+                .iter()
+                .map(|n| {
+                    self.items(
+                        &p.iter()
+                            .find(|(k, _)| k.string().ok() == Some(n))
+                            .ok_or("KeyError")?
+                            .1,
+                    )
+                })
+                .collect::<R<Vec<_>>>()?;
+            let n = vectors.first().map_or(0, Vec::len);
+            if vectors.iter().any(|v| v.len() != n) {
+                return Err("ValueError: mismatched lengths".into());
+            }
+            limited(n * cols.len(), ITEMS)?;
+            for j in 0..n {
+                rows.push(vectors.iter().map(|v| v[j].clone()).collect())
+            }
+        } else if *data != Nil {
+            let items = self.items(data)?;
+            if cols.is_empty() {
+                for row in &items {
+                    for (k, _) in self.pairs(row)? {
+                        let key = k.string()?.into();
+                        if !cols.contains(&key) {
+                            cols.push(key)
+                        }
+                    }
+                }
+            }
+            limited(items.len() * cols.len(), ITEMS)?;
+            for row in &items {
+                if let Ok(p) = self.pairs(row) {
+                    rows.push(
+                        cols.iter()
+                            .map(|n| {
+                                p.iter()
+                                    .find(|(k, _)| k.string().ok() == Some(n))
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or(Nil)
+                            })
+                            .collect(),
+                    )
+                } else {
+                    rows.push(self.items(row)?)
+                }
+            }
+        }
+        self.table(Frame { cols, rows })
+    }
+    pub fn set_column(&mut self, i: usize, k: V, x: V) -> R<()> {
+        let key = k.string()?.to_string();
+        let mut f = self.frame(&Obj(i))?.clone();
+        let vals = if let Obj(_) = x {
+            self.items(&x)?
+        } else {
+            vec![x; f.rows.len()]
+        };
+        if f.rows.is_empty() && f.cols.is_empty() {
+            f.rows.resize(vals.len(), vec![])
+        }
+        if vals.len() != f.rows.len() {
+            return Err("ValueError: column length".into());
+        }
+        self.charge(64 * vals.len())?;
+        if let Ok(j) = f.pos(&key) {
+            for (r, v) in f.rows.iter_mut().zip(vals) {
+                r[j] = v
+            }
+        } else {
+            f.cols.push(key);
+            for (r, v) in f.rows.iter_mut().zip(vals) {
+                r.push(v)
+            }
+        }
+        f.check()?;
+        self.arena[i] = D(Data::Frame(f));
+        Ok(())
+    }
+    pub fn data_get(&mut self, i: usize, key: V) -> R<V> {
+        match &self.arena[i] {
+            D(Data::Frame(f)) => {
+                if let Some(mask) = self.series(&key) {
+                    if mask.len() != f.rows.len() || !mask.iter().all(|v| matches!(v, B(_))) {
+                        return Err("ValueError: invalid selection".into());
+                    }
+                    return self.table(Frame {
+                        cols: f.cols.clone(),
+                        rows: f
+                            .rows
+                            .iter()
+                            .zip(mask)
+                            .filter(|(_, m)| **m == B(true))
+                            .map(|(r, _)| r.clone())
+                            .collect(),
+                    });
+                }
+                let j = f.pos(key.string()?)?;
+                self.column(f.rows.iter().map(|r| r[j].clone()).collect())
+            }
+            D(Data::Iloc(j)) => {
+                let f = self.frame(&Obj(*j))?;
+                let row = f.rows.get(key.int()? as usize).ok_or("IndexError")?;
+                self.alloc(Map(f
+                    .cols
+                    .iter()
+                    .map(V::text)
+                    .zip(row.iter().cloned())
+                    .collect()))
+            }
+            D(Data::Series(v)) => v
+                .get(key.int()? as usize)
+                .cloned()
+                .ok_or("IndexError".into()),
+            _ => Err("TypeError".into()),
+        }
+    }
+    pub fn data_attr(&mut self, i: usize, n: &str) -> R<V> {
+        match &self.arena[i] {
+            D(Data::Frame(f)) => match n {
+                "empty" => return Ok(B(f.rows.is_empty() || f.cols.is_empty())),
+                "iloc" => return self.alloc(D(Data::Iloc(i))),
+                "columns" => return self.list(f.cols.iter().map(V::text).collect()),
+                n if f.pos(n).is_ok() => return self.data_get(i, V::text(n)),
+                _ => {}
+            },
+            D(Data::Series(_)) if matches!(n, "dt" | "str") => return Ok(Obj(i)),
+            _ => {}
+        }
+        Ok(Method(Box::new(Obj(i)), n.into()))
+    }
+    pub fn series_bin(&mut self, op: &str, x: &V, y: &V) -> R<V> {
+        let n = self
+            .series(x)
+            .or_else(|| self.series(y))
+            .ok_or("TypeError")?
+            .len();
+        let v = |x: &V| {
+            self.series(x)
+                .map_or_else(|| vec![x.clone(); n], |a| a.to_vec())
+        };
+        let a = v(x);
+        let b = v(y);
+        if a.len() != b.len() {
+            return Err("ValueError: mismatched series".into());
+        }
+        let mut out = vec![];
+        for (x, y) in a.into_iter().zip(b) {
+            out.push(if na(&x) || na(&y) {
+                if op == "==" { B(false) } else { Nil }
+            } else {
+                self.bin(op, x, y)?
+            })
+        }
+        self.column(out)
+    }
+    pub fn data_call(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        let x = || arg(&a, 0);
+        match n {
+            "datetime.datetime.strptime" => Ok(Stamp(Date::parse(
+                x()?.string()?,
+                Some(arg(&a, 1)?.string()?),
+            )?)),
+            "datetime.datetime.fromisoformat" | "datetime.date.fromisoformat" => {
+                Ok(Stamp(Date::parse(x()?.string()?, None)?))
+            }
+            "pandas.read_csv" => {
+                if !kw.keys().all(|k| k == "sep") {
+                    return Err("NotImplementedError: CSV option".into());
+                }
+                let p = self.fs.path(x()?.string()?)?;
+                let s =
+                    core::str::from_utf8(self.fs.read(&p)?).map_err(|_| "UnicodeDecodeError")?;
+                let sep = kw.get("sep").map(V::string).transpose()?.unwrap_or(",");
+                if sep.chars().count() != 1 {
+                    return Err("ValueError: separator".into());
+                }
+                self.table(Frame::read_csv(s, sep.chars().next().unwrap())?)
+            }
+            "pandas.read_json" => {
+                let p = self.fs.path(x()?.string()?)?;
+                let data = V::text(
+                    core::str::from_utf8(self.fs.read(&p)?).map_err(|_| "UnicodeDecodeError")?,
+                );
+                let obj = self.codec("json.loads", vec![data], Kw::new())?;
+                self.records(&obj, vec![])
+            }
+            "pandas.DataFrame" => {
+                let cols = kw
+                    .get("columns")
+                    .map(|x| self.labels(x))
+                    .transpose()?
+                    .unwrap_or_default();
+                self.records(a.first().unwrap_or(&Nil), cols)
+            }
+            "pandas.concat" => {
+                let mut out = Frame::default();
+                for v in self.items(x()?)? {
+                    let f = self.frame(&v)?;
+                    if out.cols.is_empty() {
+                        out.cols = f.cols.clone()
+                    }
+                    if f.cols != out.cols {
+                        return Err("NotImplementedError: heterogeneous concat".into());
+                    }
+                    limited((out.rows.len() + f.rows.len()) * out.cols.len(), ITEMS)?;
+                    out.rows.extend(f.rows.iter().cloned())
+                }
+                self.table(out)
+            }
+            "pandas.isna" | "pandas.notna" | "pandas.to_numeric" | "pandas.to_datetime" => {
+                let series = self.series(x()?).is_some();
+                let values = self
+                    .series(x()?)
+                    .map_or_else(|| vec![a[0].clone()], |v| v.to_vec());
+                let mut out = vec![];
+                for value in values {
+                    let result = match n {
+                        "pandas.isna" => Ok(B(na(&value))),
+                        "pandas.notna" => Ok(B(!na(&value))),
+                        "pandas.to_numeric" => number(&value),
+                        _ if na(&value) => Ok(Nil),
+                        _ => Date::parse(
+                            value.string()?,
+                            kw.get("format").map(V::string).transpose()?,
+                        )
+                        .map(Stamp),
+                    };
+                    out.push(
+                        if kw.get("errors").and_then(|v| v.string().ok()) == Some("coerce") {
+                            result.unwrap_or(Nil)
+                        } else {
+                            result?
+                        },
+                    )
+                }
+                if series {
+                    self.column(out)
+                } else {
+                    Ok(out.remove(0))
+                }
+            }
+            _ => Err(format!("NotImplementedError: {n}")),
+        }
+    }
+    pub fn data_method(&mut self, i: usize, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        let x = || arg(&a, 0);
+        if let D(Data::Arrow(f, _)) = &self.arena[i] {
+            if n == "read" {
+                return Ok(Obj(i));
+            }
+            if n == "to_pydict" {
+                let f = f.clone();
+                let mut items = vec![];
+                for (j, key) in f.cols.iter().enumerate() {
+                    let col = self.list(f.rows.iter().map(|r| r[j].clone()).collect())?;
+                    items.push((V::text(key), col))
+                }
+                return self.alloc(Map(items));
+            }
+            return Err(format!("NotImplementedError: Arrow.{n}"));
+        }
+        if let Some(s) = self.series(&Obj(i)) {
+            let mut out = vec![];
+            if n == "mean" || n == "sum" {
+                let mut sum = 0.;
+                let mut count = 0;
+                for v in s {
+                    if !na(v) {
+                        sum += v.num()?;
+                        count += 1
+                    }
+                }
+                return Ok(F(if n == "sum" { sum } else { sum / count as f64 }));
+            }
+            for (j, v) in s.to_vec().into_iter().enumerate() {
+                let result = match n {
+                    "map" => self.call(x()?.clone(), vec![v], Kw::new())?,
+                    "normalize" => {
+                        if let Stamp(mut d) = v {
+                            d.0[3..].fill(0);
+                            Stamp(d)
+                        } else if v == Nil {
+                            Nil
+                        } else {
+                            return Err("TypeError: expected timestamp".into());
+                        }
+                    }
+                    "astype" => match x()? {
+                        Builtin(k) if k == "str" => V::text(if na(&v) {
+                            String::from("nan")
+                        } else {
+                            self.show(&v, false)?
+                        }),
+                        S(k) if &**k == "object" => v,
+                        S(k) if matches!(&**k, "Int64" | "int64") => {
+                            if v == Nil && &**k == "Int64" {
+                                Nil
+                            } else {
+                                let f = v.num()?;
+                                if libm::trunc(f) != f {
+                                    return Err("ValueError: non-integer".into());
+                                }
+                                I(f as i64)
+                            }
+                        }
+                        _ => return Err("NotImplementedError: dtype".into()),
+                    },
+                    "replace" | "strip" | "lower" => self.method(v, n, a.clone(), kw.clone())?,
+                    "where" => {
+                        let m = self
+                            .series(x()?)
+                            .and_then(|s| s.get(j))
+                            .ok_or("ValueError: mask")?;
+                        if self.truth(m) {
+                            v
+                        } else {
+                            arg(&a, 1)?.clone()
+                        }
+                    }
+                    _ => return Err(format!("NotImplementedError: Series.{n}")),
+                };
+                out.push(result)
+            }
+            return self.column(out);
+        }
+        let mut f = self.frame(&Obj(i))?.clone();
+        match n {
+            "rename" => {
+                for (k, v) in self.pairs(kw.get("columns").ok_or("TypeError: columns")?)? {
+                    if let Ok(j) = f.pos(k.string()?) {
+                        f.cols[j] = v.string()?.into()
+                    }
+                }
+                self.table(f)
+            }
+            "merge" => {
+                if kw.get("how").map(V::string).transpose()?.unwrap_or("inner") != "inner" {
+                    return Err("NotImplementedError: merge type".into());
+                }
+                let keys = self.labels(kw.get("on").ok_or("TypeError: on")?)?;
+                self.table(f.merge(self.frame(x()?)?, &keys)?)
+            }
+            "dropna" | "drop_duplicates" => {
+                if kw
+                    .get("keep")
+                    .map(V::string)
+                    .transpose()?
+                    .unwrap_or("first")
+                    != "first"
+                {
+                    return Err("NotImplementedError: keep".into());
+                }
+                let keys = kw
+                    .get("subset")
+                    .map(|s| self.labels(s))
+                    .transpose()?
+                    .unwrap_or_else(|| f.cols.clone());
+                let ids = keys.iter().map(|k| f.pos(k)).collect::<R<Vec<_>>>()?;
+                let mut seen = BTreeSet::new();
+                let mut kept = vec![];
+                for row in f.rows {
+                    let keep = if n == "dropna" {
+                        ids.iter().all(|&j| !na(&row[j]))
+                    } else {
+                        seen.insert(
+                            ids.iter()
+                                .map(|&j| self.show(&row[j], true))
+                                .collect::<R<Vec<_>>>()?,
+                        )
+                    };
+                    if keep {
+                        kept.push(row)
+                    }
+                }
+                f.rows = kept;
+                self.table(f)
+            }
+            "groupby" => {
+                let idx = f.pos(x()?.string()?)?;
+                let mut groups: Vec<(V, Vec<Vec<V>>)> = vec![];
+                limited(f.rows.len() * f.rows.len(), 8 * MAX)?;
+                for row in f.rows {
+                    let key = &row[idx];
+                    if na(key) {
+                        continue;
+                    }
+                    if let Some((_, g)) = groups.iter_mut().find(|(k, _)| k == key) {
+                        g.push(row)
+                    } else {
+                        groups.push((key.clone(), vec![row]))
+                    }
+                }
+                groups.sort_by(|a, b| cmp(&a.0, &b.0).unwrap_or(core::cmp::Ordering::Equal));
+                let mut values = vec![];
+                for (k, rows) in groups {
+                    let group = self.table(Frame {
+                        cols: f.cols.clone(),
+                        rows,
+                    })?;
+                    values.push(self.alloc(Seq('(', vec![k, group]))?)
+                }
+                self.list(values)
+            }
+            "to_string" if kw.get("index") == Some(&B(false)) => {
+                let mut names = f.cols.clone();
+                for (j, name) in names.iter_mut().enumerate() {
+                    if f.rows.iter().any(|r| matches!(r[j], I(_) | F(_))) {
+                        name.insert(0, ' ')
+                    }
+                }
+                let mut rows = vec![names];
+                for row in f.rows {
+                    rows.push(
+                        row.iter()
+                            .map(|v| self.show(v, false))
+                            .collect::<R<Vec<_>>>()?,
+                    )
+                }
+                let widths = (0..f.cols.len())
+                    .map(|j| rows.iter().map(|r| r[j].chars().count()).max().unwrap_or(0))
+                    .collect::<Vec<_>>();
+                limited(
+                    (widths.iter().sum::<usize>() + widths.len()).saturating_mul(rows.len()),
+                    MAX,
+                )?;
+                Ok(V::text(
+                    rows.into_iter()
+                        .map(|r| {
+                            r.into_iter()
+                                .zip(&widths)
+                                .map(|(s, w)| format!("{s:>w$}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ))
+            }
+            _ => Err(format!("NotImplementedError: DataFrame.{n}")),
+        }
+    }
+}

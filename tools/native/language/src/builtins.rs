@@ -60,6 +60,7 @@ fn idx(x: i64, n: usize) -> R<usize> {
 }
 fn typename(vm: &Vm, x: &V) -> String {
     match x {
+        Stamp(_) => "datetime",
         Nil => "NoneType",
         B(_) => "bool",
         F(_) => "float",
@@ -67,6 +68,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         S(_) => "str",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
+            Data(t) => t.name(),
             Array(_) => "ndarray",
             Seq('(', _) => "tuple",
             Seq('s', _) => "set",
@@ -95,7 +97,7 @@ fn floatstr(n: f64) -> String {
     }
     s
 }
-fn cmp(a: &V, b: &V) -> R<Ordering> {
+pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
     if let (S(x), S(y)) = (a, b) {
         Ok(x.cmp(y))
     } else if let (I(x), I(y)) = (a, b) {
@@ -113,7 +115,21 @@ impl Vm<'_> {
     pub fn native_module(&self, n: &str) -> bool {
         matches!(
             n,
-            "numpy" | "numpy.linalg" | "os" | "os.path" | "math" | "sys" | "__future__" | "typing"
+            "pyarrow"
+                | "pyarrow.parquet"
+                | "json"
+                | "base64"
+                | "csv"
+                | "datetime"
+                | "pandas"
+                | "numpy"
+                | "numpy.linalg"
+                | "os"
+                | "os.path"
+                | "math"
+                | "sys"
+                | "__future__"
+                | "typing"
         )
     }
     pub fn truth(&self, v: &V) -> bool {
@@ -140,6 +156,7 @@ impl Vm<'_> {
             return Err("RecursionError: display".into());
         }
         Ok(match v {
+            Stamp(d) => d.format("%Y-%m-%d %H:%M:%S")?,
             Nil => "None".into(),
             B(b) => if *b { "True" } else { "False" }.into(),
             I(n) => n.to_string(),
@@ -238,6 +255,7 @@ impl Vm<'_> {
     pub fn items(&self, v: &V) -> R<Vec<V>> {
         match v {
             Obj(i) => match &self.arena[*i] {
+                Data(t) => return t.values(),
                 Array(a) => return a.values(),
                 Seq(_, a) => return Ok(a.clone()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
@@ -287,6 +305,7 @@ impl Vm<'_> {
         let i = v.id()?;
         self.charge(128)?;
         match &mut self.arena[i] {
+            Data(_) => return self.set_column(i, k, x),
             Array(arr) => return arr.set(k, x),
             Seq('[', a) => {
                 let j = idx(k.int()?, a.len())?;
@@ -305,6 +324,11 @@ impl Vm<'_> {
         Ok(())
     }
     pub fn get(&mut self, v: V, k: V) -> R<V> {
+        if let Obj(i) = v
+            && matches!(self.arena[i], Data(_))
+        {
+            return self.data_get(i, k);
+        }
         if let Obj(i) = v
             && let Array(a) = &self.arena[i]
         {
@@ -365,6 +389,9 @@ impl Vm<'_> {
         Ok(a[idx(i, a.len())?].clone())
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if self.series(&x).is_some() || self.series(&y).is_some() {
+            return self.series_bin(op, &x, &y);
+        }
         if self.array(&x).is_some() || self.array(&y).is_some() {
             return self.array_bin(op, &x, &y);
         }
@@ -482,6 +509,19 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Obj(i) = v
+            && matches!(self.arena[i], Data(_))
+        {
+            return self.data_attr(i, name);
+        }
+        if let Builtin(ref n) = v
+            && matches!(
+                n.as_str(),
+                "datetime.datetime" | "datetime.date" | "pyarrow.Table"
+            )
+        {
+            return Ok(Builtin(format!("{n}.{name}")));
+        }
         if let Some(a) = self.array(&v)
             && name == "size"
         {
@@ -497,7 +537,10 @@ impl Vm<'_> {
             }
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
-                "numpy.linalg" => Module(n),
+                "numpy.linalg" | "pyarrow.parquet" => Module(n),
+                "pandas.__version__" | "pyarrow.__version__" | "numpy.__version__" => {
+                    V::text("native-subset")
+                }
                 "numpy.inf" => F(f64::INFINITY),
                 "numpy.float64" | "numpy.ndarray" => Builtin(n),
                 "math.pi" => F(core::f64::consts::PI),
@@ -583,8 +626,14 @@ impl Vm<'_> {
     }
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
+        if let Stamp(d) = &v
+            && n == "strftime"
+        {
+            return Ok(V::text(d.format(x()?.string()?)?));
+        }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                Data(_) => return self.data_method(*i, n, a, kw),
                 Array(_) => {
                     return self.numpy(
                         &format!("numpy.{n}"),
@@ -819,6 +868,13 @@ impl Vm<'_> {
     pub fn builtin(&mut self, n: &str, a: Vec<V>, mut kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
+        match n.split('.').next().unwrap_or("") {
+            "pyarrow" => return self.arrow(n, a, kw),
+            "pandas" if n == "pandas.read_parquet" => return self.arrow(n, a, kw),
+            "pandas" | "datetime" => return self.data_call(n, a, kw),
+            "json" | "base64" | "csv" => return self.codec(n, a, kw),
+            _ => {}
+        }
         if !kw.is_empty()
             && !matches!(
                 n,

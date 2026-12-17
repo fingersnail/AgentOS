@@ -30,8 +30,15 @@ is safe Rust with no_std and alloc. No program stream is generated.
   Supply files referenced by a script as well as the script itself.
   A native slot uses an arena for cyclic references, reclaimed on exit.
   Logical allocation guards do not measure total allocator overhead.
+* Native CSV, JSON, base64, calendar and frame operators include timestamp
+  parsing, normalization, inner joins, filtering, nullable conversions,
+  grouping, column mapping and record conversion. The flat Parquet reader
+  accepts plain and dictionary V1 pages, uncompressed or raw Snappy. The
+  writer emits uncompressed V1 columns with an explicit schema. Nested
+  schemas, extension dtypes, full pandas indices, arbitrary formats and
+  compression selection are unsupported.
 * Unsupported packages and offline installation currently fail explicitly.
-  This package does not yet provide the full standard library, data libraries,
+  This package does not yet provide the full standard library, full data libraries,
   general coroutine scheduler or a CPython-compatible interactive console.
 
 The interpreter and operators are original implementations. Dependencies
@@ -54,3 +61,8 @@ Each probe boots a fresh single-CPU QEMU guest under the shared lease. It
 compares actual output, status and workspace deltas. Failure cases compare
 the exception class, not a complete CPython traceback. These checks exercise
 the package ABI independently of the shell and worker.
+
+For table cases run tests/tables.py from this package using the same command
+line and a reference environment with pandas and PyArrow as well as NumPy.
+The test reads output with an independent Parquet reader. It compares values,
+field order, types and nullability. Encodings need not be byte-identical.

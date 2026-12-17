@@ -3,6 +3,7 @@ use syntax::{Block, E, Ex, Stmt};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
+    Stamp(crate::data::Date),
     Nil,
     B(bool),
     I(i64),
@@ -55,6 +56,7 @@ pub(crate) struct Func {
     pub async_: bool,
 }
 pub(crate) enum Object {
+    Data(crate::data::Data),
     Array(crate::array::Array),
     Seq(char, Vec<V>),
     Map(Vec<(V, V)>),

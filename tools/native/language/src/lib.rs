@@ -15,6 +15,9 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 mod array;
 mod builtins;
+mod codec;
+mod data;
+mod parquet;
 mod syntax;
 #[cfg(test)]
 mod tests;

@@ -107,3 +107,71 @@ fn numerical_ops_and_saved_payload() {
     assert_eq!(&b[128..136], &(2.0f64 / 24.0).to_le_bytes());
     assert_eq!(&b[192..], &(3.0f64 / 24.0).to_le_bytes())
 }
+
+#[test]
+fn dates_join_and_missing_values() {
+    assert_eq!(
+        success(
+            r#"
+import pandas as pd
+hi = pd.DataFrame({'day':['2024-02-29','2024-03-01'], 'hi':[14,15]})
+lo = pd.DataFrame({'date':['02/29/2024 13:04:22','02/29/2024 00:00:01'], 'lo':[9,7]})
+hi['day'] = pd.to_datetime(hi['day'], format='%Y-%m-%d')
+lo['date'] = pd.to_datetime(lo['date'].str.replace('/','-'), format='%m-%d-%Y %H:%M:%S').dt.normalize()
+df = hi.merge(lo.rename(columns={'date':'day'}), on=['day'], how='inner')
+df['difference'] = df['hi'] - df['lo']
+print(df.difference.mean())
+"#
+        ),
+        "6.0\n"
+    );
+    assert_ne!(
+        run("import pandas as pd; print(pd.to_datetime('2023-02-29'))")["status"],
+        0
+    )
+}
+#[test]
+fn round_trip_parquet_and_truncation() {
+    use crate::data::Frame;
+    use V::*;
+    let f = Frame {
+        cols: vec!["n".into(), "tag".into(), "ok".into()],
+        rows: vec![
+            vec![I(-1), V::text("咖啡"), B(false)],
+            vec![I(9), Nil, B(true)],
+        ],
+    };
+    let bytes = parquet::write(
+        &f,
+        &vec![
+            ("n".into(), 2, false),
+            ("tag".into(), 6, true),
+            ("ok".into(), 0, false),
+        ],
+    )
+    .unwrap();
+    let result = parquet::read(&bytes).unwrap();
+    assert_eq!(result.cols, f.cols);
+    assert_eq!(result.rows, f.rows);
+    for i in 0..bytes.len() {
+        assert!(parquet::read(&bytes[..i]).is_err())
+    }
+}
+#[test]
+fn json_csv_and_base64() {
+    assert_eq!(
+        success(
+            r#"
+import csv, json, base64
+with open('rows','w') as f:
+    f.write('name,amount\n"oak, red",7\nash,5\n')
+with open('rows') as f:
+    rows = list(csv.DictReader(f))
+x = {r['name']:int(r['amount']) for r in rows}
+print(json.loads(json.dumps(x))['oak, red'])
+print(base64.b64decode('AQI='))
+"#
+        ),
+        "7\nb'\\x01\\x02'\n"
+    )
+}
