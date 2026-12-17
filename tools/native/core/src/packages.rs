@@ -5,7 +5,8 @@ use super::*;
 use alloc::collections::BTreeSet;
 mod operands;
 mod pages;
-use protocol::{NativeFile, NativeRequest, NativeResponse, Snapshot};
+use protocol::Snapshot;
+use wagent_native_language::Command as Language;
 
 pub(super) enum Package {
     Build,
@@ -13,56 +14,6 @@ pub(super) enum Package {
     Language,
     #[cfg(test)]
     Test(fn(NativeRequest) -> NativeResponse),
-}
-
-// Only a package without an owned-byte interface needs the wire adapter.
-// The worker never serializes its Workspace or an activity capability.
-fn encode_request(r: NativeRequest) -> Request {
-    Request {
-        v: r.v,
-        cwd: r.cwd,
-        argv: r.argv,
-        env: r.env,
-        stdin_b64: B64.encode(r.stdin),
-        files: r
-            .files
-            .into_iter()
-            .map(|(p, f)| {
-                (
-                    p,
-                    File {
-                        mode: f.mode,
-                        data_b64: B64.encode(f.data),
-                    },
-                )
-            })
-            .collect(),
-        dirs: r.dirs,
-    }
-}
-
-fn decode_response(r: Response) -> Result<NativeResponse> {
-    Ok(NativeResponse {
-        v: r.v,
-        status: r.status,
-        stdout: decode(&r.stdout_b64)?,
-        stderr: decode(&r.stderr_b64)?,
-        writes: r
-            .writes
-            .into_iter()
-            .map(|(p, f)| {
-                Ok((
-                    p,
-                    NativeFile {
-                        mode: f.mode,
-                        data: decode(&f.data_b64)?,
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?,
-        mkdirs: r.mkdirs,
-        removes: r.removes,
-    })
 }
 
 fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()> {
@@ -86,7 +37,7 @@ fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()
 // The shell, explicit paths and command -v see exactly the linked packages.
 pub(super) fn package(name: &str) -> Option<Package> {
     match name {
-        "python" | "python3" | "pip" | "pip3" => Some(Package::Language),
+        name if wagent_native_language::owns(name) => Some(Package::Language),
         name if wagent_native_build::owns(name) => Some(Package::Build),
         name if wagent_native_data::owns(name) => Some(Package::Data),
         _ => None,
@@ -187,7 +138,7 @@ impl Context<'_> {
     ) -> Result<Option<Output>> {
         let name = argv[0].rsplit('/').next().unwrap();
         let data = matches!(owner, Package::Data);
-        let operands = if data {
+        let mut operands = if data {
             let files = operands::inputs(name, &argv[1..]);
             if let Some(output) = self.filter_revision(name, &argv[1..], &files)? {
                 return Ok(Some(output));
@@ -208,16 +159,14 @@ impl Context<'_> {
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
         let build = executable.is_none() && matches!(owner, Package::Build);
-        let python = executable.is_none() && matches!(name, "python" | "python3");
-        let sql = executable.is_none() && name == "sqlite3";
-        let db = if sql {
+        let language = matches!(owner, Package::Language);
+        let mut databases = BTreeSet::new();
+        let sql = data && name == "sqlite3";
+        let mut db = if sql {
             self.sql_inputs(&argv[1..], stdin, &mut paths)?
         } else {
             None
         };
-        if matches!(name, "pip" | "pip3") {
-            self.wheel_inputs(&argv[1..], &mut paths)?;
-        }
         if matches!(name, "vim" | "nvim") {
             for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]
                 .into_iter()
@@ -230,8 +179,27 @@ impl Context<'_> {
                 }
             }
         }
-        let mut staged = if python {
-            self.python_inputs(argv, stdin, &mut paths)?
+        let mut skip_arg = None;
+        let mut staged = if language {
+            match wagent_native_language::command(argv).ok_or("unknown language command")? {
+                Language::Python(opts) => {
+                    if !opts.literal
+                        && argv
+                            .get(opts.index)
+                            .is_some_and(|s| matches!(s.as_str(), "-m" | "-c"))
+                    {
+                        skip_arg = Some(opts.index);
+                    }
+                    self.python_inputs(argv, &opts, stdin, &mut paths, &mut databases)?
+                }
+                Language::Pip(args) => {
+                    self.wheel_inputs(args, &mut paths)?;
+                    // The installer selected the target and candidate wheels.
+                    // Package names and options are not filename operands.
+                    operands.clear();
+                    BTreeMap::new()
+                }
+            }
         } else {
             if let Some((p, _)) = &executable {
                 paths.insert(p.clone());
@@ -239,7 +207,7 @@ impl Context<'_> {
             executable.into_iter().collect()
         };
         for (i, s) in operands.into_iter().enumerate() {
-            if python && matches!(argv[i].as_str(), "-c" | "-m") {
+            if skip_arg == Some(i) {
                 continue;
             }
             if s == "-" || !data && s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
@@ -291,9 +259,30 @@ impl Context<'_> {
                     if st.dir {
                         req.dirs.insert(p, st.mode);
                     } else if st.mode & 0o400 != 0 {
+                        // Only a literal connection target is eligible. Never
+                        // turn an arbitrary oversized file into a capability.
+                        if databases.contains(&p)
+                            && st.len > 0
+                            && (st.len > MAX_BYTES || st.mode & 0o200 == 0)
+                            && (db.is_none() || st.len > MAX_BYTES)
+                            && let Some(pages) = self.fs.snapshot(&p)?
+                        {
+                            if db.is_some() {
+                                return Err("multiple database snapshots unavailable".into());
+                            }
+                            if pages.size() != st.len as u64 {
+                                return Err("database length changed".into());
+                            }
+                            db = Some(Snapshot {
+                                path: p,
+                                mode: st.mode,
+                                pages,
+                            });
+                            continue;
+                        }
                         size = size
                             .checked_add(st.len)
-                            .filter(|n| *n <= if python { 2 * MAX_BYTES } else { MAX_BYTES })
+                            .filter(|n| *n <= if language { 2 * MAX_BYTES } else { MAX_BYTES })
                             .ok_or("package input limit")?;
                         let bytes = match staged.remove(&p) {
                             Some(bytes) => bytes,
@@ -367,31 +356,12 @@ impl Context<'_> {
             cancelled: &cancel,
             pid: self.fs.process_id(),
             snapshot: db,
-            ..Default::default()
+            timer: self.fs.timer(),
         };
         let result = match owner {
             Package::Build => wagent_native_build::invoke_native(req, capabilities),
             Package::Data => wagent_native_data::invoke_native(req, capabilities),
-            Package::Language => {
-                let bytes = serde_json::to_vec(&encode_request(req))
-                    .map_err(|_| "invalid package input")?;
-                if bytes.len() > 3 * MAX_BYTES {
-                    return Err("package input limit".into());
-                }
-                let reply = wagent_native_language::invoke_in_process(
-                    &bytes,
-                    &cancel,
-                    self.fs.timer(),
-                    self.fs.process_id(),
-                )
-                .ok_or("language command unavailable")?;
-                if reply.len() > 3 * MAX_BYTES {
-                    return Err("package reply limit".into());
-                }
-                Some(decode_response(
-                    serde_json::from_slice(&reply).map_err(|_| "invalid package response")?,
-                )?)
-            }
+            Package::Language => wagent_native_language::invoke_native(req, capabilities),
             #[cfg(test)]
             Package::Test(invoke) => Some(invoke(req)),
         };

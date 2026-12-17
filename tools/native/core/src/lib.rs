@@ -19,9 +19,8 @@ mod inputs;
 mod packages;
 mod shell;
 pub use commands::owns;
-pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages};
+pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages, Timer};
 pub use shell::{Script, Step};
-pub use wagent_native_language::Timer;
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
 pub type Result<T> = core::result::Result<T, String>;
@@ -322,20 +321,9 @@ struct Memory<'a> {
     dirs: BTreeMap<String, u16>,
     dirty: alloc::collections::BTreeSet<String>,
 }
-impl Timer for Memory<'_> {
-    fn now_ns(&self) -> u64 {
-        self.caps.timer.unwrap().now_ns()
-    }
-    fn unix_seconds(&self) -> Option<i64> {
-        self.caps.timer.unwrap().unix_seconds()
-    }
-    fn wait_until_ns(&self, deadline: u64) {
-        self.caps.timer.unwrap().wait_until_ns(deadline)
-    }
-}
 impl Workspace for Memory<'_> {
     fn timer(&self) -> Option<&dyn Timer> {
-        self.caps.timer.map(|_| self as &dyn Timer)
+        self.caps.timer
     }
     fn process_id(&self) -> Option<core::num::NonZeroU32> {
         self.caps.pid

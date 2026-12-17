@@ -105,6 +105,7 @@ function* packages() {
   completed(yield run("echo 's/needle/new/' > filter; sed -ffilter rows"),0,'one\nnew\n');
   completed(yield run("printf 'x=12\\nx+1\\n_*2\\n' | python3 -iq 2>prompts"),0,'13\n26\n');
   completed(yield run("printf 54 > seed; echo 'n=9' > extra.py; printf 'import extra\\nprint(x-extra.n)\\n' | python3 -Biuq -c 'x=int(open(\"seed\").read())' 2>prompts"),0,'45\n');
+  completed(yield run("echo 'print(77)' > ./-V; python3 -- -V"),0,'77\n');
   completed(yield run("umask 027; python3 -c \"print('u'*131071)\" > original && cp original copy && printf '\\000\\377' >> copy && gzip -c copy > data.gz && gunzip -c data.gz > unpacked && wc -c original && wc -c unpacked && tail -c 2 unpacked | base64"),0,'131072 original\n131074 unpacked\nAP8=\n');
   completed(yield run("find . -name unpacked -perm 0640 -print"),0,'./unpacked\n');
   completed(yield run("echo 'Goal 6 = 6. Proof. reflexivity. Qed.' > t.v; coqc t.v && coqchk t.vo"),0,'');
@@ -122,6 +123,7 @@ function* database() {
   assert.equal(denied.state,'completed');
   assert.notEqual(denied.exit_code,0);
   completed(yield run(`sqlite3 -readonly demo.db 'select count(*) from t;'`),0,'2\n');
+  completed(yield run(`chmod 400 demo.db; python3 -B -c "import sqlite3; d=sqlite3.connect('demo.db'); print(d.execute('select max(x) from t').fetchone()[0])"`),0,'23\n');
   const locked = yield run(`chmod 000 demo.db && sqlite3 -readonly demo.db 'select x from t;'`);
   assert.notEqual(locked.exit_code,0);
   return 'pages';
@@ -176,7 +178,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,19,13,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,20,13,7,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

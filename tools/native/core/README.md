@@ -167,9 +167,11 @@ model-harness/native-tools` and pass the printed ELF path to
 the test machine. Production gateway runs use the regular kernel above.
 
 The dispatcher links the [language package](../language/README.md) for
-python, python3, pip and pip3. The interpreter gets an activity cancellation
+python, python3, pip and pip3. All three linked packages consume owned
+byte buffers directly. JSON and padded base64 belong to the external v1
+transport. The interpreter gets an activity cancellation
 predicate, stdin, argument files and exact input candidates from literal
-file operations and module names. The v1 bridge checks search, owner permissions
+file operations and module names. The worker checks search, owner permissions
 and byte limits, then validates deltas against the current workspace. It does
 not scan the directory tree. Literal import hints follow regular packages,
 relative modules and package entry points in the interpreter's search order,
@@ -181,7 +183,8 @@ Literal `Path` roots and slash joins can use up to 128 named paths and
 32 components per expression. Each file lookup still uses the worker's
 view. The UTC clock reads the same epoch as file timestamps and `date`.
 Dynamic imports and other computed input paths may still fail. The Python implementation
-is a subset. The bridge can pass a local wheel and locate installed modules
+is a subset. The interpreter and worker share one argument parser and wheel
+selection policy. The worker can pass a local wheel and locate installed modules
 under `.native/site-packages`. There is no network package fetch or binary
 extension loader. Each file is limited to 1 MiB and the Python input and
 write sets to 2 MiB each. Directory hints for computed names are bounded.
@@ -221,6 +224,7 @@ shell uses this read-only path for `-readonly`, files without owner write
 permission and files over 1 MiB. It resolves nested `.read` scripts within
 the workspace. Smaller writable databases use the data package's in-memory
 adapter. Independent invocations have private connections and per-parse
-stack budgets. Python sqlite3 currently has a separate in-memory interface.
-Paging does not impose a
-time or memory bound on work the SQL engine performs between reads.
+stack budgets. Python sqlite3 can read one pinned revision for a literal
+connect path to a large or read-only file. Other large files stay subject to
+the normal file limit. A pinned connection cannot commit changes. The SQL
+VM also checks for cancellation while computing between page reads.

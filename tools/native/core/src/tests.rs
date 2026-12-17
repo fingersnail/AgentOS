@@ -195,6 +195,26 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
     let q = invoke_native(req("sqlite3 catalog 'select id from t'"), pin()).unwrap();
     assert_eq!(q.stdout, b"42\n");
     assert!((1..MAX_BYTES).contains(&fs.0.count.get()));
+    fs.0.count.set(0);
+    let mut request = NativeRequest {
+        v: 1, cwd:"/work".into(),
+        argv: vec!["python3".into(), "-Bu".into(), "-c".into(),
+            "import sqlite3\nd=sqlite3.connect('catalog')\nprint(d.execute('select id from t').fetchone()[0])".into()],
+        ..Default::default()
+    };
+    let q = dispatch_native(request.clone(), pin());
+    assert_eq!(q.stdout, b"42\n", "{q:?}");
+    assert!((1..MAX_BYTES).contains(&fs.0.count.get()));
+    request.argv[3] =
+        "import sqlite3\nd=sqlite3.connect('catalog')\nd.execute('delete from t')\nd.commit()"
+            .into();
+    let denied = dispatch_native(request.clone(), pin());
+    assert_ne!(denied.status, 0);
+    assert!(denied.writes.is_empty());
+    request.argv[3] = "print(open('catalog','rb').read(1))".into();
+    fs.0.count.set(0);
+    assert_ne!(dispatch_native(request, pin()).status, 0);
+    assert_eq!(fs.0.count.get(), 0);
     for cmd in [
         "echo wrong >catalog",
         "rm catalog",

@@ -13,6 +13,7 @@ struct Imports {
     pending: BTreeMap<String, String>,
     probes: usize,
     lookups: usize,
+    databases: BTreeSet<String>,
 }
 
 impl Imports {
@@ -119,60 +120,43 @@ impl Context<'_> {
     pub(super) fn python_inputs(
         &self,
         argv: &[String],
+        opts: &wagent_native_language::PythonOptions,
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
+        databases: &mut BTreeSet<String>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
-        let mut args = argv[1..].iter().map(String::as_str).peekable();
-        let (mut site, mut use_env, mut interactive) = (true, true, false);
-        // Scan the same startup options as the interpreter. A grouped flag
-        // must not hide a later script, module or inline command.
-        while let Some(opt) = args.peek() {
-            match *opt {
-                s if s.starts_with('-')
-                    && s.len() > 1
-                    && s[1..].chars().all(|c| "BuSEiq".contains(c)) =>
-                {
-                    site &= !s.contains('S');
-                    use_env &= !s.contains('E');
-                    interactive |= s.contains('i');
-                }
-                "--" => {
-                    args.next();
-                    break;
-                }
-                _ => break,
-            }
-            args.next();
-        }
+        // The interpreter owns option parsing, including grouped flags,
+        // the end of options marker and the script/console distinction.
+        let mut args = argv[opts.index..].iter().map(String::as_str);
         let mut imports = Imports::default();
         let main = args.next();
         let mut staged = BTreeMap::new();
         let cwd = &self.session.cwd;
-        if let Some(f) = main.filter(|f| !f.starts_with('-')) {
+        if let Some(f) = main.filter(|f| *f != "-" && (opts.literal || !f.starts_with('-'))) {
             let p = self.path(f)?;
             imports.roots.push(parent(&p).into());
             imports.pending.insert(p, String::new());
         } else {
             imports.roots.push(cwd.clone());
         }
-        if use_env && let Some(p) = self.session.env.get("PYTHONPATH") {
+        if !opts.ignore_env
+            && let Some(p) = self.session.env.get("PYTHONPATH")
+        {
             for dir in p.split(':').take(16) {
                 if let Ok(root) = resolve(cwd, if dir.is_empty() { cwd } else { dir }) {
                     imports.roots.push(root);
                 }
             }
         }
-        if site {
+        if !opts.no_site {
             imports.roots.push(resolve(cwd, ".native/site-packages")?);
         }
         let inline = match main {
-            Some("-c") => args.next().unwrap_or("").as_bytes(),
+            Some("-c") if !opts.literal => args.next().unwrap_or("").as_bytes(),
             None | Some("-") => stdin,
-            Some("-m") => {
+            Some("-m") if !opts.literal => {
                 let name = args.next().unwrap_or("");
-                if name == "pip" {
-                    self.wheel_inputs(&argv[argv.len() - args.len()..], paths)?;
-                } else if imports.module(self, name)? {
+                if imports.module(self, name)? {
                     imports.module(self, &format!("{name}.__main__"))?;
                 }
                 &[][..]
@@ -182,7 +166,7 @@ impl Context<'_> {
         self.python_hints(inline, "", paths, &mut imports)?;
         // With -i, startup and the following console share one interpreter.
         // The stdin-only form has already accounted for the console above.
-        if interactive && !matches!(main, None | Some("-")) {
+        if opts.interactive && !matches!(main, None | Some("-")) {
             self.python_hints(stdin, "", paths, &mut imports)?;
         }
         let mut total = stdin.len();
@@ -208,6 +192,7 @@ impl Context<'_> {
             paths.insert(p.clone());
             staged.insert(p, bytes);
         }
+        *databases = imports.databases;
         Ok(staged)
     }
 
@@ -339,6 +324,9 @@ impl Context<'_> {
                 imports.probes += 1;
                 if let Ok(p) = self.path(file) {
                     if self.fs.stat(&p)?.is_some() {
+                        if call == Some("connect") && file != ":memory:" {
+                            imports.databases.insert(p.clone());
+                        }
                         paths.insert(p);
                     } else {
                         paths.insert(parent(&p).into());
@@ -353,46 +341,18 @@ impl Context<'_> {
     // offline directory. The installer validates versions, archive layout,
     // hashes and compatibility. Nothing here declares a package installed.
     pub(super) fn wheel_inputs(&self, args: &[String], paths: &mut BTreeSet<String>) -> Result<()> {
-        let mut links = self
-            .session
-            .env
-            .get("PIP_FIND_LINKS")
-            .map_or(".", String::as_str);
-        let mut target = self.session.env.get("PIP_TARGET").map(String::as_str);
-        let mut spec = None;
-        let mut it = args.iter().map(String::as_str);
-        if it.next() != Some("install") {
-            return Ok(());
-        }
-        while let Some(s) = it.next() {
-            match s {
-                "--target" | "-t" => target = it.next(),
-                "--find-links" | "-f" => links = it.next().unwrap_or(""),
-                _ if s.starts_with("--find-links=") => links = &s[13..],
-                _ if s.starts_with("--target=") => target = Some(&s[9..]),
-                _ if !s.starts_with('-') => spec = Some(s),
-                _ => {}
-            }
-        }
-        if let Some(t) = target
-            && let Ok(p) = self.path(t)
-        {
-            paths.insert(p);
-        }
-        let Some(spec) = spec.filter(|s| !s.ends_with(".whl")) else {
+        let Ok(plan) = wagent_native_language::wheel_plan(args, &self.session.env) else {
+            // Execution produces the interpreter's own option diagnostic.
             return Ok(());
         };
-        let name = spec.split("==").next().unwrap_or("");
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        {
+        if let Ok(p) = self.path(plan.dest) {
+            paths.insert(p);
+        }
+        if plan.spec.ends_with(".whl") {
+            paths.insert(self.path(plan.spec)?);
             return Ok(());
         }
-        let normalize = |s: &str| s.to_ascii_lowercase().replace(['.', '-'], "_");
-        let want = normalize(name);
-        let dir = self.path(links)?;
+        let dir = self.path(plan.links)?;
         if !self
             .fs
             .stat(&dir)?
@@ -401,10 +361,7 @@ impl Context<'_> {
             return Ok(());
         }
         for item in self.fs.list(&dir)? {
-            if item.ends_with(".whl")
-                && !item.contains('/')
-                && normalize(item.split('-').next().unwrap_or("")) == want
-            {
+            if !item.contains('/') && plan.matches(&item) {
                 paths.insert(resolve(&dir, &item)?);
                 if paths.len() > 64 {
                     return Err("offline wheel candidate limit".into());
