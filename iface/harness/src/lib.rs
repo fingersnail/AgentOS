@@ -116,6 +116,8 @@ pub enum FileOperation {
     /// Only a newly created file receives these permissions. Replacement
     /// keeps the existing binding's mode, even if another writer won creation.
     WriteWithMode { bytes: Vec<u8>, create_mode: u16 },
+    /// Admit the suffix against logical EOF under the file transfer lock.
+    Append { bytes: Vec<u8>, create_mode: u16, max_len: u64 },
 }
 
 impl FileOperation {
@@ -123,7 +125,8 @@ impl FileOperation {
         match self {
             Self::Write(text) => Some((text.as_bytes(), 0o666)),
             Self::WriteBytes(bytes) => Some((bytes, 0o666)),
-            Self::WriteWithMode { bytes, create_mode } => Some((bytes, *create_mode & 0o777)),
+            Self::WriteWithMode { bytes, create_mode }
+            | Self::Append { bytes, create_mode, .. } => Some((bytes, *create_mode & 0o777)),
             _ => None,
         }
     }
@@ -164,6 +167,9 @@ pub trait BoundFiles: Send + Sync {
     fn logical_size(&self, region: &iface_environment::Region) -> u64 {
         region.length
     }
+    /// Initialize logical EOF before exposing a newly allocated file.
+    /// Called under the binding table lock. Do not call the environment.
+    fn initialize_empty(&self, region: &iface_environment::Region);
     fn execute(
         &self,
         caller: &CallContext,

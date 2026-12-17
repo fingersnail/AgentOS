@@ -293,6 +293,28 @@ fn region_insertions_preserve_old_revisions_and_reject_stale_offsets() {
 }
 
 #[test]
+fn file_creation_initializes_only_the_winning_effective_slice() {
+    let f = Fixture::new();
+    let parent = f.env.create().unwrap();
+    let trial = f.env.fork(&parent, ForkMode::TrialCopyOnWrite).unwrap();
+    for env in [&parent, &trial] {
+        let slot = f.env.declare(env, "new", TargetKind::Region, Some("/new")).unwrap();
+        let region = Region { object: f.object("bytes", 8), offset: 0, length: 8 };
+        let seen = core::cell::RefCell::new(None);
+        f.env.fill_new_file(env, slot, region.clone(), &|r| {
+            assert!(seen.replace(Some(r.clone())).is_none());
+        }).unwrap();
+        let effective = seen.into_inner().unwrap();
+        assert_eq!(effective.object != region.object, env == &trial);
+        assert_eq!(Target::Region(effective), f.env.resolve(env, slot).unwrap().target);
+        f.env.fill_new_file(env, slot, region.clone(), &|_| panic!("duplicate initialization")).unwrap();
+        let other = Region { object: f.object("bytes", 8), ..region };
+        assert_eq!(f.env.fill_new_file(env, slot, other, &|_| panic!("losing writer")),
+            Err(EnvironmentError::Busy));
+    }
+}
+
+#[test]
 fn conditional_fills_preserve_published_and_queued_targets() {
     let f = Fixture::new();
     let env = f.env.create().unwrap();

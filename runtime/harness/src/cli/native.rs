@@ -317,6 +317,18 @@ impl Workspace for View<'_> {
             _ => Err(format!("{p}: write failed")),
         }
     }
+    fn append(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
+        let op = FileOperation::Append {
+            bytes: data.to_vec(),
+            create_mode: mode,
+            max_len: MAX_BYTES as u64,
+        };
+        match self.file(p, op)? {
+            FileResult::Completed { code: 0, .. } => Ok(()),
+            FileResult::Completed { text, .. } if !text.is_empty() => Err(text),
+            _ => Err(format!("{p}: append failed")),
+        }
+    }
     fn mkdir(&mut self, p: &str, mode: u16) -> CmdResult<()> {
         self.check()?;
         self.cli.s.env.mkdir(self.env(), p, mode).map_err(reason)

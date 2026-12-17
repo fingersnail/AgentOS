@@ -69,6 +69,20 @@ pub trait Workspace {
     }
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn write(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()>;
+    /// Concurrent workspaces implement this at their own serialized EOF.
+    /// The fallback is for single-writer adapters with readable files.
+    fn append(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()> {
+        let mut bytes = match self.stat(path)? {
+            Some(st) if !st.dir && st.mode & 0o600 == 0o600 => self.read(path)?,
+            Some(_) => return Err("append unavailable for this file".into()),
+            None => Vec::new(),
+        };
+        if bytes.len() + data.len() > MAX_BYTES {
+            return Err("file limit".into());
+        }
+        bytes.extend_from_slice(data);
+        self.write(path, &bytes, mode)
+    }
     fn mkdir(&mut self, path: &str, mode: u16) -> Result<()>;
     fn chmod(&mut self, path: &str, mode: u16) -> Result<()>;
     fn remove(&mut self, path: &str) -> Result<()>;
@@ -252,16 +266,14 @@ impl Context<'_> {
                 0o666 & !self.session.umask
             }
         };
-        let mut old = if append && self.fs.stat(p)?.is_some() {
-            self.read(p)?
-        } else {
-            vec![]
-        };
-        if old.len() + data.len() > MAX_BYTES {
+        if data.len() > MAX_BYTES {
             return Err("file limit".into());
         }
-        old.extend_from_slice(data);
-        self.fs.write(p, &old, mode)
+        if append {
+            self.fs.append(p, data, mode)
+        } else {
+            self.fs.write(p, data, mode)
+        }
     }
     fn run(&mut self, argv: &[String], stdin: &[u8]) -> Output {
         if self.fs.cancelled() {
@@ -368,6 +380,24 @@ impl Workspace for Memory {
             return Err("workspace limit".into());
         }
         self.files.insert(p.into(), (mode, d.to_vec()));
+        self.dirty.insert(p.into());
+        Ok(())
+    }
+    fn append(&mut self, p: &str, data: &[u8], mode: u16) -> Result<()> {
+        let Some((_, bytes)) = self.files.get(p) else {
+            return self.write(p, data, mode);
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        let used: usize = self.files.values().map(|(_, b)| b.len()).sum();
+        if bytes.len() + data.len() > MAX_BYTES
+            || used + data.len() > 2 * MAX_BYTES
+            || self.dirty.len() >= 4096
+        {
+            return Err("workspace limit".into());
+        }
+        self.files.get_mut(p).unwrap().1.extend_from_slice(data);
         self.dirty.insert(p.into());
         Ok(())
     }

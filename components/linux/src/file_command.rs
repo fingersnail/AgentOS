@@ -14,6 +14,7 @@ fn message(errno: i32) -> &'static str {
         20 => "Not a directory",
         21 => "Is a directory",
         22 => "Invalid argument",
+        27 => "File too large",
         28 => "No space left on device",
         30 => "Read-only file system",
         _ => "Input/output error",
@@ -69,6 +70,10 @@ impl iface_harness::BoundFiles for Linux {
 
     fn logical_size(&self, region: &iface_environment::Region) -> u64 {
         iface_harness::FileMetadata::committed_len(self, region)
+    }
+
+    fn initialize_empty(&self, region: &iface_environment::Region) {
+        self.file_view.initialize_empty(region);
     }
 
     fn readable(
@@ -152,10 +157,24 @@ impl iface_harness::BoundFiles for Linux {
             let mut regions = mapping::Regions::empty(self.mapper.clone());
             regions.owner = Some(caller.activity.clone());
             regions.file_env = Some(env.clone());
-            if let Err(errno) = file.truncate_in(&mut regions, None, 0) {
+            // The file transfer lock covers both the logical EOF check and
+            // the suffix write. No read access to the prefix is necessary.
+            let append = if let FileOperation::Append { max_len, .. } = &cmd.operation {
+                let Some(end) = regions.file_size(&file).checked_add(bytes.len() as u64)
+                    .filter(|n| n <= max_len) else {
+                    return Ok(file_error(cmd, true, 27));
+                };
+                if file.local.is_none() && end > backing.length {
+                    return Ok(file_error(cmd, true, 28));
+                }
+                true
+            } else {
+                false
+            };
+            if !append && let Err(errno) = file.truncate_in(&mut regions, None, 0) {
                 return Ok(file_error(cmd, true, errno));
             }
-            let written = file.write_in(&mut regions, None, &mut 0, false, bytes);
+            let written = file.write_in(&mut regions, None, &mut 0, append, bytes);
             let target = regions.file_backing(&file).object.clone();
             if regions.held(&target) {
                 regions
@@ -179,6 +198,8 @@ mod tests {
         assert_eq!(FileOperation::Write("x".into()).write_input(), Some((&b"x"[..], 0o666)));
         let op = FileOperation::WriteWithMode { bytes: alloc::vec![0, 255], create_mode: 0o1640 };
         assert_eq!(op.write_input(), Some((&[0, 255][..], 0o640)));
+        let op = FileOperation::Append { bytes: alloc::vec![1], create_mode: 0o200, max_len: 9 };
+        assert_eq!(op.write_input(), Some((&[1][..], 0o200)));
     }
     #[test]
     fn edit_preserves_newlines_and_matches_overlapping_literal_bytes() {

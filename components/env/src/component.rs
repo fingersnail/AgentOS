@@ -767,6 +767,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
         target: Target,
         doc: Option<CallDoc>,
         fill_only: bool,
+        initialize: Option<&dyn Fn(&Region)>,
     ) -> Result<(), EnvironmentError> {
         enum BindingResult {
             Applied,
@@ -779,6 +780,11 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
                 && table.resolve(slot).ok().is_none_or(|b| matches!(b.target, Target::Open(_)));
             let (change, used) = table.bind_prepared(slot, target, fresh, doc, fill_only)?;
             if let Some(change) = change {
+                if fills_open && let Some(init) = initialize
+                    && let Target::Region(r) = &table.resolve(slot)?.target
+                {
+                    init(r);
+                }
                 self.applied(effects, table, env, change)?;
             } else if fills_open {
                 effects.wake.push(condition(env, table.name_of(slot)?));
@@ -2291,7 +2297,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
         target: Target,
         doc: Option<CallDoc>,
     ) -> Result<(), EnvironmentError> {
-        self.bind_target(env, slot, target, doc, false)
+        self.bind_target(env, slot, target, doc, false, None)
     }
     fn fill_if_open(
         &self,
@@ -2299,7 +2305,16 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
         slot: Slot,
         target: Target,
     ) -> Result<(), EnvironmentError> {
-        self.bind_target(env, slot, target, None, true)
+        self.bind_target(env, slot, target, None, true, None)
+    }
+    fn fill_new_file(
+        &self,
+        env: &ObjectId,
+        slot: Slot,
+        region: Region,
+        initialize: &dyn Fn(&Region),
+    ) -> Result<(), EnvironmentError> {
+        self.bind_target(env, slot, Target::Region(region), None, true, Some(initialize))
     }
     fn remove(&self, env: &ObjectId, slot: Slot) -> Result<(), EnvironmentError> {
         self.with_table(env, |table, _| table.remove(slot))

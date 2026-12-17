@@ -381,8 +381,10 @@ impl Context<'_> {
                         })
                     } else {
                         let append = op.ends_with(">>");
-                        if p != "/dev/null" && !append {
-                            self.write(&p, &[], false)?
+                        // Open before executing the command. A failed append
+                        // must not run its producer, even for an empty stream.
+                        if p != "/dev/null" {
+                            self.write(&p, &[], append)?
                         }
                         if op.starts_with('2') {
                             err = Sink::File(p, append)
@@ -476,7 +478,7 @@ impl Context<'_> {
             match target {
                 Sink::Stdout => output.stdout.append(&mut data),
                 Sink::Stderr => output.stderr.append(&mut data),
-                Sink::File(p, append) if p != "/dev/null" => {
+                Sink::File(p, append) if p != "/dev/null" && !data.is_empty() => {
                     self.write(&p, &data, append || written.as_ref() == Some(&p))?;
                     written = Some(p);
                 }

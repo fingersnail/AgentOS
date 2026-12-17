@@ -359,6 +359,16 @@ fn files_and_wildcards() {
     assert_ne!(sh("mkdir sub; cp start sub; rmdir sub")["status"], 0);
 }
 #[test]
+fn append_admits_write_only_files_and_fails_before_the_producer() {
+    let r = sh(
+        "echo prefix > log; chmod 200 log; echo suffix >> log; chmod 400 log; touch wrong >> log; echo $?; >> empty; cat log",
+    );
+    assert_eq!(r["stdout_b64"], B64.encode("1\nprefix\nsuffix\n"), "{r}");
+    assert!(r["writes"].get("/w/wrong").is_none());
+    assert_eq!(r["writes"]["/w/log"]["mode"], 0o400);
+    assert_eq!(r["writes"]["/w/empty"]["data_b64"], "");
+}
+#[test]
 fn descriptors_and_pipe_status() {
     let r = sh("echo notice >&2; cat nope 2>&1 >tmp; cat tmp");
     assert_eq!(r["stderr_b64"], B64.encode("notice\n"));

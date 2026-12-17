@@ -241,12 +241,17 @@ impl CommandLine {
             // writer that loses fill_if_open must use the winning binding.
             let capacity = bytes.len().max(iface_object::PAGE_SIZE) as u64;
             let object = self.object(caller, "env.region.create", vec![Value::U64(capacity)])?;
-            let target = Target::Region(Region {
+            let region = Region {
                 object: object.clone(),
                 offset: 0,
                 length: capacity,
-            });
-            match self.s.env.fill_if_open(env, *slot, target) {
+            };
+            let filled = if matches!(command.operation, FileOperation::Append { .. }) {
+                self.s.env.fill_new_file(env, *slot, region, &|r| files.initialize_empty(r))
+            } else {
+                self.s.env.fill_if_open(env, *slot, Target::Region(region))
+            };
+            match filled {
                 Ok(()) => agent_base::timing::mark(
                     "cli.file.destination",
                     caller.activity.random as u64,

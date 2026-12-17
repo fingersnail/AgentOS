@@ -68,6 +68,9 @@ impl FileView {
     fn file(&self, region: &Region) -> Arc<RegionFile> {
         self.fixed.with(|fixed| fixed.file(region).clone())
     }
+    pub(super) fn initialize_empty(&self, region: &Region) {
+        self.fixed.with(|fixed| fixed.file(region).committed.store(0, Ordering::Relaxed));
+    }
     fn create_local(&self, svc: &Linux, env: &ObjectId, path: &str, mode: u64) -> Sys<LocalCreate> {
         let capacity = iface_object::PAGE_SIZE;
         let object = svc
@@ -87,7 +90,7 @@ impl FileView {
             length: capacity as u64,
         };
         let key = (object.clone(), 0, region.length);
-        self.fixed.with(|fixed| fixed.file(&region).committed.store(0, Ordering::Relaxed));
+        self.initialize_empty(&region);
         let outcome = svc
             .env
             .create_local_file(env, path, (mode & 0o777) as u16, region)
@@ -1246,7 +1249,7 @@ mod metadata_tests {
         };
         let transient = Arc::downgrade(&view.file(&slice(0)));
         let open = view.file(&slice(1));
-        view.file(&slice(2)).committed.store(0, Ordering::Release);
+        view.initialize_empty(&slice(2));
         for n in 3..260 { drop(view.file(&slice(n))); }
         assert!(transient.upgrade().is_none());
         assert!(Arc::ptr_eq(&open, &view.file(&slice(1))));

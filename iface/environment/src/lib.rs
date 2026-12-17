@@ -810,6 +810,19 @@ pub trait Environments: Send + Sync {
     ) -> Result<(), EnvironmentError> {
         Err(EnvironmentError::Busy)
     }
+    /// Install a newly allocated file. Initialize metadata for the effective
+    /// region (possibly a private copy) before releasing the binding table.
+    /// The callback must not re-enter the environment. It never runs for a
+    /// losing fill or an already published binding.
+    fn fill_new_file(
+        &self,
+        _env: &ObjectId,
+        _slot: Slot,
+        _region: Region,
+        _initialize: &dyn Fn(&Region),
+    ) -> Result<(), EnvironmentError> {
+        Err(EnvironmentError::Busy)
+    }
     /// Fill existing slots or declare file paths in input order. On error, the
     /// successful prefix and any declaration preceding a failed fill remain visible.
     fn bind_region_paths(
