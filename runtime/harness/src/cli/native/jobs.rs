@@ -34,6 +34,7 @@ struct Snapshot {
 pub(in crate::cli) struct Job {
     caller: CallContext,
     label: Option<u64>,
+    control_number: u64,
     consumed: u64,
     lifetime: Arc<dyn ReclamationResult>,
     command: Option<Command>,
@@ -150,7 +151,7 @@ impl CommandLine {
             _ => return Err(CallError::InvalidArguments),
         };
         let control = label.is_some() && op != "open";
-        let (id, offset) = if control {
+        let (id, offset, number) = if control {
             if match op {
                 "interrupt" => src != "\x03",
                 "send" => src.is_empty() || src.contains(['\x03', '\x04']),
@@ -160,18 +161,22 @@ impl CommandLine {
             }
             self.native_jobs
                 .with(|all| {
-                    all.iter()
+                    all.iter_mut()
                         .find(|(_, j)| {
                             j.label == label
                                 && j.caller.agent == c.agent
                                 && j.caller.activity == c.activity
                         })
-                        .map(|(id, j)| (id.clone(), j.consumed))
+                        .map(|(id, j)| {
+                            j.control_number = j.control_number.saturating_add(1);
+                            (id.clone(), j.consumed, j.control_number)
+                        })
                 })
                 .ok_or(CallError::InvalidArguments)?
         } else {
             (
                 ObjectId::generate(TOKEN, self.s.entropy.as_ref()).map_err(error)?,
+                0,
                 0,
             )
         };
@@ -203,6 +208,23 @@ impl CommandLine {
             Ok(child)
         };
         if control {
+            // A poll can be accepted before the original shell returns.
+            // Number controls on the ticket, independent of flush order.
+            // Status here is the control API result; the worker's process
+            // status remains in its own trace and in the response page.
+            let observe = |result: Result<CallOutcome, CallError>| {
+                if let Some(observer) = self.dispatch_observer.with(|slot| slot.clone())
+                    && let Some(log) = wagent_native_core::DispatchLog::terminal(src, op)
+                {
+                    let mut record = log.close(i32::from(result.is_err()));
+                    record["activity"] = json!(id.to_string());
+                    record["control_number"] = json!(number);
+                    record["control_pending"] =
+                        json!(matches!(&result, Ok(CallOutcome::Pending(_))));
+                    observer(record);
+                }
+                result
+            };
             if matches!(op, "send" | "eof") {
                 let channel = self
                     .native_jobs
@@ -215,7 +237,7 @@ impl CommandLine {
             }
             let poll = matches!(op, "poll" | "send" | "eof");
             if !poll || wait == 0 {
-                return self.read_native(c, &id, offset, !poll, op == "interrupt", poll);
+                return observe(self.read_native(c, &id, offset, !poll, op == "interrupt", poll));
             }
             // A poll gets its own foreground alarm, but never a new worker or
             // a new lifetime. Arm while holding the same lock as completion.
@@ -238,10 +260,10 @@ impl CommandLine {
             if let Some(old) = old {
                 let _ = a.cancel(&old);
                 a.delegate_to_executor(&timer);
-                return Ok(CallOutcome::Pending(request));
+                return observe(Ok(CallOutcome::Pending(request)));
             }
             let _ = a.cancel(&timer);
-            return self.read_native(c, &id, offset, false, false, true);
+            return observe(self.read_native(c, &id, offset, false, false, true));
         }
         let worker = create(0)?;
         let alarm = match create(1) {
@@ -265,6 +287,7 @@ impl CommandLine {
             }),
             caller: c.clone(),
             label,
+            control_number: 0,
             consumed: 0,
             lifetime,
             deadline,

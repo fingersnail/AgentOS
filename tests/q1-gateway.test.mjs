@@ -166,6 +166,26 @@ test('native dispatch is bound by the observed OS ticket, once and across worker
   assert.equal(read([reply]), undefined);
 });
 
+test('native dispatch orders terminal controls on one ticket before and after completion', () => {
+  const job = {kind:'native-dispatch', activity:'one', command_sha256:'src', events:[], complete:true};
+  const reply = {kind:'tool', input:'x', message:'m', tool:'native_run', success:true,
+    native_activity:'one', native_coordinate:[1,0], state:'running', exit_code:null};
+  const poll = {...job, control_number:1, control_pending:true, command_sha256:'poll'};
+  const join = {...job, control_number:2, control_pending:false, command_sha256:'join'};
+  const replies = [reply,{...reply,native_coordinate:[2,0]},
+    {...reply,native_coordinate:[3,0],state:'completed',exit_code:7}];
+  const read = rows => toolAudit([...replies, ...rows], 'm', true).native_dispatch;
+  const audit = read([join, poll, job]);
+  assert.equal(audit.complete,true);
+  assert.deepEqual(audit.jobs.map(j=>j.command_sha256), ['src','poll','join']);
+  assert.equal(audit.jobs[1].control_pending,true);
+  assert.equal(audit.jobs[1].process_exit,null);
+  assert.equal(audit.jobs[2].process_exit,7);
+  for (const rows of [[job,poll,poll,join],[job,join],[job,poll,join,{...join,control_number:3}]]) {
+    assert.equal(read(rows).complete,false);
+  }
+});
+
 test('quality tool receipts retain safe argument lengths and process results', () => {
   const common = {message: 'a', input: 'b', tool: 'shell_run'};
   const events = [{...common, kind: 'tool-call', arguments: [['text', 18]]},

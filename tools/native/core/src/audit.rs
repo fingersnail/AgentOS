@@ -60,6 +60,22 @@ pub struct DispatchLog {
 
 impl DispatchLog {
     pub fn new(source: &str) -> Self {
+        Self::root(source, "bash", "core")
+    }
+    /// Control requests act on a live worker ticket. They have their own
+    /// input digest and do not execute another shell.
+    pub fn terminal(source: &str, operation: &str) -> Option<Self> {
+        let name = match operation {
+            "poll" => "terminal.poll",
+            "join" => "terminal.join",
+            "interrupt" => "terminal.interrupt",
+            "send" => "terminal.send",
+            "eof" => "terminal.eof",
+            _ => return None,
+        };
+        Some(Self::root(source, name, "workspace"))
+    }
+    fn root(source: &str, name: &str, route: &'static str) -> Self {
         let mut log = Self {
             source: format!("{:x}", Sha256::digest(source.as_bytes())),
             calls: Vec::new(),
@@ -68,7 +84,7 @@ impl DispatchLog {
             complete: true,
         };
         log.enter();
-        log.resolve("bash", "core");
+        log.resolve(name, route);
         log
     }
     pub(crate) fn incomplete(&mut self) {
@@ -142,6 +158,17 @@ mod tests {
             panic!("unexpected suspension")
         };
         fs.log.take().unwrap().close(output.status)
+    }
+
+    #[test]
+    fn terminal_controls_bind_their_own_input_without_relaunching_bash() {
+        assert!(DispatchLog::terminal("", "open").is_none());
+        let sent = DispatchLog::terminal("secret", "send").unwrap().close(0);
+        let poll = DispatchLog::terminal("", "poll").unwrap().close(0);
+        assert_eq!(sent["events"][0]["tool"], "terminal.send");
+        assert_ne!(sent["command_sha256"], poll["command_sha256"]);
+        assert_eq!(poll["events"][0]["route"], "workspace");
+        assert!(!sent.to_string().contains("secret"));
     }
 
     #[test]

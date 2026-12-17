@@ -185,8 +185,12 @@ reply by OS activity ticket within the run. Each job carries the original
 command digest, its round and operation coordinate and the ordered call
 events. Check the job digest against the registered command before using
 the events. A missing or duplicate ticket, an incomplete job or an
-unresolved call cannot certify the corresponding execution. A background
-task or a later poll may lack a complete single-reply trace. Denial
+unresolved call cannot certify the corresponding execution. Terminal
+operations reuse the original ticket with a separate control number and
+input digest. The terminal handler's status describes acceptance of the
+request. A pending control does not imply a successful process exit.
+Inspect the reply's process state and exit code separately. A background
+task can still lack a complete single-stack trace. Denial
 adapters are retained separately and contribute no command coverage.
 These events cover the shell's direct dispatches and executed native make
 recipes. Imports and other calls inside a package require separate evidence.

@@ -57,7 +57,10 @@ export function toolAudit(records, message, complete) {
     // A worker can finish after its polling response. Join by the OS
     // ticket, independent of other lanes and the serial flush order.
     if (r.kind === 'native-dispatch') {
-      tickets.set(r.activity, tickets.has(r.activity) ? null : r);
+      if (!tickets.has(r.activity)) tickets.set(r.activity, new Map());
+      const entries = tickets.get(r.activity);
+      const number = r.control_number ?? 0;
+      entries.set(number, entries.has(number) ? null : r);
       continue;
     }
     if (!message || r.message !== message || !r.input) continue;
@@ -69,16 +72,23 @@ export function toolAudit(records, message, complete) {
   }
   const audit = {serial_complete: complete, inputs: [...sequences.values()]};
   if (tickets.size && jobs.length) {
-    const traces = [];
+    const traces = [], seen = new Map();
     for (const reply of jobs) {
-      const r = tickets.get(reply.native_activity);
-      if (!r || !reply.native_coordinate || !r.complete) {
+      const ticket = reply.native_activity;
+      const number = seen.get(ticket) ?? 0;
+      seen.set(ticket, number + 1);
+      const r = tickets.get(ticket)?.get(number);
+      if (!r || !reply.native_coordinate || !reply.success || !r.complete) {
         valid = false;
         continue;
       }
-      tickets.delete(r.activity);
       traces.push({coordinate:reply.native_coordinate, activity:r.activity,
+        ...(number ? {control_number:number, control_pending:r.control_pending,
+          process_state:reply.state, process_exit:reply.exit_code} : {}),
         command_sha256:r.command_sha256, events:r.events});
+    }
+    for (const [ticket, n] of seen) {
+      if (tickets.get(ticket)?.size !== n) valid = false;
     }
     audit.native_dispatch = {complete:valid, jobs:traces};
   }
