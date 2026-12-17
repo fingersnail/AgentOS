@@ -11,6 +11,8 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 
+pub mod codec;
+mod jq;
 mod search;
 mod text;
 pub const LIMIT: usize = 1024 * 1024;
@@ -265,7 +267,14 @@ fn operands(mut paths: Vec<&str>) -> Vec<&str> {
 pub fn owns(cmd: &str) -> bool {
     matches!(
         cmd,
-        "grep"
+        "base64"
+            | "gzip"
+            | "gunzip"
+            | "zcat"
+            | "csvcut"
+            | "csvjson"
+            | "jq"
+            | "grep"
             | "fgrep"
             | "egrep"
             | "rg"
@@ -293,6 +302,10 @@ pub fn execute(r: &Request) -> Option<Reply> {
     let result = c.validate().and_then(|_| {
         let args: Vec<_> = r.argv[1..].iter().map(String::as_str).collect();
         match cmd {
+            "base64" | "gzip" | "gunzip" | "zcat" | "csvcut" | "csvjson" => {
+                codec::run(&mut c, cmd, &args)
+            }
+            "jq" => jq::run(&mut c, &args),
             "grep" | "fgrep" | "egrep" | "rg" => search::grep(&mut c, cmd, &args),
             "sed" => search::sed(&mut c, &args),
             "" => Err("empty command".into()),

@@ -9,3 +9,9 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 regex = { version = "1.12", default-features = false, features = ["unicode", "perf-backtrack"] }
+jaq-core = { version = "3.1", default-features = false }
+jaq-json = { version = "2", default-features = false, features = ["serde"] }
+jaq-std = { version = "3", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+crc32fast = { version = "1", default-features = false }
+csv-core = { version = "0.1", default-features = false }

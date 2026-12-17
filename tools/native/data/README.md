@@ -21,3 +21,21 @@ are used. Rust regex syntax supports common basic operator translations and
 extended expressions. Backreferences in regex patterns, full GNU extensions,
 recursive directory traversal and locale-specific collation are out of scope
 for these implementations. Unsupported options return an error.
+
+## Queries and codecs
+
+jq uses the MIT-licensed jaq parser and interpreter with the no_std base
+functions and the JSON value type. The adapter processes multiple JSON
+values, raw lines, slurp/null input, named variables, sorting, indentation,
+raw and compact output. Modules, environment access, OS-dependent filters,
+dates and the optional jaq regex/format backends are unavailable. Unsupported
+filters report compile errors. The wire adapter caps filter size and output.
+It does not preempt evaluation inside the engine. Run untrusted filters only
+with a caller capable of enforcing the execution and memory budget.
+
+The public codec module exposes gzip, gunzip and csv_rows. DEFLATE uses
+miniz_oxide. Gzip decodes concatenated members and checks the header, data
+CRC and uncompressed size. Compression uses deterministic metadata. csvcut
+projects columns by name or one-based index. csvjson emits string-valued
+objects without automatic type inference. Both use csv-core for quote and
+line ending handling. base64 uses the standard padded alphabet.

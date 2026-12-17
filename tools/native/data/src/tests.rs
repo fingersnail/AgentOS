@@ -96,3 +96,67 @@ fn bytes_and_partial_lines() {
         b"r,-1\np,3\nq,22\n"
     );
 }
+
+#[test]
+fn jq_changes_with_input_and_filter() {
+    let input = br#"[{"n":4,"p":"b-q"},{"n":1},{"n":3,"p":"a-z"}]"#;
+    assert_eq!(pipe(&["jq","--indent","2",r#"[.[] | select(.n > 1) | {n, first:(.p | split("-")[0])}] | sort_by(.n)"#],input),b"[\n  {\n    \"n\": 3,\n    \"first\": \"a\"\n  },\n  {\n    \"n\": 4,\n    \"first\": \"b\"\n  }\n]\n");
+    assert_eq!(
+        pipe(
+            &[
+                "jq",
+                "--argjson",
+                "min",
+                "3",
+                "-c",
+                "map(select(.n>$min))|map(.n)"
+            ],
+            input
+        ),
+        b"[4]\n"
+    );
+    assert_eq!(
+        pipe(&["jq", "-s", "map(.n)|add"], b"{\"n\":6}\n{\"n\":3}"),
+        b"9\n"
+    );
+    for (filter, data, status) in [
+        (".missing", b"{}".as_slice(), 1),
+        ("empty", b"{}", 4),
+        (".f", b"0", 5),
+        ("(", b"{}", 3),
+        (".", b"{", 4),
+    ] {
+        assert_eq!(run(&["jq", "-e", filter], data, &[]).status, status)
+    }
+}
+#[test]
+fn binary_codecs_validate_crc_and_file_effects() {
+    let src = (0..=255).cycle().take(10007).collect::<Vec<u8>>();
+    let encoded = pipe(&["base64", "-w", "20"], &src);
+    assert_eq!(pipe(&["base64", "-d"], &encoded), src);
+    assert_eq!(run(&["base64", "-d"], b"!!!", &[]).status, 1);
+    let mut gz = codec::gzip(&src, 6).unwrap();
+    gz.extend(codec::gzip(b"tail", 1).unwrap());
+    let mut all = src;
+    all.extend(b"tail");
+    assert_eq!(codec::gunzip(&gz).unwrap(), all);
+    let f = run(&["gzip", "-d", "a.gz"], b"", &[("/work/a.gz", 0o600, &gz)]);
+    assert_eq!(f.status, 0);
+    assert_eq!(decode(&f.writes["/work/a"].data_b64).unwrap(), all);
+    assert_eq!(f.removes, ["/work/a.gz"]);
+    let idx = gz.len() - 8;
+    gz[idx] ^= 1;
+    let f = run(&["gzip", "-d", "a.gz"], b"", &[("/work/a.gz", 0o600, &gz)]);
+    assert_eq!(f.status, 1);
+    assert!(f.writes.is_empty() && f.removes.is_empty());
+}
+#[test]
+fn csv_quoted_records() {
+    let csv = b"id,comment,shift\r\n17,\"ok,\n\"\"done\"\"\",3\r\n18,,4";
+    assert_eq!(
+        pipe(&["csvcut", "-c", "comment,1"], csv),
+        b"comment,id\n\"ok,\n\"\"done\"\"\",17\n,18\n"
+    );
+    assert_eq!(pipe(&["csvjson"],csv),b"[{\"id\": \"17\", \"comment\": \"ok,\\n\\\"done\\\"\", \"shift\": \"3\"}, {\"id\": \"18\", \"comment\": \"\", \"shift\": \"4\"}]\n");
+    assert_ne!(run(&["csvcut", "-c", "absent"], csv, &[]).status, 0)
+}
