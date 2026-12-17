@@ -186,6 +186,14 @@ sees its own child ID, the same number reported by `$!`. Wire requests
 cannot supply a PID. A Python process can probe or interrupt itself but
 cannot access another process by guessing an ID.
 
+The trailing `&` starts the whole pipeline or AND/OR list in one child.
+Expansion, directory changes, conditionals and redirections run there.
+Without job control an asynchronous shell list ignores a targeted SIGINT.
+TERM, job cancellation, session closure and the absolute deadline still
+stop the child. Direct single-command handles retain their signal API,
+including explicit INT, which differs from non-interactive Bash. Nested
+background work is rejected. The parent collects child output on wait.
+
 With native tools enabled the v1 file I/O
 descriptor of `work.run_file` accepts an optional `shell` array of pairs
 `[variable, absolute_output_path]`. Each name and path must be unique,

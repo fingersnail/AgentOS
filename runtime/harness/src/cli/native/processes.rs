@@ -31,6 +31,7 @@ use wagent_native_core::{Output, Script, Step, Timer};
 
 struct Child {
     name: String,
+    ignore_int: bool,
     id: ObjectId,
     signal: Arc<AtomicU8>,
     pending: Option<Script>,
@@ -137,7 +138,7 @@ impl Group {
                 .get(&pid)
                 .filter(|c| c.completed.is_none())
                 .ok_or("kill: no such process")?;
-            if sig != 0 {
+            if sig != 0 && !(sig == 2 && c.ignore_int) {
                 c.signal.store(sig, Ordering::Release);
             }
             Ok::<_, String>(())
@@ -274,6 +275,7 @@ impl View<'_> {
                 pid,
                 Child {
                     name: name.into(),
+                    ignore_int: script.is_async_list(),
                     id: id.clone(),
                     pending: Some(script),
                     completed: None,

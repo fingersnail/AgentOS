@@ -20,6 +20,7 @@ pub struct Script {
     cursor: Cursor,
     fuel: usize,
     combined: bool,
+    async_list: bool,
 }
 pub enum Step {
     Done(Session, Output),
@@ -101,10 +102,10 @@ fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, usi
                         }
                         let op = match tokens.get(end) {
                             None => ";",
-                            Some(Op(op @ ("&&" | "||" | ";" | "|"))) => *op,
+                            Some(Op(op @ ("&&" | "||" | ";" | "|" | "&"))) => *op,
                             _ => return Err(format!("unsupported operator after {close}")),
                         };
-                        if op != ";" && end + 1 >= tokens.len() {
+                        if !matches!(op, ";" | "&") && end + 1 >= tokens.len() {
                             return Err("unfinished conditional list".into());
                         }
                         return Ok((i, end, op));
@@ -120,6 +121,76 @@ fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, usi
     }
     Err(format!("missing {close}"))
 }
+// '&' terminates the entire AND/OR list. Locate it before expanding the
+// first word or opening redirects, including those on nested compounds.
+// Return the delimiter index and whether the child runs a shell list.
+fn background(tokens: &[Token]) -> Result<Option<(usize, bool)>> {
+    let mut i = 0;
+    let mut list = false;
+    loop {
+        while matches!(tokens.get(i), Some(Word(w, _)) if w == "!") {
+            list = true;
+            i += 1;
+        }
+        match tokens.get(i) {
+            Some(Word(w, _)) if matches!(w.as_str(), "if" | "for" | "while" | "until") => {
+                let close = if w == "if" { "fi" } else { "done" };
+                i += compound_end(&tokens[i..], w, close)?.1;
+                list = true;
+            }
+            Some(Word(w, _)) if matches!(w.as_str(), "then" | "elif" | "else" | "fi") => {
+                return Ok(None);
+            }
+            _ => {
+                let start = i;
+                while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||" | "|" | "&")) {
+                    i += 1;
+                }
+                if i == start {
+                    return Err("missing command".into());
+                }
+            }
+        }
+        match tokens.get(i) {
+            Some(Op("&")) => return Ok(Some((i, list))),
+            Some(Op("&&" | "||" | "|")) => {
+                list = true;
+                i += 1;
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn background_list_stops_at_its_own_separator() {
+    for (line, prefix, list) in [
+        ("cd a && echo b & pwd", "cd a && echo b", true),
+        (
+            "! false || true | cat & wait",
+            "! false || true | cat",
+            true,
+        ),
+        ("echo 'x&y' 2>&1 & wait", "echo 'x&y' 2>&1", false),
+        (
+            "if true; then echo x; fi >f &",
+            "if true; then echo x; fi >f",
+            true,
+        ),
+    ] {
+        let tokens = lex(line, 1).unwrap();
+        assert_eq!(
+            background(&tokens).unwrap(),
+            Some((lex(prefix, 1).unwrap().len(), list))
+        );
+    }
+    for line in ["echo '&'; echo ok &", "if true; then echo x & fi; echo y"] {
+        assert_eq!(background(&lex(line, 1).unwrap()).unwrap(), None);
+    }
+    assert!(background(&lex("false && &", 1).unwrap()).is_err());
+}
+
 impl Default for Cursor {
     fn default() -> Self {
         Self {
@@ -154,7 +225,13 @@ impl Script {
             cursor: Cursor::default(),
             fuel: 4096,
             combined: false,
+            async_list: false,
         })
+    }
+    /// A non-job-controlled asynchronous shell list inherits ignored
+    /// SIGINT. Direct child handles retain their existing signal API.
+    pub fn is_async_list(&self) -> bool {
+        self.async_list
     }
     /// The guest delivers a single byte stream. Join at shell command
     /// boundaries so earlier diagnostics precede later commands' output.
@@ -771,6 +848,7 @@ impl Context<'_> {
         let mut pipe = None;
         let mut pipe_error = 0;
         let mut negate = false;
+        let last_amp = tokens.iter().rposition(|t| *t == Op("&"));
         while i < tokens.len() {
             if self.fs.cancelled() || self.fs.interrupted() {
                 out.status = 130;
@@ -779,6 +857,40 @@ impl Context<'_> {
             self.session.check_variables()?;
             if tokens[i] == Op(";") {
                 i += 1;
+                continue;
+            }
+            if flow == ";"
+                && !negate
+                && last_amp.is_some_and(|last| last >= i)
+                && let Some((len, list)) = background(&tokens[i..])?
+            {
+                if self.depth != 1 || resume.is_none() {
+                    return Err("nested background command unsupported".into());
+                }
+                if active {
+                    self.left = self.left.checked_sub(1).ok_or("command limit")?;
+                    let name = match &tokens[i] {
+                        Word(w, _) if !list => w.as_str(),
+                        _ => "bash",
+                    };
+                    let child = Script {
+                        session: self.session.clone(),
+                        tokens: tokens[i..i + len].to_vec(),
+                        cursor: Cursor::default(),
+                        fuel: self.left,
+                        combined: self.combined,
+                        async_list: list,
+                    };
+                    self.session.last_pid = Some(self.fs.spawn(name, child)?);
+                    if let Some(log) = self.fs.dispatch_log() {
+                        // Concurrent children cannot be represented by one
+                        // synchronous call stack. Keep the gap observable.
+                        log.incomplete();
+                    }
+                    self.session.status = 0;
+                    out.status = 0;
+                }
+                i += len + 1;
                 continue;
             }
             let tested = masked
@@ -893,32 +1005,7 @@ impl Context<'_> {
                 return Err("unfinished pipeline".into());
             }
             if next == "&" {
-                if flow != ";" || self.depth != 1 || resume.is_none() || negate {
-                    return Err("background compound list unsupported".into());
-                }
-                if active {
-                    let Word(name, _) = &tokens[start] else {
-                        return Err("missing background command".into());
-                    };
-                    self.left = self.left.checked_sub(1).ok_or("command limit")?;
-                    let child = Script {
-                        session: self.session.clone(),
-                        tokens: tokens[start..i].to_vec(),
-                        cursor: Cursor::default(),
-                        fuel: self.left,
-                        combined: self.combined,
-                    };
-                    self.session.last_pid = Some(self.fs.spawn(name, child)?);
-                    if let Some(log) = self.fs.dispatch_log() {
-                        // Concurrent children cannot be represented by one
-                        // synchronous call stack. Keep the gap observable.
-                        log.incomplete();
-                    }
-                    self.session.status = 0;
-                    out.status = 0;
-                }
-                i += 1;
-                continue;
+                return Err("unexpected background separator".into());
             }
             // A skipped stage has no pipe. Some(empty) is a real pipe with
             // zero bytes. Parse every stage even on a short circuit, so inner
