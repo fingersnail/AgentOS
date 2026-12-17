@@ -137,6 +137,15 @@ that has already exited reports its actual terminal state. No operation
 starts a replacement process. Run `node tools/native/core/tests/terminal.mjs PATH`
 under the same exclusive guest lease as the worker challenge below.
 
+Read `next_offset` even on completed jobs. A completed page can have
+`truncated: true`. The first page carries up to 4 KiB of bytes. Further
+pages can carry up to 32 KiB, but use the 4 KiB bound when UTF-8 is
+invalid or JSON escaping would exceed 44 KiB of payload in the 64 KiB
+worker window. The window is shared with prompts and other results.
+Reassemble from `bytes` when present and UTF-8 encoded `text` otherwise.
+The output version and exit code of a finished job stay fixed while
+reading its remaining pages.
+
 In a toolbox-free guest the assignment owns a private `/tmp` directory
 used for HOME and TMPDIR. New temporary roots have mode 0700. Files can
 grow under the same local directory quota policy as the workspace.

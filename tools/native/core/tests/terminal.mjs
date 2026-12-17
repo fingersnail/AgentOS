@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {resolve} from 'node:path';
 import {fixedBatch} from '../../../../tests/fixed-chat.mjs';
 import {runScenario} from '../../../../tests/qemu.mjs';
-import {shellPage} from '../../../../tests/q1/shell-continuation.mjs';
+import {shellPage, shellPageBytes} from '../../../../tests/q1/shell-continuation.mjs';
 
 const run = (cmd, mode = 'once', wait = 30000) => ['native_run',[cmd, '/', mode, wait, 30000]];
 function completed(result, code, text) {
@@ -117,6 +117,23 @@ function* pages() {
   const done = yield ['shell_output',[job.activity,0,true]];
   shellPage(initial,done,'output',true);
   completed(done,0,'final\n');
+  // The foreground reply can be final while the byte stream is not.
+  // Split UTF-8 at both the preview and the first continuation boundary.
+  const pattern = 'a'.repeat(4095)+'é'+'b'.repeat(32766)+'结\n';
+  const first = yield run(`python3 -c 'print("a"*4095+"é"+"b"*32766+"结")' && exit 7`);
+  assert.equal(first.state,'completed');
+  assert.equal(first.exit_code,7);
+  assert.equal(first.next_offset,4096);
+  assert.equal(first.total_bytes,Buffer.byteLength(pattern));
+  const chunks = [shellPageBytes(first)];
+  let previous = first;
+  for (const more of [true,false]) {
+    const page = yield ['shell_output',[first.activity,previous.next_offset,false]];
+    previous = shellPage(previous,page,'output',true);
+    assert.equal(page.truncated,more);
+    chunks.push(shellPageBytes(page));
+  }
+  assert.deepEqual(Buffer.concat(chunks),Buffer.from(pattern));
   return 'resumed';
 }
 function* packages() {
@@ -264,7 +281,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,29,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,29,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

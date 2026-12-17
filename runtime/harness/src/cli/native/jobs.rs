@@ -31,6 +31,76 @@ struct Snapshot {
     code: Option<i64>,
     bytes: Vec<u8>,
 }
+impl Snapshot {
+    // shell_output advertises an upper bound in raw bytes. The worker's
+    // 64 KiB history also carries the escaped JSON string. An invalid UTF-8
+    // page adds a decimal byte array alongside the lossily displayed text.
+    // Leave 20 KiB for the envelope and prompt. Even a binary preview fits
+    // (at most seven escaped text bytes and four array bytes per octet).
+    fn page_len(&self, offset: u64, limit: usize) -> usize {
+        let Some(rest) = self.bytes.get(offset as usize..) else {
+            return 0; // response() rejects an invalid offset.
+        };
+        let bytes = &rest[..rest.len().min(limit)];
+        let preview = OutputPage::PREVIEW.limit;
+        if bytes.len() <= preview {
+            return bytes.len();
+        }
+        if core::str::from_utf8(bytes).is_err() {
+            return preview;
+        }
+        let mut cost = bytes.len();
+        for &byte in bytes {
+            cost += match byte {
+                b'"' | b'\\' => 3,
+                b'\t' | b'\n' | b'\r' | 8 | 12 => 2,
+                0..=31 => 6,
+                _ => 0,
+            };
+            if cost > 44 * 1024 {
+                return preview;
+            }
+        }
+        bytes.len()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn page_cursor_advances_by_the_bytes_that_fit_in_the_envelope() {
+    let mut output = Snapshot {
+        version: 1,
+        state: "completed",
+        code: Some(9),
+        bytes: vec![b'a'; 2 * OUTPUT_CHUNK + 1],
+    };
+    assert_eq!(output.page_len(0, OUTPUT_CHUNK), OUTPUT_CHUNK);
+    assert_eq!(output.page_len(0, OutputPage::PREVIEW.limit), 4096);
+    let mut bytes = Vec::new();
+    for b in [0, b'\\', b'"', 255, b'a'] {
+        output.bytes.fill(b);
+        // Also test invalid UTF-8 combined with maximal JSON escaping.
+        output.bytes[0] = 255;
+        bytes.clear();
+        while bytes.len() < output.bytes.len() {
+            let begin = bytes.len();
+            let count = output.page_len(begin as u64, OUTPUT_CHUNK);
+            assert!((1..=OUTPUT_CHUNK).contains(&count));
+            let part = &output.bytes[begin..begin + count];
+            let page = file::reply("completed", Some(9), begin, output.bytes.len(), part);
+            let encoded = serde_json::to_vec(&json!({"content":page.to_string()})).unwrap();
+            assert!(encoded.len() < 45 * 1024);
+            assert_eq!(page["next_offset"], begin + count);
+            if let Some(raw) = page["bytes"].as_array() {
+                bytes.extend(raw.iter().map(|n| n.as_u64().unwrap() as u8));
+            } else {
+                bytes.extend_from_slice(page["text"].as_str().unwrap().as_bytes());
+            }
+        }
+        assert_eq!(bytes, output.bytes);
+        assert_eq!(output.page_len(bytes.len() as u64, OUTPUT_CHUNK), 0);
+    }
+}
 pub(in crate::cli) struct Job {
     caller: CallContext,
     label: Option<u64>,
@@ -50,11 +120,9 @@ pub(in crate::cli) struct Job {
 }
 
 impl Job {
-    fn observe(&mut self, reader: &Reader) -> Arc<Snapshot> {
-        self.consumed = reader
-            .offset
-            .saturating_add(reader.limit as u64)
-            .min(self.output.bytes.len() as u64);
+    fn observe(&mut self, reader: &mut Reader) -> Arc<Snapshot> {
+        reader.limit = self.output.page_len(reader.offset, reader.limit);
+        self.consumed = reader.offset + reader.limit as u64;
         self.output.clone()
     }
     // A foreground alarm and completion may race. A reader holds the
@@ -376,6 +444,7 @@ impl CommandLine {
     ) -> Result<CallOutcome, CallError> {
         let request = self.request_id()?;
         let mut wake = None;
+        let mut limit = OUTPUT_CHUNK;
         let (result, pending) = self.native_jobs.with(|all| {
             let j = all.get_mut(id).ok_or(CallError::InvalidArguments)?;
             if j.caller.agent != c.agent || j.caller.activity != c.activity {
@@ -386,13 +455,10 @@ impl CommandLine {
             }
             if j.output.state != "running" {
                 let done = j.output.clone();
+                limit = done.page_len(offset, limit);
                 if keep {
-                    j.consumed = offset
-                        .saturating_add(OUTPUT_CHUNK as u64)
-                        .min(done.bytes.len() as u64);
-                } else if offset <= done.bytes.len() as u64
-                    && offset.saturating_add(OUTPUT_CHUNK as u64) >= done.bytes.len() as u64
-                {
+                    j.consumed = offset + limit as u64;
+                } else if offset + limit as u64 == done.bytes.len() as u64 {
                     all.remove(id);
                 }
                 return Ok((Some(done), false));
@@ -416,10 +482,11 @@ impl CommandLine {
                     keep,
                 });
             }
-            if keep && !wait {
-                j.consumed = offset
-                    .saturating_add(OUTPUT_CHUNK as u64)
-                    .min(j.output.bytes.len() as u64);
+            if !wait {
+                limit = j.output.page_len(offset, limit);
+                if keep {
+                    j.consumed = offset + limit as u64;
+                }
             }
             Ok(((!wait).then(|| j.output.clone()), wait))
         })?;
@@ -429,7 +496,7 @@ impl CommandLine {
         if pending {
             Ok(CallOutcome::Pending(request))
         } else {
-            response(id, result.as_deref(), offset, OUTPUT_CHUNK)
+            response(id, result.as_deref(), offset, limit)
         }
     }
 
@@ -482,8 +549,8 @@ impl CommandLine {
                 && j.output.state == "running"
                 && j.reader.as_ref().is_some_and(|r| r.foreground)
             {
-                j.reader.take().map(|r| {
-                    let stream = j.observe(&r);
+                j.reader.take().map(|mut r| {
+                    let stream = j.observe(&mut r);
                     (r, stream)
                 })
             } else {
@@ -602,17 +669,17 @@ impl CommandLine {
             } else {
                 (state == "completed").then_some(result.status as i64)
             };
-            let reader = j.reader.take();
+            let mut reader = j.reader.take();
             let late = reader
-                .as_ref()
+                .as_mut()
                 .filter(|r| r.foreground && finished >= j.wait_until && finished < deadline)
                 .map(|r| j.observe(r));
             j.publish(result, state, code);
-            let r = reader?;
+            let mut r = reader?;
             if let Some(stream) = late {
                 return Some((r, stream));
             }
-            let stream = j.observe(&r);
+            let stream = j.observe(&mut r);
             if !r.keep && j.consumed == stream.bytes.len() as u64 {
                 all.remove(id);
             }
