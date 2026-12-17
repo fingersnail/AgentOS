@@ -86,6 +86,11 @@ The shell opens output redirections before executing their producer. For
 `>>`, the file service checks the size limit at logical EOF and appends
 under the file lock. Append requires write permission only and transfers
 just the new bytes.
+`printf` writes bytes, including NUL and non-UTF-8 octets, through the same
+pipeline and file interface. It supports `%%`, `%s`, `%c`, `%b`, integer
+conversions `diouxX`, and octal, hex, Unicode and control escapes. The
+`%b` and `echo -e` escape grammar accepts `\0nnn` and stops output at `\c`.
+Field widths, precision and floating-point formatting are unsupported.
 The OS shell starts with PATH=/usr/bin:/bin and LANG=en_US.UTF-8.
 For ASCII names, `tree` and `ls` compare base letters and digits before
 case and punctuation in this locale. LC_ALL and LC_COLLATE take priority.
@@ -144,7 +149,10 @@ not scan the directory tree. Literal import hints follow regular packages,
 relative modules and package entry points in the interpreter's search order,
 including `-S` and `-E`. A cyclic import loads each source into the adapter
 once. The limits are 128 sources, 4096 module path probes and 256 hints.
-Dynamic imports and computed input paths may still fail. The Python implementation
+Literal `Path` roots and slash joins can use up to 128 named paths and
+32 components per expression. Each file lookup still uses the worker's
+view. The UTC clock reads the same epoch as file timestamps and `date`.
+Dynamic imports and other computed input paths may still fail. The Python implementation
 is a subset. The bridge can pass a local wheel and locate installed modules
 under `.native/site-packages`. There is no network package fetch or binary
 extension loader. Each file is limited to 1 MiB and the Python input and

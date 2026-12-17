@@ -36,6 +36,10 @@ fn bash_bytes_exit_mode_and_cwd() {
         r#"mkdir d; echo data >d/file; touch d/empty; chmod 750 d/file; find d -type d -o \( -size +0c -perm -700 \) -print0 >dest; cat dest"#,
         "mkdir d; touch d/f; find d -mindepth 1 -not -type d -print -print >dest; cat dest",
         "echo old >dest; chmod 200 dest; echo new >>dest; chmod 600 dest; cat dest",
+        r#"printf '\0\101\377\xfe%s%b' "$V" '\0000\0101\xff\n' >dest; cat dest"#,
+        r#"printf '%c:%i:%x:%o:%u\n' abc -010 0x1f 8 -1 >dest; cat dest"#,
+        r#"echo -ne 'a\0b%v\033\cignored' >dest; printf -- '--%b\n' 'hi\c' unused >>dest; cat dest"#,
+        r#"printf '%b' 'end\0' | cat >dest; printf '%c%s\n' X Y Z; cat dest"#,
     ]
     .iter()
     .enumerate()

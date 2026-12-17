@@ -128,53 +128,7 @@ fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
     }
     Ok(m)
 }
-fn print(args: &[String]) -> Result<Vec<u8>> {
-    let mut out = String::new();
-    let Some(fmt) = args.first() else {
-        return Err("missing format".into());
-    };
-    let mut values = args[1..].iter();
-    loop {
-        let before = values.len();
-        let mut cs = fmt.chars();
-        while let Some(c) = cs.next() {
-            match c {
-                '\\' => match cs.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\\') => out.push('\\'),
-                    Some(c) => {
-                        out.push('\\');
-                        out.push(c)
-                    }
-                    None => out.push('\\'),
-                },
-                '%' => match cs.next() {
-                    Some('%') => out.push('%'),
-                    Some('s') => out.push_str(values.next().map_or("", String::as_str)),
-                    Some('d') => out.push_str(
-                        &values
-                            .next()
-                            .map_or("0", String::as_str)
-                            .parse::<i64>()
-                            .map_err(|_| "invalid integer")?
-                            .to_string(),
-                    ),
-                    _ => return Err("unsupported format".into()),
-                },
-                _ => out.push(c),
-            }
-            if out.len() > MAX_BYTES {
-                return Err("output limit".into());
-            }
-        }
-        if before == values.len() || values.len() == 0 {
-            break;
-        }
-    }
-    Ok(out.into_bytes())
-}
+mod print;
 impl Context<'_> {
     fn test(&self, args: &[String]) -> Result<bool> {
         Ok(match args {
@@ -591,16 +545,16 @@ impl Context<'_> {
                     i += 1
                 }
                 let text = a[i..].join(" ");
-                out = if escape {
-                    print(&[text.replace('%', "%%")])?
+                if escape {
+                    no |= print::escaped(&mut out, &text)?;
                 } else {
-                    text.into_bytes()
-                };
+                    out = text.into_bytes();
+                }
                 if !no {
                     out.push(b'\n')
                 }
             }
-            "printf" => out = print(a)?,
+            "printf" => out = print::format_args(a)?,
             "pwd" => out = format!("{}\n", self.session.cwd).into_bytes(),
             "cd" => {
                 let p = self.path(

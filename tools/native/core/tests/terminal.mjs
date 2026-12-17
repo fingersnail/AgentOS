@@ -65,6 +65,8 @@ function* input() {
   return 'stdin';
 }
 function* pages() {
+  const payload = Buffer.from([0,255,65,66,0,27,90]);
+  completed(yield run(String.raw`printf '\0\377AB' | cat >raw; printf '%b' '\0\eZ\cignored' >>raw; base64 <raw`),0,payload.toString('base64')+'\n');
   completed(yield run(': >>empty && wc -c <empty'),0,'0\n');
   completed(yield run('printf ab >>same & printf cd >>same; wait; wc -c <same'),0,'4\n');
   completed(yield run("echo old >log; chmod 200 log; echo new >>log; chmod 400 log; cat log"),0,'old\nnew\n');
@@ -158,7 +160,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,8,13,9,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,9,13,9,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});
