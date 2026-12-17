@@ -227,8 +227,12 @@ exclusive VM lease. Three independent workers use generated inputs and no
 tool volume. The worker test covers real pipes, files, permissions, array
 operations, a positive asynchronous wait, regular expressions, binary fields,
 least squares, separate SQLite connections, self-interruption, a background child
-receiving SIGINT, cleanup files, interactive prompts, class comparisons,
-loop reuse, method inspection and exit codes.
+receiving SIGINT, interactive prompts, class comparisons,
+loop reuse, method inspection and exit codes. The worker discards pending
+deltas on activity interruption, including finalizer writes. Cancelling tasks
+inside a successful Python invocation allows the worker to publish those
+writes. The package tests independently check the private finalizer results
+before worker publication.
 
 ```sh
 python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"

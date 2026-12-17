@@ -456,3 +456,43 @@ fn cancelled_header_prevents_schema_read_and_any_later_side_effects() {
     assert!(r.writes.is_empty());
     assert_eq!(src.reads.get(), 1);
 }
+
+#[test]
+fn external_interrupt_runs_both_finalizers_before_returning_private_deltas() {
+    struct Wake(Cell<bool>);
+    impl Timer for Wake {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn wait_until_ns(&self, _: u64) {
+            self.0.set(true);
+        }
+    }
+    let wake = Wake(Cell::new(false));
+    let stop = || wake.0.get();
+    let source = r#"import asyncio
+async def child(i):
+    try:
+        await asyncio.sleep(60)
+    finally:
+        with open(f"released-{i}", "w") as out:
+            out.write(str(i))
+async def main():
+    await asyncio.gather(child(2),child(3))
+asyncio.run(main())"#;
+    let r = invoke_native(
+        request(&["python3", "-c", source]),
+        Context {
+            cancelled: &stop,
+            timer: Some(&wake),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(wake.0.get());
+    assert_eq!(r.status, 130);
+    assert_eq!(r.stderr, b"KeyboardInterrupt\n");
+    assert_eq!(r.writes.len(), 2);
+    assert_eq!(r.writes["/work/released-2"].data, b"2");
+    assert_eq!(r.writes["/work/released-3"].data, b"3");
+}
