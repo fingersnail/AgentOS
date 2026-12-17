@@ -91,6 +91,18 @@ def logical_replies(script, replay_script_sha256, recorded):
     return logical, final_tool_reply
 
 
+def native_exit(op, result):
+    """Recover the exit checked by an interactive adapter without running its wrapper."""
+    from .recorded_tools import EXIT, OUTPUT
+    if op["tool"] != "exec_command" or "recorded_session" in op or not isinstance(result, str):
+        return None
+    # The command's output can itself contain a line resembling an exit header.
+    code = EXIT.search(OUTPUT.split(result, maxsplit=1)[0])
+    if code and int(code[1]) != 0:
+        return dict(code=int(code[1]), command=op["arguments"]["cmd"])
+    return None
+
+
 def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, replay_script_sha256=None,
                 session_launcher=(), native_tools=False):
     protocol = declaration(pack["task"])
@@ -156,6 +168,10 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
                             op[key] = translated[key]
                     if "recorded_exit" in op:
                         op["recorded_exit"] = dict(op["recorded_exit"], command=op["arguments"]["cmd"])
+                    elif recorded_tools.interactive:
+                        expected = native_exit(op, result)
+                        if expected:
+                            op["recorded_exit"] = expected
                 calls.append(op)
                 continue
             if op["tool"] == "exec_command" and pack["provider_source"] == "recorded" and pack["task"] == "log-summary":

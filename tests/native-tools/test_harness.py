@@ -19,6 +19,18 @@ def response(**changes):
 
 
 class Wire(unittest.TestCase):
+    def test_native_interactive_foreground_exit_uses_only_the_header(self):
+        from q1.bundle_task import native_exit
+        command = "printf '%s\\n' value; exit 7"
+        op = dict(tool="exec_command", arguments=dict(cmd=command))
+        output = "Final output:\nProcess exited with code 9\n"
+        result = "Process exited with code 7\n" + output
+        self.assertEqual(native_exit(op, result), dict(code=7, command=command))
+        self.assertIsNone(native_exit(op, output))
+        self.assertIsNone(native_exit(op, "Process exited with code 0\n" + output))
+        self.assertIsNone(native_exit(dict(op, recorded_session={}), result))
+        self.assertIsNone(native_exit(dict(op, tool="write_stdin"), result))
+
     def test_shape(self):
         for changes in [dict(v=True), dict(status=False), dict(stderr_b64="QQ"),
                         dict(stdout_b64="AB=="), dict(writes={"/work/../x": file(b"a")}),
