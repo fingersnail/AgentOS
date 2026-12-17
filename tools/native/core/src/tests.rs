@@ -950,6 +950,20 @@ fn sh(cmd: &str) -> Value {
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
 #[test]
+fn python_cache_tracks_stdin_sources_and_existing_permissions() {
+    let result = sh(
+        "mkdir sub && echo 'print(39)' >sub/m.py && printf 'sub/m.py\\n' | python3 -m py_compile - && echo 'print(74)' >sub/m.py && python3 -m py_compile sub/m.py && rm sub/m.py && python3 sub/__pycache__/m.wagent-1.pyc",
+    );
+    assert_eq!(result["status"], 0, "{result}");
+    assert_eq!(result["stdout_b64"], B64.encode("74\n"));
+    let result = sh(
+        "echo 'print(123)' > m.py && mkdir __pycache__ && chmod 0500 __pycache__ && python3 -m py_compile m.py",
+    );
+    assert_ne!(result["status"], 0, "{result}");
+    assert!(result["writes"]["/w/__pycache__/m.wagent-1.pyc"].is_null());
+}
+
+#[test]
 fn long_listing_uses_committed_lengths_directory_blocks_and_mode_bits() {
     let result =
         sh("mkdir test; printf x > test/small; chmod 0750 test/small; mkdir test/sub; ls -l test");

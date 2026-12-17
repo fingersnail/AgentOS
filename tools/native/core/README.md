@@ -287,6 +287,13 @@ connect path to a large or read-only file. Other large files stay subject to
 the normal file limit. A pinned connection cannot commit changes. The SQL
 VM also checks for cancellation while computing between page reads.
 
+For `python3 -m py_compile` the interpreter identifies the source operands
+(including names on stdin), the corresponding cache directories and the
+specific cache files. The adapter checks existing modes without walking
+the rest of the directory. The native VM can load a verified
+`.wagent-1.pyc` without its source. Python source discovery does not scan
+binary instructions. CPython bytecode is not interchangeable with this format.
+
 ## Optional dispatch log
 
 An audited workspace can lend a job its own `DispatchLog`. The log keeps

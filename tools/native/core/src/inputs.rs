@@ -189,7 +189,11 @@ impl Context<'_> {
             if total > 2 * MAX_BYTES {
                 return Err("package input limit".into());
             }
-            self.python_hints(&bytes, &package, paths, &mut imports)?;
+            // Native instruction caches are verified by the VM. Their bytes
+            // are not Python source and cannot authorize file discovery.
+            if !p.ends_with(".pyc") {
+                self.python_hints(&bytes, &package, paths, &mut imports)?;
+            }
             paths.insert(p.clone());
             staged.insert(p, bytes);
         }

@@ -271,6 +271,15 @@ impl Context<'_> {
         let mut staged = if language {
             match wagent_native_language::command(argv).ok_or("unknown language command")? {
                 Language::Python(opts) => {
+                    // The interpreter accepts source names from stdin and can
+                    // replace an existing cache. Include those exact files and
+                    // directory modes, even when they are not argv operands.
+                    for file in wagent_native_language::py_compile_inputs(argv, stdin)? {
+                        let path = resolve(&self.session.cwd, &file)?;
+                        if self.fs.stat(&path)?.is_some() {
+                            paths.insert(path);
+                        }
+                    }
                     if !opts.literal
                         && argv
                             .get(opts.index)
