@@ -251,6 +251,7 @@ impl Device {
                 notified_avail: 0,
                 next_used: 0,
                 polling: false,
+                affinity: Default::default(),
                 owners: vec![SlotOwner::Free; slots],
             })
         })
@@ -409,6 +410,7 @@ pub struct Queue {
     notified_avail: u16,
     next_used: u16,
     polling: bool,
+    affinity: crate::virtio_ring::BlockAffinity,
     owners: Vec<SlotOwner>,
 }
 impl Queue {
@@ -528,7 +530,17 @@ impl Queue {
         // Ethernet queues share one MSI-X vector. A TX ring with completions
         // masked has no interrupt to steer; retargeting it would move RX too.
         let steer = self.device.kind != Kind::Ethernet || !self.polling;
-        let cpu = (steer && self.published_avail == self.next_used).then(crate::smp::current);
+        // A single block vector services the whole function. Its worker
+        // signals each completed request's waiter, even on a different CPU.
+        // Changing the masked table on every brief handoff serializes kicks
+        // behind the previous submitter. Keep INTx and Ethernet unchanged.
+        let cpu = (steer && self.published_avail == self.next_used)
+            .then(crate::smp::current)
+            .filter(|&cpu| {
+                self.device.kind != Kind::Block
+                    || !matches!(self.device.route, Route::Message(_))
+                    || self.affinity.observe(cpu)
+            });
         fence(Ordering::Release);
         unsafe {
             ptr::write_volatile(
