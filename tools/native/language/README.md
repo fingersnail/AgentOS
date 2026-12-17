@@ -61,8 +61,18 @@ is safe Rust with no_std and alloc. No program stream is generated.
   The default entry supports cooperative yields with sleep(0). Positive
   waits and time.monotonic need invoke_timed or a session with a Timer
   supplied by the embedding activity. Without it the request fails.
-  A deadlocked event loop is reported as an error. There is no support
-  for socket event loops, OS signals or general asynchronous iterators.
+  A deadlocked event loop is reported as an error. get_running_loop
+  exposes loop identity, status, create_task and monotonic time.
+  signal.raise_signal(SIGINT) inside asyncio.run cancels the main task
+  before raising KeyboardInterrupt. A cancelled parent observes a child's
+  cleanup error or return value. External interruption exits with 130.
+  Workspace output directories must be supplied even when a filename is
+  computed inside a cleanup handler.
+* invoke_in_process accepts an optional nonzero process ID from the caller.
+  Only that ID can be used for os.getpid and os.kill with SIGINT or 0.
+  The plain v1 and invoke_timed entries do not supply a PID, so process
+  lookup fails explicitly. No cross-process signalling, general signal
+  handlers, socket event loops or asynchronous iterators are provided.
 * pip, pip3 and python -m pip can install a single offline pure Python wheel.
   Supply a .whl path or a name with optional exact version, --find-links
   and --target. Without a target the local .native/site-packages directory
@@ -141,6 +151,8 @@ the package ABI independently of the shell and worker.
 For table cases run tests/tables.py from this package using the same command
 line and a reference environment with pandas and PyArrow as well as NumPy.
 Use tests/async_cases.py for cooperative cancellation and scheduling.
+Run tests/interrupts.py for direct task and gather cancellation, loop
+lifetime and interrupt delivery.
 The table test reads output with an independent Parquet reader. It compares values,
 field order, types and nullability. Encodings need not be byte-identical.
 
@@ -162,7 +174,8 @@ a new private output path outside the source tree. The wrapper takes an
 exclusive VM lease. Two independent workers use generated inputs and no
 tool volume. The worker test covers real pipes, files, permissions, array
 operations, a positive asynchronous wait, regular expressions, binary fields,
-least squares, separate SQLite connections and exit codes.
+least squares, separate SQLite connections, self-interruption, a background child
+receiving SIGINT, cleanup files and exit codes.
 
 ```sh
 python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"

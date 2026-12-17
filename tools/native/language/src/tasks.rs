@@ -16,6 +16,7 @@ const NO_TIMER: &str = "NotImplementedError: monotonic timer required";
 const CANCEL: &str = "CancelledError";
 
 pub(crate) enum Awaitable {
+    Loop,
     Coro(Option<(usize, Block)>),
     Task(usize),
     Gather(Vec<usize>, bool),
@@ -27,7 +28,9 @@ pub(crate) enum Awaitable {
 
 #[derive(Default)]
 pub(crate) struct Scheduler {
-    running: bool,
+    main: Option<usize>,
+    loop_handle: Option<usize>,
+    sigint: bool,
     jobs: Vec<Option<Task>>,
     order: alloc::collections::VecDeque<usize>,
     results: Vec<Option<R<V>>>,
@@ -138,6 +141,29 @@ impl Vm<'_> {
         self.tasks.cancel.push(false);
         Ok(id)
     }
+    fn self_pid(&self) -> R<i64> {
+        self.pid
+            .map(|pid| i64::from(pid.get()))
+            .ok_or_else(|| "NotImplementedError: process identity unavailable".into())
+    }
+    fn raise_signal(&mut self, signal: i64) -> R<V> {
+        if signal != 2 {
+            return Err("NotImplementedError: only SIGINT is supported".into());
+        }
+        // The running loop first cancels its main task, so async cleanup
+        // runs before KeyboardInterrupt reaches asyncio.run's caller. This
+        // catchable signal is distinct from the owner's hard cancellation.
+        if let Some(main) = self.tasks.main
+            && !self.tasks.sigint
+            && self.tasks.results[main].is_none()
+        {
+            self.tasks.sigint = true;
+            self.tasks.cancel[main] = true;
+            Ok(Nil)
+        } else {
+            Err("KeyboardInterrupt".into())
+        }
+    }
     pub fn async_call(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         use Awaitable as A;
         if !kw.is_empty() && (n != "asyncio.gather" || kw.keys().any(|k| k != "return_exceptions"))
@@ -146,6 +172,30 @@ impl Vm<'_> {
         }
         let arg = || a.first().ok_or("TypeError: missing argument");
         let future = match n {
+            "os.getpid" if a.is_empty() => return Ok(I(self.self_pid()?)),
+            "os.kill" if a.len() == 2 => {
+                if a[0].int()? != self.self_pid()? {
+                    return Err("PermissionError: cannot signal another process".into());
+                }
+                let signal = a[1].int()?;
+                return if signal == 0 {
+                    Ok(Nil)
+                } else {
+                    self.raise_signal(signal)
+                };
+            }
+            "signal.raise_signal" if a.len() == 1 => return self.raise_signal(a[0].int()?),
+            "asyncio.get_running_loop" if a.is_empty() => {
+                if self.tasks.main.is_none() {
+                    return Err("RuntimeError: no running event loop".into());
+                }
+                if let Some(id) = self.tasks.loop_handle {
+                    return Ok(Obj(id));
+                }
+                let handle = self.alloc(Async(A::Loop))?;
+                self.tasks.loop_handle = Some(handle.id()?);
+                return Ok(handle);
+            }
             "asyncio.run" if a.len() == 1 => return self.event_loop(arg()?.id()?),
             "asyncio.Event" if a.is_empty() => A::Event(false, 0),
             "asyncio.Semaphore" if a.len() <= 1 => A::Semaphore(
@@ -159,10 +209,10 @@ impl Vm<'_> {
                 }
                 A::Sleep(libm::ceil(delay.max(0.) * 1e9) as u64)
             }
-            "asyncio.create_task" if a.len() == 1 && self.tasks.running => {
+            "asyncio.create_task" if a.len() == 1 && self.tasks.main.is_some() => {
                 A::Task(self.spawn(arg()?.id()?)?)
             }
-            "asyncio.gather" if self.tasks.running => {
+            "asyncio.gather" if self.tasks.main.is_some() => {
                 let mut ids = Vec::new();
                 let mut known = BTreeMap::new();
                 for f in a {
@@ -195,6 +245,17 @@ impl Vm<'_> {
     }
     pub fn async_method(&mut self, i: usize, n: &str, a: Vec<V>) -> R<V> {
         use Awaitable as A;
+        if matches!(self.arena[i], Async(A::Loop)) {
+            let current = self.tasks.loop_handle == Some(i);
+            return match n {
+                "is_closed" if a.is_empty() => Ok(B(!current)),
+                "is_running" if a.is_empty() => Ok(B(current)),
+                "time" if a.is_empty() => self.async_call("time.monotonic", a, Kw::new()),
+                "create_task" if current => self.async_call("asyncio.create_task", a, Kw::new()),
+                "create_task" => Err("RuntimeError: event loop is closed".into()),
+                _ => Err(format!("NotImplementedError: loop.{n} or its arguments")),
+            };
+        }
         if !a.is_empty() {
             return Err("TypeError: unexpected arguments".into());
         }
@@ -243,20 +304,25 @@ impl Vm<'_> {
                     Some(Nil)
                 }
             }
-            Wait::Drain(i) => {
-                let done = match &self.arena[*i] {
-                    Async(A::Task(id)) => self.tasks.results[*id].is_some(),
-                    Async(A::Gather(ids, _)) => {
-                        ids.iter().all(|id| self.tasks.results[*id].is_some())
+            Wait::Drain(i) => match &self.arena[*i] {
+                // Awaiting a task observes its actual outcome, including a
+                // handler that suppresses cancellation or raises a new error.
+                Async(A::Task(id)) => self.tasks.results[*id].clone().transpose()?,
+                Async(A::Gather(ids, catch)) => {
+                    if ids.iter().all(|id| self.tasks.results[*id].is_some()) {
+                        if !catch
+                            && let Some(e) = ids
+                                .iter()
+                                .find_map(|id| self.tasks.results[*id].as_ref()?.as_ref().err())
+                        {
+                            return Err(e.clone());
+                        }
+                        return Err(CANCEL.into());
                     }
-                    _ => unreachable!(),
-                };
-                if done {
-                    return Err(CANCEL.into());
-                } else {
                     None
                 }
-            }
+                _ => unreachable!(),
+            },
             Wait::Future(i) => match &self.arena[*i] {
                 Async(A::Task(id)) => self.tasks.results[*id].clone().transpose()?,
                 Async(A::Gather(ids, catch)) => {
@@ -484,7 +550,7 @@ impl Vm<'_> {
     }
     fn poll(&mut self, t: &mut Task, cancel: bool) -> R<bool> {
         if cancel {
-            if let Some((Wait::Future(i) | Wait::Drain(i), _)) = t.wait.take() {
+            if let Some((Wait::Future(i) | Wait::Drain(i), dest)) = t.wait.take() {
                 match &self.arena[i] {
                     Async(Awaitable::Task(id)) => self.tasks.cancel[*id] = true,
                     Async(Awaitable::Gather(ids, _)) => {
@@ -496,7 +562,7 @@ impl Vm<'_> {
                 }
                 // Cancellation of a waiting parent must not overtake its
                 // children's asynchronous finally handlers.
-                t.wait = Some((Wait::Drain(i), Dest::Ignore));
+                t.wait = Some((Wait::Drain(i), dest));
                 return Ok(true);
             }
             t.flow = Err(CANCEL.into());
@@ -533,13 +599,17 @@ impl Vm<'_> {
         Ok(true)
     }
     fn event_loop(&mut self, i: usize) -> R<V> {
-        if self.tasks.running {
+        if self.tasks.main.is_some() {
             return Err("RuntimeError: event loop is running".into());
         }
         let main = self.spawn(i)?;
-        self.tasks.running = true;
-        let result = self.drive(main);
-        self.tasks.running = false;
+        self.tasks.main = Some(main);
+        let mut result = self.drive(main);
+        self.tasks.main = None;
+        self.tasks.loop_handle = None;
+        if core::mem::take(&mut self.tasks.sigint) && matches!(&result, Err(e) if e == CANCEL) {
+            result = Err("KeyboardInterrupt".into());
+        }
         self.tasks.order.clear();
         if result.is_err() {
             for id in main..self.tasks.jobs.len() {
@@ -587,7 +657,15 @@ impl Vm<'_> {
                     self.tasks.order.push_back(id);
                     self.tasks.jobs[id] = Some(t)
                 } else {
-                    self.tasks.results[id] = Some(value(t.flow))
+                    // The task may have signalled itself and then returned
+                    // without hitting another await point.
+                    let pending = core::mem::take(&mut self.tasks.cancel[id]);
+                    let result = value(t.flow);
+                    self.tasks.results[id] = Some(if pending && result.is_ok() {
+                        Err(CANCEL.into())
+                    } else {
+                        result
+                    })
                 }
             }
             if !shutdown && self.tasks.results[main].is_some() {
@@ -596,10 +674,30 @@ impl Vm<'_> {
                 progress = true;
             }
             if !active && self.tasks.order.is_empty() {
+                let result = self.tasks.results[main].clone().unwrap();
                 if self.interrupted {
+                    // Cancellation fixes the exit status, but a failed
+                    // finally clause must remain observable to its caller.
+                    if let Err(e) = result
+                        && !matches!(e.as_str(), CANCEL | "KeyboardInterrupt")
+                    {
+                        let kind = e.split(':').next().unwrap_or("");
+                        let label = if kind.len() < 64
+                            && kind.ends_with("Error")
+                            && kind.bytes().all(|c| c.is_ascii_alphabetic())
+                        {
+                            kind
+                        } else {
+                            "exception"
+                        };
+                        let _ = push(
+                            &mut self.fs.err,
+                            format!("during cancellation: {label}\n").as_bytes(),
+                        );
+                    }
                     return Err("KeyboardInterrupt".into());
                 }
-                return self.tasks.results[main].clone().unwrap();
+                return result;
             }
             if !progress {
                 let deadline = wake.ok_or("RuntimeError: coroutine deadlock")?;

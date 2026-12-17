@@ -47,6 +47,33 @@ function* calls(n) {
   yield* check("python3 -c 'import asyncio\nasync def f():\n    await asyncio.sleep(0.01)\n    print(\"ready\")\nasyncio.run(f())'", 'ready\n');
   yield* check("python -c 'import re; print(re.search(\"[0-9]+\", \"v"+n+"\").group(0))'", n+'\n');
   yield* check("python -c 'import sys; sys.exit(17)'", '', 17);
+  yield* check(`python3 -c 'import asyncio, signal
+async def stop():
+    await asyncio.sleep(0)
+    signal.raise_signal(signal.SIGINT)
+async def root():
+    loop=asyncio.get_running_loop()
+    loop.create_task(stop())
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await asyncio.sleep(0)
+        print("done")
+try:
+    asyncio.run(root())
+except KeyboardInterrupt:
+    print("caught")'`, 'done\ncaught\n');
+  yield* check(`python3 -c 'import asyncio
+async def child(i):
+    try:
+        await asyncio.sleep(60)
+    finally:
+        with open(f"released-{i}", "w") as out:
+            out.write(str(i))
+async def main():
+    await asyncio.gather(child(2),child(3))
+asyncio.run(main())' & p=$!; sleep 0.5; kill -INT "$p"; wait "$p"; echo "$?"`, 'KeyboardInterrupt\n130\n');
+  yield* check('cat released-2 released-3', '23');
   return 'calls-ok';
 }
 
@@ -69,10 +96,10 @@ await runScenario('native-tools', {
   runSequence:boot => fixedBatch(boot, cases, {
     files:{},
     afterGateway:async (_guest, tasks) => {
-      assert.deepEqual(tasks.map(t => t.outcomes.length), [7,7]);
+      assert.deepEqual(tasks.map(t => t.outcomes.length), [7,10]);
       assert(tasks.every(t => t.outcomes.every(o => o.tool === 'native_run')));
     }
   })
 }, {hostPort, cwd:process.cwd(), runner:resolve('tools/run-qemu.sh'), kernel:resolve(process.argv[2]),
     timeoutMs:120000, onEvidence:() => {}});
-console.log('14 native worker commands passed');
+console.log('17 native worker commands passed');

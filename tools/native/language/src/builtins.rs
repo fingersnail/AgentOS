@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 // which check for an optional dependency without ever calling it.
 fn exported(module: &str, name: &str) -> bool {
     let names = match module {
-        "asyncio" => "CancelledError Event Semaphore create_task gather run sleep",
+        "asyncio" => "CancelledError Event Semaphore create_task gather get_running_loop run sleep",
         "base64" => "b64encode b64decode",
         "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
         "collections" => "defaultdict deque",
@@ -25,7 +25,7 @@ fn exported(module: &str, name: &str) -> bool {
             "argsort array asarray copy dot empty exp eye isfinite load log max maximum mean min minimum ogrid ones ones_like reshape save savetxt sqrt sum unique zeros zeros_like"
         }
         "numpy.linalg" => "LinAlgError lstsq norm solve",
-        "os" => "chmod getcwd getenv makedirs mkdir remove rmdir unlink",
+        "os" => "chmod getcwd getenv getpid kill makedirs mkdir remove rmdir unlink",
         "os.path" => "abspath basename dirname exists isdir isfile join",
         "pandas" => {
             "DataFrame concat isna notna read_csv read_json read_parquet to_datetime to_numeric"
@@ -37,6 +37,7 @@ fn exported(module: &str, name: &str) -> bool {
         "random" => "choice getrandbits randint random randrange seed",
         "re" => "compile error findall fullmatch match search",
         "shutil" => "rmtree",
+        "signal" => "raise_signal",
         "sqlite3" => "Error DatabaseError IntegrityError OperationalError ProgrammingError connect",
         "struct" => "calcsize error pack unpack",
         "sys" => "exit",
@@ -271,6 +272,7 @@ impl Vm<'_> {
                 | "re"
                 | "PIL"
                 | "PIL.Image"
+                | "signal"
                 | "asyncio"
                 | "time"
                 | "collections"
@@ -942,6 +944,7 @@ impl Vm<'_> {
             }
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
+                "signal.SIGINT" => I(2),
                 "re.MULTILINE" | "re.M" => I(8),
                 "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" => V::text(name),
                 "re.IGNORECASE" | "re.I" => I(2),
@@ -1138,7 +1141,8 @@ impl Vm<'_> {
                     return self.matches(&r.clone(), n, x()?.string()?);
                 }
                 Picture(_) => return self.pic_method(*i, n, a, kw),
-                Async(_) => return self.async_method(*i, n, a),
+                Async(_) if kw.is_empty() => return self.async_method(*i, n, a),
+                Async(_) => return Err("TypeError: unexpected keyword argument".into()),
                 Data(_) => return self.data_method(*i, n, a, kw),
                 Array(_) | Grid(_) => {
                     return self.numpy(
@@ -1447,7 +1451,8 @@ impl Vm<'_> {
             "hashlib" => return self.hash_call(n, a, kw),
             "sqlite3" => return self.connect(n, a, kw),
             "PIL" => return self.picture(n, a, kw),
-            "asyncio" | "time" => return self.async_call(n, a, kw),
+            "os" if matches!(n, "os.getpid" | "os.kill") => return self.async_call(n, a, kw),
+            "asyncio" | "signal" | "time" => return self.async_call(n, a, kw),
             "pyarrow" => return self.arrow(n, a, kw),
             "pandas" if n == "pandas.read_parquet" => return self.arrow(n, a, kw),
             "pandas" | "datetime" => return self.data_call(n, a, kw),

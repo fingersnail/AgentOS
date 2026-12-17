@@ -733,3 +733,86 @@ fn base64_data_and_wire_have_separate_validators() {
     req["stdin_b64"] = "Y WJj".into();
     assert_ne!(wire(req)["status"], 0);
 }
+
+#[test]
+fn self_signal_uses_the_owners_identity_and_cannot_target_another_command() {
+    let code = r#"import os, signal, asyncio
+pid = os.getpid()
+print(pid,os.kill(pid,0))
+try:
+    os.kill(pid+1, signal.SIGINT)
+except PermissionError:
+    print('denied')
+async def send():
+    await asyncio.sleep(0)
+    os.kill(pid,signal.SIGINT)
+async def main():
+    loop = asyncio.get_running_loop()
+    loop.create_task(send())
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await asyncio.sleep(0)
+        print('cleanup')
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    print('interrupt')
+"#;
+    let mut req = request(&["python3", "-c", code]);
+    req["env"] = json!({"PID":"65535"});
+    assert!(stream(&wire(req.clone()), "stderr_b64").contains("process identity unavailable"));
+    let reply = invoke_in_process(
+        &serde_json::to_vec(&req).unwrap(),
+        &|| false,
+        None,
+        core::num::NonZeroU32::new(392),
+    )
+    .unwrap();
+    let value: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(value["status"], 0, "{}", stream(&value, "stderr_b64"));
+    assert_eq!(
+        stream(&value, "stdout_b64"),
+        "392 None\ndenied\ncleanup\ninterrupt\n"
+    );
+}
+#[test]
+fn interrupted_cleanup_reports_failure_without_disclosing_the_path() {
+    struct Clock(core::cell::Cell<u64>);
+    impl Timer for Clock {
+        fn now_ns(&self) -> u64 {
+            self.0.get()
+        }
+        fn wait_until_ns(&self, n: u64) {
+            self.0.set(n)
+        }
+    }
+    let clock = Clock(core::cell::Cell::new(0));
+    let req = request(&[
+        "python",
+        "-c",
+        r#"import asyncio
+async def work():
+    try:
+        await asyncio.sleep(1)
+    finally:
+        open('/missing/hidden','w')
+async def main():
+    await asyncio.gather(asyncio.create_task(work()))
+asyncio.run(main())
+"#,
+    ]);
+    let reply = invoke_timed(
+        &serde_json::to_vec(&req).unwrap(),
+        &|| clock.now_ns() >= 10_000_000,
+        Some(&clock),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(v["status"], 130);
+    assert_eq!(
+        stream(&v, "stderr_b64"),
+        "during cancellation: FileNotFoundError\nKeyboardInterrupt\n"
+    );
+    assert_eq!(v["writes"], json!({}));
+}

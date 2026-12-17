@@ -311,6 +311,18 @@ pub fn invoke_timed(
     cancelled: &dyn Fn() -> bool,
     timer: Option<&dyn Timer>,
 ) -> Option<Vec<u8>> {
+    invoke_in_process(request, cancelled, timer, None)
+}
+
+/// A process owner can supply the native command's own identifier. It is
+/// never read from argv, the environment or a script. No other process
+/// becomes visible or signalable through this entry.
+pub fn invoke_in_process(
+    request: &[u8],
+    cancelled: &dyn Fn() -> bool,
+    timer: Option<&dyn Timer>,
+    pid: Option<core::num::NonZeroU32>,
+) -> Option<Vec<u8>> {
     let mut fs = Fs::default();
     let parsed = (request.len() <= MAX * 2)
         .then(|| serde_json::from_slice::<Request>(request).ok())
@@ -325,6 +337,7 @@ pub fn invoke_timed(
     }
     let mut vm = Vm::new(fs, cancelled);
     vm.timer = timer;
+    vm.pid = pid;
     let result = vm.fs.init(r).and_then(|_| vm.main(&argv));
     let result = if vm.interrupted && result.as_ref().ok() != Some(&130) {
         Err("KeyboardInterrupt".into())
