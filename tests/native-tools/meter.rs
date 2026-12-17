@@ -87,6 +87,7 @@ pub struct Hooks {
     pub action: String,
     pub at: usize,
     polls: Cell<usize>,
+    first_write_poll: Cell<Option<usize>>,
     cancel: Cell<bool>,
     signal: Cell<bool>,
     waits: Cell<usize>,
@@ -108,7 +109,7 @@ impl Hooks {
         self.cancel.get()
     }
     pub fn report(&self) -> Value {
-        json!({"polls":self.polls.get(),"cancel":self.cancel.get(),"signal":self.signal.get(),
+        json!({"first_write_poll":self.first_write_poll.get(),"polls":self.polls.get(),"cancel":self.cancel.get(),"signal":self.signal.get(),
             "waits":self.waits.get(),"now":self.now.get(),"events":self.log.borrow().as_slice()})
     }
     pub fn new(action: String, at: usize, db: Option<File>) -> Rc<Self> {
@@ -228,6 +229,9 @@ impl Workspace for View {
         if self.h.action == "fail-second" && self.changes.len() == 1 {
             self.h.event("reject", p, data.len());
             return Err("injected write failure".into());
+        }
+        if self.changes.is_empty() {
+            self.h.first_write_poll.set(Some(self.h.polls.get()));
         }
         self.h.event("write", p, data.len());
         self.changes.push(p.into());

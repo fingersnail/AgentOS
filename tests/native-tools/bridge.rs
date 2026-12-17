@@ -57,27 +57,26 @@ fn session(v: Value, h: Rc<Hooks>) -> (Value, Value) {
 
 #[cfg(feature = "native")]
 fn native(pkg: &str, v: Value, h: Rc<Hooks>) -> (Value, Value) {
-    use core_tools::{Pages, Timer};
     use protocol::{Context, NativeFile, NativeRequest, Snapshot};
     // The core re-exports can still be distinct traits during migration.
     struct Cap(Rc<Hooks>);
     impl protocol::Timer for Cap {
         fn now_ns(&self) -> u64 {
-            self.0.now_ns()
+            core_tools::Timer::now_ns(self.0.as_ref())
         }
         fn unix_seconds(&self) -> Option<i64> {
-            self.0.unix_seconds()
+            core_tools::Timer::unix_seconds(self.0.as_ref())
         }
         fn wait_until_ns(&self, d: u64) {
-            self.0.wait_until_ns(d)
+            core_tools::Timer::wait_until_ns(self.0.as_ref(), d)
         }
     }
     impl protocol::Pages for Cap {
         fn size(&self) -> u64 {
-            self.0.size()
+            core_tools::Pages::size(self.0.as_ref())
         }
         fn read_exact_at(&self, o: u64, b: &mut [u8]) -> Result<(), String> {
-            self.0.read_exact_at(o, b)
+            core_tools::Pages::read_exact_at(self.0.as_ref(), o, b)
         }
     }
     let r = NativeRequest {

@@ -4,7 +4,7 @@ import unittest
 from cases import file, encode
 from protocol_build import counts, PACKAGES
 from protocol_cases import matrix, WIRE, MIB, Probe
-from protocol_check import check, clean, compare, pages, stopped
+from protocol_check import before_commit, check, clean, compare, pages, stopped
 
 
 def reply(**changes):
@@ -52,6 +52,14 @@ class Protocol(unittest.TestCase):
         compare("data", test, err, err, reply(), {})
         with self.assertRaises(ValueError):
             compare("data", test, err, reply(), reply(), {})
+
+    def test_precommit_excludes_later_polls(self):
+        prefix = [["stat", "/work/b", 0]]
+        control = dict(events=prefix+[["write", "/work/a", 1]], first_write_poll=4, polls=8)
+        before_commit(control, dict(events=prefix+[["trigger", "", 4]]))
+        for events in ([["trigger", "", 4]], prefix+[["trigger", "", 8]]):
+            with self.assertRaises(ValueError):
+                before_commit(control, dict(events=events))
 
     def test_cancel(self):
         h = dict(events=[], cancel=True, signal=False)

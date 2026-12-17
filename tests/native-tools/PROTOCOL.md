@@ -65,8 +65,9 @@ an unrelated file. Both inputs APIs must agree without duplicate paths.
 
 The host Rust process links the actual libraries to test their API. The test
 Workspace supplies only fixture bytes and records stat, read, write and failure
-events. A successful two-write control locates the last cancellation poll.
-The replay must trip after preflight of the second path and before any write.
+events. A successful two-write control records the poll count at the first write.
+The replay must reproduce the same event prefix through preflight of the
+second path and trip before any write, ignoring later control polls.
 The separate second-write fault must expose exactly the first write and a
 diagnostic. A delayed read arms cancellation before returning. A loop and a
 recursive SQL join first run to a known sum, then receive sticky cancellation

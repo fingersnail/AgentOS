@@ -97,6 +97,23 @@ def pages(h, size):
                 page_bytes=sum(n for _, n in reads))
 
 
+def delivery_poll(control):
+    poll = control.get("first_write_poll")
+    if not poll or poll > control["polls"]:
+        raise RuntimeError("no poll before first write")
+    return poll
+
+
+def before_commit(control, replay):
+    events = control["events"]
+    first = next(i for i, e in enumerate(events) if e[0] == "write")
+    prefix = events[:first]
+    if not any(e[:2] == ["stat", "/work/b"] for e in prefix):
+        raise RuntimeError("no second-path preflight")
+    require(replay["events"] == prefix + [["trigger", "", delivery_poll(control)]],
+            "injection did not reach the same pre-commit boundary")
+
+
 def stopped(r, h, signal=False):
     require(h["signal" if signal else "cancel"] and r["status"] == 130 and not delta(r)
             and not r["stdout_b64"] and not any(op in ("write", "remove", "mkdir", "chmod")
@@ -229,7 +246,8 @@ class Suite:
                                  db=req is SQL, profile=True)
             if kind == "session" and action != "plain":
                 # Preserve the original error path even if its polling frequency differs.
-                baseline_poll = {"before-commit": oh["polls"], "mid": oh["polls"]//2}.get(action, at)
+                baseline_poll = delivery_poll(oh) if action == "before-commit" else (
+                    oh["polls"]//2 if action == "mid" else at)
                 baseline = invoke("old", baseline_poll)
                 current = invoke("new", at)
                 self.row.setdefault("injection_diff", {})[action] = differences(baseline[0], current[0])
@@ -272,11 +290,9 @@ class Suite:
             require(r["status"] == 0 and set(r["writes"]) == {"/work/a", "/work/b"}
                     and h["polls"] > 0, "two-write control")
             # Locate the final poll while there have been no writes yet.
-            late, lm, lh = run("before-commit", h["polls"])
+            late, lm, lh = run("before-commit", delivery_poll(h))
             stopped(late, lh)
-            if not (any(e[:2] == ["stat", "/work/b"] for e in lh["events"])
-                    and lh["events"][-1][0] == "trigger"):
-                raise RuntimeError("unproven pre-commit timing")
+            before_commit(h, lh)
             partial, pm, ph = run("fail-second")
             require(partial["status"] != 0 and partial["stderr_b64"] and
                     set(partial["writes"]) == {"/work/a"} and
