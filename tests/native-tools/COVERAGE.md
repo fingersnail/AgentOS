@@ -50,8 +50,11 @@ Of B, **2** use streams for all executable work, **14** mix shell and streams,
 **4** only use shell. Of the 25 stream steps, 18 use declared I/O and 7 use a
 single output. Two B bundles carry an algorithm change flag. These replacements
 provide evidence for the registered programs only. Generic tool coverage must
-be earned separately. The 18 shell adapters include eight session input/wait
-calls, two image views and eight snapshot writes lowered to redirected printf.
+be earned separately. These source counts describe the original adapter.
+The native gateway uses session controls for eight input/wait calls, a metadata
+tool for two image views and file_write for eight snapshot writes. The original
+adapter's redirected printf is a comparison dependency for those writes.
+See [the trigger index](FINAL.md) for the active lowering at each coordinate.
 The five denied requests are retained for diagnostics. A printed denial earns
 no execution credit.
 

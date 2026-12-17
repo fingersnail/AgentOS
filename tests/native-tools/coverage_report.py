@@ -7,23 +7,28 @@ from pathlib import Path
 from statistics import median
 
 from cases import require
-from evidence import CATEGORIES, compare, failure_route, read, review
+from evidence import CATEGORIES, failure_route, read, review_pair
+from receipts import require_group
 
 
-def matrix(items, directories, widths, delays):
+def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
     by_line = {b["line"]: b for b in items}
     requested = {(line, w, d) for line in by_line for w in widths for d in delays}
-    require(requested and len(by_line) == len(items), "empty or duplicate population")
+    require(requested and len(requested) == len(items)*len(widths)*len(delays), "empty or duplicate population")
     samples = defaultdict(list)
     lanes = Counter({k: 0 for k in CATEGORIES})
     seen, passed = set(), set()
+    unverified = 0
     for directory in directories:
         report = read(directory / "report.json")
+        require(report.get("repeat", 1) == repeat, "retry substituted as a registered repetition")
         line = report["line"]
         bundle = by_line[line]
         folders = sorted(directory.glob("w*-*/settings.json"))
         require(len(folders) == report["requested"] == len(report["completed"]) + len(report["failures"]),
                 "unfinished report")
+        expected = [f"w{r['width']}-{r['delay']}" for r in report["completed"]] + report["failures"]
+        require(sorted(expected) == sorted(p.parent.name for p in folders), "missing or duplicated report stage")
         for folder in folders:
             root = folder.parent
             config = read(folder)
@@ -34,14 +39,23 @@ def matrix(items, directories, widths, delays):
             require(config["bundle_sha256"] == bundle["bundle_sha256"] and
                     config["script_sha256"] == bundle["script_sha256"] and config["seed"] == 17,
                     "registration changed")
+            require(config.get("repeat", 1) == repeat, "wrong repeat")
+            if "plans" in bundle:
+                require(config["plans"] == bundle["plans"] and config["script_blob"] == bundle["script_blob"],
+                        "wrong adapter or substituted operations")
+            if pins:
+                require(all(config[k] == value for k, value in pins.items()), "image or memory changed")
+                require(not (root.parent/(root.name+".failure")).exists() or root.name in report["failures"],
+                        "failed stage silently replaced")
             if root.name in report["failures"]:
+                require_group(config)
                 lanes[failure_route(root / "native")] += width
                 continue
-            pair = compare(review(root / "original", False, config), review(root / "native", True, config),
-                           dict(rounds=bundle["turns"]))
+            pair = review_pair(root, config, dict(rounds=bundle["turns"]))
             require(any(all(row[k] == v for k, v in pair.items()) and row["width"] == width
                         and row["delay"] == delay for row in report["completed"]), "changed measurement")
             lanes.update(pair["native"]["lanes"])
+            unverified += pair["native"]["unverified_dispatch_lanes"]
             passed.add(key)
             for arm in ("original", "native"):
                 measurement = pair[arm]
@@ -61,11 +75,12 @@ def matrix(items, directories, widths, delays):
                 for dep in op["dependencies"]:
                     key = (dep["tool"], tuple(dep["family"]), tuple(dep["via"]), op["route"])
                     families[key].update(registered=1, requested=len(widths)*len(delays),
-                                         enclosing_matches=matched if dep["status"] != "unknown" else 0)
+                                         enclosing_matches=matched, execution_credit=0)
     metrics = [dict(width=w, delay=d, memory_mib=m, group=g, arm=a, route=r,
                     **{k: stats([row[k] for row in values]) for k in ("cpu_ns", "peak_rss_bytes", "wall_ns")})
                for (w, d, m, g, a, r), values in sorted(samples.items())]
     return dict(bundles=len(items), points=len(requested), attempted=len(seen), matched=len(passed),
+                unverified_dispatch_lanes=unverified,
                 coverage=len(passed)/len(requested), lanes=lanes, unattempted_lanes=sum(w for _, w, _ in requested-seen),
                 metrics=metrics, families=[dict(tool=t, family=f, via=v, route=r, **counts)
                                            for (t, f, v, r), counts in sorted(families.items())])
@@ -80,6 +95,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = matrix(read(args.inventory)["bundles"], args.reports, (1, 16, 128),
                     args.delay or ("none", "uniform", "recorded"))
+    result.update(scope="diagnostic delivery comparison", tool_execution="unverified")
     args.out.touch(mode=0o600, exist_ok=False)
     args.out.write_text(json.dumps(result, indent=2))
     print(result["matched"], "/", result["points"], "matched")

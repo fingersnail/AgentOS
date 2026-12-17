@@ -46,6 +46,15 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             check("core", "none", reply(status=127))
 
+    def test_omitted_byte_adapter_never_passes_or_hides_wire_failure(self):
+        probe = Probe("read", b"", {}, "match")
+        row = {}
+        with self.assertRaisesRegex(RuntimeError, "not linked"):
+            compare("core", probe, reply(), reply(), None, row, linked=False)
+        with self.assertRaisesRegex(ValueError, "wire regression"):
+            compare("core", probe, reply(), reply(status=1), None, row, linked=False)
+        self.assertEqual(row["wire_diff"], ["status"])
+
     def test_projection(self):
         test = Probe("unknown", b"", {}, "match", "data rejects extension")
         err = reply(status=2, stderr_b64=encode(b"invalid request\n"))

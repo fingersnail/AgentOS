@@ -70,9 +70,11 @@ class Wire(unittest.TestCase):
 
 
 def script():
-    return dict(script_sha256="sequence", rounds=[
+    sample = dict(script_sha256="sequence", rounds=[
         dict(ordinal=i, logical_sha256=str(i), operations=[dict(tool="exec_command", arguments={"cmd": cmd})])
         for i, cmd in enumerate(["cd sub", "pwd"])])
+    sample["rounds"][0]["operations"].insert(0, dict(tool="declare_delivery"))
+    return sample
 
 
 def plan(native):
@@ -81,6 +83,7 @@ def plan(native):
                          for source, mode in [("cd sub", "start"), ("pwd", "end")]])
     if native:
         result["execution"] = "native-tools"
+    result["guest"][0].insert(0, ["work.declare_delivery", ["ordinary", '["/app/result"]']])
     return result
 
 
@@ -88,42 +91,70 @@ def store(path, value):
     path.write_text(json.dumps(value))
 
 
+def emulator(cpus):
+    return ["-machine", "pc,accel=kvm", "-smp", f"cpus={len(cpus)}", "-m", "512M",
+            "-drive", "file=a,id=d0", "-drive", "file=b,id=d1", "-fw_cfg", "name=opt/agent-os/config,file=x",
+            "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:0-:8080", "-kernel", "guest",
+            "-display", "none", "-monitor", "none", "-serial", "stdio"]
+
+
 def fixture(root, native, config):
     from hashlib import sha256
+    from registration import fingerprint
+    config.setdefault("plans", {})["native" if native else "original"] = fingerprint(plan(native))
     root.mkdir()
     (root / "process").mkdir()
     method = "native_run" if native else "shell_run"
     events = [dict(kind="tool-call", tool=method), dict(kind="tool", tool=method, success=True)] * 2
-    row = dict(id=0, message="message_abc", passed=True, answer_sha256="answer", file=dict(sha256="answer"),
+    events[:0] = [dict(kind="tool-call", tool="work.declare_delivery"),
+                  dict(kind="tool", tool="work.declare_delivery", success=True)]
+    folder = root/"answers"/"0000-participant"
+    folder.mkdir(parents=True)
+    (folder/"result").write_bytes(b"ok")
+    answer = dict(sha256=sha256(b"ok").hexdigest(), bytes=2, path="app/result")
+    store(folder/"check.json", dict(task="participant", sha256=answer["sha256"], output="result",
+                                    bytes=2, first={"passed": True}, recheck=None))
+    row = dict(id=0, task="participant", message="message_abc", passed=True,
+               answer_sha256=answer["sha256"], file=answer, check_record=str(folder/"check.json"),
                mechanisms=dict(tool_audit=dict(serial_complete=True, inputs=[events])))
     store(root / "logical-plans.json", {"participant": plan(native)})
-    store(root / "launch.json", dict(cpus=config["cpus"], memory_mib=512, kvm=True, native=native,
-                                     drives=["d0", "d1"], boot_files=0))
+    boot = dict(cpus=config["cpus"], memory_mib=512, kvm=True, native=native, drives=["d0", "d1"], boot_files=0)
     store(root / "process/usage.json", dict(user_ns=2, system_ns=3, wall_ns=9, peak_rss_bytes=4))
-    store(root / "gateway-outputs.json", [{}])
+    store(root / "gateway-outputs.json", [dict(id=0, file=dict(answer, base64="b2s="))])
     with (root / "delay.jsonl").open("w") as delays, (root / "tool-results.jsonl").open("w") as replies:
+        print(json.dumps(dict(call="file_abc_0_0", request=1, result="ok", result_bytes=2,
+                              result_sha256=sha256(b"ok").hexdigest())), file=replies)
         for i, value in enumerate(["", "/app/sub\n"]):
+            token = str(i)*32
             job = json.dumps(dict(state="completed", exit_code=0, stream="stdout+stderr", text=value, offset=0,
+                                  activity=("native-job_" if native else "activity_")+token, version=1,
+                                  output=("native-output_" if native else "environment-region_")+token,
                                   total_bytes=len(value), next_offset=len(value), truncated=False))
-            print(json.dumps(dict(call=f"file_abc_{i}_0", result=job, result_bytes=len(job),
+            print(json.dumps(dict(call=f"file_abc_{i}_{1-i}", request=i+1, result=job, result_bytes=len(job),
                                   result_sha256=sha256(job.encode()).hexdigest())), file=replies)
             print(json.dumps(dict(logical_round=i, message=row["message"], status="complete",
+                                  script_sha256="sequence", start_ns=i,
                                   logical_sha256=str(i), mode="none", seed=17, draw=None, target_ns=[0])), file=delays)
     trial = dict(status="complete", rows=[row], guest_memory_mib=512, toolbox_sha256={},
+                 expected_http=2, actual_http=2, control_requests=0, replay_status="matched",
                  cpu_topology=dict(allowed_host_cpus=config["cpus"], guest_vcpus=2),
                  outputs_sha256=digest(root / "gateway-outputs.json"), delay_sha256=digest(root / "delay.jsonl"),
                  script_sha256="sequence", bundle_sha256="bundle", elf_sha256="new" if native else "old")
+    if native:
+        store(root / "native-launch.json", dict(boot, argv=emulator(config["cpus"]), elf_sha256="new",
+              guard_sha256=digest(Path(__file__).with_name("guard.py")), multiboot_sha256="3"*64))
+        trial.update(execution="native-tools", launch_sha256=digest(root / "native-launch.json"))
+    else:
+        store(root / "launch.json", boot)
     store(root / "trial.json", trial)
-    store(root / "capture.json", dict(trial, status="collected", replay_status="matched"))
+    store(root / "capture.json", dict(trial, status="collected", collection_status="recorded"))
     return trial
 
 
 class Evidence(unittest.TestCase):
     def test_guard(self):
         cpus = sorted(os.sched_getaffinity(0))
-        args = ["-machine", "pc,accel=kvm", "-smp", f"cpus={len(cpus)}", "-m", "512M",
-                "-drive", "file=a,id=d0", "-drive", "file=b,id=d1", "-fw_cfg", "name=opt/agent-os/config,file=x",
-                "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:0-:8080"]
+        args = emulator(cpus)
         self.assertTrue(check(args, True, cpus, 512)["native"])
         for extra in [["-drive", "file=x,id=tools"], ["-fw_cfg", "name=opt/agent-os/file/linux-tools.pack,file=x"],
                       ["-virtfs", "host"], ["-chardev", "socket"], ["-device", "loader,file=payload"]]:
@@ -135,7 +166,7 @@ class Evidence(unittest.TestCase):
         validate_plan(plan(True), script(), pack, "/app")
         for field, substitute in [(0, "printf answer"), (1, "/"), (2, "once"), (3, 0)]:
             changed = plan(True)
-            changed["guest"][0][0][1][field] = substitute
+            changed["guest"][0][1][1][field] = substitute
             with self.assertRaises(ValueError):
                 validate_plan(changed, script(), pack, "/app")
 
@@ -150,7 +181,6 @@ class Evidence(unittest.TestCase):
     def test_declaration(self):
         pack = {"provider_source": "reference_solution"}
         changed = plan(True)
-        changed["guest"][0].insert(0, ["work.declare_delivery", ["ordinary", '["/app/result"]']])
         validate_plan(changed, script(), pack, "/app", ["/app/result"])
         with self.assertRaisesRegex(ValueError, "delivery"):
             validate_plan(changed, script(), pack, "/app", ["/app/other"])
@@ -175,14 +205,25 @@ class Evidence(unittest.TestCase):
                 changed[k] = [] if k == 1 else {}
                 with self.assertRaises(ValueError):
                     compare(original, changed, script())
+            config["order"] = ["original", "native"]
+            (root/"stages.jsonl").write_text("".join(json.dumps(dict(phase=phase, arm=arm, stage=s, rc=0))+"\n"
+                for phase in ("collect", "grade") for arm in config["order"] for s in ("start", "end")))
             store(root / "settings.json", config)
             store(dest / "report.json", dict(line=2, requested=1, completed=[dict(pair, width=1, delay="none")],
                                               failures=[], lanes=pair["native"]["lanes"]))
             item = dict(line=2, turns=script()["rounds"], bundle_sha256="bundle", script_sha256="sequence")
             for turn in item["turns"]:
-                turn["operations"][0].update(dependencies=[], route="shell")
+                for op in turn["operations"]:
+                    op.update(dependencies=[], route="shell")
             all_points = matrix([item], [dest], [1, 16, 128], ["none"])
             self.assertEqual(all_points["coverage"], 1/3)
+            stages = root/"stages.jsonl"
+            initial = stages.read_bytes()
+            for changed in (initial.split(b"\n", 1)[1], initial+initial, initial.replace(b'"rc": 0', b'"rc": 1')):
+                stages.write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, "stage"):
+                    matrix([item], [dest], [1], ["none"])
+            stages.write_bytes(initial)
             for k, value in [("passed", False), ("answer_sha256", "wrong"), ("delivery_error", "missing")]:
                 bad = deepcopy(good)
                 bad["rows"][0][k] = value

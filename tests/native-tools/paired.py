@@ -10,8 +10,10 @@ import sys
 import traceback
 
 from cases import require
-from evidence import compare, digest, failure_route, read, review, validate_plan, CATEGORIES
+from evidence import CheckerRejected, digest, failure_route, read, review_pair, CATEGORIES
+from receipts import CommandUnavailable
 from isolation import ROOT, locked_vm, private_output
+from registration import fingerprint, plans
 sys.path.insert(0, str(ROOT / "tests"))
 from joint.cpu_groups import E1_CPU_GROUPS, TERMINAL_GROUPS
 from joint.timing_locks import reserve_group
@@ -59,9 +61,12 @@ def invoke(args, settings, phase, arm, directory, bundle):
             "--kernel", str(args.native if native else args.original), "--out", str(directory),
             "--width", str(settings["width"]), "--delay", settings["delay"], "--match-host-cpus",
             "--guest-memory-mib", str(settings["memory_mib"]), "--cache", str(args.cache),
-            "--mechanism-counts", "--full-tool-results", "--" + phase + "-only"]
+            "--mechanism-counts", "--serial-tool-audit", "--full-tool-results",
+            "--separate-shell-deadlines", "--no-recover-observer", "--" + phase + "-only"]
     if native:
         argv.append("--native-tools")
+        if phase == "collect":
+            argv.append("--native-isolation")
     # checked_task verifies the pinned volume even during collection. The native
     # guest receives neither the path nor its contents. Grading is a separate process.
     if args.checker_volume:
@@ -70,33 +75,38 @@ def invoke(args, settings, phase, arm, directory, bundle):
         "HOME", "PATH", "LANG", "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME",
         "AGENT_OS_TOOLCHAIN_DIR", "AGENT_OS_VM_RESERVED", "AGENT_OS_REMOTE_WORKER",
         "AGENT_OS_TIMING_LOCK_DIR", "AGENT_OS_REPLAY_EVIDENCE", "LD_LIBRARY_PATH", "QEMU_MODULE_DIR"}}
-    env.update(AGENT_OS_DISK_DIR=env["TMPDIR"], PYTHONDONTWRITEBYTECODE="1",
+    env.update(NT_PLAN_SHA256=settings["plans"][arm], AGENT_OS_DISK_DIR=env["TMPDIR"], PYTHONDONTWRITEBYTECODE="1",
                AGENT_OS_D77_SCRIPT_SHA256=settings["script_sha256"],
                AGENT_OS_QEMU_CHECK_CPUS=",".join(map(str, settings["cpus"])))
     if args.registration:
         env["AGENT_OS_REPLAY_EVIDENCE"] = str(args.registration / "replay-evidence")
     with directory.with_suffix("." + phase + ".log").open("xb") as log:
         rc = subprocess.run(argv, cwd=ROOT, stdout=log, stderr=log, env=env).returncode
-    require(rc == 0, f"{arm} {phase} exited {rc}")
+    return rc
 
 
-def point(args, root, settings, bundle, pack, script, index):
-    from q1.task_protocol import declaration
-    from q1.bundle_task import delivery_paths
+def point(args, root, settings, bundle, script, index):
     root.mkdir()
     names = ["original", "native"]
     if index % 2:
         names.reverse()
     settings["order"] = names
     (root / "settings.json").write_text(json.dumps(settings))
-    with allocation(settings["group"]):
+    with (root/"stages.jsonl").open("x") as log:
+        def stage(phase, arm):
+            record = dict(phase=phase, arm=arm)
+            print(json.dumps(dict(record, stage="start")), file=log, flush=True)
+            rc = invoke(args, settings, phase, arm, root / arm, bundle)
+            print(json.dumps(dict(record, stage="end", rc=rc)), file=log, flush=True)
+            # A rejected submission may still have a complete original first grade.
+            if phase == "collect":
+                require(rc == 0, f"{arm} collection exited {rc}")
+        with allocation(settings["group"]):
+            for arm in names:
+                stage("collect", arm)
         for arm in names:
-            invoke(args, settings, "collect", arm, root / arm, bundle)
-    for arm in names:
-        invoke(args, settings, "grade", arm, root / arm, bundle)
-    plan, = read(root / "native/logical-plans.json").values()
-    validate_plan(plan, script, pack, declaration(pack["task"])["workdir"], delivery_paths(pack, script))
-    pair = compare(review(root / "original", False, settings), review(root / "native", True, settings), script)
+            stage("grade", arm)
+    pair = review_pair(root, settings, script)
     return dict(width=settings["width"], delay=settings["delay"], seed=settings["seed"],
                 group=settings["group"], memory_mib=settings["memory_mib"], **pair)
 
@@ -105,6 +115,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--registration", type=Path, required=True)
     p.add_argument("--line", type=int, required=True, help="private CSV line, header is 1")
+    p.add_argument("--repeat", type=int, choices=(1, 2, 3), default=1)
     p.add_argument("--original", type=Path, required=True)
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--cache", type=Path, required=True, help="original pinned checker cache")
@@ -124,29 +135,35 @@ def main():
     targets = [(w, delay) for w in args.width or (1, 16, 128)
                for delay in args.delay or ("none", "uniform", "recorded")]
     require(len(set(targets)) == len(targets), "duplicate matrix point")
-    report = dict(line=args.line, requested=len(targets), completed=[], failures=[], failure_routes={},
+    report = dict(line=args.line, repeat=args.repeat, requested=len(targets), completed=[], failures=[], failure_routes={}, failure_kinds={},
                   lanes={k: 0 for k in CATEGORIES})
-    base = dict(memory_mib=args.memory_mib, seed=17, bundle_sha256=row["bundle_sha256"],
+    base = dict(memory_mib=args.memory_mib, seed=17, repeat=args.repeat, bundle_sha256=row["bundle_sha256"],
+                plans={arm: fingerprint(plan) for arm, plan in plans(pack, bundle / "blobs").items()},
+                script_blob=pack["script"],
                 script_sha256=row["script_sha256"], original=digest(args.original), native=digest(args.native))
     for i, (width, delay) in enumerate(targets):
         group = E1_CPU_GROUPS[width][-1]
         settings = dict(base, width=width, delay=delay, group=group, cpus=TERMINAL_GROUPS[group])
         name = f"w{width}-{delay}"
         try:
-            result = point(args, out / name, settings, bundle, pack, script, i)
+            result = point(args, out / name, settings, bundle, script, i+args.repeat-1)
             report["completed"].append(result)
             for key, count in result["native"]["lanes"].items():
                 report["lanes"][key] += count
-            print(name, "matched", flush=True)
+            print(name, "delivery matched", flush=True)
         except (OSError, ValueError, KeyError, RuntimeError, IndexError, TypeError) as error:
             # A missing artifact is an uncovered point. Retain all original captures.
             (out / (name + ".failure")).write_text(traceback.format_exc())
             report["failures"].append(name)
             route = failure_route(out / name / "native")
             report["failure_routes"][name] = route
+            report["failure_kinds"][name] = ("command-unavailable" if isinstance(error, CommandUnavailable)
+                else "checker-rejected" if isinstance(error, CheckerRejected) else "incomplete-or-different")
             report["lanes"][route] += width
             print(name, "failed", type(error).__name__, flush=True)
         report["coverage"] = len(report["completed"]) / len(targets)
+        report["tool_execution"] = ("observed" if report["coverage"] == 1 and not any(
+            r["native"]["unverified_dispatch_lanes"] for r in report["completed"]) else "unverified")
         (out / "report.json").write_text(json.dumps(report, indent=2))
     return int(bool(report["failures"]))
 

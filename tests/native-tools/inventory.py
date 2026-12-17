@@ -456,7 +456,11 @@ class Scan:
 
 
 def inventory(registration):
-    for line, row, root, pack, rounds, steps, changed in bundles(registration):
+    return scan_bundles(bundles(registration))
+
+
+def scan_bundles(entries):
+    for line, row, root, pack, rounds, steps, changed in entries:
         scan = Scan(root, pack)
         routes = Counter()
         results = {r["call_id"]: r.get("output") for turn in rounds

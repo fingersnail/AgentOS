@@ -1,5 +1,7 @@
 # Native tool acceptance
 
+Use the [full checklist and static trigger index](FINAL.md) to review the
+registered workload, controller commands and native launch evidence.
 See [protocol acceptance](PROTOCOL.md) for the frozen v1 comparison, byte
 adapters, activity faults, profiling controls and guest evidence requirements.
 
@@ -118,7 +120,7 @@ python3 -B tests/native-tools/coverage_report.py "$SCRATCH/inventory.json" \
 ```
 
 For one diagnostic point append `--width 1 --delay none` to `paired.py`.
-The default matrix uses 1/16/128 workers, none/uniform/recorded delay, the
+The diagnostic one-line matrix uses 1/16/128 workers, none/uniform/recorded delay, the
 gateway's fixed seed 17 and 4096 MiB per VM. Use `--memory-mib` for both arms
 together. Run under the registered CPU leases, respectively 16–17, 14–17 and
 10–17, with one guest vCPU per selected CPU. Require KVM. Collection runs
@@ -126,8 +128,8 @@ sequentially in alternating arm order. The checker runs afterward, outside
 the QEMU measurement window. The supplied volume remains available to the
 original verifier. Native launch rejects a volume, boot files and unexpected
 host channels. `guard.py` checks actual emulator arguments after the gateway
-and accounting wrappers. `gateway.py` enables serial tool evidence in the
-collection subprocess and checks the plan before boot. The gateway still needs
+and accounting wrappers. The current native gateway records the launch once.
+The comparator uses the test shim. Both plans are pinned before boot. The gateway still needs
 its fixed loopback model/control transport. The trust boundary includes QEMU,
 the measured kernels and the existing gateway and checker. This is not an
 attestation against a compromised kernel or host.
@@ -143,7 +145,8 @@ a full response, missing timing, an unavailable recorded delay, or any
 unexplained byte difference. A difference can occur even if both graders
 accept nondeterministic artifacts. The original score remains intact.
 
-Inspect `report.json`, the point's `settings.json`, arm logs, `launch.json`,
+Inspect `report.json`, the point's `settings.json`, `stages.jsonl`, arm logs,
+the comparator’s `launch.json`, the candidate’s `native-launch.json`,
 `capture.json`, `trial.json`, `tool-results.jsonl` and `process/usage.json`.
 A failed point also has a private `.failure` traceback. Repeat with that point's
 width, delay and memory in a new folder. No implicit retry or replacement.
@@ -151,7 +154,9 @@ width, delay and memory in a new folder. No implicit retry or replacement.
 Pass multiple output directories to `coverage_report.py` to reopen evidence
 across the registration. It rejects duplicate points. All 56 bundles remain
 in the denominator at each requested width and delay. Missing points give
-nonzero exit status. The default denominator is 504 points. `--delay` restricts
+nonzero exit status. The default denominator is 504 diagnostic points.
+The effective registration uses 560 points with different repetitions. Use
+[full_matrix.py](FINAL.md) to keep repetitions separate. `--delay` restricts
 the requested delay set explicitly. Reports retain raw emulator CPU (user +
 system ns), peak RSS bytes and wall ns with medians and ranges by route and
 resource point. No scaling is applied. Stream, native library, mixed, fallback,

@@ -9,7 +9,7 @@ import subprocess as sp
 import traceback
 
 from cases import decode, parse, require, unique
-from evidence import compare as compare_guest, digest, read, review
+from evidence import digest, read, review_pair
 from isolation import private_output
 from protocol_build import BASE, PACKAGES, build, interval, profiler, revision
 from protocol_cases import (EDIT, LONG_SQL, NESTED, OUT, REPEAT, SLEEP, SQL, TRANSFER, WRITE,
@@ -57,13 +57,15 @@ def check(pkg, rule, r):
         require(r["status"] == 0 and r["stdout_b64"] and not delta(r), "permitted read")
 
 
-def compare(pkg, test, old, new, raw, row):
+def compare(pkg, test, old, new, raw, row, *, linked=True):
     row["wire_diff"] = differences(old, new)
     row["native_diff"] = differences(new, raw) if test.native is not None else None
     require(old == new, "wire regression")
     check(pkg, test.rule, new)
     if test.native is None:
         return
+    if not linked:
+        raise RuntimeError("native adapter not linked: "+pkg)
     if test.projection:
         error(new)
         if test.projection == "transport limit only" or pkg == "data":
@@ -211,12 +213,8 @@ class Suite:
         self.row.update(projection=test.projection, rule=test.rule)
         old, new = [self.call(k, k, "wire", pkg, test.body, profile=test.name == "delta")[0]
                     for k in ("old", "new")]
-        self.row["wire_diff"] = differences(old, new)
-        if test.native is not None and pkg not in self.packages:
-            require(old == new, "wire regression")
-            check(pkg, test.rule, new)
         raw = None
-        if test.native is not None:
+        if test.native is not None and pkg in self.packages:
             require_profile = test.name == "delta" or (test.name == "binary" and pkg != "data")
             raw, m, _ = self.call("raw", "new", "raw", pkg, wire(test.native), profile=require_profile)
             if require_profile:
@@ -224,19 +222,23 @@ class Suite:
             if test.name in ("default", "other-owner"):
                 owners = [p for p, flag in m["owners"] if flag]
                 require(owners == ([] if test.rule == "none" else [pkg]), "ownership collision")
-        compare(pkg, test, old, new, raw, self.row)
+        compare(pkg, test, old, new, raw, self.row, linked=pkg in self.packages)
 
     def guest(self, point, native, original, script):
         if not all((point, native, original, script)):
             raise RuntimeError("paired guest evidence or pinned artifacts missing")
         settings = read(point/"settings.json")
+        source = read(script)
         require(settings["native"] == digest(native) and settings["original"] == digest(original)
-                and settings["script_sha256"] == digest(script), "unmatched guest artifacts")
-        a = review(point/"original", False, settings)
-        b = review(point/"native", True, settings)
-        result = compare_guest(a, b, read(script))
-        if not result["command_pairs"] or not b[0]["calls"].get("native_run"):
+                and settings["script_blob"] == digest(script)
+                and settings["script_sha256"] == source["script_sha256"]
+                and set(settings["plans"]) == {"original", "native"}, "unmatched guest artifacts")
+        result = review_pair(point, settings, source)
+        guest = result["native"]
+        if not result["command_pairs"] or not guest["calls"].get("native_run"):
             raise RuntimeError("no paired native call evidence")
+        if guest["unverified_dispatch_lanes"]:
+            raise RuntimeError("inner dispatch not observed")
         self.row.update(comparison=result, elf=settings["native"])
 
     def active(self, name, pkg, req, kind="session"):
@@ -343,18 +345,23 @@ class Suite:
         for pkg in PACKAGES:
             for test in matrix(pkg):
                 self.case(pkg+"-"+test.name, self.parity, pkg, test)
-        for name, pkg, req in [
-            ("transfer", "data", TRANSFER), ("delivery", "language", WRITE),
-            ("slow", "data", EDIT), ("dependencies", "build", NESTED),
-            ("repeat", "language", REPEAT), ("sparse", "data", SQL),
-            ("clock", "language", SLEEP), ("long-sql", "data", LONG_SQL),
-            ("loop", "language", request("python3", "-c", "s=0\nfor i in range(10000): s+=i\nprint(s)")),
-            ("inputs", "build", NESTED), ("pid", "language", request("python", "-c", "import os; print(os.getpid())")),
-        ]:
-            if name not in ("inputs", "pid"):
-                self.case("session-"+name, self.active, name, pkg, req)
-            if name in ("clock", "long-sql", "loop", "inputs", "pid", "sparse"):
-                self.case("raw-"+name, self.active, name, pkg, req, "raw")
+        for label, name, pkg, req, kind in activities():
+            self.case(label, self.active, name, pkg, req, kind)
+
+
+def activities():
+    for name, pkg, req in [
+        ("transfer", "data", TRANSFER), ("delivery", "language", WRITE),
+        ("slow", "data", EDIT), ("dependencies", "build", NESTED),
+        ("repeat", "language", REPEAT), ("sparse", "data", SQL),
+        ("clock", "language", SLEEP), ("long-sql", "data", LONG_SQL),
+        ("loop", "language", request("python3", "-c", "s=0\nfor i in range(10000): s+=i\nprint(s)")),
+        ("inputs", "build", NESTED), ("pid", "language", request("python", "-c", "import os; print(os.getpid())")),
+    ]:
+        if name not in ("inputs", "pid"):
+            yield "session-"+name, name, pkg, req, "session"
+        if name in ("clock", "long-sql", "loop", "inputs", "pid", "sparse"):
+            yield "raw-"+name, name, pkg, req, "raw"
 
 
 def main():
@@ -366,6 +373,8 @@ def main():
     for key in ("point", "native", "original", "script"):
         parser.add_argument("--"+key, type=Path)
     args = parser.parse_args()
+    if len(set(args.raw)) != len(args.raw):
+        parser.error("duplicate adapter")
     out = private_output(args.out)
     candidate = revision(args.candidate)
     summary = dict(baseline=BASE, candidate=candidate, raw=args.raw, state="unverified")

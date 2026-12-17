@@ -9,7 +9,7 @@ not build images, open a VM, change an assignment or grade a task.
 source scripts/env.sh
 python3 -B tests/native-tools/test_protocol.py
 python3 -B tests/native-tools/protocol_check.py --candidate HEAD \
-  --raw build --build-only --out "$SCRATCH/compile"
+  --raw core data language build --build-only --out "$SCRATCH/compile"
 python3 -B tests/native-tools/protocol_check.py --candidate "$COMMIT" \
   --raw core data language build --out "$SCRATCH/compare" \
   --point "$PAIRED/w1-none" --native "$NATIVE_ELF" --original "$ORIGINAL_ELF" \
@@ -17,7 +17,7 @@ python3 -B tests/native-tools/protocol_check.py --candidate "$COMMIT" \
 ```
 
 The first invocation tests the checker with generated records. The second
-compiles the frozen v1 driver and a candidate linking the build byte adapter.
+compiles the frozen v1 driver and a candidate linking all four byte adapters.
 On older revisions omit `--raw` or name only linked adapters. The same four
 wire entry points and Session probes remain available. Specifying an unavailable
 adapter results in a build error. No other package substitutes for it. The full
@@ -100,9 +100,10 @@ probe requests a non-default process identifier.
   controls or adapters provide no evidence for a zero.
 * Host probes cannot establish OS isolation. Supply an existing paired.py point,
   the exact ELF pair and verified script. The checker reopens both original
-  receipts, checks digests, KVM topology, tools, volumes, native calls, matched
+  receipts and their stage log, checks digests, KVM topology, tools, volumes, native calls, matched
   delays, replies, delivery and checker outcome through evidence.py. Keep the
   build provenance linking the supplied ELF to the candidate. One point covers
   only that image and workload. Use the README matrix for 1/16/128, seeds,
   CPU, RSS, wall time and route coverage. Do not promote host-only results to
-  native guest coverage or mix them into the original score.
+  native guest coverage or mix them into the original score. Without linked
+  [inner execution evidence](FINAL.md) this case stays unverified.
