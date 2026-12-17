@@ -183,6 +183,32 @@ fn proof_package_checks_native_objects_and_rejects_false_claims() {
     assert!(bad["writes"].get("/w/num.vo").is_none());
 }
 #[test]
+fn pathlib_joins_stage_only_the_named_file_in_each_directory() {
+    let script = r#"from pathlib import Path
+root = Path('/w')
+folder = root / "sample"
+print((folder / "one.txt").read_text())
+folder = root / 'empty'
+print((folder / "two.txt").read_text())"#;
+    let r = json!({"v":1,"cwd":"/w","argv":["python3","-c",script],
+    "files":{
+      "/w/sample/one.txt":{"mode":420,"data_b64":B64.encode("ok")},
+      "/w/empty/two.txt":{"mode":420,"data_b64":B64.encode("next")},
+      "/w/one.txt":{"mode":420,"data_b64":B64.encode("wrong")},
+      "/w/empty/other.txt":{"mode":0,"data_b64":B64.encode("hidden")}
+    }});
+    let resp: Response =
+        serde_json::from_slice(&dispatch(&serde_json::to_vec(&r).unwrap())).unwrap();
+    assert_eq!(
+        resp.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&decode(&resp.stderr_b64).unwrap())
+    );
+    assert_eq!(decode(&resp.stdout_b64).unwrap(), b"ok\nnext\n");
+}
+
+#[test]
 fn sparse_python_packages_follow_relative_imports_with_a_bounded_read_set() {
     let s = r#"mkdir -p src/eval/sub
         echo 'seed=7' > src/eval/__init__.py

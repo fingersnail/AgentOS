@@ -170,6 +170,10 @@ impl wagent_native_core::Timer for View<'_> {
     fn now_ns(&self) -> u64 {
         self.cli.s.clock.now_ns()
     }
+    fn unix_seconds(&self) -> Option<i64> {
+        // Match date and file timestamps. Scheduler deadlines use now_ns.
+        self.unix_time().and_then(|t| i64::try_from(t).ok())
+    }
     fn wait_until_ns(&self, deadline: u64) {
         let observed = self.group.changed.generation();
         if !self.cancelled() && !self.interrupted() {

@@ -3,6 +3,7 @@
 //! imports and permissions, and a dynamic missing path is a real error.
 use super::*;
 use alloc::collections::BTreeSet;
+mod path_hints;
 
 /// Sparse lookup follows regular packages. A module path is scanned once,
 /// even with cyclic imports. Work and staged source have independent caps.
@@ -206,6 +207,7 @@ impl Context<'_> {
         let Ok(text) = core::str::from_utf8(source) else {
             return Ok(());
         };
+        let mut bound_paths = path_hints::Paths::default();
         for line in text.lines() {
             if self.fs.cancelled() {
                 return Err("cancelled".into());
@@ -219,6 +221,7 @@ impl Context<'_> {
             // named directory and a constrained template. Never recurse or
             // evaluate a Python expression here.
             if !fields.starts_with('#') {
+                bound_paths.line(fields, self, paths, &mut imports.probes)?;
                 for (i, quote) in line.match_indices(['\'', '"']) {
                     if imports.probes >= 256 {
                         break;
@@ -227,6 +230,9 @@ impl Context<'_> {
                     let Some((p, _)) = literal.split_once(quote) else {
                         continue;
                     };
+                    if line[..i].trim_end().ends_with('/') {
+                        continue;
+                    }
                     if !p.starts_with('/')
                         && !p.rsplit('/').next().is_some_and(|name| {
                             name.rsplit_once('.').is_some_and(|(stem, ext)| {
