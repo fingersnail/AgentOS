@@ -176,6 +176,10 @@ The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.
 For make and gfortran the shell asks the build parser for named prerequisites
 until the input set stops growing, limited to 16 passes and 1024 paths.
+Build commands use the protocol's owned byte request and response. The parser
+borrows the same sparse request on each pass. Execution consumes it once and
+receives a cancellation callback scoped to the current activity. The public
+wire format is unchanged.
 After checking execute permission, a linked native Fortran program is passed
 to the build package's checked interpreter. ELF files are rejected.
 The [data package](../data/README.md) provides filters, search, edits, jq,

@@ -6,13 +6,71 @@ use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 mod operands;
 mod pages;
-type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
+use protocol::{NativeFile, NativeRequest, NativeResponse};
+
+pub(super) enum Package {
+    Build,
+    Data,
+    Language,
+    #[cfg(test)]
+    Test(fn(NativeRequest) -> NativeResponse),
+}
 
 struct Database {
     path: String,
     mode: u16,
     pages: Rc<dyn Pages>,
 }
+// Only a package without an owned-byte interface needs the wire adapter.
+// The worker never serializes its Workspace or an activity capability.
+fn encode_request(r: NativeRequest) -> Request {
+    Request {
+        v: r.v,
+        cwd: r.cwd,
+        argv: r.argv,
+        env: r.env,
+        stdin_b64: B64.encode(r.stdin),
+        files: r
+            .files
+            .into_iter()
+            .map(|(p, f)| {
+                (
+                    p,
+                    File {
+                        mode: f.mode,
+                        data_b64: B64.encode(f.data),
+                    },
+                )
+            })
+            .collect(),
+        dirs: r.dirs,
+    }
+}
+
+fn decode_response(r: Response) -> Result<NativeResponse> {
+    Ok(NativeResponse {
+        v: r.v,
+        status: r.status,
+        stdout: decode(&r.stdout_b64)?,
+        stderr: decode(&r.stderr_b64)?,
+        writes: r
+            .writes
+            .into_iter()
+            .map(|(p, f)| {
+                Ok((
+                    p,
+                    NativeFile {
+                        mode: f.mode,
+                        data: decode(&f.data_b64)?,
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?,
+        mkdirs: r.mkdirs,
+        removes: r.removes,
+    })
+}
+
 fn execute_data(req: Request, db: Option<Database>) -> Result<Response> {
     use wagent_native_data as data;
     // Move the sparse side files into the typed request. In particular
@@ -88,11 +146,9 @@ fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()
 // The shell, explicit paths and command -v see exactly the linked packages.
 pub(super) fn package(name: &str) -> Option<Package> {
     match name {
-        "python" | "python3" | "pip" | "pip3" => Some(wagent_native_language::invoke_with_cancel),
-        name if wagent_native_build::owns(name) => Some(wagent_native_build::invoke_with_cancel),
-        name if wagent_native_data::owns(name) => {
-            Some(|request, _| wagent_native_data::invoke(request))
-        }
+        "python" | "python3" | "pip" | "pip3" => Some(Package::Language),
+        name if wagent_native_build::owns(name) => Some(Package::Build),
+        name if wagent_native_data::owns(name) => Some(Package::Data),
         _ => None,
     }
 }
@@ -165,10 +221,10 @@ impl Context<'_> {
         Ok(db)
     }
     pub(super) fn external(&mut self, argv: &[String], stdin: &[u8]) -> Result<Option<Output>> {
-        let Some(invoke) = package(argv[0].rsplit('/').next().unwrap()) else {
+        let Some(owner) = package(argv[0].rsplit('/').next().unwrap()) else {
             return Ok(None);
         };
-        self.from_packages(&[invoke], argv, stdin, None)
+        self.from_package(owner, argv, stdin, None)
     }
     pub(super) fn native_executable(
         &mut self,
@@ -179,26 +235,18 @@ impl Context<'_> {
     ) -> Result<Output> {
         let mut argv = vec![path.clone()];
         argv.extend_from_slice(args);
-        self.from_packages(
-            &[wagent_native_build::invoke_with_cancel],
-            &argv,
-            stdin,
-            Some((path, data)),
-        )?
-        .ok_or_else(|| "invalid native executable".into())
+        self.from_package(Package::Build, &argv, stdin, Some((path, data)))?
+            .ok_or_else(|| "invalid native executable".into())
     }
-    pub(super) fn from_packages(
+    fn from_package(
         &mut self,
-        packages: &[Package],
+        owner: Package,
         argv: &[String],
         stdin: &[u8],
         executable: Option<(String, Vec<u8>)>,
     ) -> Result<Option<Output>> {
-        if packages.is_empty() {
-            return Ok(None);
-        }
         let name = argv[0].rsplit('/').next().unwrap();
-        let data = executable.is_none() && wagent_native_data::owns(name);
+        let data = matches!(owner, Package::Data);
         let operands = if data {
             let files = operands::inputs(name, &argv[1..]);
             if let Some(output) = self.filter_revision(name, &argv[1..], &files)? {
@@ -208,18 +256,18 @@ impl Context<'_> {
         } else {
             argv.iter().map(String::as_str).skip(1).collect()
         };
-        let mut req = Request {
+        let mut req = NativeRequest {
             v: 1,
             argv: argv.to_vec(),
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
-            stdin_b64: B64.encode(stdin),
+            stdin: stdin.to_vec(),
             ..Default::default()
         };
         let mut size = stdin.len();
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
-        let build = executable.is_none() && wagent_native_build::owns(name);
+        let build = executable.is_none() && matches!(owner, Package::Build);
         let python = executable.is_none() && matches!(name, "python" | "python3");
         let sql = executable.is_none() && name == "sqlite3";
         let db = if sql {
@@ -272,7 +320,7 @@ impl Context<'_> {
         // staged source files or walking unrelated parts of the workspace.
         let mut visited = BTreeSet::new();
         let mut passes = 0;
-        let bytes = loop {
+        loop {
             for p in core::mem::take(&mut paths) {
                 if db.as_ref().is_some_and(|d| d.path == p) {
                     continue;
@@ -309,20 +357,21 @@ impl Context<'_> {
                             .checked_add(st.len)
                             .filter(|n| *n <= if python { 2 * MAX_BYTES } else { MAX_BYTES })
                             .ok_or("package input limit")?;
-                        let data_b64 = if let Some(bytes) = staged.remove(&p) {
-                            B64.encode(bytes)
-                        } else {
-                            let data = self.read(&p)?;
-                            if sql && let Ok(script) = core::str::from_utf8(&data) {
-                                sql_scripts(script, &mut paths, &self.session.cwd)?;
-                            }
-                            B64.encode(data)
+                        let bytes = match staged.remove(&p) {
+                            Some(bytes) => bytes,
+                            None => self.read(&p)?,
                         };
+                        if bytes.len() != st.len {
+                            return Err(format!("{p}: input changed during lookup"));
+                        }
+                        if sql && let Ok(script) = core::str::from_utf8(&bytes) {
+                            sql_scripts(script, &mut paths, &self.session.cwd)?;
+                        }
                         req.files.insert(
                             p,
-                            File {
+                            NativeFile {
                                 mode: st.mode,
-                                data_b64,
+                                data: bytes,
                             },
                         );
                     } else {
@@ -340,21 +389,13 @@ impl Context<'_> {
                     continue;
                 }
             }
-            if data {
-                let response = execute_data(req, db)?;
-                return self.apply(response).map(Some);
-            }
-            let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;
-            if bytes.len() > 3 * MAX_BYTES {
-                return Err("package input limit".into());
-            }
             if !build || !matches!(name, "make" | "gfortran" | "vim" | "nvim") {
-                break bytes;
+                break;
             }
             if self.fs.cancelled() {
                 return Ok(Some(Output::error(130, "cancelled")));
             }
-            for hint in wagent_native_build::inputs(&bytes) {
+            for hint in wagent_native_build::inputs_native(&req) {
                 if visited.contains(&hint) {
                     continue;
                 }
@@ -373,39 +414,54 @@ impl Context<'_> {
                 }
             }
             if paths.is_empty() {
-                break bytes;
+                break;
             }
             passes += 1;
             if passes > 16 {
                 return Err("build dependency limit".into());
             }
-        };
-        drop(req);
-        for invoke in packages {
-            let cancel = || self.fs.cancelled() || self.fs.interrupted();
-            let reply = if python {
-                wagent_native_language::invoke_in_process(
+        }
+        let cancel = || self.fs.cancelled() || self.fs.interrupted();
+        if cancel() {
+            return Ok(Some(Output::error(130, "cancelled")));
+        }
+        let result = match owner {
+            Package::Build => wagent_native_build::invoke_native(
+                req,
+                protocol::Context {
+                    cancelled: &cancel,
+                    pid: self.fs.process_id(),
+                    ..Default::default()
+                },
+            ),
+            Package::Data => Some(decode_response(execute_data(encode_request(req), db)?)?),
+            Package::Language => {
+                let bytes = serde_json::to_vec(&encode_request(req))
+                    .map_err(|_| "invalid package input")?;
+                if bytes.len() > 3 * MAX_BYTES {
+                    return Err("package input limit".into());
+                }
+                let reply = wagent_native_language::invoke_in_process(
                     &bytes,
                     &cancel,
                     self.fs.timer(),
                     self.fs.process_id(),
                 )
-            } else {
-                invoke(&bytes, &cancel)
-            };
-            if let Some(reply) = reply {
+                .ok_or("language command unavailable")?;
                 if reply.len() > 3 * MAX_BYTES {
                     return Err("package reply limit".into());
                 }
-                let r: Response =
-                    serde_json::from_slice(&reply).map_err(|_| "invalid package response")?;
-                return self.apply(r).map(Some);
+                Some(decode_response(
+                    serde_json::from_slice(&reply).map_err(|_| "invalid package response")?,
+                )?)
             }
-        }
-        Ok(None)
+            #[cfg(test)]
+            Package::Test(invoke) => Some(invoke(req)),
+        };
+        result.map(|r| self.apply(r)).transpose()
     }
 
-    fn apply(&mut self, r: Response) -> Result<Output> {
+    fn apply(&mut self, r: NativeResponse) -> Result<Output> {
         if r.v != 1
             || !(0..=255).contains(&r.status)
             || r.writes.len() + r.mkdirs.len() + r.removes.len() > MAX_ARGS
@@ -414,15 +470,14 @@ impl Context<'_> {
         }
         let output = Output {
             status: r.status,
-            stdout: decode(&r.stdout_b64)?,
-            stderr: decode(&r.stderr_b64)?,
+            stdout: r.stdout,
+            stderr: r.stderr,
         };
         let mut size = output.stdout.len() + output.stderr.len();
         if size > MAX_BYTES {
             return Err("package output limit".into());
         }
         let mut seen = BTreeSet::new();
-        let mut writes = Vec::new();
         // Validate the entire delta before the first side effect, including
         // search and creation permissions under newly planned directories.
         for p in r.mkdirs.keys().chain(r.writes.keys()).chain(&r.removes) {
@@ -469,12 +524,10 @@ impl Context<'_> {
             {
                 return Err(format!("{p}: Permission denied"));
             }
-            let data = decode(&f.data_b64)?;
-            size += data.len();
-            if data.len() > 2 * MAX_BYTES || size > 2 * MAX_BYTES {
+            size = size.checked_add(f.data.len()).ok_or("file size overflow")?;
+            if f.data.len() > 2 * MAX_BYTES || size > 2 * MAX_BYTES {
                 return Err("package file delta exceeds 2 MiB".into());
             }
-            writes.push((p, data, f.mode));
         }
         for p in &r.removes {
             self.info(p)?;
@@ -485,8 +538,8 @@ impl Context<'_> {
         for (p, m) in &r.mkdirs {
             self.fs.mkdir(p, *m)?;
         }
-        for (p, data, mode) in writes {
-            self.fs.write_owned(p, data, mode)?;
+        for (p, file) in r.writes {
+            self.fs.write_owned(&p, file.data, file.mode)?;
         }
         for p in &r.removes {
             self.fs.remove(p)?;
@@ -498,25 +551,24 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fake(request: &[u8], _: &dyn Fn() -> bool) -> Option<Vec<u8>> {
-        let r: Request = serde_json::from_slice(request).unwrap();
+    fn fake(r: NativeRequest) -> NativeResponse {
         assert_eq!(r.files.len(), 1);
-        assert_eq!(r.files["/d/x"].data_b64, B64.encode("seed"));
-        let mut response = Response {
+        assert_eq!(r.files["/d/x"].data, b"seed");
+        let mut response = NativeResponse {
             v: 1,
             ..Default::default()
         };
         response.writes.insert(
             "/d/y".into(),
-            File {
+            NativeFile {
                 mode: 0o644,
-                data_b64: r.stdin_b64,
+                data: r.stdin,
             },
         );
         if r.argv[0] == "bad" {
             response.removes.push("/d/../x".into());
         }
-        Some(serde_json::to_vec(&response).unwrap())
+        response
     }
     #[test]
     fn only_named_files_and_validate_first() {
@@ -538,13 +590,23 @@ mod tests {
             delay: None,
         };
         assert!(
-            ctx.from_packages(&[fake], &["bad".into(), "x".into()], b"wrong", None)
-                .is_err()
+            ctx.from_package(
+                Package::Test(fake),
+                &["bad".into(), "x".into()],
+                b"wrong",
+                None
+            )
+            .is_err()
         );
         assert!(ctx.fs.stat("/d/y").unwrap().is_none());
-        ctx.from_packages(&[fake], &["ok".into(), "x".into()], b"payload", None)
-            .unwrap()
-            .unwrap();
+        ctx.from_package(
+            Package::Test(fake),
+            &["ok".into(), "x".into()],
+            b"payload",
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(ctx.fs.read("/d/y").unwrap(), b"payload");
     }
 }
