@@ -2028,6 +2028,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "wagent-native-protocol",
 ]
 
 [[package]]
@@ -2041,6 +2042,7 @@ dependencies = [
  "wagent-native-build",
  "wagent-native-data",
  "wagent-native-language",
+ "wagent-native-protocol",
  "zune-core",
  "zune-jpeg",
  "zune-png",
@@ -2061,6 +2063,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "wagent-native-protocol",
 ]
 
 [[package]]
@@ -2078,9 +2081,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "wagent-native-protocol",
  "zune-core",
  "zune-jpeg",
  "zune-png",
+]
+
+[[package]]
+name = "wagent-native-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

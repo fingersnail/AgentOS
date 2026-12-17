@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+wagent-native-protocol.workspace = true
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+wagent-native-protocol.workspace = true
 wagent-native-language.workspace = true
 wagent-native-build.workspace = true
 wagent-native-data.workspace = true
