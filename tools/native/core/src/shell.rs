@@ -103,6 +103,22 @@ impl Script {
     }
 }
 
+pub(super) fn sleep_until(clock: &dyn Timer, ns: u64, stopped: impl Fn() -> bool) -> Result<bool> {
+    let until = clock
+        .now_ns()
+        .checked_add(ns)
+        .ok_or("sleep: deadline overflow")?;
+    loop {
+        if stopped() {
+            return Ok(false);
+        }
+        if clock.now_ns() >= until {
+            return Ok(true);
+        }
+        clock.wait_until_ns(until);
+    }
+}
+
 pub(super) fn duration(args: &[String]) -> Result<u64> {
     if args.is_empty() {
         return Err("sleep: missing operand".into());

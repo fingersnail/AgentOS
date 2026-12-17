@@ -346,11 +346,21 @@ impl Context<'_> {
             }
             "sleep" => {
                 let ns = shell::duration(a)?;
-                if ns != 0 {
-                    if self.depth != 2 || self.delay.is_none() {
-                        return Err("sleep: scheduler required at a command boundary".into());
-                    }
+                if ns != 0 && self.depth == 2 && self.delay.is_some() {
                     self.delay = Some(ns);
+                } else if ns != 0 {
+                    // A loop, nested script or pipeline still owns its stack.
+                    // Park its current activity on the guest timer, without
+                    // replaying a prefix or restarting the wait on a signal.
+                    let clock = self.fs.timer().ok_or("sleep: scheduler required")?;
+                    if !shell::sleep_until(clock, ns, || {
+                        self.fs.cancelled() || self.fs.interrupted()
+                    })? {
+                        return Ok(Output {
+                            status: 130,
+                            ..Output::default()
+                        });
+                    }
                 }
             }
             "read" => {

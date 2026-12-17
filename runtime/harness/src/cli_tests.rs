@@ -200,6 +200,17 @@ fn native_job_tickets_are_private_and_waits_do_not_restart_the_command() {
     assert!(matches!(cli.native_page(&caller, &id, 0, true, true), Ok(CallOutcome::Pending(_))));
     assert_eq!(cli.native_page(&caller, &id, 0, true, false), Err(CallError::InvalidArguments));
     assert!(matches!(run(10, 30000), Ok(CallOutcome::Pending(_))));
+    activities.cancel(&caller.activity).unwrap();
+    let next = CallContext {
+        agent: start.agent.clone(),
+        activity: activities.create(start.clone()).unwrap(),
+    };
+    assert!(matches!(
+        cli.native_run(&next, &start, "echo next", "/", "once", 0, 30000),
+        Ok(CallOutcome::Returned(_))
+    ));
+    assert_eq!(cli.native_page(&caller, &id, 0, false, false), Err(CallError::InvalidArguments));
+    assert_eq!(cli.native_jobs.with(|jobs| jobs.len()), 1);
 }
 
 fn check_shell_launch(

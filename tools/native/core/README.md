@@ -113,7 +113,10 @@ command discovery use the same installation directories.
 Top-level shell jobs use `Script::advance`. Sleep suspends the activity on
 the OS timer, saving the instruction position, branches, output and remaining
 command budget. The synchronous v1 entry point rejects a positive sleep when
-no scheduler is present. Nested scripts and pipelines cannot suspend yet.
+no scheduler is present. Nested scripts, loops and pipeline stages park their
+current activity until a single absolute guest deadline. An interruption or
+job expiry stops the wait. Waiting for a child uses completion notifications
+and the job deadline. Closing the group signals child pagers as well.
 In a guest, a background command gets its own activity, a copy of the
 shell state and access to the same private workspace. `$!`, `jobs`, `ps`,
 `kill` and `wait` are scoped to that command group. There are at most 16

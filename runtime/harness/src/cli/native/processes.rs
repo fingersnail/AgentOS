@@ -112,8 +112,15 @@ impl Group {
     }
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        let children = self.table.with(|t| core::mem::take(&mut t.children));
+        // A pager holds its own reference to the signal and may outlive
+        // the table entry. Stop its reads too, keeping any earlier signal.
+        for child in children.values() {
+            let _ = child
+                .signal
+                .compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+        }
         self.changed.signal();
-        self.table.with(|t| core::mem::take(&mut t.children));
     }
     pub(super) fn list(&self) -> Vec<(u32, String, bool)> {
         self.table.with(|t| {
@@ -155,12 +162,15 @@ impl Group {
         };
         // The monitor's input identifies the job. Only the original private
         // assignment carries the authority to fill a missing destination.
-        let Ok(owner) = cli.s.activities.get_shared(&caller.activity) else {
+        let owner = cli.s.activities.get_shared(&caller.activity);
+        let Some(owner) = owner.ok().filter(|a| {
+            a.start.environment == activity.start.environment && !matches!(a.state, State::Ended(_))
+        }) else {
+            // The child has been claimed. Its parent must see a terminal
+            // result on every path, including failure to recover the owner.
+            self.complete(pid, Output::error(125, "child assignment unavailable"));
             return;
         };
-        if owner.start.environment != activity.start.environment {
-            return;
-        }
         let mut view = View {
             cli,
             caller,
@@ -171,7 +181,7 @@ impl Group {
             pid: core::num::NonZeroU32::new(pid).expect("child ids start at two"),
             signal: Some(&signal),
         };
-        let mut result = loop {
+        let result = loop {
             if view.cancelled() || view.interrupted() {
                 break Output {
                     status: 130,
@@ -192,9 +202,12 @@ impl Group {
                 }
             }
         };
+        self.complete(pid, result);
+    }
+    fn complete(&self, pid: u32, mut result: Output) {
         self.table.with(|t| {
             if let Some(child) = t.children.get_mut(&pid) {
-                let sig = signal.load(Ordering::Acquire);
+                let sig = child.signal.load(Ordering::Acquire);
                 if sig != 0 {
                     result.status = 128 + i32::from(sig);
                 }
@@ -281,8 +294,8 @@ impl View<'_> {
         }
         let mut result = Output::default();
         loop {
-            self.check()?;
             let seen = self.group.changed.generation();
+            self.check()?;
             let child = self.group.table.with(|t| {
                 let Some(p) = pid.or_else(|| t.children.keys().next().copied()) else {
                     return Ok(None);
@@ -312,10 +325,9 @@ impl View<'_> {
                     result.stderr.append(&mut out.stderr);
                 }
                 Some(None) => {
-                    self.group.changed.wait_until_ns(
-                        seen,
-                        self.deadline.min(self.now_ns().saturating_add(10_000_000)),
-                    );
+                    // Completion, cancellation and closure all signal this
+                    // event. Read its generation before testing the predicates.
+                    self.group.changed.wait_until_ns(seen, self.deadline);
                 }
             }
         }

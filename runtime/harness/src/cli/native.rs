@@ -102,7 +102,7 @@ impl View<'_> {
             .map_err(reason)
     }
     fn check(&self) -> CmdResult<()> {
-        if self.cancelled() {
+        if self.cancelled() || self.interrupted() {
             Err("cancelled".into())
         } else {
             Ok(())

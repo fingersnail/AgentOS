@@ -268,6 +268,27 @@ fn wire_environment_cannot_claim_process_identity() {
 }
 
 #[test]
+fn nested_timer_handles_early_wake_interrupt_and_overflow() {
+    use core::cell::Cell;
+    struct Clock(Cell<u64>);
+    impl Timer for Clock {
+        fn now_ns(&self) -> u64 {
+            self.0.get()
+        }
+        fn wait_until_ns(&self, deadline: u64) {
+            assert_eq!(deadline, 110);
+            self.0.set(self.0.get() + 5);
+        }
+    }
+    let clock = Clock(Cell::new(100));
+    assert!(!shell::sleep_until(&clock, 10, || clock.now_ns() >= 105).unwrap());
+    assert_eq!(clock.now_ns(), 105);
+    clock.0.set(100);
+    assert!(shell::sleep_until(&clock, 10, || false).unwrap());
+    assert_eq!(clock.now_ns(), 110);
+    assert!(shell::sleep_until(&clock, u64::MAX, || false).is_err());
+}
+#[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
     fs.load(&mut Request {

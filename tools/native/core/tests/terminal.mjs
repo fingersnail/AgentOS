@@ -120,6 +120,12 @@ function* database() {
   return 'pages';
 }
 function* children() {
+  completed(yield run("for n in a b; do sleep .01; printf %s \"$n\"; done; sh -c 'sleep .01; echo tail' | cat"),0,'abtail\n');
+  const timed = yield ['native_run',["sh -c 'sleep 8; touch late'","/","once",1000,100]];
+  assert.equal(timed.state,'timed_out');
+  assert.equal(timed.exit_code,null);
+  completed(yield run("test ! -e late"),0,'');
+  completed(yield run("sh -c 'sleep 8; touch unexpected' & p=$!; sleep .02; kill -TERM $p; wait $p; echo $?; test ! -e unexpected"),0,'143\n');
   completed(yield run(`PID=57 python3 -c 'import os; print(os.getpid()); os.kill(os.getpid(),0)'`),0,'1\n');
   const pid = yield run(`python3 -c 'import os; print(os.getpid())' & p=$!; wait "$p"; echo "$p"`);
   assert.equal(pid.exit_code,0);
@@ -163,7 +169,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,9,13,9,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,12,13,13,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

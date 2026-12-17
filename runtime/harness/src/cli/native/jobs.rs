@@ -282,8 +282,14 @@ impl CommandLine {
                 bytes: vec![],
             }),
         };
+        let mut retired = Vec::new();
         let inserted = self.native_jobs.with(|all| {
-            all.retain(|_, j| j.lifetime.terminal().is_none());
+            // Detached readers may still be parked on the group or on the
+            // scheduler's timer. Remove tickets under the lock and perform
+            // all wakeups and child cleanup after releasing it.
+            retired.extend(all.extract_if(.., |_, j| {
+                j.lifetime.ended_at_ns().is_some() || j.lifetime.terminal().is_some()
+            }));
             if all.len() >= 1024
                 || all.contains_key(&id)
                 || (label.is_some()
@@ -296,6 +302,16 @@ impl CommandLine {
             all.insert(id.clone(), job);
             true
         });
+        for (_, stale) in retired {
+            if stale.output.state == "running" {
+                stale.interrupted.store(true, Ordering::Release);
+                stale.group.close();
+                if let Some(deadline_ns) = stale.sleeping {
+                    a.interrupt_wait(&stale.worker, &WaitCondition::Timer { deadline_ns });
+                }
+                let _ = a.cancel(&stale.alarm);
+            }
+        }
         if !inserted {
             let _ = a.cancel(&alarm);
             let _ = a.cancel(&worker);
