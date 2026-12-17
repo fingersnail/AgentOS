@@ -18,6 +18,12 @@ mod delegation_tests;
 
 #[derive(Default)]
 struct Platform(AtomicU64);
+impl iface_harness::FileMetadata for Platform {
+    fn committed_len(&self, region: &Region) -> u64 {
+        // The fixture publishes exact-length regions without a file writer.
+        region.length
+    }
+}
 impl Clock for Platform {
     fn now_ns(&self) -> u64 {
         self.0.fetch_add(1, Ordering::Relaxed)
@@ -102,6 +108,7 @@ impl Fixture {
         r.provide::<Arc<dyn BootConfig>>(Arc::new(config));
         r.provide::<Arc<dyn Carriers>>(platform.clone());
         r.provide::<Arc<dyn SerialDevice>>(platform.clone());
+        r.provide::<Arc<dyn iface_harness::FileMetadata>>(platform.clone());
         r.provide::<Arc<dyn iface_http::HttpClient>>(http.unwrap_or(platform));
         r.provide((|| 0) as fn() -> u32);
         r.provide(agent_assembly::RunUntilIdle(|| {}));
@@ -625,6 +632,62 @@ fn mixed_delivery_keeps_computed_revisions_and_captures_stdout() {
 }
 
 #[test]
+fn private_stream_channels_require_declared_outputs_and_the_owning_worker() {
+    use iface_harness::PrivateWorkspaces;
+    let f = Fixture::new();
+    let d = &f.desk;
+    let message = f.message();
+    let (worker, mut trial) = f.trial(&message);
+    trial.require_worker_declaration();
+    let view = trial.view.clone();
+    let input = trial.handoff(&message, &worker.agent, "values".into(), None).unwrap().unwrap();
+    d.declare_delivery(&input, "mixed", r#"["/final"]"#).unwrap();
+    let caller = CallContext { agent: worker.agent.clone(), activity: d.new_id("activity").unwrap() };
+    for bad in [
+        r#"[["x","/undeclared"]]"#,
+        r#"[["x.y","/result"]]"#,
+        r#"[["x","/result"],["y","/result"]]"#,
+        r#"[["x","stdout"]]"#,
+    ] {
+        let route = format!(r#"{{"v":1,"outputs":["/result"],"shell":{bad}}}"#);
+        pending_file(d, &caller, &input, &view, &route, b"v");
+        assert!(d.finish_file_run(&caller, &input, Ok(vec![Value::U64(1)])).is_err());
+        assert_eq!(d.env.lookup_file(&view, "/result").unwrap(), FileEntry::Absent);
+    }
+    let route = r#"{"v":1,"outputs":["/result"],"shell":[["v_2","/result"]]}"#;
+    pending_file(d, &caller, &input, &view, route, b"$text\n");
+    let result = d.finish_file_run(&caller, &input, Ok(vec![Value::U64(6)]));
+    if !model_harness::cli::NATIVE_TOOLS {
+        assert!(result.is_err());
+        return;
+    }
+    result.unwrap();
+    let FileEntry::File(binding) = d.env.lookup_file(&view, "/result").unwrap() else { panic!() };
+    let Target::Region(region) = binding.target else { panic!() };
+    // FileBytes reports the pinned byte source, not the trial wrapper.
+    let version = d.env.mapping_pin(&region.object).unwrap().source;
+    let bytes = d.objects.retain_version(&version).unwrap().read().unwrap().data.bytes;
+    assert_eq!(bytes, b"$text\n");
+    let files = WorkerFiles(d.store.clone());
+    let mut start = Start {
+        agent: worker.agent,
+        program: version.clone(),
+        environment: view,
+        input: Some(input),
+        cause: None,
+        parent: None,
+        resume: iface_activity::ResumeState::System { step: 0, saved: vec![] },
+    };
+    let channels = files.shell_inputs(&start).unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].name, "v_2");
+    assert_eq!(channels[0].path, "/result");
+    assert_eq!(channels[0].version, version);
+    start.agent = d.new_id("agent").unwrap();
+    assert!(files.shell_inputs(&start).is_err());
+}
+
+#[test]
 fn successive_file_runs_bind_the_requested_capacity_in_the_private_view() {
     let fixture = Fixture::new();
     let desk = &fixture.desk;
@@ -705,7 +768,7 @@ fn replacing_a_computed_path_before_publication_releases_its_previous_pin() {
     let flow = d.new_id("stream").unwrap();
     let object = input_region(d.objects.as_ref(), b"1").unwrap().object;
     let original = d.objects.read(&object, None).unwrap().revision;
-    d.record_outputs(&input, &view, "count", &flow, vec![("/count", original.clone(), 1)])
+    d.record_exports(&input, &view, "count", &flow, vec![("/count", original.clone(), 1)], &[])
         .unwrap();
     let revised = d
         .objects
@@ -721,7 +784,7 @@ fn replacing_a_computed_path_before_publication_releases_its_previous_pin() {
         id: object,
         version: revised,
     };
-    d.record_outputs(&input, &view, "count", &flow, vec![("/count", revised.clone(), 1)])
+    d.record_exports(&input, &view, "count", &flow, vec![("/count", revised.clone(), 1)], &[])
         .unwrap();
     assert!(
         d.pending_pins

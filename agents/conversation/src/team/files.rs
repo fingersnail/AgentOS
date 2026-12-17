@@ -18,6 +18,22 @@ impl iface_harness::PrivateWorkspaces for WorkerFiles {
             work.recipient == start.agent && work.environment.as_ref() == Some(&start.environment)
         }))
     }
+
+    fn shell_inputs(&self, start: &Start) -> Result<Vec<iface_harness::ShellInput>, CallError> {
+        if !self.owns_view(start)? {
+            return Err(CallError::InvalidArguments);
+        }
+        let input = start.input.as_ref().ok_or(CallError::InvalidArguments)?;
+        let c = read::<Computation>(self.0.as_ref(), &key("web-computation", input))
+            .map_err(CallError::Failed)?;
+        Ok(c.into_iter().flat_map(|c| c.files).filter_map(|f| {
+            Some(iface_harness::ShellInput {
+                name: f.variable?,
+                path: format!("/{}", f.artifact.path),
+                version: f.artifact.object?,
+            })
+        }).collect())
+    }
 }
 
 pub fn mount_tools(
@@ -144,6 +160,8 @@ impl Computation {
 struct ComputedFile {
     #[serde(default)]
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    variable: Option<String>,
     interface: ObjectId,
     artifact: Artifact,
 }
@@ -1133,13 +1151,14 @@ impl Desk {
         self.put(&key("web-computation", input), c, &refs)
     }
 
-    pub(super) fn record_outputs(
+    pub(super) fn record_exports(
         &self,
         input: &ObjectId,
         view: &ObjectId,
         name: &str,
         flow: &ObjectId,
         results: Vec<(&str, ObjectVersion, u64)>,
+        shell: &[(String, String)],
     ) -> Result<(), String> {
         let Some(mut c) = read::<Computation>(self.store.as_ref(), &key("web-computation", input))? else {
             return Ok(());
@@ -1158,7 +1177,8 @@ impl Desk {
                 length,
             };
             c.files.retain(|f| f.artifact.path != artifact.path);
-            c.files.push(ComputedFile { name: name.into(), interface: flow.clone(), artifact });
+            let variable = shell.iter().find(|(_, p)| p == path).map(|(key, _)| key.clone());
+            c.files.push(ComputedFile { name: name.into(), variable, interface: flow.clone(), artifact });
         }
         self.save_computation(input, &c)?;
         self.pending_pins.with(|owned| owned.entry(input.clone()).or_default().extend(pins));

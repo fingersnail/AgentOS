@@ -191,7 +191,7 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
         if script["script_sha256"] == SCRIPT and pack.get("snapshot_sha256") == SNAPSHOT:
             call = script["rounds"][0]["operations"][0]
             register_listing(pack, script, blobs, adapter_rounds[0][1], recorded_tools.results[call["call_id"]])
-    if pack["provider_source"] == "reference_solution":
+    if pack["provider_source"] == "reference_solution" and not native_tools:
         from .reference_shell import import_variables, shell_turn
         shell_ops = [(i, j) for i, row in enumerate(adapter_rounds) for j, op in enumerate(row)
                      if op["tool"] == "exec_command" and pack.get("native_steps", {}).get(str(i), {}).get("kind") != "compute"]
@@ -203,12 +203,6 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
                                   if isinstance(out, dict) and "shell" in out)
             previous = i
             command = import_variables(script["script_sha256"], names, op["arguments"]["cmd"])
-            if native_tools:
-                # A compute step can publish a shell variable as a private
-                # file. Consume that channel once, before the next shell
-                # turn. The OS already retains the shell's own state.
-                op["arguments"]["cmd"] = command
-                continue
             command = shell_turn(command, script["script_sha256"], first=n==0, last=n+1==len(shell_ops),
                                  directory=protocol["workdir"])
             if source_file := pack.get("reference_argv0_sha256"):

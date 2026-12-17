@@ -89,7 +89,14 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                 calls.append(["native_run", [source, workdir, "once", wait, lifetime]])
             elif op["tool"] == "exec_command" and native.get("kind") == "compute":
                 if "io" in native:
-                    route = json.dumps(compute_io(native, pack["task"], plan["script_sha256"]), separators=(",", ":"))
+                    io = compute_io(native, pack["task"], plan["script_sha256"])
+                    if native_tools:
+                        exports = [[out["shell"], path] for out, path in
+                                   zip(native["io"]["outputs"], io["outputs"], strict=True)
+                                   if isinstance(out, dict) and "shell" in out]
+                        if exports:
+                            io["shell"] = exports
+                    route = json.dumps(io, separators=(",", ":"))
                 else:
                     route = native["output"]
                     if route not in outputs:

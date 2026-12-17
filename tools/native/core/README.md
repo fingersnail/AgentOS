@@ -96,9 +96,13 @@ shell state and access to the same private workspace. `$!`, `jobs`, `ps`,
 outstanding children and 1024 starts per invocation. Children cannot spawn
 more children. Wait collects output and status, and leaving the group
 signals remaining children. Python timer waits use the same guest clock
-and observe cancellation. In reference sessions a program stream can
-publish a variable via its declared output file. The next shell turn
-reads and removes that file using the ordinary workspace commands.
+and observe cancellation. With native tools enabled the v1 file I/O
+descriptor of `work.run_file` accepts an optional `shell` array of pairs
+`[variable, absolute_output_path]`. Each name and path must be unique,
+and each path must be in `outputs`. The next shell turn reads and removes
+the published file in the private view. It verifies the source revision,
+accepts at most 1 MiB across inputs and trims trailing newlines, preserving
+the remaining UTF-8 data literally. No prologue is added to the command.
 
 The image viewer reads one named file, validates and decodes PNG or JPEG
 pixels, and returns the original bytes. Use `view_image --metadata -- path`

@@ -107,6 +107,62 @@ impl View<'_> {
             Ok(())
         }
     }
+
+    // The invocation sees the original command bytes. A preceding stream
+    // can pass values through explicitly named, pinned private files. Never
+    // enumerate a directory or evaluate their contents as shell source.
+    fn import(&mut self, shell: &mut Session) -> CmdResult<()> {
+        let bindings = self
+            .cli
+            .s
+            .workspaces
+            .shell_inputs(self.start)
+            .map_err(reason)?;
+        let mut pending = Vec::new();
+        let mut left = MAX_BYTES;
+        for input in bindings {
+            self.check()?;
+            let Some(info) = self.stat(&input.path)? else {
+                // An earlier shell turn already consumed this channel.
+                continue;
+            };
+            let (parent, _) = input.path.rsplit_once('/').ok_or("invalid shell input")?;
+            let parent = if parent.is_empty() { "/" } else { parent };
+            if info.dir
+                || info.mode & 0o400 == 0
+                || !self
+                    .stat(parent)?
+                    .is_some_and(|s| s.dir && s.mode & 0o300 == 0o300)
+            {
+                return Err("shell input: permission denied".into());
+            }
+            let FileResult::Read(slice) = self.file(&input.path, FileOperation::Read)? else {
+                return Err("shell input unavailable".into());
+            };
+            if slice.source.revision() != &input.version
+                || slice.region.offset != 0
+                || slice.length as u64 > slice.region.length
+            {
+                return Err("shell input revision changed".into());
+            }
+            left = left.checked_sub(slice.length).ok_or("shell input limit")?;
+            let mut data = vec![0; slice.length];
+            slice.source.read(0, &mut data).map_err(reason)?;
+            while data.last() == Some(&b'\n') {
+                data.pop();
+            }
+            if data.contains(&0) {
+                return Err("binary shell input".into());
+            }
+            let value = String::from_utf8(data).map_err(|_| "shell input is not UTF-8")?;
+            pending.push((input, value));
+        }
+        for (input, value) in pending {
+            self.remove(&input.path)?;
+            shell.env.insert(input.name, value);
+        }
+        Ok(())
+    }
 }
 
 impl wagent_native_core::Timer for View<'_> {
@@ -327,7 +383,7 @@ impl CommandLine {
         let script = if let Some(saved) = command.saved.take() {
             *saved
         } else {
-            let shell = match mode {
+            let mut shell = match mode {
                 "once" | "start" => {
                     let mut session = Session::new(cwd).map_err(error)?;
                     if !view
@@ -372,7 +428,9 @@ impl CommandLine {
                     .ok_or(CallError::InvalidArguments)?,
                 _ => return Err(CallError::InvalidArguments),
             };
-            let compiled = Script::new(shell, &command.src);
+            let compiled = view
+                .import(&mut shell)
+                .and_then(|()| Script::new(shell, &command.src));
             command.src = String::new();
             match compiled {
                 Ok(program) => program,

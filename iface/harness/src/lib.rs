@@ -171,6 +171,18 @@ pub trait FileMetadata: Send + Sync {
 /// The delegation authority identifies an activity running in its assigned private file view.
 pub trait PrivateWorkspaces: Send + Sync {
     fn owns_view(&self, start: &iface_activity::Start) -> Result<bool, CallError>;
+
+    /// Explicit stream outputs for the worker shell. The caller must verify
+    /// the named file still denotes the published revision before consuming it.
+    fn shell_inputs(&self, _start: &iface_activity::Start) -> Result<Vec<ShellInput>, CallError> {
+        Ok(Vec::new())
+    }
+}
+
+pub struct ShellInput {
+    pub name: String,
+    pub path: String,
+    pub version: ObjectVersion,
 }
 
 /// Services used to mount a Harness program and deliver activity-scoped input.

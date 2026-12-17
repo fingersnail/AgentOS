@@ -64,12 +64,14 @@ struct FileIo {
     #[serde(default)]
     inputs: Vec<(String, String)>,
     outputs: Vec<String>,
+    #[serde(default)]
+    shell: Vec<(String, String)>,
 }
 
 impl FileIo {
     fn parse(route: &str, function: &str) -> Result<Self, String> {
         let io: Self = if route.starts_with('/') {
-            Self { v: 1, inputs: Vec::new(), outputs: vec![route.into()] }
+            Self { v: 1, inputs: Vec::new(), outputs: vec![route.into()], shell: Vec::new() }
         } else {
             serde_json::from_str(route).map_err(err)?
         };
@@ -86,6 +88,19 @@ impl FileIo {
             })
         {
             return Err("Calculating I/O requires valid input aliases and non-repeating output paths or stdout".into());
+        }
+        // Only a declared file channel may supply a variable. The worker
+        // decodes its value as data without evaluating shell source.
+        let mut variables = BTreeSet::new();
+        let mut exported = BTreeSet::new();
+        if !io.shell.is_empty() && (!model_harness::cli::NATIVE_TOOLS || io.shell.len() > 1024
+            || io.shell.iter().any(|(name, path)| {
+                name.len() > 255 || !name.is_ascii() || !valid_name(name) || name.contains('.')
+                    || !variables.insert(name) || !path.starts_with('/') || !paths.contains(path)
+                    || !exported.insert(path)
+            }))
+        {
+            return Err("Invalid shell variable or undeclared output channel".into());
         }
         Ok(io)
     }
@@ -440,7 +455,7 @@ impl Desk {
                         });
                     }
                 }
-                self.record_outputs(input, parent, &run.name, &run.flow, results)?;
+                self.record_exports(input, parent, &run.name, &run.flow, results, &io.shell)?;
                 // The stream ABI returns four words. Its worker observer presents
                 // captured stdout to the caller after the stream has returned.
                 Ok(stdout.map_or(values, |value| vec![value]))
