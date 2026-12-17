@@ -153,6 +153,11 @@ a full response, missing timing, an unavailable recorded delay, or any
 unexplained byte difference. A difference can occur even if both graders
 accept nondeterministic artifacts. The original score remains intact.
 
+The fixed gateway reads its per-worker journals in filesystem order. A
+reply repeated in conversation history must have identical bytes and a
+distinct request number on every occurrence, regardless of journal order.
+Tool execution order is checked against the serial events in each lane.
+
 Inspect `report.json`, the point's `settings.json`, `stages.jsonl`, arm logs,
 the comparator’s `launch.json`, the candidate’s `native-launch.json`,
 `capture.json`, `trial.json`, `tool-results.jsonl` and `process/usage.json`.

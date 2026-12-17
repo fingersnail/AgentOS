@@ -207,10 +207,17 @@ def pages(root, rows, plan, native, records):
         body = item["result"].encode()
         h = sha256(body).hexdigest()
         require(len(body) == item["result_bytes"] and h == item["result_sha256"], "altered tool return")
+        # fixed_gateway.collect numbers requests by start time but visits
+        # worker journals in filesystem order. History can therefore expose
+        # request 13 before 8. Execution order comes from audit() above.
+        request = item["request"]
+        require(type(request) is int and request >= 0, "invalid request number")
         if name in seen:
-            old, earlier = seen[name]
-            require(old == h and item["request"] > earlier, "conflicting or repeated result within request")
+            old, requests = seen[name]
+            require(old == h and request not in requests, "conflicting or repeated result within request")
+            requests.add(request)
         else:
+            seen[name] = h, {request}
             require(not body.startswith(b"tool error:"), "worker rejected tool")
             if tool in ("shell_run", "native_run", "shell_output", "file_write"):
                 job = json.loads(body, object_pairs_hook=unique)
@@ -223,7 +230,6 @@ def pages(root, rows, plan, native, records):
                     require(job["state"] == "completed" and job["exit_code"] == 0, "workspace write failed")
                 else:
                     pieces[lane, i, j][number] = job
-        seen[name] = h, item["request"]
     require(seen.keys() == wanted.keys(), "missing tool stage or reply")
     for lane, row in enumerate(rows):
         logical, _ = logical_calls(samples[lane], row["message"], plan, physical)

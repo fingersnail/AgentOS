@@ -111,6 +111,16 @@ class Stages(unittest.TestCase):
             path.write_text("".join(json.dumps(r)+"\n" for r in items))
         put([*rows, dict(rows[1], request=4)])
         self.assertEqual(self.verify()[0]["unverified_dispatch_lanes"], 1)
+        later = dict(rows[1], request=4)
+        put([later, *rows])
+        self.assertEqual(self.verify()[0]["unverified_dispatch_lanes"], 1)
+        changed = later["result"] + " "
+        for item in (later, dict(later, request=True), dict(later, request=-1),
+                     dict(later, request=5, result=changed, result_bytes=len(changed),
+                          result_sha256=sha256(changed.encode()).hexdigest())):
+            put([later, *rows, item])
+            with self.assertRaises(ValueError):
+                self.verify()
         for variant in (rows[1:], rows[:-1], [*rows, rows[0]], [*rows, dict(rows[1], call="other")]):
             put(variant)
             with self.assertRaises(ValueError):
