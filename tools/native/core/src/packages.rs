@@ -2,7 +2,9 @@
 //! their parent metadata. The original Workspace remains the authority for
 //! every change. A package error never selects another implementation.
 use super::*;
+use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use core::ops::ControlFlow;
 mod pages;
 use protocol::Snapshot;
 use wagent_native_language::Command as Language;
@@ -13,6 +15,27 @@ pub(super) enum Package {
     Language,
     #[cfg(test)]
     Test(fn(NativeRequest) -> NativeResponse),
+}
+
+struct Invocation<'a> {
+    req: NativeRequest,
+    plan: Option<wagent_native_data::Prepared<'a>>,
+    language: Option<Language<'a>>,
+    db: Option<Snapshot>,
+    trace_make: bool,
+}
+
+// Keep the data parser's enum out of other packages' call frames. In
+// particular, Python can enter the SQL engine far below the shell frame.
+#[inline(never)]
+fn invoke_data(
+    call: Box<Invocation<'_>>,
+    capabilities: protocol::Context<'_>,
+) -> Result<NativeResponse> {
+    Ok(call
+        .plan
+        .ok_or("missing data plan")?
+        .invoke(call.req, capabilities))
 }
 
 // The shell, explicit paths and command -v see exactly the linked packages.
@@ -156,13 +179,16 @@ impl Context<'_> {
         )?
         .ok_or_else(|| "invalid native executable".into())
     }
-    fn from_package(
+    // File discovery can hold a large plan, dependency sets and staged
+    // buffers. Unwind this frame before entering a VM on a worker stack.
+    #[inline(never)]
+    fn stage_package<'a>(
         &mut self,
-        owner: Package,
-        argv: &[String],
+        owner: &Package,
+        argv: &'a [String],
         stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
-    ) -> Result<Option<Output>> {
+    ) -> Result<ControlFlow<Output, Box<Invocation<'a>>>> {
         let name = argv[0].rsplit('/').next().unwrap();
         let data = matches!(owner, Package::Data);
         let mut paths = BTreeSet::new();
@@ -170,6 +196,11 @@ impl Context<'_> {
         let mut db = None;
         let mut database_path = None;
         let sql = data && name == "sqlite3";
+        let language = if matches!(owner, Package::Language) {
+            Some(wagent_native_language::command(argv).ok_or("unknown language command")?)
+        } else {
+            None
+        };
         let mut operands = Vec::new();
         let mut stream = true;
         // Stage while the plan borrows argv and the unread input. Resolution
@@ -181,7 +212,7 @@ impl Context<'_> {
             if !stream
                 && let Some(output) = self.filter_revision(name, &argv[1..], &inputs.files)?
             {
-                return Ok(Some(output));
+                return Ok(ControlFlow::Break(output));
             }
             if let Some((filename, readonly)) = inputs.database {
                 let p = self.path(filename)?;
@@ -195,12 +226,18 @@ impl Context<'_> {
             }
             Some(plan)
         } else {
-            operands.extend(argv.iter().skip(1).map(String::as_str));
+            if language.is_none() {
+                operands.extend(argv.iter().skip(1).map(String::as_str));
+            }
             None
         };
         let mut req = NativeRequest {
             v: 1,
-            argv: if data { Vec::new() } else { argv.to_vec() },
+            argv: if data || language.is_some() {
+                Vec::new()
+            } else {
+                argv.to_vec()
+            },
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
             stdin: if stream {
@@ -213,7 +250,6 @@ impl Context<'_> {
         let stdin = req.stdin.as_slice();
         let mut size = stdin.len();
         let build = executable.is_none() && matches!(owner, Package::Build);
-        let language = matches!(owner, Package::Language);
         let mut databases = BTreeSet::new();
         if matches!(name, "vim" | "nvim") {
             for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]
@@ -227,33 +263,28 @@ impl Context<'_> {
                 }
             }
         }
-        let mut skip_arg = None;
-        let mut staged = if language {
-            match wagent_native_language::command(argv).ok_or("unknown language command")? {
+        let mut staged = if let Some(command) = &language {
+            match command {
                 Language::Python(opts) => {
                     // The interpreter accepts source names from stdin and can
                     // replace an existing cache. Include those exact files and
                     // directory modes, even when they are not argv operands.
-                    for file in wagent_native_language::py_compile_inputs(argv, stdin)? {
+                    for file in opts.compile_inputs(stdin)? {
                         let path = resolve(&self.session.cwd, &file)?;
                         if self.fs.stat(&path)?.is_some() {
                             paths.insert(path);
                         }
                     }
-                    if !opts.literal
-                        && argv
-                            .get(opts.index)
-                            .is_some_and(|s| matches!(s.as_str(), "-m" | "-c"))
-                    {
-                        skip_arg = Some(opts.index);
+                    // Only script arguments are candidate file operands. A
+                    // switch value, module name or code string is not a path.
+                    use wagent_native_language::PythonInput::*;
+                    if matches!(opts.input, File(_) | Code(_) | Module(_) | Stdin(_)) {
+                        operands.extend(opts.args.iter().map(String::as_str));
                     }
-                    self.python_inputs(argv, &opts, stdin, &mut paths, &mut databases)?
+                    self.python_inputs(opts, stdin, &mut paths, &mut databases)?
                 }
                 Language::Pip(args) => {
                     self.wheel_inputs(args, &mut paths)?;
-                    // The installer selected the target and candidate wheels.
-                    // Package names and options are not filename operands.
-                    operands.clear();
                     BTreeMap::new()
                 }
             }
@@ -263,10 +294,7 @@ impl Context<'_> {
             }
             executable.into_iter().collect()
         };
-        for (i, s) in operands.into_iter().enumerate() {
-            if skip_arg == Some(i) {
-                continue;
-            }
+        for s in operands {
             if s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
             }
@@ -295,7 +323,7 @@ impl Context<'_> {
                     return Err("package file limit".into());
                 }
                 if self.fs.cancelled() || self.fs.interrupted() {
-                    return Ok(Some(Output::error(130, "cancelled")));
+                    return Ok(ControlFlow::Break(Output::error(130, "cancelled")));
                 }
                 let mut dir = parent(&p);
                 while !req.dirs.contains_key(dir) {
@@ -339,7 +367,13 @@ impl Context<'_> {
                         }
                         size = size
                             .checked_add(st.len)
-                            .filter(|n| *n <= if language { 2 * MAX_BYTES } else { MAX_BYTES })
+                            .filter(|n| {
+                                *n <= if language.is_some() {
+                                    2 * MAX_BYTES
+                                } else {
+                                    MAX_BYTES
+                                }
+                            })
                             .ok_or("package input limit")?;
                         let bytes = match staged.remove(&p) {
                             Some(bytes) => bytes,
@@ -385,7 +419,7 @@ impl Context<'_> {
                 break;
             }
             if self.fs.cancelled() || self.fs.interrupted() {
-                return Ok(Some(Output::error(130, "cancelled")));
+                return Ok(ControlFlow::Break(Output::error(130, "cancelled")));
             }
             for hint in wagent_native_build::inputs_native(&req) {
                 if visited.contains(&hint) {
@@ -413,8 +447,27 @@ impl Context<'_> {
                 return Err("build dependency limit".into());
             }
         }
-        let mut recipes = (build && name == "make" && self.fs.dispatch_log().is_some())
-            .then(audit::Recipes::default);
+        Ok(ControlFlow::Continue(Box::new(Invocation {
+            req,
+            plan,
+            language,
+            db,
+            trace_make: build && name == "make" && self.fs.dispatch_log().is_some(),
+        })))
+    }
+
+    fn from_package(
+        &mut self,
+        owner: Package,
+        argv: &[String],
+        stdin: &mut Input<'_>,
+        executable: Option<(String, Vec<u8>)>,
+    ) -> Result<Option<Output>> {
+        let mut call = match self.stage_package(&owner, argv, stdin, executable)? {
+            ControlFlow::Break(result) => return Ok(Some(result)),
+            ControlFlow::Continue(call) => call,
+        };
+        let mut recipes = call.trace_make.then(audit::Recipes::default);
         let cancel = || self.fs.cancelled() || self.fs.interrupted();
         if cancel() {
             return Ok(Some(Output::error(130, "cancelled")));
@@ -422,22 +475,26 @@ impl Context<'_> {
         let capabilities = protocol::Context {
             cancelled: &cancel,
             pid: self.fs.process_id(),
-            snapshot: db,
+            snapshot: call.db.take(),
             timer: self.fs.timer(),
         };
         let result = match owner {
             Package::Build => match &mut recipes {
-                Some(log) => {
-                    wagent_native_build::invoke_native_with_audit(req, capabilities, &mut |e| {
-                        log.record(e)
-                    })
-                }
-                None => wagent_native_build::invoke_native(req, capabilities),
+                Some(log) => wagent_native_build::invoke_native_with_audit(
+                    call.req,
+                    capabilities,
+                    &mut |e| log.record(e),
+                ),
+                None => wagent_native_build::invoke_native(call.req, capabilities),
             },
-            Package::Data => Some(plan.ok_or("missing data plan")?.invoke(req, capabilities)),
-            Package::Language => wagent_native_language::invoke_native(req, capabilities),
+            Package::Data => Some(invoke_data(call, capabilities)?),
+            Package::Language => Some(
+                call.language
+                    .ok_or("missing interpreter command")?
+                    .invoke(call.req, capabilities),
+            ),
             #[cfg(test)]
-            Package::Test(invoke) => Some(invoke(req)),
+            Package::Test(invoke) => Some(invoke(call.req)),
         };
         if let Some(recipes) = recipes
             && let Some(log) = self.fs.dispatch_log()

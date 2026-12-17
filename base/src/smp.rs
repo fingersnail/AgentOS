@@ -165,6 +165,8 @@ pub(crate) fn stack_bounds(cpu: usize) -> core::ops::Range<usize> {
     let top = STACKS[cpu].top.load(Ordering::Relaxed);
     let bottom = if cpu == 0 && top == (&raw const boot_stack_top).addr() {
         (&raw const boot_stack_bottom).addr()
+    } else if top != STACKS[cpu].boot.load(Ordering::Relaxed) {
+        top.saturating_sub(crate::memory::CarrierStack::USABLE_BYTES)
     } else {
         top.saturating_sub(Stack::USABLE_BYTES)
     };

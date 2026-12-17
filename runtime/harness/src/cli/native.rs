@@ -421,6 +421,84 @@ impl Workspace for View<'_> {
 }
 
 impl CommandLine {
+    // Import and parsing must finish before we enter a package. Never keep
+    // the temporary session and unboxed compilation result on a carrier
+    // stack while an interpreter is executing a nested database query.
+    #[inline(never)]
+    fn prepare_native(
+        &self,
+        view: &mut View<'_>,
+        mode: &str,
+        cwd: &str,
+        src: &mut String,
+    ) -> Result<
+        core::ops::ControlFlow<wagent_native_core::Output, Box<wagent_native_core::Script>>,
+        CallError,
+    > {
+        use core::ops::ControlFlow;
+        use wagent_native_core::{Output, Script};
+        let c = view.caller;
+        let mut shell = match mode {
+            "once" | "start" => {
+                let mut session = Session::new(cwd).map_err(error)?;
+                if !view
+                    .stat(cwd)
+                    .map_err(error)?
+                    .is_some_and(|s| s.dir && s.mode & 0o100 != 0)
+                {
+                    return Ok(ControlFlow::Break(Output::error(1, "invalid working dir")));
+                }
+                session.env.insert("HOME".into(), "/tmp".into());
+                session.env.insert("TMPDIR".into(), "/tmp".into());
+                session.env.insert("PATH".into(), "/usr/bin:/bin".into());
+                session.env.insert("LANG".into(), "en_US.UTF-8".into());
+                if mode == "start" {
+                    let lifetime = self
+                        .s
+                        .activities
+                        .watch_reclamation(&c.activity)
+                        .map_err(error)?
+                        .ok_or(CallError::InvalidArguments)?
+                        .result;
+                    self.native_sessions.with(|all| {
+                        all.retain(|_, s| s.lifetime.terminal().is_none());
+                        if all.len() >= 1024 || all.contains_key(&c.activity) {
+                            return Err(CallError::InvalidArguments);
+                        }
+                        all.insert(
+                            c.activity.clone(),
+                            Shell {
+                                lifetime,
+                                value: None,
+                            },
+                        );
+                        Ok(())
+                    })?;
+                }
+                session
+            }
+            "resume" | "end" => self
+                .native_sessions
+                .with(|all| all.get_mut(&c.activity)?.value.take())
+                .ok_or(CallError::InvalidArguments)?,
+            _ => return Err(CallError::InvalidArguments),
+        };
+        let compiled = view
+            .import(&mut shell)
+            .and_then(|()| Script::bash_group(shell, src))
+            .map(Script::with_combined_output);
+        *src = String::new();
+        match compiled {
+            Ok(program) => Ok(ControlFlow::Continue(Box::new(program))),
+            Err(e) => {
+                if mode != "once" {
+                    self.native_sessions.with(|all| all.remove(&c.activity));
+                }
+                return Ok(ControlFlow::Break(Output::error(2, e)));
+            }
+        }
+    }
+
     fn execute_native(
         &self,
         c: &CallContext,
@@ -431,7 +509,7 @@ impl CommandLine {
         group: &Group,
     ) -> Result<jobs::Turn, CallError> {
         use jobs::Turn;
-        use wagent_native_core::{Output, Script, Step};
+        use wagent_native_core::Step;
         let mode = command.mode.as_str();
         let cwd = command.cwd.as_str();
         let mut view = View {
@@ -447,75 +525,20 @@ impl CommandLine {
             signal: None,
         };
         let script = if let Some(saved) = command.saved.take() {
-            *saved
+            saved
         } else {
-            let mut shell = match mode {
-                "once" | "start" => {
-                    let mut session = Session::new(cwd).map_err(error)?;
-                    if !view
-                        .stat(cwd)
-                        .map_err(error)?
-                        .is_some_and(|s| s.dir && s.mode & 0o100 != 0)
-                    {
-                        return Ok(Turn::Ready(Output::error(1, "invalid working dir")));
-                    }
-                    session.env.insert("HOME".into(), "/tmp".into());
-                    session.env.insert("TMPDIR".into(), "/tmp".into());
-                    session.env.insert("PATH".into(), "/usr/bin:/bin".into());
-                    session.env.insert("LANG".into(), "en_US.UTF-8".into());
-                    if mode == "start" {
-                        let lifetime = self
-                            .s
-                            .activities
-                            .watch_reclamation(&c.activity)
-                            .map_err(error)?
-                            .ok_or(CallError::InvalidArguments)?
-                            .result;
-                        self.native_sessions.with(|all| {
-                            all.retain(|_, s| s.lifetime.terminal().is_none());
-                            if all.len() >= 1024 || all.contains_key(&c.activity) {
-                                return Err(CallError::InvalidArguments);
-                            }
-                            all.insert(
-                                c.activity.clone(),
-                                Shell {
-                                    lifetime,
-                                    value: None,
-                                },
-                            );
-                            Ok(())
-                        })?;
-                    }
-                    session
-                }
-                "resume" | "end" => self
-                    .native_sessions
-                    .with(|all| all.get_mut(&c.activity)?.value.take())
-                    .ok_or(CallError::InvalidArguments)?,
-                _ => return Err(CallError::InvalidArguments),
-            };
-            let compiled = view
-                .import(&mut shell)
-                .and_then(|()| Script::bash_group(shell, &command.src))
-                .map(Script::with_combined_output);
-            command.src = String::new();
-            match compiled {
-                Ok(program) => program,
-                Err(e) => {
-                    if mode != "once" {
-                        self.native_sessions.with(|all| all.remove(&c.activity));
-                    }
-                    return Ok(Turn::Ready(Output::error(2, e)));
-                }
+            match self.prepare_native(&mut view, mode, cwd, &mut command.src)? {
+                core::ops::ControlFlow::Continue(program) => program,
+                core::ops::ControlFlow::Break(out) => return Ok(Turn::Ready(out)),
             }
         };
-        let (shell, result) = match script.advance(&mut view) {
+        let (shell, result) = match script.advance_boxed(&mut view) {
             Step::Done(shell, o) => (shell, o),
             Step::Sleep {
                 script,
                 nanoseconds,
             } => {
-                command.saved = Some(Box::new(script));
+                command.saved = Some(script);
                 return Ok(Turn::Sleep(nanoseconds));
             }
         };

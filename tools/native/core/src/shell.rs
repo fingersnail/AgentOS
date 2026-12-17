@@ -24,9 +24,9 @@ pub struct Script {
     combined: bool,
     async_list: bool,
 }
-pub enum Step {
+pub enum Step<S = Script> {
     Done(Session, Output),
-    Sleep { script: Script, nanoseconds: u64 },
+    Sleep { script: S, nanoseconds: u64 },
 }
 struct Cursor {
     out: Output,
@@ -266,6 +266,28 @@ impl Script {
         out
     }
     pub fn advance(mut self, fs: &mut dyn Workspace) -> Step {
+        match self.poll(fs) {
+            core::ops::ControlFlow::Break(out) => Step::Done(self.session, out),
+            core::ops::ControlFlow::Continue(nanoseconds) => Step::Sleep {
+                script: self,
+                nanoseconds,
+            },
+        }
+    }
+
+    /// Keep the continuation on the heap through execution and suspension.
+    /// In particular a worker need not reserve a second Script for the result.
+    pub fn advance_boxed(mut self: Box<Self>, fs: &mut dyn Workspace) -> Step<Box<Script>> {
+        match self.poll(fs) {
+            core::ops::ControlFlow::Break(out) => Step::Done(self.session, out),
+            core::ops::ControlFlow::Continue(nanoseconds) => Step::Sleep {
+                script: self,
+                nanoseconds,
+            },
+        }
+    }
+
+    fn poll(&mut self, fs: &mut dyn Workspace) -> core::ops::ControlFlow<Output, u64> {
         let mut ctx = Context {
             fs,
             session: &mut self.session,
@@ -279,14 +301,11 @@ impl Script {
         let out = ctx.resume_block(&self.tokens, &mut input, Some(&mut self.cursor), false);
         self.fuel = ctx.left;
         if let Some(nanoseconds) = ctx.delay.filter(|n| *n > 0) {
-            return Step::Sleep {
-                script: self,
-                nanoseconds,
-            };
+            return core::ops::ControlFlow::Continue(nanoseconds);
         }
         let out = out.unwrap_or_else(|e| Output::error(1, e));
         self.session.status = out.status;
-        Step::Done(self.session, out)
+        core::ops::ControlFlow::Break(out)
     }
 }
 

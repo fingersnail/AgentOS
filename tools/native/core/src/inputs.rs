@@ -24,6 +24,7 @@ impl Imports {
         }
         let mut part = String::new();
         let mut package = false;
+        let mut roots = 0..self.roots.len();
         for field in name.split('.') {
             if !part.is_empty() {
                 part.push('.');
@@ -31,7 +32,8 @@ impl Imports {
             part.push_str(field);
             let stem = part.replace('.', "/");
             package = false;
-            'search: for root in &self.roots {
+            'search: for index in roots.clone() {
+                let root = &self.roots[index];
                 for (suffix, is_package) in [("/__init__.py", true), (".py", false)] {
                     self.lookups += 1;
                     if self.lookups > 4096 {
@@ -40,6 +42,9 @@ impl Imports {
                     if let Ok(p) = ctx.path(&format!("{root}/{stem}{suffix}"))
                         && ctx.fs.stat(&p)?.is_some_and(|s| !s.dir)
                     {
+                        // A regular package owns its children. A matching
+                        // directory later on sys.path cannot supply them.
+                        roots = index..index + 1;
                         package = is_package;
                         let parent = if package {
                             &part
@@ -120,7 +125,6 @@ impl Imports {
 impl Context<'_> {
     pub(super) fn python_inputs(
         &mut self,
-        argv: &[String],
         opts: &wagent_native_language::PythonOptions,
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
@@ -128,46 +132,41 @@ impl Context<'_> {
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         // The interpreter owns option parsing, including grouped flags,
         // the end of options marker and the script/console distinction.
-        let mut args = argv[opts.index..].iter().map(String::as_str);
+        use wagent_native_language::PythonInput::*;
         let mut imports = Imports::default();
-        let main = args.next();
         let mut staged = BTreeMap::new();
         let cwd = &self.session.cwd;
-        if let Some(f) = main.filter(|f| *f != "-" && (opts.literal || !f.starts_with('-'))) {
-            let p = self.path(f)?;
-            imports.roots.push(parent(&p).into());
+        let script_dir = if let File(file) = opts.input {
+            let p = self.path(file)?;
+            let dir = parent(&p).to_string();
             imports.pending.insert(p, String::new());
+            Some(dir)
         } else {
-            imports.roots.push(cwd.clone());
-        }
-        if !opts.ignore_env
-            && let Some(p) = self.session.env.get("PYTHONPATH")
-        {
-            for dir in p.split(':').take(16) {
-                if let Ok(root) = resolve(cwd, if dir.is_empty() { cwd } else { dir }) {
-                    imports.roots.push(root);
-                }
+            None
+        };
+        for dir in opts.search_roots(cwd, script_dir.as_deref(), &self.session.env) {
+            if imports.roots.len() == 18 {
+                return Err("Python search path limit".into());
+            }
+            if let Ok(root) = resolve(cwd, dir) {
+                imports.roots.push(root);
             }
         }
-        if !opts.no_site {
-            imports.roots.push(resolve(cwd, ".native/site-packages")?);
-        }
-        let inline = match main {
-            Some("-c") if !opts.literal => args.next().unwrap_or("").as_bytes(),
-            None | Some("-") => stdin,
-            Some("-m") if !opts.literal => {
-                let name = args.next().unwrap_or("");
+        let inline = match opts.input {
+            Code(code) => code.as_bytes(),
+            Stdin(_) => stdin,
+            Module(name) => {
                 if imports.module(self, name)? {
                     imports.module(self, &format!("{name}.__main__"))?;
                 }
                 &[][..]
             }
-            _ => &[][..],
+            File(_) | Compile | Version | Unknown(_) | Missing(_) => &[][..],
         };
         self.python_hints(inline, "", paths, &mut imports)?;
         // With -i, startup and the following console share one interpreter.
         // The stdin-only form has already accounted for the console above.
-        if opts.interactive && !matches!(main, None | Some("-")) {
+        if opts.interactive && matches!(opts.input, Code(_) | Module(_) | File(_)) {
             self.python_hints(stdin, "", paths, &mut imports)?;
         }
         let mut total = stdin.len();

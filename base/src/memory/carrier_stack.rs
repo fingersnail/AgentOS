@@ -9,7 +9,7 @@ use crate::{
 use core::sync::atomic::{AtomicU64, Ordering::*};
 use iface_platform::Locked;
 
-const PAGES: usize = Stack::USABLE_BYTES / PAGE;
+const PAGES: usize = CarrierStack::USABLE_BYTES / PAGE;
 const LANE: usize = CAPACITY + 1;
 const SLOTS: usize = LANE * smp::MAX_CPUS;
 const SLOT_BITS: u64 = u64::MAX >> (u64::BITS as usize - LANE);
@@ -85,7 +85,7 @@ pub(super) fn reclaim() {
             let slot = lane * LANE + bit;
             let physical = direct::unmap_carrier(slot * (PAGES + 1) + 1, PAGES);
             POOL.with(|pool| {
-                FRAMES.with(|f| f.mark(physical as u64, Stack::USABLE_BYTES as u64, true));
+                FRAMES.with(|f| f.mark(physical as u64, CarrierStack::USABLE_BYTES as u64, true));
                 pool.occupied[lane] &= !(1 << bit);
             });
         }
@@ -94,6 +94,15 @@ pub(super) fn reclaim() {
 
 pub(crate) struct CarrierStack(usize);
 impl CarrierStack {
+    // A native-tools worker can enter a database parser from the shell and
+    // an interpreter in one turn. Keep the guard and charge the entire slot.
+    // Boot and privilege stacks are independent of this build option.
+    pub(crate) const USABLE_BYTES: usize = if cfg!(feature = "native-tool-stacks") {
+        128 * 1024
+    } else {
+        Stack::USABLE_BYTES
+    };
+
     fn take_idle(lane: usize) -> Option<Self> {
         IDLE[lane]
             .0
@@ -208,7 +217,7 @@ pub(super) mod measurement {
         fn emit(phase: &'static str, ns: u64, heap: u64) {
             let (slots, peak, tail) =
                 POOL.with(|p| (p.slots(), p.peak.unwrap_or(0), p.extent.len()));
-            let bytes = slots * Stack::USABLE_BYTES + tail;
+            let bytes = slots * CarrierStack::USABLE_BYTES + tail;
             let cached: u32 = IDLE
                 .iter()
                 .map(|lane| lane.0.load(Relaxed).count_ones())

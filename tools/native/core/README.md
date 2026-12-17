@@ -88,6 +88,16 @@ gateway feeds native commands the original shell text and attaches no
 Linux toolbox to this guest. Stream steps continue to use `work.run_file`.
 The default build and replay path keep the existing launcher.
 
+The native-tools feature also selects guarded 128 KiB scheduler stacks
+for this image. A shell can enter the interpreter and the SQL parser in
+the same turn. All carriers share one pool, so in a release image each
+allocated slot costs 64 KiB more, including idle slots until reclamation.
+The pool still obtains memory in 2 MiB extents when available. Boot and
+privilege stacks, guest RAM, command limits and deadlines are unchanged.
+The worker keeps the compiled script boxed across waits and returns from
+file discovery before entering a package. A guard page detects overflow,
+but cannot recover an arbitrary fault in Rust library code.
+
 The shell supports read-only integer expansion with `$((expression))`.
 It accepts decimal, octal and hexadecimal integers, numeric shell and
 positional parameters, parentheses, unary signs, arithmetic, bitwise,
@@ -254,7 +264,13 @@ file operations and module names. The worker checks search, owner permissions
 and byte limits, then validates deltas against the current workspace. It does
 not scan the directory tree. Literal import hints follow regular packages,
 relative modules and package entry points in the interpreter's search order,
-including grouped options such as `-BuSE`. With `-i` the startup input and
+including grouped flags and attached code or module names. The worker
+uses the same parsed command for input discovery and execution. Search
+is limited to 18 roots including the script directory and optional site
+directory. A regular package restricts descendant lookup to its own root.
+File discovery returns before VM execution so a nested query does not
+retain temporary dependency sets and parser frames on the activity stack.
+With `-i` the startup input and
 finite console transcript share the same sparse view and lookup limits.
 A cyclic import loads each source into the adapter
 once. The limits are 128 sources, 4096 module path probes and 256 hints.

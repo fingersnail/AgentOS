@@ -311,6 +311,30 @@ impl Context<'_> {
                 );
             }
         }
+        if !owns(name) {
+            if let Some(path) = redirect
+                && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
+            {
+                return Ok(output);
+            }
+            return Ok(self
+                .external(argv, stdin)?
+                .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))));
+        }
+        self.core_command(name, cmd, a, stdin, redirect)
+    }
+
+    // File utilities and job control have substantial local state. Keep
+    // those frames off the call chain of other packages and their VMs.
+    #[inline(never)]
+    fn core_command(
+        &mut self,
+        name: &str,
+        cmd: &str,
+        a: &[String],
+        stdin: &mut Input<'_>,
+        redirect: Option<&str>,
+    ) -> Result<Output> {
         let mut out = vec![];
         match name {
             "sh" | "bash" => return self.interpreter(cmd, a, stdin),
@@ -724,16 +748,7 @@ impl Context<'_> {
                     out.extend(format!("{f}: {kind}\n").bytes())
                 }
             }
-            _ => {
-                if let Some(path) = redirect
-                    && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
-                {
-                    return Ok(output);
-                }
-                return Ok(self
-                    .external(argv, stdin)?
-                    .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))));
-            }
+            _ => return Ok(self.launch_error(127, cmd, "command not found")),
         }
         Ok(Output::bytes(out))
     }

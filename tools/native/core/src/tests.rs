@@ -786,6 +786,34 @@ fn waiting_for_a_child_keeps_expansions_and_redirects_across_suspension() {
 }
 
 #[test]
+fn boxed_worker_resumes_the_same_script_and_session_after_sleep() {
+    let mut fs = Memory::default();
+    fs.load(&mut NativeRequest {
+        cwd: "/w".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let script = alloc::boxed::Box::new(Script::new(
+        Session::new("/w").unwrap(),
+        "export N=19; echo before >> calls; sleep 0.001; python3 -Bc 'import os; print(os.getenv(\"N\"))'; cat calls",
+    ).unwrap());
+    let Step::Sleep {
+        script,
+        nanoseconds,
+    } = script.advance_boxed(&mut fs)
+    else {
+        panic!()
+    };
+    assert_eq!(nanoseconds, 1_000_000);
+    let Step::Done(session, out) = script.advance_boxed(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(session.env["N"], "19");
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stdout, b"19\nbefore\n");
+}
+
+#[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
     fs.load(&mut NativeRequest {
@@ -1007,6 +1035,29 @@ fn sh(cmd: &str) -> Value {
     let req = json!({"v":1,"argv":["sh","-c",cmd],"cwd":"/w","env":{"V":"two words"},"files":{"/w/start":{"mode":420,"data_b64":B64.encode("#!/bin/bash\necho \"$V\"")}}});
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
+#[test]
+fn python_selection_preserves_attached_options_and_package_boundaries() {
+    let result = sh(r#"mkdir -p x/pkg y/pkg
+touch x/pkg/__init__.py y/pkg/private.py
+chmod 000 y/pkg/private.py
+echo 'value=37' > x/pkg/source.py
+echo 'print(51)' > ./-script
+echo 'print(29)' > x/driver.py
+export PYTHONPATH=x:y
+python3 -Bc'from pkg import source; print(source.value)' &&
+python3 -Bm driver &&
+python3 -- -script &&
+python3 -Bc 'try:
+    import pkg.private
+except ModuleNotFoundError:
+    print("missing")'"#);
+    assert_eq!(result["status"], 0, "{result}");
+    assert_eq!(result["stdout_b64"], B64.encode("37\n29\n51\nmissing\n"));
+    let result = sh("python3 -Bc");
+    assert_ne!(result["status"], 0, "{result}");
+    assert_ne!(result["stderr_b64"], "");
+}
+
 #[test]
 fn python_cache_tracks_stdin_sources_and_existing_permissions() {
     let result = sh(

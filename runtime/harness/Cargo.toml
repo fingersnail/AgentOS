@@ -28,5 +28,5 @@ agent-services = { path = "../install" }
 iface-serial.workspace = true
 
 [features]
-native-tools = ["dep:wagent-native-core"]
+native-tools = ["dep:wagent-native-core", "agent-base/native-tool-stacks"]
 observations = []

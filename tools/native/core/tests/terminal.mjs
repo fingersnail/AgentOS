@@ -137,6 +137,16 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  // Exercise the full shell -> worker -> interpreter -> SQL stack.
+  completed(yield run(`cat >group.py <<'PY'
+import duckdb, pandas as pd
+f=pd.DataFrame({'g':['z','m','z'],'v':[2,7,4]})
+c=duckdb.connect()
+c.register('samples',f)
+q='WITH t AS (SELECT g,SUM(v) AS total FROM samples GROUP BY g), s AS (SELECT g,ROW_NUMBER() OVER(ORDER BY total DESC) AS pos FROM t) SELECT g FROM s WHERE pos=1'
+print(c.execute(q).df()['g'][0])
+PY
+python3 group.py`),0,'m\n');
   completed(yield run(`echo 'printf "%s\\n" "$(($1 * 4 + 3))"' > number.sh
 sh number.sh 13 > computed && /bin/busybox grep -Fq '55' computed &&
 chmod 0510 computed && stat -c '%s %a' computed`),0,'3 510\n');
@@ -288,7 +298,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,31,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,32,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

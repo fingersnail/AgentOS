@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+native-tool-stacks = []
 profiling = []
 diagnostics = ["profiling"]
 heap-callers = ["profiling"]
