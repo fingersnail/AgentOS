@@ -115,11 +115,7 @@ impl Linux {
     }
 
     pub(super) fn mode(&self, env: &ObjectId, path: &str, region: Option<&Region>) -> Sys<u16> {
-        let default = match region {
-            Some(r) if readonly::is(&r.object.kind) => 0o555,
-            Some(_) => 0o777,
-            None => 0o755,
-        };
+        let default = iface_harness::BoundFiles::default_mode(self, region);
         Ok(self
             .env
             .file_mode(env, path)

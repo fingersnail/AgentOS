@@ -227,20 +227,14 @@ impl Workspace for View<'_> {
     }
     fn stat(&self, p: &str) -> CmdResult<Option<Stat>> {
         let env = self.cli.s.env.as_ref();
-        let (dir, len) = if p == "/" {
-            (true, 0)
+        let files = self.cli.files.get().ok_or("unbound file service")?;
+        let region = if p == "/" {
+            None
         } else {
             match env.observe_native_file(self.env(), p).map_err(reason)? {
-                FileEntry::Directory => (true, 0),
+                FileEntry::Directory => None,
                 FileEntry::File(b) => match b.target {
-                    Target::Region(r) => (
-                        false,
-                        self.cli
-                            .files
-                            .get()
-                            .ok_or("unbound file service")?
-                            .logical_size(&r) as usize,
-                    ),
+                    Target::Region(r) => Some(r),
                     Target::Open(_) => return Ok(None),
                     _ => return Err("not a region".into()),
                 },
@@ -250,8 +244,15 @@ impl Workspace for View<'_> {
         let mode = env
             .file_mode(self.env(), p)
             .map_err(reason)?
-            .unwrap_or(if dir { 0o777 } else { 0o666 });
-        Ok(Some(Stat { dir, mode, len }))
+            .unwrap_or_else(|| files.default_mode(region.as_ref()));
+        let len = region
+            .as_ref()
+            .map_or(0, |r| files.logical_size(r) as usize);
+        Ok(Some(Stat {
+            dir: region.is_none(),
+            mode,
+            len,
+        }))
     }
     fn snapshot(&self, p: &str) -> CmdResult<Option<alloc::rc::Rc<dyn wagent_native_core::Pages>>> {
         match self.file(p, FileOperation::Read)? {

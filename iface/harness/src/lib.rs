@@ -156,6 +156,11 @@ pub enum FileResult {
 
 /// File tools and shell descriptors use the same view, permissions and EOF.
 pub trait BoundFiles: Send + Sync {
+    /// Fallback for an entry with no explicit permission metadata.
+    /// None denotes a directory, including the root of the private view.
+    fn default_mode(&self, region: Option<&iface_environment::Region>) -> u16 {
+        if region.is_some() { 0o666 } else { 0o755 }
+    }
     fn logical_size(&self, region: &iface_environment::Region) -> u64 {
         region.length
     }

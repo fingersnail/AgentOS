@@ -74,6 +74,9 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  const root = yield run('ls -ld /');
+  assert.equal(root.exit_code,0);
+  assert.match(root.text,/^drwxr-xr-x\s/);
   completed(yield ['file_write',['/tmp/created','first']],0,'');
   const created = yield run('ls -l /tmp/created && chmod 0700 /tmp/created');
   assert.equal(created.exit_code,0);
@@ -135,7 +138,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,11,5,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,3,12,5,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

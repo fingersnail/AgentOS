@@ -59,6 +59,14 @@ fn file_error(cmd: &FileCommand, writing: bool, errno: i32) -> iface_harness::Fi
 }
 
 impl iface_harness::BoundFiles for Linux {
+    fn default_mode(&self, region: Option<&iface_environment::Region>) -> u16 {
+        match region {
+            Some(r) if readonly::is(&r.object.kind) => 0o555,
+            Some(_) => 0o777,
+            None => 0o755,
+        }
+    }
+
     fn logical_size(&self, region: &iface_environment::Region) -> u64 {
         iface_harness::FileMetadata::committed_len(self, region)
     }
