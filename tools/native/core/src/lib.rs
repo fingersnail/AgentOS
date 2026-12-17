@@ -13,6 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 mod clock;
 mod commands;
+mod files;
 mod packages;
 mod shell;
 pub const MAX_BYTES: usize = 1024 * 1024;
@@ -32,6 +33,12 @@ pub trait Workspace {
     fn mkdir(&mut self, path: &str, mode: u16) -> Result<()>;
     fn chmod(&mut self, path: &str, mode: u16) -> Result<()>;
     fn remove(&mut self, path: &str) -> Result<()>;
+    fn rename(&mut self, _source: &str, _dest: &str) -> Result<()> {
+        Err("rename unavailable".into())
+    }
+    fn touch(&mut self, _path: &str) -> Result<()> {
+        Err("timestamps unavailable".into())
+    }
     fn cancelled(&self) -> bool {
         false
     }
@@ -66,6 +73,9 @@ pub struct Session {
     pub env: BTreeMap<String, String>,
     pub status: i32,
     pub umask: u16,
+    errexit: bool,
+    pipefail: bool,
+    nounset: bool,
 }
 impl Session {
     pub fn new(cwd: &str) -> Result<Self> {
@@ -75,6 +85,9 @@ impl Session {
             env: BTreeMap::new(),
             status: 0,
             umask: 0o022,
+            errexit: false,
+            pipefail: false,
+            nounset: false,
         })
     }
     pub fn run(&mut self, fs: &mut dyn Workspace, argv: &[String], stdin: &[u8]) -> Output {
@@ -325,6 +338,16 @@ impl Workspace for Memory {
         self.dirty.insert(p.into());
         Ok(())
     }
+    fn rename(&mut self, src: &str, dest: &str) -> Result<()> {
+        if self.dirs.contains_key(dest) {
+            return Err("destination is directory".into());
+        }
+        let file = self.files.remove(src).ok_or("expected regular file")?;
+        self.files.insert(dest.into(), file);
+        self.dirty.insert(src.into());
+        self.dirty.insert(dest.into());
+        Ok(())
+    }
     fn remove(&mut self, p: &str) -> Result<()> {
         self.dirs.remove(p);
         self.files.remove(p);
@@ -428,5 +451,7 @@ fn wire(request: &[u8], all: bool) -> Option<Vec<u8>> {
     .unwrap_or_else(|e| Output::error(2, e));
     Some(fs.finish(result))
 }
+#[cfg(all(test, target_os = "linux"))]
+mod differential;
 #[cfg(test)]
 mod tests;

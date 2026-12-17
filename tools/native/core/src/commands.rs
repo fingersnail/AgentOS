@@ -16,6 +16,20 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "chmod"
             | "ls"
             | "mkdir"
+            | "set"
+            | "rm"
+            | "rmdir"
+            | "touch"
+            | "mv"
+            | "cp"
+            | "find"
+            | "tree"
+            | "source"
+            | "."
+            | "which"
+            | "command"
+            | "umask"
+            | "view_image"
             | "test"
             | "["
             | "write_file"
@@ -214,6 +228,136 @@ impl Context<'_> {
                 [file, args @ ..] => return self.script_file(file, args, stdin, false),
             },
             "true" | ":" => {}
+            "set" => {
+                let mut it = a.iter();
+                if a.is_empty() {
+                    return Err("set: expected options".into());
+                }
+                while let Some(opt) = it.next() {
+                    let on = opt.starts_with('-');
+                    if opt.len() < 2 || !on && !opt.starts_with('+') {
+                        return Err("set: unsupported arguments".into());
+                    }
+                    for flag in opt[1..].chars() {
+                        match flag {
+                            'e' => self.session.errexit = on,
+                            'u' => self.session.nounset = on,
+                            'o' if it.next().map(String::as_str) == Some("pipefail") => {
+                                self.session.pipefail = on
+                            }
+                            _ => return Err("set: unsupported option".into()),
+                        }
+                    }
+                }
+            }
+            "rm" | "rmdir" | "touch" | "mv" | "cp" | "find" | "tree" | "view_image" => {
+                return self.files(name, a);
+            }
+            "source" | "." => {
+                let [file] = a else {
+                    return Err("expected one source file".into());
+                };
+                let src = self.read(&self.path(file)?)?;
+                let text = core::str::from_utf8(&src).map_err(|_| "invalid source")?;
+                if text.contains('\0') {
+                    return Err("binary source rejected".into());
+                }
+                return self.script(text, stdin);
+            }
+            "umask" => match a {
+                [] => out = format!("{:04o}\n", self.session.umask).into_bytes(),
+                [value] => {
+                    self.session.umask = u16::from_str_radix(value, 8)
+                        .ok()
+                        .filter(|n| *n <= 0o777)
+                        .ok_or("invalid mask")?
+                }
+                _ => return Err("invalid mask".into()),
+            },
+            "which" | "command" => {
+                let names = if name == "which" {
+                    a
+                } else if let [option, rest @ ..] = a
+                    && option == "-v"
+                {
+                    rest
+                } else if !a.is_empty() {
+                    return Ok(self.run(a, stdin));
+                } else {
+                    return Err("missing command".into());
+                };
+                let mut status = 0;
+                for tool in names {
+                    let builtin = matches!(
+                        tool.as_str(),
+                        "echo"
+                            | "printf"
+                            | "test"
+                            | "true"
+                            | "false"
+                            | "pwd"
+                            | "["
+                            | "umask"
+                            | "cd"
+                            | "export"
+                            | "set"
+                            | "unset"
+                            | "exit"
+                            | "."
+                            | "source"
+                            | "command"
+                            | ":"
+                    );
+                    if name == "command" && builtin {
+                        out.extend(format!("{tool}\n").bytes());
+                        continue;
+                    }
+                    let dirs = self
+                        .session
+                        .env
+                        .get("PATH")
+                        .map_or("/usr/bin:/bin", String::as_str);
+                    let mut found = false;
+                    for dir in dirs.split(':') {
+                        let p = if tool.contains('/') {
+                            self.path(tool)?
+                        } else {
+                            resolve(
+                                &self.session.cwd,
+                                &format!("{}/{tool}", if dir.is_empty() { "." } else { dir }),
+                            )?
+                        };
+                        if matches!(parent(&p), "/bin" | "/usr/bin")
+                            && owns(tool)
+                            && (!builtin
+                                || matches!(
+                                    tool.as_str(),
+                                    "echo" | "printf" | "pwd" | "[" | "true" | "false" | "test"
+                                ))
+                            || self.path(&p).is_ok()
+                                && self
+                                    .fs
+                                    .stat(&p)?
+                                    .is_some_and(|st| !st.dir && st.mode & 0o100 != 0)
+                        {
+                            out.extend(format!("{p}\n").bytes());
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        status = 1
+                    }
+                    if out.len() > MAX_BYTES {
+                        return Err("output limit".into());
+                    }
+                }
+                return Ok(Output {
+                    status,
+                    stdout: out,
+                    ..Default::default()
+                });
+            }
             "date" => {
                 let seconds = self.fs.unix_time().ok_or("UTC clock unavailable")?;
                 out = super::clock::date(seconds, a)?.into_bytes();
@@ -235,8 +379,29 @@ impl Context<'_> {
                 });
             }
             "echo" => {
-                let no = a.first().is_some_and(|x| x == "-n");
-                out = a[usize::from(no)..].join(" ").into_bytes();
+                let (mut no, mut escape, mut i) = (false, false, 0);
+                for opt in a {
+                    let Some(flags) = opt.strip_prefix('-') else {
+                        break;
+                    };
+                    if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'e' | 'E' | 'n')) {
+                        break;
+                    }
+                    for c in flags.chars() {
+                        if c == 'n' {
+                            no = true
+                        } else {
+                            escape = c == 'e'
+                        }
+                    }
+                    i += 1
+                }
+                let text = a[i..].join(" ");
+                out = if escape {
+                    print(&[text.replace('%', "%%")])?
+                } else {
+                    text.into_bytes()
+                };
                 if !no {
                     out.push(b'\n')
                 }
@@ -289,7 +454,9 @@ impl Context<'_> {
             }
             "cat" => {
                 let show = a.first().is_some_and(|x| x == "-A");
-                let files = &a[usize::from(show)..];
+                let numbered = a.first().is_some_and(|x| x == "-n");
+                let mut line = 0;
+                let files = &a[usize::from(show || numbered)..];
                 for f in files
                     .iter()
                     .map(String::as_str)
@@ -303,7 +470,16 @@ impl Context<'_> {
                     if data.len() + out.len() > MAX_BYTES {
                         return Err("output limit".into());
                     }
-                    if show {
+                    if numbered {
+                        for row in data.split_inclusive(|b| *b == b'\n') {
+                            line += 1;
+                            out.extend(format!("{line:6}\t").bytes());
+                            out.extend(row);
+                            if out.len() > MAX_BYTES {
+                                return Err("output limit".into());
+                            }
+                        }
+                    } else if show {
                         for b in data {
                             match b {
                                 b'\n' => out.extend(b"$\n"),

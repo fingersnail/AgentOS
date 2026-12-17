@@ -156,6 +156,42 @@ impl Workspace for View<'_> {
         self.check()?;
         self.cli.s.env.chmod(self.env(), p, mode).map_err(reason)
     }
+    fn rename(&mut self, from: &str, to: &str) -> CmdResult<()> {
+        self.check()?;
+        self.cli
+            .s
+            .env
+            .rename_path(self.env(), from, to)
+            .map_err(reason)
+    }
+    fn touch(&mut self, path: &str) -> CmdResult<()> {
+        self.check()?;
+        use iface_environment::{FileTime, FileTimeEdit, FileTimeTarget};
+        let (unix, base) = self
+            .cli
+            .s
+            .env
+            .file_time_origin()
+            .ok_or("clock unavailable")?;
+        let ns = unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base));
+        let now = FileTime {
+            seconds: (ns / 1_000_000_000) as _,
+            nanoseconds: (ns % 1_000_000_000) as u32,
+        };
+        self.cli
+            .s
+            .env
+            .set_file_times(
+                self.env(),
+                FileTimeTarget::Path(path),
+                FileTimeEdit {
+                    accessed: Some(now),
+                    modified: Some(now),
+                    changed: now,
+                },
+            )
+            .map_err(reason)
+    }
     fn remove(&mut self, p: &str) -> CmdResult<()> {
         self.check()?;
         if self.stat(p)?.is_some_and(|s| s.dir) {

@@ -6,6 +6,12 @@ enum Token {
     Here(String, bool),
 }
 use Token::*;
+#[derive(Clone)]
+enum Sink {
+    Stdout,
+    Stderr,
+    File(String, bool),
+}
 // Bodies start after the entire command line. The delimiter undergoes quote
 // removal only; any quoted character suppresses expansion in its body.
 fn documents<'a>(mut rest: &'a str, tokens: &mut [Token]) -> Result<&'a str> {
@@ -96,11 +102,11 @@ fn lex(src: &str) -> Result<Vec<Token>> {
                 continue;
             }
             let op = [
-                "2>&1", "2>>", "2>", "&&", "||", ">>", "<<-", "<<", ";", "|", "<", ">", "\n", "&",
-                "(", ")",
+                "2>&1", "1>&2", ">&2", "2>>", "2>", "&&", "||", ">>", "<<-", "<<", ";", "|", "<",
+                ">", "\n", "&", "(", ")",
             ]
             .into_iter()
-            .find(|o| rest.starts_with(o) && (!o.starts_with('2') || word.is_empty()));
+            .find(|o| rest.starts_with(o) && (!o.starts_with(['2', '1']) || word.is_empty()));
             if ch.is_whitespace() || op.is_some() {
                 if !word.is_empty() {
                     tokens.push(Word(core::mem::take(&mut word)))
@@ -247,7 +253,17 @@ impl Context<'_> {
                     raw = &raw[n..];
                     key
                 };
-                if key.is_empty() {
+                let (key, default) = key
+                    .split_once(":-")
+                    .map_or((key, None), |(k, v)| (k, Some(v)));
+                if let Some(def) = default
+                    && self.session.env.get(key).is_none_or(|v| v.is_empty())
+                {
+                    if def.contains(['$', '`']) {
+                        return Err("nested parameter default unsupported".into());
+                    }
+                    out.push_str(def);
+                } else if key.is_empty() {
                     out.push('$')
                 } else if key == "PWD" {
                     out.push_str(&self.session.cwd)
@@ -255,6 +271,8 @@ impl Context<'_> {
                     out.push_str(v)
                 } else if !ident(key) && !key.bytes().all(|b| b.is_ascii_digit()) {
                     return Err("unsupported parameter".into());
+                } else if self.session.nounset {
+                    return Err(format!("{key}: unbound variable"));
                 }
             }
             if out.len() > MAX_BYTES {
@@ -266,20 +284,27 @@ impl Context<'_> {
     fn simple(&mut self, t: &[Token], stdin: &[u8]) -> Result<(Output, bool)> {
         let mut args = vec![];
         let mut input = None;
-        let mut dst = None;
-        let mut err = None;
-        let mut merge = false;
+        let mut dst = Sink::Stdout;
+        let mut err = Sink::Stderr;
         let mut it = t.iter();
         let mut bytes = 0usize;
         while let Some(a) = it.next() {
             match a {
                 Word(w) => {
                     let val = self.expand(w)?;
-                    bytes += val.len();
-                    if bytes > MAX_BYTES || args.len() >= MAX_ARGS {
+                    let values = if !w.contains(['\'', '"', '\\'])
+                        && val.contains(['*', '?'])
+                        && !val.contains('=')
+                    {
+                        self.glob(&val)?
+                    } else {
+                        vec![val]
+                    };
+                    bytes += values.iter().map(String::len).sum::<usize>();
+                    if bytes > MAX_BYTES || args.len() + values.len() > MAX_ARGS {
                         return Err("argument limit".into());
                     }
-                    args.push(val)
+                    args.extend(values)
                 }
                 Op("<<" | "<<-") => {
                     let Some(Here(body, expand)) = it.next() else {
@@ -292,7 +317,8 @@ impl Context<'_> {
                     });
                 }
                 Here(..) => return Err("unexpected here-document".into()),
-                Op("2>&1") => merge = true,
+                Op("2>&1") => err = dst.clone(),
+                Op("1>&2" | ">&2") => dst = err.clone(),
                 Op(op @ (">" | ">>" | "2>" | "2>>" | "<")) => {
                     let Some(Word(w)) = it.next() else {
                         return Err("missing redirect operand".into());
@@ -311,9 +337,9 @@ impl Context<'_> {
                             self.write(&p, &[], false)?
                         }
                         if op.starts_with('2') {
-                            err = Some((p, append))
+                            err = Sink::File(p, append)
                         } else {
-                            dst = Some((p, append))
+                            dst = Sink::File(p, append)
                         }
                     }
                 }
@@ -344,34 +370,160 @@ impl Context<'_> {
                 }
             }
         }
-        if merge {
-            output.stdout.append(&mut output.stderr)
-        }
-        for (target, data) in [(dst, &mut output.stdout), (err, &mut output.stderr)] {
-            if let Some((p, append)) = target {
-                if p != "/dev/null" {
-                    self.write(&p, data, append)?
+        let mut written = None;
+        let stdout = core::mem::take(&mut output.stdout);
+        let stderr = core::mem::take(&mut output.stderr);
+        for (target, mut data) in [(dst, stdout), (err, stderr)] {
+            match target {
+                Sink::Stdout => output.stdout.append(&mut data),
+                Sink::Stderr => output.stderr.append(&mut data),
+                Sink::File(p, append) if p != "/dev/null" => {
+                    self.write(&p, &data, append || written.as_ref() == Some(&p))?;
+                    written = Some(p);
                 }
-                data.clear()
+                _ => {}
             }
         }
         Ok((output, quit))
     }
     pub(super) fn script(&mut self, src: &str, stdin: &[u8]) -> Result<Output> {
-        let tokens = lex(src)?;
+        self.block(&lex(src)?, stdin)
+    }
+    // Loop bodies reuse the parsed tokens and share the same fuel and output
+    // limits as their parent. An empty body must consume fuel too.
+    fn for_loop(&mut self, t: &[Token], stdin: &[u8], run: bool) -> Result<(usize, Output)> {
+        let [Word(_), Word(key), Word(kw), ..] = t else {
+            return Err("invalid for loop".into());
+        };
+        if !ident(key) || kw != "in" {
+            return Err("expected for NAME in".into());
+        }
+        let mut i = 3;
+        let mut words = vec![];
+        let mut bytes = 0;
+        while let Some(Word(w)) = t.get(i) {
+            if run {
+                let value = self.expand(w)?;
+                let values = if w.contains(['\'', '"', '\\']) {
+                    vec![value]
+                } else {
+                    self.glob(&value)?
+                };
+                bytes += values.iter().map(String::len).sum::<usize>();
+                if bytes > MAX_BYTES || words.len() + values.len() > MAX_ARGS {
+                    return Err("loop argument limit".into());
+                }
+                words.extend(values);
+            }
+            i += 1;
+        }
+        while t.get(i) == Some(&Op(";")) {
+            i += 1
+        }
+        if !matches!(t.get(i),Some(Word(w)) if w=="do") {
+            return Err("missing do".into());
+        }
+        i += 1;
+        let start = i;
+        let mut depth = 1;
+        while i < t.len() {
+            if (i == start || t[i - 1] == Op(";"))
+                && let Word(w) = &t[i]
+            {
+                if w == "for" {
+                    depth += 1
+                }
+                if w == "done" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if i == t.len() {
+            return Err("missing done".into());
+        }
+        let mut out = Output::default();
+        for value in words {
+            if self.left == 0 || self.depth >= 8 {
+                return Err("loop limit".into());
+            }
+            self.left -= 1;
+            if self.fs.cancelled() {
+                return Ok((i + 1, Output::error(130, "cancelled")));
+            }
+            self.session.env.insert(key.clone(), value);
+            self.depth += 1;
+            let part = self.block(&t[start..i], stdin);
+            self.depth -= 1;
+            let mut part = part?;
+            out.stdout.append(&mut part.stdout);
+            out.stderr.append(&mut part.stderr);
+            if out.stdout.len() + out.stderr.len() > MAX_BYTES {
+                return Err("output limit".into());
+            }
+            out.status = part.status;
+            if self.session.errexit && out.status != 0 {
+                break;
+            }
+        }
+        Ok((i + 1, out))
+    }
+    fn block(&mut self, tokens: &[Token], stdin: &[u8]) -> Result<Output> {
         let mut out = Output::default();
         let mut flow = ";";
         let mut pipe = None;
+        let mut pipe_error = 0;
         let mut branches: Vec<(bool, bool, bool)> = vec![];
         let mut active = true;
         let mut i = 0;
         while i < tokens.len() {
+            if self.fs.cancelled() {
+                return Ok(Output::error(130, "cancelled"));
+            }
+            if self.session.env.len() > MAX_ARGS
+                || self
+                    .session
+                    .env
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>()
+                    > MAX_BYTES
+            {
+                return Err("environment limit".into());
+            }
             if tokens[i] == Op(";") {
                 i += 1;
                 continue;
             }
             if let Word(w) = &tokens[i] {
                 match w.as_str() {
+                    "for" => {
+                        let run = active
+                            && match flow {
+                                "&&" => self.session.status == 0,
+                                "||" => self.session.status != 0,
+                                _ => true,
+                            };
+                        let (taken, mut part) = self.for_loop(&tokens[i..], stdin, run)?;
+                        i += taken;
+                        if run {
+                            self.session.status = part.status;
+                            out.status = part.status;
+                            out.stdout.append(&mut part.stdout);
+                            out.stderr.append(&mut part.stderr);
+                            if out.stdout.len() + out.stderr.len() > MAX_BYTES {
+                                return Err("output limit".into());
+                            }
+                            if self.session.errexit && out.status != 0 {
+                                return Ok(out);
+                            }
+                        }
+                        flow = ";";
+                        continue;
+                    }
                     "if" => {
                         branches.push((active, false, false));
                         i += 1;
@@ -387,7 +539,11 @@ impl Context<'_> {
                     }
                     "else" => {
                         let b = branches.last().ok_or("unexpected else")?;
+                        if !b.2 {
+                            return Err("unexpected else".into());
+                        }
                         active = b.0 && !b.1;
+                        branches.last_mut().unwrap().1 = true;
                         i += 1;
                         continue;
                     }
@@ -397,6 +553,10 @@ impl Context<'_> {
                             return Err("missing then".into());
                         }
                         active = b.0;
+                        if active && !b.1 {
+                            self.session.status = 0;
+                            out.status = 0;
+                        }
                         i += 1;
                         continue;
                     }
@@ -425,9 +585,23 @@ impl Context<'_> {
                 }
             {
                 let incoming: Option<Vec<u8>> = pipe.take();
+                let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
                 let (mut r, exit) = self
                     .simple(&tokens[start..i], incoming.as_deref().unwrap_or(stdin))
                     .unwrap_or_else(|e| (Output::error(1, e), false));
+                let exit = exit && isolated.is_none();
+                if let Some(old) = isolated {
+                    *self.session = old;
+                }
+                if next == "|" && r.status != 0 {
+                    pipe_error = r.status;
+                }
+                if next != "|" {
+                    if r.status == 0 && self.session.pipefail {
+                        r.status = pipe_error;
+                    }
+                    pipe_error = 0;
+                }
                 self.session.status = r.status;
                 out.status = r.status;
                 out.stderr.append(&mut r.stderr);
@@ -436,7 +610,14 @@ impl Context<'_> {
                 } else {
                     out.stdout.append(&mut r.stdout)
                 }
-                if exit || r.status == 125 || r.status == 130 {
+                if exit
+                    || self.left == 0
+                    || self.fs.cancelled()
+                    || (self.session.errexit
+                        && r.status != 0
+                        && next == ";"
+                        && branches.last().is_none_or(|b| b.2))
+                {
                     return Ok(out);
                 }
                 if out.stdout.len() + out.stderr.len() > MAX_BYTES {

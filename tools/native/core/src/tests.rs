@@ -1,5 +1,41 @@
 use super::*;
 use serde_json::{Value, json};
+#[test]
+fn loops_and_file_filters() {
+    let r = sh(
+        "set -eu; for f in 'file a' fileB; do echo ok > \"$f\"; done; find . -name 'file*' -size 3c; if false; then exit 1; fi",
+    );
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("./file a\n./fileB\n"));
+    assert_eq!(
+        sh("echo \"${X:-safe}\"; umask 077; touch secret")["writes"]["/w/secret"]["mode"],
+        384
+    );
+    assert_ne!(sh("for i in a b; do echo \"$i\"")["status"], 0);
+}
+#[test]
+fn files_and_wildcards() {
+    let r =
+        sh("mkdir a && cp start a/x && mv a/x a/y && cat a/* && find . -name y -type f && rm -r a");
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("#!/bin/bash\necho \"$V\"./a/y\n")
+    );
+    assert_ne!(sh("rm -rf /")["status"], 0);
+    assert_ne!(sh("mkdir sub; cp start sub; rmdir sub")["status"], 0);
+}
+#[test]
+fn descriptors_and_pipe_status() {
+    let r = sh("echo notice >&2; cat nope 2>&1 >tmp; cat tmp");
+    assert_eq!(r["stderr_b64"], B64.encode("notice\n"));
+    assert!(!r["stdout_b64"].as_str().unwrap().is_empty());
+    assert_eq!(sh("set -euo pipefail; false | cat; echo bad")["status"], 1);
+    assert_eq!(
+        sh("exit 9 | true; printf done")["stdout_b64"],
+        B64.encode("done")
+    );
+}
 fn sh(cmd: &str) -> Value {
     let req = json!({"v":1,"argv":["sh","-c",cmd],"cwd":"/w","env":{"V":"two words"},"files":{"/w/start":{"mode":420,"data_b64":B64.encode("#!/bin/bash\necho \"$V\"")}}});
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()

@@ -1,0 +1,67 @@
+//! Differential checks only. No host process API is linked into the guest.
+extern crate std;
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+#[test]
+fn bash_bytes_exit_mode_and_cwd() {
+    let dir = std::env::temp_dir().join(format!(
+        "native-command-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    for (i, src) in [
+        "printf '%s\\n' \"$V\" > dest; chmod +x dest; cat dest; exit 19",
+        "echo \"$V\"|cat >dest; printf 'diagnostic' >&2; cat dest",
+        "mkdir sub && cd sub; cat <<'E' > ../dest\n$V\nE\ncat ../dest",
+        "umask 027; for x in a b c; do printf '%s\\n' \"$x\" >> dest; done; test -s dest",
+        "printf '#!/bin/sh\\necho ran\\n' > dest; chmod 700 dest && ./dest",
+        "set -o pipefail; printf '%s' sample >dest; false | cat",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let host = dir.join(i.to_string());
+        fs::create_dir(&host).unwrap();
+        let value = format!("λ - value {i}");
+        let reference = Command::new("/bin/bash")
+            .current_dir(&host)
+            .env_clear()
+            .env("V", &value)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", &format!("umask 022; {src}")])
+            .output()
+            .unwrap();
+        let req = serde_json::json!({"v":1,"argv":["bash","-c",src],"cwd":"/w","env":{"V":value}});
+        let response: Response =
+            serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap();
+        assert_eq!(Some(response.status), reference.status.code(), "case {i}");
+        assert_eq!(
+            decode(&response.stdout_b64).unwrap(),
+            reference.stdout,
+            "case {i}"
+        );
+        assert_eq!(
+            decode(&response.stderr_b64).unwrap(),
+            reference.stderr,
+            "case {i}"
+        );
+        let file = &response.writes["/w/dest"];
+        let actual = host.join("dest");
+        assert_eq!(
+            file.mode as u32,
+            fs::metadata(&actual).unwrap().permissions().mode() & 0o7777,
+            "case {i}"
+        );
+        assert_eq!(
+            decode(&file.data_b64).unwrap(),
+            fs::read(actual).unwrap(),
+            "case {i}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
