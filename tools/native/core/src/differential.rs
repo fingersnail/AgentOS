@@ -51,6 +51,20 @@ fn bash_bytes_exit_mode_and_cwd() {
         "echo 's/cat/dog/g' >prog; echo cat | sed -fprog >dest; cat dest",
         "echo good > ./-file; grep -n -- good -file >dest; cat dest",
         "printf 'hi there\\nmore\\n' >rows; wc -l rows >dest; cat dest",
+        "echo seed >dest; false && if true; then echo bad; else echo worse; fi || echo ok; echo $?",
+        "echo seed >dest; true || if false; then true; fi; echo $?; if false; then false; elif true; then echo chosen; else exit 9; fi",
+        "set -e; echo seed >dest; if false; then echo bad; elif false; then exit 3; fi && echo survived",
+        "set -e; echo start >dest; if true; then false; echo kept >>dest; fi && cat dest",
+        "echo seed >dest; if true; then false; elif echo bad; then echo wrong; else exit 3; fi || echo fallback",
+        "echo seed >dest; if if false; then exit 1; fi; then echo nested; fi",
+        "set -eo pipefail; echo seed >dest; ! true | cat; echo $?; ! false | cat; echo $?",
+        "set -e; echo seed >dest; ! ! false; echo $?; ! true && echo wrong || cat dest",
+        "set -e; echo start >dest; for n in a b; do false; echo $n >>dest; done && cat dest",
+        "set -e; echo seed >dest; if for n in a; do false; done; then exit 9; else echo ok; fi",
+        "echo seed >dest; false && for x in one; do echo wrong; done || cat dest",
+        "echo seed >dest; if true; then echo inside; if false; then false; else echo nested; fi; fi && echo after",
+        "set -e; echo seed >dest; ! if true; then false; echo q; fi; echo $?; ! for x in y; do false; echo k; done; echo $?",
+        "echo seed >dest; false && ! if true; then echo bad; fi || echo ok; ! true && echo wrong || cat dest",
     ]
     .iter()
     .enumerate()

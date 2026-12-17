@@ -38,6 +38,7 @@ function* join() {
   assert.equal(done.activity,job.activity);
   completed(done,0,'head\nfirst\nsecond\n');
   assert.equal(done.version,2);
+  completed(yield run('set -eo pipefail; false && if true; then echo wrong; fi || echo skipped; if ! sleep .01; then exit 8; elif sleep .01; then echo awake; else exit 9; fi && ! false | cat; echo $?'),0,'skipped\nawake\n0\n');
   return 'joined';
 }
 function* input() {
@@ -175,7 +176,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,12,19,13,7,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,19,13,7,5,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

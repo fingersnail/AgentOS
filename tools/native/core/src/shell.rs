@@ -26,9 +26,68 @@ struct Cursor {
     out: Output,
     published: usize,
     flow: &'static str,
-    branches: Vec<(bool, bool, bool)>,
+    branches: Vec<Branch>,
     active: bool,
     index: usize,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Condition,
+    Then,
+    Else,
+}
+
+// A conditional is one operand of the surrounding AND/OR list. Preserve
+// its decision and the selected arm across timers and nested conditions.
+struct Branch {
+    parent: bool,
+    enabled: bool,
+    selected: bool,
+    phase: Phase,
+    tested: bool,
+    invert: bool,
+}
+
+fn accepts(flow: &str, status: i32) -> bool {
+    match flow {
+        "&&" => status == 0,
+        "||" => status != 0,
+        _ => true,
+    }
+}
+
+// Only a command-position keyword closes a compound command. Find the
+// operator before entering the body: "set -e" is suppressed for the whole
+// body when its result is tested by && or ||.
+fn compound_end(tokens: &[Token], open: &str, close: &str) -> Result<(usize, &'static str)> {
+    let mut depth = 0usize;
+    let mut start = true;
+    for (i, t) in tokens.iter().enumerate() {
+        match t {
+            Word(w, _) if start => {
+                if w == open {
+                    depth += 1;
+                } else if w == close {
+                    depth = depth.checked_sub(1).ok_or("unexpected keyword")?;
+                    if depth == 0 {
+                        let op = match tokens.get(i + 1) {
+                            None => ";",
+                            Some(Op(op @ ("&&" | "||" | ";"))) => *op,
+                            _ => return Err(format!("unsupported operator after {close}")),
+                        };
+                        if op != ";" && i + 2 >= tokens.len() {
+                            return Err("unfinished conditional list".into());
+                        }
+                        return Ok((i, op));
+                    }
+                }
+                start = matches!(w.as_str(), "if" | "then" | "elif" | "else" | "do" | "!");
+            }
+            _ => start = matches!(t, Op(";" | "&&" | "||" | "&" | "|")),
+        }
+    }
+    Err(format!("missing {close}"))
 }
 impl Default for Cursor {
     fn default() -> Self {
@@ -89,7 +148,7 @@ impl Script {
             combined: self.combined,
             delay: None,
         };
-        let out = ctx.resume_block(&self.tokens, b"", Some(&mut self.cursor));
+        let out = ctx.resume_block(&self.tokens, b"", Some(&mut self.cursor), false);
         self.fuel = ctx.left;
         if let Some(nanoseconds) = ctx.delay.filter(|n| *n > 0) {
             return Step::Sleep {
@@ -531,7 +590,7 @@ impl Context<'_> {
     }
     // Loop bodies reuse the parsed tokens and share the same fuel and output
     // limits as their parent. An empty body must consume fuel too.
-    fn for_loop(&mut self, t: &[Token], stdin: &[u8], run: bool) -> Result<(usize, Output)> {
+    fn for_loop(&mut self, t: &[Token], stdin: &[u8], run: bool, tested: bool) -> Result<Output> {
         let [Word(..), Word(key, _), Word(kw, _), ..] = t else {
             return Err("invalid for loop".into());
         };
@@ -561,26 +620,6 @@ impl Context<'_> {
         }
         i += 1;
         let start = i;
-        let mut depth = 1;
-        while i < t.len() {
-            if (i == start || t[i - 1] == Op(";"))
-                && let Word(w, _) = &t[i]
-            {
-                if w == "for" {
-                    depth += 1
-                }
-                if w == "done" {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
-            i += 1;
-        }
-        if i == t.len() {
-            return Err("missing done".into());
-        }
         let mut out = Output::default();
         if self.combined {
             out.stdout = expansion.diagnostics;
@@ -593,11 +632,11 @@ impl Context<'_> {
             }
             self.left -= 1;
             if self.fs.cancelled() {
-                return Ok((i + 1, Output::error(130, "cancelled")));
+                return Ok(Output::error(130, "cancelled"));
             }
             self.session.env.insert(key.clone(), value);
             self.depth += 1;
-            let part = self.block(&t[start..i], stdin);
+            let part = self.resume_block(&t[start..], stdin, None, tested);
             self.depth -= 1;
             let mut part = part?;
             out.stdout.append(&mut part.stdout);
@@ -606,20 +645,21 @@ impl Context<'_> {
                 return Err("output limit".into());
             }
             out.status = part.status;
-            if self.session.exiting || (self.session.errexit && out.status != 0) {
+            if self.session.exiting || (!tested && self.session.errexit && out.status != 0) {
                 break;
             }
         }
-        Ok((i + 1, out))
+        Ok(out)
     }
     fn block(&mut self, tokens: &[Token], stdin: &[u8]) -> Result<Output> {
-        self.resume_block(tokens, stdin, None)
+        self.resume_block(tokens, stdin, None, false)
     }
     fn resume_block(
         &mut self,
         tokens: &[Token],
         stdin: &[u8],
         mut resume: Option<&mut Cursor>,
+        masked: bool,
     ) -> Result<Output> {
         let Cursor {
             mut out,
@@ -634,6 +674,7 @@ impl Context<'_> {
             .unwrap_or_default();
         let mut pipe = None;
         let mut pipe_error = 0;
+        let mut negate = false;
         while i < tokens.len() {
             if self.fs.cancelled() || self.fs.interrupted() {
                 out.status = 130;
@@ -654,18 +695,23 @@ impl Context<'_> {
                 i += 1;
                 continue;
             }
+            let tested = masked
+                || branches
+                    .iter()
+                    .any(|b| b.tested || b.phase == Phase::Condition);
             if let Word(w, _) = &tokens[i] {
                 match w.as_str() {
                     "for" => {
-                        let run = active
-                            && match flow {
-                                "&&" => self.session.status == 0,
-                                "||" => self.session.status != 0,
-                                _ => true,
-                            };
-                        let (taken, mut part) = self.for_loop(&tokens[i..], stdin, run)?;
-                        i += taken;
+                        let run = active && accepts(flow, self.session.status);
+                        let (end, next) = compound_end(&tokens[i..], "for", "done")?;
+                        let invert = core::mem::take(&mut negate);
+                        let tested = tested || next != ";" || invert;
+                        let mut part = self.for_loop(&tokens[i..i + end], stdin, run, tested)?;
+                        i += end + 2;
                         if run {
+                            if invert {
+                                part.status = i32::from(part.status == 0);
+                            }
                             self.session.status = part.status;
                             out.status = part.status;
                             out.stdout.append(&mut part.stdout);
@@ -676,47 +722,90 @@ impl Context<'_> {
                             if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                                 return Err("output limit".into());
                             }
-                            if self.session.exiting || (self.session.errexit && out.status != 0) {
+                            if self.session.exiting
+                                || (!tested && self.session.errexit && out.status != 0)
+                            {
                                 return Ok(out);
                             }
                         }
-                        flow = ";";
+                        flow = next;
                         continue;
                     }
                     "if" => {
-                        branches.push((active, false, false));
+                        if branches.len() >= 32 {
+                            return Err("conditional nesting limit".into());
+                        }
+                        let (_, next) = compound_end(&tokens[i..], "if", "fi")?;
+                        let enabled = active && accepts(flow, self.session.status);
+                        branches.push(Branch {
+                            parent: active,
+                            enabled,
+                            selected: false,
+                            phase: Phase::Condition,
+                            tested: next != ";" || negate,
+                            invert: core::mem::take(&mut negate),
+                        });
+                        active = enabled;
+                        flow = ";";
                         i += 1;
                         continue;
                     }
                     "then" => {
                         let b = branches.last_mut().ok_or("unexpected then")?;
-                        b.1 = self.session.status == 0;
-                        b.2 = true;
-                        active = b.0 && b.1;
+                        if b.phase != Phase::Condition {
+                            return Err("unexpected then".into());
+                        }
+                        active = b.enabled && !b.selected && self.session.status == 0;
+                        b.selected |= active;
+                        b.phase = Phase::Then;
+                        flow = ";";
                         i += 1;
                         continue;
                     }
-                    "else" => {
-                        let b = branches.last().ok_or("unexpected else")?;
-                        if !b.2 {
-                            return Err("unexpected else".into());
+                    "elif" | "else" => {
+                        let b = branches.last_mut().ok_or("unexpected alternative")?;
+                        if b.phase != Phase::Then {
+                            return Err(format!("unexpected {w}"));
                         }
-                        active = b.0 && !b.1;
-                        branches.last_mut().unwrap().1 = true;
+                        active = b.enabled && !b.selected;
+                        if w == "else" {
+                            b.phase = Phase::Else;
+                            b.selected |= active;
+                        } else {
+                            b.phase = Phase::Condition;
+                        }
+                        flow = ";";
                         i += 1;
                         continue;
                     }
                     "fi" => {
                         let b = branches.pop().ok_or("unexpected fi")?;
-                        if !b.2 {
+                        if b.phase == Phase::Condition {
                             return Err("missing then".into());
                         }
-                        active = b.0;
-                        if active && !b.1 {
+                        active = b.parent;
+                        if b.enabled && !b.selected {
                             self.session.status = 0;
                             out.status = 0;
                         }
+                        if b.enabled && b.invert {
+                            self.session.status = i32::from(self.session.status == 0);
+                            out.status = self.session.status;
+                        }
+                        flow = match tokens.get(i + 1) {
+                            Some(Op(op @ ("&&" | "||" | ";"))) => op,
+                            None => ";",
+                            _ => return Err("unexpected token after fi".into()),
+                        };
+                        i += 2;
+                        continue;
+                    }
+                    "!" if flow != "|" => {
+                        negate = !negate;
                         i += 1;
+                        if !matches!(tokens.get(i), Some(Word(..))) {
+                            return Err("expected pipeline".into());
+                        }
                         continue;
                     }
                     _ => {}
@@ -737,7 +826,7 @@ impl Context<'_> {
                 return Err("unfinished pipeline".into());
             }
             if next == "&" {
-                if flow != ";" || self.depth != 1 || resume.is_none() {
+                if flow != ";" || self.depth != 1 || resume.is_none() || negate {
                     return Err("background compound list unsupported".into());
                 }
                 if active {
@@ -759,13 +848,7 @@ impl Context<'_> {
                 i += 1;
                 continue;
             }
-            if active
-                && match flow {
-                    "&&" => self.session.status == 0,
-                    "||" => self.session.status != 0,
-                    _ => true,
-                }
-            {
+            if active && accepts(flow, self.session.status) {
                 let incoming: Option<Vec<u8>> = pipe.take();
                 let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
                 let mut r = self
@@ -788,6 +871,9 @@ impl Context<'_> {
                     if r.status == 0 && self.session.pipefail {
                         r.status = pipe_error;
                     }
+                    if negate {
+                        r.status = i32::from(r.status == 0);
+                    }
                     pipe_error = 0;
                     // All stages expand $? relative to the previous pipeline.
                     self.session.status = r.status;
@@ -808,10 +894,7 @@ impl Context<'_> {
                 if self.session.exiting
                     || self.left == 0
                     || self.fs.cancelled()
-                    || (self.session.errexit
-                        && r.status != 0
-                        && next == ";"
-                        && branches.last().is_none_or(|b| b.2))
+                    || (self.session.errexit && r.status != 0 && next == ";" && !negate && !tested)
                 {
                     return Ok(out);
                 }
@@ -828,6 +911,7 @@ impl Context<'_> {
                     return Ok(Output::default());
                 }
             } else if next == "|" {
+                negate = false;
                 i += 1;
                 while i < tokens.len() && !matches!(tokens[i], Op(";" | "&&" | "||")) {
                     i += 1
@@ -838,6 +922,9 @@ impl Context<'_> {
                 };
                 i += 1;
                 continue;
+            }
+            if next != "|" {
+                negate = false;
             }
             flow = next;
             i += 1;

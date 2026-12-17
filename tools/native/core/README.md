@@ -34,7 +34,10 @@ quoted empty arguments and passes positional parameters through script files
 and `sh -c`. Use `set --` and `shift` to change them. Command substitutions
 preserve diagnostics and supply the status for an assignment. A child shell
 has its own directory and variables. Sourced scripts share the caller's
-state. Custom IFS, backticks, arithmetic expansion and general job control
+state. An if/elif/else or for statement can be tested as a unit in an AND/OR
+list. A skipped condition does not execute any arm. Pipeline negation uses
+the final status after pipefail. The saved cursor retains the active arm when
+an OS timer suspends the shell. Custom IFS, backticks, arithmetic expansion and general job control
 are outside this subset.
 
 ## Guest entry
