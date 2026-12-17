@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Differential protocol probes. The host test never certifies guest isolation alone."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import traceback
+
+from cases import decode, parse, require, unique
+from evidence import compare as compare_guest, digest, read, review
+from isolation import private_output
+from protocol_build import BASE, PACKAGES, build, interval, profiler, revision
+from protocol_cases import (EDIT, LONG_SQL, NESTED, OUT, REPEAT, SLEEP, SQL, TRANSFER, WRITE,
+                            database, matrix, request, wire)
+
+
+def delta(r):
+    return bool(r["writes"] or r["mkdirs"] or r["removes"])
+
+
+def error(r):
+    require(r is not None and 0 < r["status"] <= 255 and decode(r["stderr_b64"])
+            and not delta(r), "expected explicit diagnostic with no effects")
+
+
+def success(r, out):
+    require(r["status"] == 0 and decode(r["stdout_b64"]) == out and
+            not r["stderr_b64"], "unexpected output or diagnostic")
+
+
+def check(pkg, rule, r):
+    if rule == "none":
+        require(r is None, "unknown command claimed")
+        return
+    require(r is not None and 0 <= r["status"] <= 255, "missing or invalid status")
+    if rule in ("error", "deny"):
+        error(r)
+    elif rule == "ok":
+        success(r, OUT[pkg])
+        require(not delta(r), "unexpected effects")
+    elif rule == "binary":
+        success(r, dict(core=b"\xff\xfe\x00\x80", data=b"//4AgA==\n",
+                        language=b"42\n", build=b"ok\n")[pkg])
+    elif rule == "delta":
+        require(r["status"] == 0, "delta failed")
+        if pkg == "core":
+            require(set(r["mkdirs"]) == {"/work/d"} and r["removes"] == ["/work/x"]
+                    and set(r["writes"]) == {"/work/d/y"}
+                    and decode(r["writes"]["/work/d/y"]["data_b64"]) == b"\xff\x00", "tree delta")
+        else:
+            require(set(r["writes"]) == {"/work/x"} and not r["mkdirs"] and not r["removes"]
+                    and decode(r["writes"]["/work/x"]["data_b64"]) ==
+                    (b"new" if pkg == "language" else b"new\n"), "file delta")
+    elif rule == "read":
+        require(r["status"] == 0 and r["stdout_b64"] and not delta(r), "permitted read")
+
+
+def compare(pkg, test, old, new, raw, row):
+    row["wire_diff"] = differences(old, new)
+    row["native_diff"] = differences(new, raw) if test.native is not None else None
+    require(old == new, "wire regression")
+    check(pkg, test.rule, new)
+    if test.native is None:
+        return
+    if test.projection:
+        error(new)
+        if test.projection == "transport limit only" or pkg == "data":
+            check(pkg, "ok", raw)
+        else:
+            # A missing Makefile is a command error even after supplying defaults.
+            if test.name in ("missing-files", "missing-dirs"):
+                error(raw)
+            else:
+                check(pkg, "ok", raw)
+    else:
+        require(raw == new, "native result differs")
+
+
+def differences(a, b):
+    if a is None or b is None:
+        return [] if a == b else ["ownership"]
+    return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
+def pages(h, size):
+    reads = [(int(p), n) for op, p, n in h["events"] if op == "page"]
+    if not reads:
+        raise RuntimeError("no observed page reads")
+    require(all(off >= 0 and n > 0 and off+n <= size for off, n in reads), "page evidence")
+    touched = {i for off, n in reads for i in range(off//4096, (off+n-1)//4096+1)}
+    require(sum(n for _, n in reads) < min(size, 1 << 20) and len(touched)*4096 < size
+            and not any(op == "attempt" and p == "/work/catalog" for op, p, _ in h["events"]),
+            "database materialized or whole-file read attempted")
+    return dict(db_bytes=size, distinct_pages=len(touched), calls=len(reads),
+                page_bytes=sum(n for _, n in reads))
+
+
+def stopped(r, h, signal=False):
+    require(h["signal" if signal else "cancel"] and r["status"] == 130 and not delta(r)
+            and not r["stdout_b64"] and not any(op in ("write", "remove", "mkdir", "chmod")
+                                                for op, _, _ in h["events"]), "late result or effects")
+
+
+def clean(m):
+    if not {"json", "base64"} <= m.get("codec_entries", {}).keys():
+        raise RuntimeError("missing codec profile")
+    require(not any(m["codec_entries"].values()), "inner codec activity")
+
+
+def run_one(binary, directory, kind, pkg, body, action, at, db, profile, tool):
+    directory.mkdir()
+    (directory/"input").write_bytes(body)
+    cmd = [binary, kind, pkg, action, str(at)]
+    if db:
+        cmd.append(db)
+    env = dict(os.environ, LLVM_PROFILE_FILE=str(directory/"driver.profraw") if profile else "/dev/null")
+    env.pop("PROBE_INTERVAL", None)
+    if profile:
+        env["PROBE_INTERVAL"] = "1"
+    with (directory/"receipt").open("wb") as out, (directory/"stderr").open("wb") as err:
+        sp.run(cmd, cwd=directory, input=body, env=env, stdout=out, stderr=err, check=True, timeout=30)
+    record = json.loads((directory/"receipt").read_bytes(), object_pairs_hook=unique)
+    r, m, h = record["result"], record["measure"], record["hooks"]
+    if kind == "wire" and r is not None:
+        r = parse(decode(r))
+    if kind in ("raw", "session") and action != "inputs" and r is not None:
+        r = parse(wire(r))
+    if profile:
+        m["codec_entries"] = interval(directory, tool)
+        (directory/"driver.profraw").unlink(missing_ok=True)
+        (directory/"profile.txt").unlink()
+    return r, m, h
+
+
+class Suite:
+    def __init__(self, root, bins, packages):
+        self.root, self.bins, self.packages = root, bins, packages
+        self.tool = profiler()
+        self.db = root/"catalog"
+        database(self.db)
+        self.rows = []
+        self.controls = False
+
+    def case(self, name, callback, *args):
+        self.row = {"case": name, "arms": {}, "state": "unverified"}
+        self.rows.append(self.row)
+        self.folder = self.root/name
+        self.folder.mkdir()
+        try:
+            callback(*args)
+            self.row["state"] = "passed"
+        except Exception as exc:
+            if isinstance(exc, (ValueError, sp.TimeoutExpired, sp.CalledProcessError)):
+                self.row["state"] = "failed"
+            self.row["reason"] = str(exc)
+            (self.folder/"error").write_text(traceback.format_exc())
+        (self.folder/"result.json").write_bytes(wire(self.row))
+        print(name, self.row["state"], flush=True)
+
+    def call(self, label, rev, kind, pkg, body, action="plain", at=0, db=False, profile=False):
+        if kind == "raw" and pkg not in self.packages:
+            raise RuntimeError("native adapter not linked: "+pkg)
+        if profile and not self.controls and kind != "calibrate":
+            raise RuntimeError("instrumentation not calibrated")
+        arm = dict(input_sha256=sha256(body).hexdigest(), action=action, at=at, kind=kind, owner=pkg)
+        self.row["arms"][label] = arm
+        r, m, h = run_one(self.bins[rev], self.folder/label, kind, pkg, body, action, at,
+                          self.db if db else None, profile, self.tool)
+        arm.update(measure=m, hooks=h, result_sha256=sha256(wire(r)).hexdigest())
+        if isinstance(r, dict):
+            arm.update(status=r["status"], stdout=len(decode(r["stdout_b64"])),
+                       stderr=len(decode(r["stderr_b64"])),
+                       written=sum(len(decode(f["data_b64"])) for f in r["writes"].values()))
+        for op in ("read", "write"):
+            m[op+"_bytes"] = sum(n for event, _, n in h["events"] if event == op)
+        if db:
+            m.update(pages(h, self.db.stat().st_size))
+        return r, m, h
+
+    def calibrate(self):
+        for rev in self.bins:
+            for sign in ("positive", "negative"):
+                r, m, _ = self.call(rev+"-"+sign, rev, "calibrate", sign, b"\xff\x00", profile=True)
+                if sign == "positive":
+                    require(r == 2 and min(m["codec_entries"].values()) > 0, "codec positive control")
+                else:
+                    require(r == 2, "copy control")
+                    clean(m)
+        self.controls = True
+
+    def parity(self, pkg, test):
+        self.row.update(projection=test.projection, rule=test.rule)
+        old, new = [self.call(k, k, "wire", pkg, test.body, profile=test.name == "delta")[0]
+                    for k in ("old", "new")]
+        self.row["wire_diff"] = differences(old, new)
+        if test.native is not None and pkg not in self.packages:
+            require(old == new, "wire regression")
+            check(pkg, test.rule, new)
+        raw = None
+        if test.native is not None:
+            require_profile = test.name == "delta" or (test.name == "binary" and pkg != "data")
+            raw, m, _ = self.call("raw", "new", "raw", pkg, wire(test.native), profile=require_profile)
+            if require_profile:
+                clean(m)
+            if test.name in ("default", "other-owner"):
+                owners = [p for p, flag in m["owners"] if flag]
+                require(owners == ([] if test.rule == "none" else [pkg]), "ownership collision")
+        compare(pkg, test, old, new, raw, self.row)
+
+    def guest(self, point, native, original, script):
+        if not all((point, native, original, script)):
+            raise RuntimeError("paired guest evidence or pinned artifacts missing")
+        settings = read(point/"settings.json")
+        require(settings["native"] == digest(native) and settings["original"] == digest(original)
+                and settings["script_sha256"] == digest(script), "unmatched guest artifacts")
+        a = review(point/"original", False, settings)
+        b = review(point/"native", True, settings)
+        result = compare_guest(a, b, read(script))
+        if not result["command_pairs"] or not b[0]["calls"].get("native_run"):
+            raise RuntimeError("no paired native call evidence")
+        self.row.update(comparison=result, elf=settings["native"])
+
+    def active(self, name, pkg, req, kind="session"):
+        def run(action="plain", at=0, rev="new"):
+            def invoke(which, poll):
+                return self.call(which+"-"+action, which, kind, pkg, wire(req), action, poll,
+                                 db=req is SQL, profile=True)
+            if kind == "session" and action != "plain":
+                # Preserve the original error path even if its polling frequency differs.
+                baseline_poll = {"before-commit": oh["polls"], "mid": oh["polls"]//2}.get(action, at)
+                baseline = invoke("old", baseline_poll)
+                current = invoke("new", at)
+                self.row.setdefault("injection_diff", {})[action] = differences(baseline[0], current[0])
+                return current
+            return invoke(rev, at)
+
+        if kind == "session":
+            old, om, oh = run(rev="old")
+        r, m, h = run()
+        events = h["events"]
+        if kind == "session":
+            self.row["session_diff"] = differences(old, r)
+            require(old == r, "session behavior changed")
+        if name == "transfer":
+            require(om["read_bytes"] > 0 and min(om["codec_entries"].values()) > 0, "baseline transfer")
+            require(m["read_bytes"] == m["write_bytes"] == 32768 and
+                    decode(r["writes"]["/work/x"]["data_b64"]) == b"b\n"*16384
+                    and r["status"] == 0, "wrong sparse transfer")
+        elif name == "dependencies":
+            success(r, b"stage\ndone\n")
+            reads = [p for op, p, n in events if op == "read"]
+            require(sorted(reads) == ["/work/Makefile", "/work/leaf"], "dependency selection")
+        elif name == "inputs":
+            before, after = [self.call(k+"-inputs", k, "discover", pkg, wire(req))[0]
+                             for k in ("old", "new")]
+            paths, pm, _ = run("inputs")
+            require(before == after == paths, "discovery changed")
+            require(len(paths) == len(set(paths)) and "/work/leaf" in paths and
+                    "/work/unrelated" not in paths, "nested dependency discovery")
+            success(r, b"stage\ndone\n")
+            clean(pm)
+        elif name == "repeat":
+            success(r, b"1\n2\n3\n")
+        elif name == "sparse":
+            success(r, b"42\n")
+            cancelled, cm, ch = run("stop-page")
+            stopped(cancelled, ch)
+            clean(cm)
+        elif name == "delivery":
+            require(r["status"] == 0 and set(r["writes"]) == {"/work/a", "/work/b"}
+                    and h["polls"] > 0, "two-write control")
+            # Locate the final poll while there have been no writes yet.
+            late, lm, lh = run("before-commit", h["polls"])
+            stopped(late, lh)
+            if not (any(e[:2] == ["stat", "/work/b"] for e in lh["events"])
+                    and lh["events"][-1][0] == "trigger"):
+                raise RuntimeError("unproven pre-commit timing")
+            partial, pm, ph = run("fail-second")
+            require(partial["status"] != 0 and partial["stderr_b64"] and
+                    set(partial["writes"]) == {"/work/a"} and
+                    decode(partial["writes"]["/work/a"]["data_b64"]) == b"1" and
+                    [e for e in ph["events"] if e[0] in ("write", "reject")] ==
+                    [["write", "/work/a", 1], ["reject", "/work/b", 1]], "partial commit misreported")
+            clean(lm)
+            clean(pm)
+        elif name == "slow":
+            require(r["status"] == 0 and r["writes"], "edit control")
+            cancelled, cm, ch = run("slow-read")
+            require(cm["read_bytes"] == 2, "slow input was not read")
+            stopped(cancelled, ch)
+            clean(cm)
+        elif name in ("long-sql", "loop"):
+            success(r, b"164389702500\n" if name == "long-sql" else b"49995000\n")
+            if h["polls"] < 6:
+                raise RuntimeError("in-flight poll not demonstrated")
+            n = h["polls"]//2
+            cancelled, cm, ch = run("mid", n)
+            stopped(cancelled, ch)
+            require(["trigger", "", n] in ch["events"], "poll not reached")
+            clean(cm)
+        elif name == "clock":
+            timed, tm, th = run("clock")
+            success(timed, b"7\n")
+            require(th["waits"] >= 2 and th["now"] == 125000000, "early wake was accepted")
+            missing, mm, mh = run("no-clock")
+            error(missing)
+            require(mh["waits"] == 0 and b"timer required" in decode(missing["stderr_b64"]), "missing clock diagnostic")
+            sig = kind == "session"
+            cancelled, cm, ch = run("interrupt" if sig else "stop-wait")
+            stopped(cancelled, ch, sig)
+            require(ch["waits"] == 1 and b"KeyboardInterrupt" in decode(cancelled["stderr_b64"]),
+                    "interrupt lost")
+            for metric in (cm, mm, tm):
+                clean(metric)
+        elif name == "pid":
+            identified, im, _ = run("pid")
+            success(identified, b"431\n")
+            clean(im)
+        else:
+            raise AssertionError(name)
+        clean(m)
+
+    def run(self):
+        self.case("calibration", self.calibrate)
+        for pkg in PACKAGES:
+            for test in matrix(pkg):
+                self.case(pkg+"-"+test.name, self.parity, pkg, test)
+        for name, pkg, req in [
+            ("transfer", "data", TRANSFER), ("delivery", "language", WRITE),
+            ("slow", "data", EDIT), ("dependencies", "build", NESTED),
+            ("repeat", "language", REPEAT), ("sparse", "data", SQL),
+            ("clock", "language", SLEEP), ("long-sql", "data", LONG_SQL),
+            ("loop", "language", request("python3", "-c", "s=0\nfor i in range(10000): s+=i\nprint(s)")),
+            ("inputs", "build", NESTED), ("pid", "language", request("python", "-c", "import os; print(os.getpid())")),
+        ]:
+            if name not in ("inputs", "pid"):
+                self.case("session-"+name, self.active, name, pkg, req)
+            if name in ("clock", "long-sql", "loop", "inputs", "pid", "sparse"):
+                self.case("raw-"+name, self.active, name, pkg, req, "raw")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--candidate", default="HEAD")
+    parser.add_argument("--raw", nargs="+", choices=PACKAGES, default=[])
+    parser.add_argument("--build-only", action="store_true")
+    for key in ("point", "native", "original", "script"):
+        parser.add_argument("--"+key, type=Path)
+    args = parser.parse_args()
+    out = private_output(args.out)
+    candidate = revision(args.candidate)
+    summary = dict(baseline=BASE, candidate=candidate, raw=args.raw, state="unverified")
+    report = out/"protocol.json"
+    report.write_bytes(wire(summary))
+    try:
+        binaries = {"old": build(out/"old", BASE, []), "new": build(out/"new", candidate, args.raw)}
+        summary["drivers"] = {k: digest(path) for k, path in binaries.items()}
+        if args.build_only:
+            print("Built both probes. Behavior unverified.")
+            return 0
+        suite = Suite(out, binaries, args.raw)
+        summary["rows"] = suite.rows
+        suite.run()
+        suite.case("guest-isolation", suite.guest, args.point, args.native, args.original, args.script)
+        states = [row["state"] for row in suite.rows]
+        summary["counts"] = {k: states.count(k) for k in ("passed", "failed", "unverified")}
+        summary["state"] = ("failed" if "failed" in states else
+                            "unverified" if "unverified" in states else "passed")
+        return {"passed": 0, "failed": 1, "unverified": 2}[summary["state"]]
+    finally:
+        report.write_text(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

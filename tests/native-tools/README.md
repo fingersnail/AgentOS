@@ -1,5 +1,8 @@
 # Native tool acceptance
 
+See [protocol acceptance](PROTOCOL.md) for the frozen v1 comparison, byte
+adapters, activity faults, profiling controls and guest evidence requirements.
+
 This opt-in test path leaves the A/B registration, scoring code, deadlines and
 ordinary regression entry points unchanged. Start with [the inventory](COVERAGE.md).
 The host programs below prepare inputs, drive QEMU and check evidence. They do
