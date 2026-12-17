@@ -137,6 +137,10 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  completed(yield run(`touch private; chmod 000 private
+printf 'first\\n.read private\\n' | sh -c 'read label; sqlite3 :memory: "select 31;"; cat'
+echo 'select 11;' >inner; echo '.read inner' >outer
+printf 'first\\n.read outer\\n' | sh -c 'read label; sqlite3 :memory:'`),0,'31\n.read private\n11\n');
   const root = yield run('ls -ld /');
   assert.equal(root.exit_code,0);
   assert.match(root.text,/^drwxr-xr-x\s/);
@@ -281,7 +285,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,29,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,30,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

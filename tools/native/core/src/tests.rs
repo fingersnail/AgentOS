@@ -396,6 +396,31 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
 }
 
 #[test]
+fn a_prepared_data_command_only_takes_input_it_uses() {
+    // A command supplied on the SQL command line supersedes stdin.
+    // Neither an inert dot command in a literal nor a bad option is a file read.
+    let r = sh(r#"touch hidden; chmod 000 hidden
+printf 'prefix\n.read hidden\n' | sh -c 'read first; sqlite3 :memory: "select 42;"; cat'
+sqlite3 :memory: "select 'left
+.read hidden
+right';"
+printf 'select 9;\n' > inner
+echo '.read inner' > outer
+printf 'skip\n.read outer\n' | sh -c 'read first; sqlite3 :memory:'
+grep --invalid-option hidden 2>/dev/null; echo $?"#);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("42\n.read hidden\nleft\n.read hidden\nright\n9\n2\n"),
+        "{r}"
+    );
+    assert_eq!(r["stderr_b64"], "");
+    assert_ne!(
+        sh("touch hidden; chmod 000 hidden; echo '.read hidden' | sqlite3 :memory:")["status"],
+        0
+    );
+}
+
+#[test]
 fn programs_and_patterns_do_not_open_unrelated_files() {
     let out = sh(r#"touch needle 2 key A Z; chmod 000 needle 2 key A Z
 printf 'needle\nsecond\n' | grep -m 2 needle

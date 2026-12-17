@@ -312,6 +312,13 @@ connect path to a large or read-only file. Other large files stay subject to
 the normal file limit. A pinned connection cannot commit changes. The SQL
 VM also checks for cancellation while computing between page reads.
 
+Data commands use the package's borrowed argument plan for both staging
+and invocation. The plan looks at the unread suffix of stdin before a
+consumer takes it. SQLite with a positional command leaves stdin for the
+next reader. Nested `.read` paths use the SQL parser, including its quoting
+rules. Inactive text, the database image and unused stdin supply no paths.
+Single-file streaming filters still use the revision reader.
+
 For `python3 -m py_compile` the interpreter identifies the source operands
 (including names on stdin), the corresponding cache directories and the
 specific cache files. The adapter checks existing modes without walking

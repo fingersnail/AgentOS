@@ -3,7 +3,6 @@
 //! every change. A package error never selects another implementation.
 use super::*;
 use alloc::collections::BTreeSet;
-mod operands;
 mod pages;
 use protocol::Snapshot;
 use wagent_native_language::Command as Language;
@@ -14,24 +13,6 @@ pub(super) enum Package {
     Language,
     #[cfg(test)]
     Test(fn(NativeRequest) -> NativeResponse),
-}
-
-fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()> {
-    for line in text.lines() {
-        let Some(rest) = line
-            .trim()
-            .strip_prefix(".read")
-            .filter(|s| s.starts_with(char::is_whitespace))
-        else {
-            continue;
-        };
-        let p = rest.trim().trim_matches(['\'', '"']);
-        paths.insert(resolve(cwd, p)?);
-        if paths.len() > MAX_ARGS {
-            return Err("SQL input limit".into());
-        }
-    }
-    Ok(())
 }
 
 // The shell, explicit paths and command -v see exactly the linked packages.
@@ -117,71 +98,36 @@ impl Context<'_> {
         Ok(Some(Output::default()))
     }
 
-    // Distinguish the database operand from SQL text. Script files and
-    // database parents are sparse inputs. A snapshot is never serialized.
-    fn sql_inputs(
+    // The plan identifies the image separately from SQL and .read scripts.
+    // A pinned database keeps its own byte budget and never enters req.files.
+    fn database_input(
         &self,
-        args: &[String],
-        stdin: &[u8],
+        path: &str,
+        readonly: bool,
         paths: &mut BTreeSet<String>,
     ) -> Result<Option<Snapshot>> {
-        let mut it = args.iter();
-        let mut readonly = false;
-        let mut db = None;
-        let mut found = false;
-        while let Some(arg) = it.next() {
-            if found {
-                sql_scripts(arg, paths, &self.session.cwd)?;
-                continue;
+        paths.insert(parent(path).into());
+        let Some(st) = self.fs.stat(path)? else {
+            return Ok(None);
+        };
+        if st.dir || st.mode & 0o400 == 0 {
+            return Err(format!("{path}: Permission denied"));
+        }
+        if (readonly || st.len > MAX_BYTES || st.mode & 0o200 == 0)
+            && st.len > 0
+            && let Some(pages) = self.fs.snapshot(path)?
+        {
+            if pages.size() != st.len as u64 {
+                return Err("database length changed".into());
             }
-            match arg.as_str() {
-                "-readonly" => readonly = true,
-                "-cmd" => {
-                    if let Some(sql) = it.next() {
-                        sql_scripts(sql, paths, &self.session.cwd)?
-                    }
-                }
-                "-separator" | "-nullvalue" => {
-                    it.next();
-                }
-                flag if flag.starts_with('-') => (),
-                filename => {
-                    found = true;
-                    if matches!(filename, ":memory:" | "") {
-                        continue;
-                    }
-                    let p = self.path(filename)?;
-                    paths.insert(parent(&p).into());
-                    if let Some(st) = self.fs.stat(&p)? {
-                        if st.dir || st.mode & 0o400 == 0 {
-                            return Err(format!("{p}: Permission denied"));
-                        }
-                        if (readonly || st.len > MAX_BYTES || st.mode & 0o200 == 0)
-                            && st.len > 0
-                            && let Some(pages) = self.fs.snapshot(&p)?
-                        {
-                            if pages.size() != st.len as u64 {
-                                return Err("database length changed".into());
-                            }
-                            db = Some(Snapshot {
-                                path: p,
-                                mode: st.mode,
-                                pages,
-                            });
-                        } else {
-                            paths.insert(p);
-                        }
-                    }
-                }
-            }
+            return Ok(Some(Snapshot {
+                path: path.into(),
+                mode: st.mode,
+                pages,
+            }));
         }
-        if let Ok(sql) = core::str::from_utf8(stdin) {
-            sql_scripts(sql, paths, &self.session.cwd)?;
-        }
-        if let Some(d) = &db {
-            paths.remove(&d.path);
-        }
-        Ok(db)
+        paths.insert(path.into());
+        Ok(None)
     }
     pub(super) fn external(
         &mut self,
@@ -219,20 +165,42 @@ impl Context<'_> {
     ) -> Result<Option<Output>> {
         let name = argv[0].rsplit('/').next().unwrap();
         let data = matches!(owner, Package::Data);
+        let mut paths = BTreeSet::new();
+        paths.insert(self.session.cwd.clone());
+        let mut db = None;
+        let mut database_path = None;
+        let sql = data && name == "sqlite3";
+        let mut operands = Vec::new();
         let mut stream = true;
-        let mut operands = if data {
-            let (files, reads_stdin) = operands::plan(name, &argv[1..]);
-            stream = reads_stdin;
-            if let Some(output) = self.filter_revision(name, &argv[1..], &files)? {
+        // Stage while the plan borrows argv and the unread input. Resolution
+        // must finish before taking fd 0, including SQL supplied on stdin.
+        let plan = if data {
+            let plan = wagent_native_data::prepare(argv).ok_or("unknown data command")?;
+            let inputs = plan.inputs(stdin.remaining())?;
+            stream = inputs.reads_stdin;
+            if !stream
+                && let Some(output) = self.filter_revision(name, &argv[1..], &inputs.files)?
+            {
                 return Ok(Some(output));
             }
-            files
+            if let Some((filename, readonly)) = inputs.database {
+                let p = self.path(filename)?;
+                db = self.database_input(&p, readonly, &mut paths)?;
+                database_path = Some(p);
+            }
+            for arg in inputs.files {
+                if arg != "-" || sql {
+                    paths.insert(self.path(arg)?);
+                }
+            }
+            Some(plan)
         } else {
-            argv.iter().map(String::as_str).skip(1).collect()
+            operands.extend(argv.iter().skip(1).map(String::as_str));
+            None
         };
         let mut req = NativeRequest {
             v: 1,
-            argv: argv.to_vec(),
+            argv: if data { Vec::new() } else { argv.to_vec() },
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
             stdin: if stream {
@@ -244,17 +212,9 @@ impl Context<'_> {
         };
         let stdin = req.stdin.as_slice();
         let mut size = stdin.len();
-        let mut paths = BTreeSet::new();
-        paths.insert(req.cwd.clone());
         let build = executable.is_none() && matches!(owner, Package::Build);
         let language = matches!(owner, Package::Language);
         let mut databases = BTreeSet::new();
-        let sql = data && name == "sqlite3";
-        let mut db = if sql {
-            self.sql_inputs(&argv[1..], stdin, &mut paths)?
-        } else {
-            None
-        };
         if matches!(name, "vim" | "nvim") {
             for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]
                 .into_iter()
@@ -307,7 +267,7 @@ impl Context<'_> {
             if skip_arg == Some(i) {
                 continue;
             }
-            if s == "-" || !data && s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
+            if s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
             }
             if let Ok(p) = self.path(s) {
@@ -388,8 +348,16 @@ impl Context<'_> {
                         if bytes.len() != st.len {
                             return Err(format!("{p}: input changed during lookup"));
                         }
-                        if sql && let Ok(script) = core::str::from_utf8(&bytes) {
-                            sql_scripts(script, &mut paths, &self.session.cwd)?;
+                        if sql
+                            && database_path.as_ref() != Some(&p)
+                            && let Ok(script) = core::str::from_utf8(&bytes)
+                        {
+                            for file in wagent_native_data::sql::scripts(script)? {
+                                paths.insert(self.path(file)?);
+                                if paths.len() > MAX_ARGS {
+                                    return Err("SQL input limit".into());
+                                }
+                            }
                         }
                         req.files.insert(
                             p,
@@ -466,7 +434,7 @@ impl Context<'_> {
                 }
                 None => wagent_native_build::invoke_native(req, capabilities),
             },
-            Package::Data => wagent_native_data::invoke_native(req, capabilities),
+            Package::Data => Some(plan.ok_or("missing data plan")?.invoke(req, capabilities)),
             Package::Language => wagent_native_language::invoke_native(req, capabilities),
             #[cfg(test)]
             Package::Test(invoke) => Some(invoke(req)),

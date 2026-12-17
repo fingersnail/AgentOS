@@ -18,6 +18,9 @@ impl<'a> Input<'a> {
     pub(crate) fn len(&self) -> usize {
         self.bytes.len() - self.pos
     }
+    pub(crate) fn remaining(&self) -> &[u8] {
+        &self.bytes[self.pos..]
+    }
     pub(crate) fn take(&mut self) -> Cow<'a, [u8]> {
         let pos = core::mem::take(&mut self.pos);
         match core::mem::take(&mut self.bytes) {
