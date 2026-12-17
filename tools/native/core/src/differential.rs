@@ -15,6 +15,8 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"read -r arg <<< " $V "; printf '<%s>\n' "$arg" >dest; cat dest"#,
+        r#"read <<< '  escaped\ text  '; printf '%s' "$REPLY" >dest; cat dest"#,
         r#"set -- "two words" "" tail; printf '<%s>\n' "$#" "$@" >dest; shift; echo "$*"; cat dest"#,
         r#"printf '%s\n' $V "$V" a"$V" $unset "$unset" >dest; cat dest"#,
         r#"x=$(printf part; printf problem >&2; exit 9); echo "$?:$x" >dest; echo "$(false)ok"; cat dest"#,

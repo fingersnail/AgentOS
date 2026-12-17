@@ -19,7 +19,7 @@ pub(super) const SPEC: CallSpec = CallSpec {
         (
             "session",
             Text,
-            "once, start, resume, end or open:N, poll:N, join:N, interrupt:N. N is a positive private job label. Poll and join require empty input. Interrupt takes Ctrl-C.",
+            "once, start, resume, end or open:N, poll:N, send:N, eof:N, join:N, interrupt:N. N is a positive private job label. Send takes terminal text, interrupt takes Ctrl-C. Poll, EOF and join require empty input.",
         ),
         ("wait_ms", U64, "Foreground wait in milliseconds."),
         ("lifetime_ms", U64, "Maximum job lifetime in milliseconds."),
@@ -84,6 +84,9 @@ impl wagent_native_core::Timer for View<'_> {
     }
 }
 impl Workspace for View<'_> {
+    fn terminal(&self) -> Option<&dyn wagent_native_core::Terminal> {
+        (self.signal.is_none() && self.group.terminal()).then_some(self)
+    }
     fn timer(&self) -> Option<&dyn wagent_native_core::Timer> {
         Some(self)
     }

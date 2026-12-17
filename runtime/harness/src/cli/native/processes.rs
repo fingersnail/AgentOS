@@ -41,17 +41,46 @@ struct Table {
     children: BTreeMap<u32, Child>,
 }
 pub(super) struct Group {
-    job: ObjectId,
+    pub(super) job: ObjectId,
     worker: ObjectId,
+    input: Option<ThreadLock<Input>>,
     table: ThreadLock<Table>,
     pub(super) closed: AtomicBool,
     pub(super) changed: Event,
 }
+#[derive(Default)]
+struct Input {
+    // Keep one bounded log. Each byte is scanned for a newline just once.
+    bytes: Vec<u8>,
+    consumed: usize,
+    scanned: usize,
+    eof: bool,
+}
+impl Input {
+    fn line(&mut self) -> Option<Option<Vec<u8>>> {
+        let rest = &self.bytes[self.scanned..];
+        if let Some(i) = rest.iter().position(|&c| c == b'\n') {
+            self.scanned += i + 1;
+        } else {
+            self.scanned = self.bytes.len();
+            if !self.eof {
+                return None;
+            }
+            if self.consumed == self.scanned {
+                return Some(None);
+            }
+        }
+        let line = self.bytes[self.consumed..self.scanned].to_vec();
+        self.consumed = self.scanned;
+        Some(Some(line))
+    }
+}
 impl Group {
-    pub(super) fn new(job: ObjectId, worker: ObjectId) -> Self {
+    pub(super) fn new(job: ObjectId, worker: ObjectId, terminal: bool) -> Self {
         Self {
             job,
             worker,
+            input: terminal.then(|| ThreadLock::new(Input::default())),
             table: ThreadLock::new(Table {
                 next: 2,
                 children: BTreeMap::new(),
@@ -59,6 +88,27 @@ impl Group {
             closed: AtomicBool::new(false),
             changed: Event::new(),
         }
+    }
+    pub(super) fn terminal(&self) -> bool {
+        self.input.is_some()
+    }
+    pub(super) fn send(&self, text: &str, eof: bool) -> Result<(), CallError> {
+        self.input
+            .as_ref()
+            .ok_or(CallError::InvalidArguments)?
+            .with(|input| {
+                if input.eof
+                    || self.closed.load(Ordering::Acquire)
+                    || input.bytes.len() + text.len() > MAX_BYTES
+                {
+                    return Err(CallError::InvalidArguments);
+                }
+                input.bytes.extend_from_slice(text.as_bytes());
+                input.eof = eof;
+                Ok(())
+            })?;
+        self.changed.signal();
+        Ok(())
     }
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -154,6 +204,27 @@ impl Group {
     }
 }
 
+impl wagent_native_core::Terminal for View<'_> {
+    fn read_line(&self) -> CmdResult<Option<Vec<u8>>> {
+        let input = self.group.input.as_ref().ok_or("no terminal")?;
+        loop {
+            let observed = self.group.changed.generation();
+            self.check()?;
+            if let Some(line) = input.with(Input::line) {
+                return Ok(line);
+            }
+            self.group.changed.wait_until_ns(observed, self.deadline);
+        }
+    }
+    fn publish(&self, part: Output) -> CmdResult<()> {
+        self.check()?;
+        self.cli.native_jobs.with(|jobs| {
+            let job = jobs.get_mut(&self.group.job).ok_or("job ended")?;
+            job.publish(part, "running", None);
+            Ok(())
+        })
+    }
+}
 impl View<'_> {
     pub(super) fn spawn_child(&self, name: &str, script: Script) -> CmdResult<u32> {
         self.check()?;

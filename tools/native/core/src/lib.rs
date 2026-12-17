@@ -29,7 +29,16 @@ pub struct Stat {
     pub dir: bool,
     pub len: usize,
 }
+/// Optional, assignment-local terminal. A partial line at EOF is followed
+/// by None. An implementation must wake input waiters on cancellation.
+pub trait Terminal {
+    fn read_line(&self) -> Result<Option<Vec<u8>>>;
+    fn publish(&self, part: Output) -> Result<()>;
+}
 pub trait Workspace {
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        None
+    }
     // Scheduling and process identifiers belong to the owner of the view.
     // The stateless v1 adapter provides no clock or process namespace.
     fn timer(&self) -> Option<&dyn Timer> {

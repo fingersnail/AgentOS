@@ -220,8 +220,8 @@ fn lex(src: &str) -> Result<Vec<Token>> {
                 continue;
             }
             let op = [
-                "2>&1", "1>&2", ">&2", "2>>", "2>", "&&", "||", ">>", "<<-", "<<", ";", "|", "<",
-                ">", "\n", "&", "(", ")",
+                "2>&1", "1>&2", ">&2", "2>>", "2>", "&&", "||", ">>", "<<<", "<<-", "<<", ";", "|",
+                "<", ">", "\n", "&", "(", ")",
             ]
             .into_iter()
             .find(|o| rest.starts_with(o) && (!o.starts_with(['2', '1']) || word.is_empty()));
@@ -294,7 +294,13 @@ pub(crate) fn ident(s: &str) -> bool {
             .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i != 0 && c.is_ascii_digit())
 }
 impl Context<'_> {
-    fn simple(&mut self, t: &[Token], stdin: &[u8], resumable: bool) -> Result<(Output, bool)> {
+    fn simple(
+        &mut self,
+        t: &[Token],
+        stdin: &[u8],
+        stream: Option<(&mut Output, &mut usize)>,
+    ) -> Result<(Output, bool)> {
+        let resumable = stream.is_some();
         let mut args = vec![];
         let mut expansion = Expansion::default();
         let mut assignments = 0;
@@ -325,6 +331,14 @@ impl Context<'_> {
                         return Err("argument limit".into());
                     }
                     args.extend(values)
+                }
+                Op("<<<") => {
+                    let Some(Word(w)) = it.next() else {
+                        return Err("missing here-string".into());
+                    };
+                    let mut data = self.scalar(w, false, &mut expansion)?.into_bytes();
+                    data.push(b'\n');
+                    input = Some(data);
                 }
                 Op("<<" | "<<-") => {
                     let Some(Here(body, expand)) = it.next() else {
@@ -368,6 +382,40 @@ impl Context<'_> {
                     }
                 }
                 Op(op) => return Err(format!("unsupported operator {op}")),
+            }
+        }
+        // Redirections and pipelines supply their own stdin. A foreground
+        // read or plain cat on a labelled terminal waits for real input.
+        if input.is_none()
+            && let Some((out, published)) = stream
+            && let Some(tty) = self.fs.terminal()
+            && let [cmd, rest @ ..] = &args[assignments..]
+            && (cmd == "read"
+                || cmd == "cat" && (rest.is_empty() || matches!(rest,[dash] if dash=="-")))
+        {
+            let flush = |part: Output, total: &mut usize| -> Result<()> {
+                *total += part.stdout.len() + part.stderr.len();
+                if *total > MAX_BYTES {
+                    return Err("output limit".into());
+                }
+                tty.publish(part)
+            };
+            flush(core::mem::take(out), published)?;
+            if cmd == "read" {
+                input = Some(tty.read_line()?.unwrap_or_default());
+            } else {
+                let mut data = Vec::new();
+                while let Some(line) = tty.read_line()? {
+                    if matches!(dst, Sink::Stdout) {
+                        flush(Output::bytes(line), published)?;
+                    } else {
+                        if data.len() + line.len() > MAX_BYTES {
+                            return Err("input limit".into());
+                        }
+                        data.extend(line);
+                    }
+                }
+                input = Some(data);
             }
         }
         let mut saved = vec![];
@@ -510,7 +558,7 @@ impl Context<'_> {
     ) -> Result<Output> {
         let Cursor {
             mut out,
-            published,
+            mut published,
             mut flow,
             mut branches,
             mut active,
@@ -655,7 +703,8 @@ impl Context<'_> {
                     .simple(
                         &tokens[start..i],
                         incoming.as_deref().unwrap_or(stdin),
-                        resume.is_some() && isolated.is_none(),
+                        (resume.is_some() && isolated.is_none())
+                            .then_some((&mut out, &mut published)),
                     )
                     .unwrap_or_else(|e| (Output::error(1, e), false));
                 let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);

@@ -21,6 +21,7 @@ fn builtin(s: &str) -> bool {
             | "command"
             | "wait"
             | "shift"
+            | "read"
             | "kill"
             | "jobs"
             | ":"
@@ -36,7 +37,7 @@ fn installed(dir: &str, name: &str) -> bool {
     match name {
         "file" | "write_file" | "view_image" => dir == "/native/bin",
         "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command"
-        | "wait" | "shift" | "jobs" | ":" => false,
+        | "wait" | "shift" | "read" | "jobs" | ":" => false,
         _ => matches!(dir, "/usr/bin" | "/bin"),
     }
 }
@@ -51,6 +52,7 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "sleep"
             | "wait"
             | "shift"
+            | "read"
             | "kill"
             | "jobs"
             | "ps"
@@ -388,6 +390,36 @@ impl Context<'_> {
                     }
                     self.delay = Some(ns);
                 }
+            }
+            "read" => {
+                let raw = a.first().is_some_and(|s| s == "-r");
+                let names = &a[usize::from(raw)..];
+                let key = match names {
+                    [] => "REPLY",
+                    [k] if shell::ident(k) => k,
+                    _ => return Err("read: expected [-r] [name]".into()),
+                };
+                let line = stdin.split(|&b| b == b'\n').next().unwrap_or_default();
+                let line = core::str::from_utf8(line).map_err(|_| "read: invalid text")?;
+                let mut chars = line.chars();
+                let mut value = String::new();
+                while let Some(c) = chars.next() {
+                    if !raw && c == '\\' {
+                        if let Some(c) = chars.next() {
+                            value.push(c)
+                        }
+                    } else if c != '\0' {
+                        value.push(c)
+                    }
+                }
+                if !names.is_empty() {
+                    value = value.trim_matches([' ', '\t']).into()
+                }
+                self.session.env.insert(key.into(), value);
+                return Ok(Output {
+                    status: i32::from(!stdin.contains(&b'\n')),
+                    ..Output::default()
+                });
             }
             "shift" => {
                 let n = match a {

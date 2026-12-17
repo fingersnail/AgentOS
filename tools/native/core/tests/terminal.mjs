@@ -40,6 +40,30 @@ function* join() {
   assert.equal(done.version,2);
   return 'joined';
 }
+function* input() {
+  const open = yield run('printf "prompt> "; read -r a && echo "got $a"; cat; echo closed', 'open:71',150);
+  assert.equal(open.state,'running');
+  const first = yield run('a b','send:71',50);
+  assert.equal(first.activity,open.activity);
+  assert.equal(first.state,'running');
+  assert.equal(open.text+first.text,'prompt> ');
+  const second = yield run(' c\n一\nlast','send:71',150);
+  assert.equal(second.activity,open.activity);
+  assert.equal(second.offset,first.next_offset);
+  assert.equal(second.state,'running');
+  assert.equal(second.text,'got a b c\n一\n');
+  const end = yield run('','eof:71');
+  assert.equal(end.offset,second.next_offset);
+  assert.equal(end.activity,open.activity);
+  completed(end,0,'lastclosed\n');
+  const wait = yield run('read text && echo "$text" > should-not-exist', 'open:72',10);
+  assert.equal(wait.state,'running');
+  const stop = yield run('\x03','interrupt:72');
+  assert.equal(stop.state,'cancelled');
+  assert.equal(stop.exit_code,130);
+  completed(yield run('test ! -e should-not-exist'),0,'');
+  return 'stdin';
+}
 function* pages() {
   const job = yield run('sleep .02; echo final', 'once', 0);
   const initial = shellPage(null,job,'open',true);
@@ -79,6 +103,7 @@ const tasks = [
   {title:'pages',recipe:pages(),expected:'resumed'},
   {title:'packages',recipe:packages(),expected:'linked'},
   {title:'children',recipe:children(),expected:'children'},
+  {title:'input',recipe:input(),expected:'stdin'},
 ];
 assert.equal(process.env.AGENT_OS_VM_RESERVED,'1');
 assert(!process.env.AGENT_OS_TOOL_VOLUME);
@@ -86,7 +111,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,5,5]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,5,5,7]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

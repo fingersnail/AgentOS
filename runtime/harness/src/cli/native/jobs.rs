@@ -57,7 +57,7 @@ impl Job {
     }
     // A foreground alarm and completion may race. A reader holds the
     // revision it observed while the worker resumes with a fresh cursor.
-    fn publish(&mut self, mut part: Output, state: &'static str, code: Option<i64>) {
+    pub(super) fn publish(&mut self, mut part: Output, state: &'static str, code: Option<i64>) {
         if state == "running" && part.stdout.is_empty() && part.stderr.is_empty() {
             return;
         }
@@ -132,21 +132,29 @@ impl CommandLine {
         let wait_until = until(wait)?.min(deadline);
         let request = self.request_id()?;
         let (op, label) = match mode.split_once(':') {
-            Some((op, n)) if matches!(op, "open" | "poll" | "join" | "interrupt") => (
-                op,
-                Some(
-                    n.parse::<u64>()
-                        .ok()
-                        .filter(|v| *v != 0)
-                        .ok_or(CallError::InvalidArguments)?,
-                ),
-            ),
+            Some((op, n))
+                if matches!(op, "open" | "poll" | "send" | "eof" | "join" | "interrupt") =>
+            {
+                (
+                    op,
+                    Some(
+                        n.parse::<u64>()
+                            .ok()
+                            .filter(|v| *v != 0)
+                            .ok_or(CallError::InvalidArguments)?,
+                    ),
+                )
+            }
             None if matches!(mode, "start" | "resume" | "end" | "once") => (mode, None),
             _ => return Err(CallError::InvalidArguments),
         };
         let control = label.is_some() && op != "open";
         let (id, offset) = if control {
-            if (op == "interrupt" && src != "\x03") || (op != "interrupt" && !src.is_empty()) {
+            if match op {
+                "interrupt" => src != "\x03",
+                "send" => src.is_empty() || src.contains(['\x03', '\x04']),
+                _ => !src.is_empty(),
+            } {
                 return Err(CallError::InvalidArguments);
             }
             self.native_jobs
@@ -194,15 +202,19 @@ impl CommandLine {
             Ok(child)
         };
         if control {
-            if op != "poll" || wait == 0 {
-                return self.read_native(
-                    c,
-                    &id,
-                    offset,
-                    op != "poll",
-                    op == "interrupt",
-                    op == "poll",
-                );
+            if matches!(op, "send" | "eof") {
+                let channel = self
+                    .native_jobs
+                    .with(|all| {
+                        let j = all.get(&id)?;
+                        (j.reader.is_none() && j.output.state == "running").then(|| j.group.clone())
+                    })
+                    .ok_or(CallError::InvalidArguments)?;
+                channel.send(src, op == "eof")?;
+            }
+            let poll = matches!(op, "poll" | "send" | "eof");
+            if !poll || wait == 0 {
+                return self.read_native(c, &id, offset, !poll, op == "interrupt", poll);
             }
             // A poll gets its own foreground alarm, but never a new worker or
             // a new lifetime. Arm while holding the same lock as completion.
@@ -262,7 +274,7 @@ impl CommandLine {
             interrupted: Arc::new(AtomicBool::new(false)),
             alarm: alarm.clone(),
             worker: worker.clone(),
-            group: Arc::new(Group::new(id.clone(), worker.clone())),
+            group: Arc::new(Group::new(id.clone(), worker.clone(), label.is_some())),
             output: Arc::new(Snapshot {
                 version: 0,
                 state: "running",

@@ -60,11 +60,17 @@ or consult the host.
 For a labelled job use `open:N`, where N is a positive integer local to the
 calling activity. Use an empty command with `poll:N` to wait for another
 foreground interval or `join:N` to wait until completion. Use a single Ctrl-C
-byte with `interrupt:N`. The original job retains its activity, lifetime and
+byte with `interrupt:N`. Use `send:N` with UTF-8 text to supply input and
+`eof:N` with an empty string to close the input side. These return the next
+page with the same foreground wait rules as a poll. A top-level `read [-r]
+[name]` consumes a line. Plain `cat` streams lines until EOF. Input may arrive
+in fragments, with a 1 MiB cumulative bound per job. EOF also releases a
+partial line. No terminal driver, echo or job-control signals are implied.
+Pipelines, here-strings and file redirections use their own input.
+The original job retains its activity, lifetime and
 output cursor. A live interrupt reports cancelled and exit code 130. A job
 that has already exited reports its actual terminal state. No operation
-starts a replacement process. The terminal variant currently accepts polls
-and interrupts only. Run `node tools/native/core/tests/terminal.mjs PATH`
+starts a replacement process. Run `node tools/native/core/tests/terminal.mjs PATH`
 under the same exclusive guest lease as the worker challenge below.
 
 In a toolbox-free guest the assignment owns a private `/tmp` directory
