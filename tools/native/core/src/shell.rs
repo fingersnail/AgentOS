@@ -566,7 +566,11 @@ impl Context<'_> {
         self.combined = io.combined(combined, piped);
         let old_line = core::mem::replace(&mut self.session.line, source_line);
         let mut redirected = io.input.take().map(|bytes| Input::new(Cow::Owned(bytes)));
-        let output = self.run(&args, redirected.as_mut().unwrap_or(stdin));
+        let output = self.run(
+            &args,
+            redirected.as_mut().unwrap_or(stdin),
+            io.destination(),
+        );
         self.session.line = old_line;
         self.combined = combined;
         self.session.restore_env(saved);

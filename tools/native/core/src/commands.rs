@@ -244,7 +244,12 @@ impl Context<'_> {
         *self.session = old;
         o
     }
-    pub(super) fn command(&mut self, argv: &[String], stdin: &mut Input<'_>) -> Result<Output> {
+    pub(super) fn command(
+        &mut self,
+        argv: &[String],
+        stdin: &mut Input<'_>,
+        redirect: Option<&str>,
+    ) -> Result<Output> {
         let cmd = &argv[0];
         let a = &argv[1..];
         let name = match cmd.rsplit_once('/') {
@@ -412,7 +417,7 @@ impl Context<'_> {
                 {
                     rest
                 } else if !a.is_empty() {
-                    return Ok(self.run(a, stdin));
+                    return Ok(self.run(a, stdin, redirect));
                 } else {
                     return Err("missing command".into());
                 };
@@ -682,6 +687,11 @@ impl Context<'_> {
                 }
             }
             _ => {
+                if let Some(path) = redirect
+                    && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
+                {
+                    return Ok(output);
+                }
                 return Ok(self
                     .external(argv, stdin)?
                     .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))));

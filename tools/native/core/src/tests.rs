@@ -2,6 +2,105 @@ use super::*;
 use serde_json::{Value, json};
 
 #[test]
+fn direct_inflate_publishes_only_verified_members_to_an_opened_file() {
+    use core::cell::Cell;
+    struct Local {
+        fs: Memory<'static>,
+        limit: usize,
+        polls: Cell<usize>,
+    }
+    impl Workspace for Local {
+        fn stat(&self, path: &str) -> Result<Option<Stat>> {
+            self.fs.stat(path)
+        }
+        fn read(&self, path: &str) -> Result<Vec<u8>> {
+            self.fs.read(path)
+        }
+        fn write(&mut self, _: &str, _: &[u8], _: u16) -> Result<()> {
+            panic!("copied output")
+        }
+        fn write_owned(&mut self, p: &str, bytes: Vec<u8>, mode: u16) -> Result<()> {
+            assert!(bytes.len() <= self.limit);
+            self.fs.write_owned(p, bytes, mode)
+        }
+        fn list(&self, _: &str) -> Result<Vec<String>> {
+            panic!("view scan")
+        }
+        fn mkdir(&mut self, _: &str, _: u16) -> Result<()> {
+            panic!()
+        }
+        fn chmod(&mut self, p: &str, mode: u16) -> Result<()> {
+            self.fs.chmod(p, mode)
+        }
+        fn remove(&mut self, _: &str) -> Result<()> {
+            panic!()
+        }
+        fn redirect_limit(&self, _: &str) -> Result<usize> {
+            Ok(self.limit)
+        }
+        fn cancelled(&self) -> bool {
+            let n = self.polls.get();
+            self.polls.set(n.saturating_sub(1));
+            n == 0
+        }
+    }
+    let plain: Vec<u8> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    let mut compressed = wagent_native_data::codec::gzip(&plain, 6)
+        .unwrap()
+        .repeat(3);
+    let mut view = Local {
+        fs: Memory::default(),
+        limit: 3 * plain.len(),
+        polls: Cell::new(usize::MAX),
+    };
+    view.fs.dirs.insert("/".into(), 0o755);
+    view.fs.write("/in.gz", &compressed, 0o400).unwrap();
+    let mut session = Session::new("/").unwrap();
+    let mut run = |fs: &mut dyn Workspace, src: &str, input: &[u8]| {
+        session.run(fs, &["bash".into(), "-c".into(), src.into()], input)
+    };
+    let out = run(
+        &mut view,
+        "umask 027; cat in.gz | command gzip -d >out",
+        &[],
+    );
+    assert_eq!(out.status, 0, "{:?}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty());
+    assert_eq!(view.fs.files["/out"].data, plain.repeat(3));
+    #[cfg(target_os = "linux")]
+    differential::check_inflate(&compressed, out.status, &view.fs.files["/out"].data);
+    assert_eq!(view.fs.files["/out"].mode, 0o640);
+    assert_ne!(run(&mut view, "zcat in.gz", &[]).status, 0);
+    assert_ne!(run(&mut view.fs, "gzip -d >other", &compressed).status, 0);
+    view.chmod("/out", 0o400).unwrap();
+    assert_ne!(run(&mut view, "gzip -dc in.gz >out", &[]).status, 0);
+    assert_eq!(view.fs.files["/out"].data.len(), view.limit);
+    view.chmod("/out", 0o600).unwrap();
+    view.limit -= 1;
+    assert_ne!(run(&mut view, "gunzip -c in.gz >out", &[]).status, 0);
+    assert!(view.fs.files["/out"].data.is_empty());
+    view.limit += 1;
+    assert_eq!(run(&mut view, "zcat in.gz >out", &[]).status, 0);
+    assert_eq!(view.fs.files["/out"].mode, 0o600);
+    view.polls.set(20);
+    assert_ne!(run(&mut view, "gzip -d >out", &compressed).status, 0);
+    assert!(view.fs.files["/out"].data.is_empty());
+    view.polls.set(usize::MAX);
+    let crc = compressed.len() - 8;
+    compressed[crc] ^= 1;
+    assert_ne!(run(&mut view, "gunzip >out", &compressed).status, 0);
+    assert!(view.fs.files["/out"].data.is_empty());
+    view.fs
+        .write("/gzip", b"#!/bin/sh\necho local\n", 0o700)
+        .unwrap();
+    assert_eq!(
+        run(&mut view, "PATH=/:/bin gzip -d >out", &compressed).status,
+        0
+    );
+    assert_eq!(view.fs.files["/out"].data, b"local\n");
+}
+
+#[test]
 fn independent_sql_workers_have_private_connections_and_stack_budgets() {
     extern crate std;
     let start = std::sync::Barrier::new(8);

@@ -75,6 +75,11 @@ pub trait Workspace {
     }
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn write(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()>;
+    /// Bounded output for a producer that publishes directly to a local
+    /// file. Adapters returning file deltas over v1 keep the command limit.
+    fn redirect_limit(&self, _path: &str) -> Result<usize> {
+        Ok(MAX_BYTES)
+    }
     /// A producer may hand its allocation to a workspace that owns the file
     /// operation. Borrowing adapters need no extra allocation.
     fn write_owned(&mut self, path: &str, data: Vec<u8>, mode: u16) -> Result<()> {
@@ -198,7 +203,7 @@ impl Session {
             combined: false,
             delay: None,
         };
-        let out = ctx.run(argv, &mut Input::new(stdin));
+        let out = ctx.run(argv, &mut Input::new(stdin), None);
         ctx.session.status = out.status;
         out
     }
@@ -304,7 +309,7 @@ impl Context<'_> {
             self.fs.write_owned(p, data, mode)
         }
     }
-    fn run(&mut self, argv: &[String], stdin: &mut Input<'_>) -> Output {
+    fn run(&mut self, argv: &[String], stdin: &mut Input<'_>, redirect: Option<&str>) -> Output {
         if self.fs.cancelled() {
             return Output::error(130, "cancelled");
         }
@@ -320,7 +325,7 @@ impl Context<'_> {
         self.left -= 1;
         self.depth += 1;
         let result = self
-            .command(argv, stdin)
+            .command(argv, stdin, redirect)
             .unwrap_or_else(|e| Output::error(1, e));
         self.depth -= 1;
         if result.stdout.len() + result.stderr.len() > MAX_BYTES {

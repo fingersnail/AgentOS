@@ -313,6 +313,20 @@ impl Workspace for View<'_> {
     fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
         self.write_owned(p, data.to_vec(), mode)
     }
+    fn redirect_limit(&self, p: &str) -> CmdResult<usize> {
+        self.check()?;
+        // Publication goes through the normal serialized file operation,
+        // which also charges live usage against the inherited policy.
+        let policy = self
+            .cli
+            .s
+            .env
+            .local_directory(self.env(), p)
+            .map_err(reason)?;
+        Ok(policy.map_or(MAX_BYTES, |d| {
+            d.quota_bytes.unwrap_or(u64::MAX).min(8 * MAX_BYTES as u64) as usize
+        }))
+    }
     fn write_owned(&mut self, p: &str, bytes: Vec<u8>, mode: u16) -> CmdResult<()> {
         let previous = self.stat(p)?;
         let op = FileOperation::WriteWithMode {

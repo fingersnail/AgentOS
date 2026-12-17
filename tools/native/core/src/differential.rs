@@ -3,6 +3,23 @@ extern crate std;
 use super::*;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
+pub(super) fn check_inflate(input: &[u8], status: i32, data: &[u8]) {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let reference = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(input).unwrap());
+        child.wait_with_output().unwrap()
+    });
+    assert_eq!(Some(status), reference.status.code());
+    assert_eq!(data, reference.stdout);
+}
+
 #[test]
 fn bash_bytes_exit_mode_and_cwd() {
     let dir = std::env::temp_dir().join(format!(
@@ -15,6 +32,9 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"umask 027; printf 'ab\000cd\n' | gzip -c >part.gz; cat part.gz part.gz | gzip -d >dest; wc -c dest; cat dest"#,
+        r#"printf 'xy\377' | gzip -c >in.gz; echo seed >dest; chmod 600 dest; gunzip -c in.gz >dest; cat dest"#,
+        r#"printf 'hello\n' | gzip -c >in.gz; zcat in.gz >dest; wc -l dest; test -f in.gz"#,
         r#"mkdir -p d2/k d1/k d3/no; touch d1/k/b d2/k/a d2/k/.hidden; printf '%s\n' d?/k/* d*/k/a d?/no/ d*/none d*/k/.h* >dest; cat dest"#,
         r#"mkdir -p 'x*'/one x2/two; touch 'x*'/one/a x2/two/a; printf '%s\n' x"*"/?*/a ./x*/*/a missing/*/b >dest; cat dest"#,
         r#"mkdir -p a/b a/c; touch a/b/name a/i; printf '%s\n' a/*/../i a/*/name a/*/ a/*/*/ >dest; cat dest"#,

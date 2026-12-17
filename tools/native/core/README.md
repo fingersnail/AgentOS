@@ -263,6 +263,17 @@ stop further reads. The output and individual record limits remain 1 MiB.
 File labels, pattern files, multiple inputs and other counting flags use
 the bounded sparse adapter.
 
+For a single input, `gzip -d`, `gunzip` and `zcat` can inflate straight
+into a private stdout overwrite redirect. Named inputs require stdout
+mode. The shell opens the destination before execution, including
+permission and umask checks. With a local file policy, the worker accepts
+up to 1 MiB compressed input and the smaller of 8 MiB and the declared
+quota for decoded output. It checks cancellation and all member checksums
+before transferring one owned buffer to the file service. A corrupt or
+over-limit stream leaves the opened destination empty. Terminal output,
+intermediate pipes, append, shared descriptors and v1 deltas keep their
+ordinary bounds.
+
 For SQLite the optional `Workspace::snapshot` returns a reference-counted
 `Pages` reader of a single authorized file revision. The guest keeps the
 file region pinned for the command, checks cancellation and the logical

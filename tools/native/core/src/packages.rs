@@ -45,6 +45,78 @@ pub(super) fn package(name: &str) -> Option<Package> {
 }
 
 impl Context<'_> {
+    // PATH lookup and descriptor opening have already run. Only handle a
+    // single compressed input whose decoded bytes would all go to stdout.
+    // In particular, a named input without -c may replace the .gz file.
+    pub(super) fn inflate_to_file(
+        &mut self,
+        name: &str,
+        args: &[String],
+        stdin: &mut Input<'_>,
+        path: &str,
+    ) -> Result<Option<Output>> {
+        if !matches!(name, "gzip" | "gunzip" | "zcat") {
+            return Ok(None);
+        }
+        let mut decompress = name != "gzip";
+        let mut stdout = name == "zcat";
+        let mut input = None;
+        for arg in args {
+            match arg.as_str() {
+                "--decompress" => decompress = true,
+                "--stdout" => stdout = true,
+                s if s != "-" && s.starts_with('-') => {
+                    for flag in s[1..].bytes() {
+                        match flag {
+                            b'd' => decompress = true,
+                            b'c' => stdout = true,
+                            _ => return Ok(None),
+                        }
+                    }
+                }
+                s => {
+                    if input.replace(s).is_some() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let input = input.unwrap_or("-");
+        if !decompress || (input != "-" && !stdout) {
+            return Ok(None);
+        }
+        let limit = self.fs.redirect_limit(path)?.min(8 * MAX_BYTES);
+        if limit <= MAX_BYTES {
+            return Ok(None);
+        }
+        let bytes = if input == "-" {
+            stdin.take()
+        } else {
+            Cow::Owned(self.read(&self.path(input)?)?)
+        };
+        // Neither ISIZE nor a partial member is trusted. Grow only for
+        // emitted chunks and hand off the buffer after the final CRC.
+        let mut decoded = Vec::new();
+        let cancelled = || self.fs.cancelled() || self.fs.interrupted();
+        let result = wagent_native_data::codec::gunzip_into(&bytes, limit, &cancelled, |chunk| {
+            decoded
+                .try_reserve(chunk.len())
+                .map_err(|_| "file allocation failed")?;
+            decoded.extend_from_slice(chunk);
+            Ok(())
+        });
+        if cancelled() {
+            return Ok(Some(Output::error(130, "cancelled")));
+        }
+        result?;
+        let st = self.info(path)?;
+        if st.dir || st.mode & 0o200 == 0 {
+            return Err(format!("{path}: Permission denied"));
+        }
+        self.fs.write_owned(path, decoded, st.mode)?;
+        Ok(Some(Output::default()))
+    }
+
     // Distinguish the database operand from SQL text. Script files and
     // database parents are sparse inputs. A snapshot is never serialized.
     fn sql_inputs(

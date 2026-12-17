@@ -25,6 +25,14 @@ impl Default for Redirects {
     }
 }
 impl Redirects {
+    /// Only a private stdout overwrite can be published as one revision.
+    /// Shared and append descriptors still need ordered channel merging.
+    pub fn destination(&self) -> Option<&str> {
+        match &self.dst {
+            Sink::File(p, false) if p != "/dev/null" && self.dst != self.err => Some(p),
+            _ => None,
+        }
+    }
     pub fn stdout(&self) -> bool {
         matches!(self.dst, Sink::Stdout)
     }
