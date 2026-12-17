@@ -287,6 +287,26 @@ fn sh(cmd: &str) -> Value {
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
 #[test]
+fn tree_format_order_and_errors() {
+    let r = sh(
+        "mkdir -p d/cc/inner; touch d/cc/demo d/AA d/.hidden d/!z d/b; chmod 751 d/b; LANG=en_US.UTF-8 tree -F d",
+    );
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode(
+        "d/\n├── AA\n├── b*\n├── cc/\n│\u{a0}\u{a0} ├── demo\n│\u{a0}\u{a0} └── inner/\n└── !z\n\n3 directories, 4 files\n"
+    ));
+    let r = sh("mkdir -p d/sub; touch d/.h d/sub/f; LC_ALL=C.UTF-8 tree -LaF d");
+    assert_ne!(r["status"], 0);
+    let r = sh("mkdir -p d/sub; touch d/.h d/sub/f; LC_ALL=C.UTF-8 tree -aF -L 1 --noreport d");
+    assert_eq!(r["stdout_b64"], B64.encode("d/\n├── .h\n└── sub/\n"));
+    let r = sh("mkdir empty; tree empty missing");
+    assert_eq!(r["status"], 2);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("empty\nmissing  [error opening dir]\n\n0 directories, 0 files\n")
+    );
+}
+#[test]
 fn shell_writes_and_reads() {
     let r = sh("printf '%s\\n' \"$V\" > 'my file'; cat 'my file' | cat");
     assert_eq!(r["status"], 0);

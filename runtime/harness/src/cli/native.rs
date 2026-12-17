@@ -340,6 +340,7 @@ impl CommandLine {
                     session.env.insert("HOME".into(), "/tmp".into());
                     session.env.insert("TMPDIR".into(), "/tmp".into());
                     session.env.insert("PATH".into(), "/usr/bin:/bin".into());
+                    session.env.insert("LANG".into(), "en_US.UTF-8".into());
                     if mode == "start" {
                         let lifetime = self
                             .s

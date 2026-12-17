@@ -1,6 +1,44 @@
 //! Directory walks use immediate children and a bounded work list. Never follow
 //! names returned by a provider outside their own parent.
 use super::*;
+
+// English ASCII names compare on the base letters and digits first. Case
+// and punctuation only break ties. Keep byte order for the C locale. The
+// comparison has no locale tables for accented or non-Latin characters.
+fn english_name(left: &str, right: &str) -> core::cmp::Ordering {
+    fn significant(b: &u8) -> bool {
+        b.is_ascii_alphanumeric() || *b == b'$' || !b.is_ascii()
+    }
+    let primary = |b: u8| b.to_ascii_lowercase();
+    let case = |b: u8| b.is_ascii_uppercase();
+    left.bytes()
+        .filter(significant)
+        .map(primary)
+        .cmp(right.bytes().filter(significant).map(primary))
+        .then_with(|| {
+            left.bytes()
+                .filter(significant)
+                .map(case)
+                .cmp(right.bytes().filter(significant).map(case))
+        })
+        .then_with(|| {
+            // A punctuation mark before the next letter sorts before the
+            // unadorned letter, while a suffix follows the shorter name.
+            let weight = |b: u8| (!b.is_ascii_punctuation() || b == b'$', b);
+            left.bytes().map(weight).cmp(right.bytes().map(weight))
+        })
+}
+
+pub(super) fn sort_names(env: &BTreeMap<String, String>, names: &mut [String]) {
+    let locale = ["LC_ALL", "LC_COLLATE", "LANG"]
+        .iter()
+        .find_map(|key| env.get(*key).filter(|v| !v.is_empty()));
+    if locale.is_some_and(|s| s.split('.').next() == Some("en_US")) {
+        names.sort_by(|a, b| english_name(a, b));
+    } else {
+        names.sort();
+    }
+}
 fn matches(pattern: &str, name: &str) -> bool {
     let (p, s) = (pattern.as_bytes(), name.as_bytes());
     let (mut i, mut j, mut star, mut start) = (0, 0, None, 0);
@@ -48,7 +86,7 @@ impl Context<'_> {
                     return Err(format!("{display}: Permission denied"));
                 }
                 let mut names = self.fs.list(&path)?;
-                names.sort();
+                sort_names(&self.session.env, &mut names);
                 if names.len() + next.len() > self.left {
                     return Err("walk limit".into());
                 }
@@ -236,18 +274,65 @@ impl Context<'_> {
                 if matches!(a,[s] if s=="--version") {
                     return Ok(Output::bytes(b"tree (wagent-native-core) 0.1.0\n".to_vec()));
                 }
-                let flag = a.first().is_some_and(|s| s == "-F");
-                let operands = &a[usize::from(flag)..];
+                let (mut flag, mut hidden, mut report, mut depth) =
+                    (false, false, true, usize::MAX);
+                let mut operands = a;
+                while let [word, rest @ ..] = operands {
+                    match word.as_str() {
+                        "--" => {
+                            operands = rest;
+                            break;
+                        }
+                        "--noreport" => report = false,
+                        "-L" => {
+                            let Some((level, more)) = rest.split_first() else {
+                                return Err("tree: missing level".into());
+                            };
+                            depth = level
+                                .parse()
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or("tree: invalid level")?;
+                            operands = more;
+                            continue;
+                        }
+                        s if s.starts_with('-') && s.len() > 1 => {
+                            for c in s[1..].chars() {
+                                match c {
+                                    'F' => flag = true,
+                                    'a' => hidden = true,
+                                    _ => return Err("unsupported tree option".into()),
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                    operands = rest;
+                }
                 let (mut dirs, mut files) = (0, 0);
+                let mut status = 0;
                 for root in operands
                     .iter()
                     .map(String::as_str)
                     .chain(operands.is_empty().then_some("."))
                 {
-                    if root.starts_with('-') {
-                        return Err("unsupported tree option".into());
+                    let path = self.path(root)?;
+                    let info = self.fs.stat(&path)?;
+                    if !info.is_some_and(|s| s.dir) {
+                        out.extend(root.bytes());
+                        if let Some(file) = info {
+                            files += 1;
+                            if flag && file.mode & 0o111 != 0 {
+                                out.push(b'*')
+                            }
+                        } else {
+                            status = 2;
+                        }
+                        out.extend(b"  [error opening dir]\n");
+                        continue;
                     }
-                    let nodes = self.walk(root, usize::MAX, false)?;
+                    let nodes = self.walk(root, depth, hidden)?;
+                    dirs += usize::from(nodes.len() > 1);
                     let mut last = BTreeMap::new();
                     for (i, n) in nodes.iter().enumerate().skip(1) {
                         last.insert(parent(&n.path), i);
@@ -256,12 +341,15 @@ impl Context<'_> {
                     for (i, n) in nodes.iter().enumerate() {
                         if i == 0 {
                             out.extend(root.bytes());
+                            if flag {
+                                out.push(b'/')
+                            }
                             out.push(b'\n');
                             continue;
                         }
                         more.truncate(n.depth - 1);
                         for &m in &more {
-                            out.extend(if m { "│   " } else { "    " }.bytes())
+                            out.extend(if m { "│\u{a0}\u{a0} " } else { "    " }.bytes())
                         }
                         let branch = last[parent(&n.path)] != i;
                         more.push(branch);
@@ -284,14 +372,21 @@ impl Context<'_> {
                         }
                     }
                 }
-                out.extend(
-                    format!(
-                        "\n{dirs} director{}, {files} file{}\n",
-                        if dirs == 1 { "y" } else { "ies" },
-                        if files == 1 { "" } else { "s" }
-                    )
-                    .bytes(),
-                )
+                if report {
+                    out.extend(
+                        format!(
+                            "\n{dirs} director{}, {files} file{}\n",
+                            if dirs == 1 { "y" } else { "ies" },
+                            if files == 1 { "" } else { "s" }
+                        )
+                        .bytes(),
+                    );
+                }
+                return Ok(Output {
+                    status,
+                    stdout: out,
+                    stderr: vec![],
+                });
             }
             "find" => {
                 let n = a

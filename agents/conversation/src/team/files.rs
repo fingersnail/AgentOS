@@ -425,10 +425,21 @@ impl Desk {
         // A toolbox-free native worker still has a private HOME and TMPDIR.
         // Create it once per assignment, after attaching the input tree.
         // Never replace an existing directory, file or its permissions.
-        if model_harness::cli::NATIVE_TOOLS && self.toolbox.is_none()
-            && self.env.observe_native_file(&trial.view, "/tmp").map_err(err)? == FileEntry::Absent
-        {
-            self.env.mkdir(&trial.view, "/tmp", 0o700).map_err(err)?;
+        if model_harness::cli::NATIVE_TOOLS && self.toolbox.is_none() {
+            let tmp = self.env.observe_native_file(&trial.view, "/tmp").map_err(err)?;
+            if tmp == FileEntry::Absent {
+                self.env.mkdir(&trial.view, "/tmp", 0o700).map_err(err)?;
+            }
+            // A redirect opens an empty file before its producer runs. Use
+            // the same quota-backed growable files as the attached workspace.
+            // A plain missing binding would fix the capacity at the first page.
+            if !matches!(tmp, FileEntry::File(_))
+                && self.env.local_directory(&trial.view, "/tmp").map_err(err)?.is_none()
+            {
+                self.env.set_local_directory(&trial.view, "/tmp", Some(iface_environment::LocalDirectory {
+                    quota_bytes: self.workspace_quota,
+                })).map_err(err)?;
+            }
         }
         trial.watch_missing(self.trace_enabled, |view, delivery| {
             self.subscribe(

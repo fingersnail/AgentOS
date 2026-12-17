@@ -797,7 +797,7 @@ impl Context<'_> {
                     } else {
                         vec![f.into()]
                     };
-                    entries.sort();
+                    files::sort_names(&self.session.env, &mut entries);
                     for e in entries {
                         if long {
                             let st = if s.dir {

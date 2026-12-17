@@ -74,8 +74,13 @@ starts a replacement process. Run `node tools/native/core/tests/terminal.mjs PAT
 under the same exclusive guest lease as the worker challenge below.
 
 In a toolbox-free guest the assignment owns a private `/tmp` directory
-used for HOME and TMPDIR. New directories have mode 0700. An attached
-entry retains its mode and contents. The OS shell starts with PATH=/usr/bin:/bin.
+used for HOME and TMPDIR. New temporary roots have mode 0700. Files can
+grow under the same local directory quota policy as the workspace.
+An attached entry retains its mode, contents and existing creation quota.
+The OS shell starts with PATH=/usr/bin:/bin and LANG=en_US.UTF-8.
+For ASCII names, `tree` and `ls` compare base letters and digits before
+case and punctuation in this locale. LC_ALL and LC_COLLATE take priority.
+C and C.UTF-8 use byte order. Full Unicode locale collation is unavailable.
 Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
