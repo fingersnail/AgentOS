@@ -22,17 +22,24 @@ const cases = [
     ["grep absent log", '', 1],
     ["tail -2 log | wc -l", '2\n'],
     ["printf 'x\\nx\\ny\\n' | uniq | wc -c", '4\n'],
+    ["printf 'ok\\nerr 19\\n' > a.log; printf 'err 2\\nerr 4\\n' > b.log; n=$(grep -h '^err ' *.log | wc -l); echo \"$n\"", '3\n'],
   ]],
   ['structured filters', [
     ['printf \'[{"n":3},{"n":8}]\' | jq -c \'[.[] | select(.n > 4) | .n]\'', '[8]\n'],
+    ["printf '%s' '[{\"id\":\"a:5\",\"n\":8},{\"id\":\"b:3\",\"n\":5},{\"id\":\"c:7\",\"n\":2}]' | jq --indent 2 '[.[]|select(.n>3)|{id:(.id|split(\":\")[0]),n}]|sort_by(.n)|map(.id)'", '[\n  "b",\n  "a"\n]\n'],
     ["printf 'plain bytes' | gzip -c | base64 | base64 -d | gunzip -c", 'plain bytes'],
     ["printf 'key,note\\n3,\"a,b\"\\n' | csvcut -c note", 'note\n"a,b"\n'],
     ["printf '<urn:a> <urn:id> \"k7\" .\\n' | sparql 'SELECT ?id WHERE { ?s <urn:id> ?id . FILTER(CONTAINS(STR(?id), \"7\")) }'", '?id\n"k7"\n'],
+  ]],
+  ['pattern pipeline', [
+    ["printf 'tag=29 foo\\n!tag=12 bar\\ntag=41 baz\\n' | python3 -c 'import re,sys; print(len(re.compile(r\"(?<![!])tag=(\\d+)(?= )\", re.MULTILINE).findall(sys.stdin.read())))'", '2\n'],
   ]],
   ['SQLite file state', [
     ["sqlite3 items.db 'CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); CREATE INDEX it ON t(v); INSERT INTO t VALUES(1,3),(2,5);'", ''],
     ["sqlite3 items.db 'SELECT k, row_number() OVER(ORDER BY v DESC) FROM t ORDER BY k;'", '1|2\n2|1\n'],
     ["sqlite3 items.db 'BEGIN; DELETE FROM t; ROLLBACK; SELECT sum(v) FROM t;'", '8\n'],
+    ["echo 'WITH w AS (SELECT v, row_number() OVER (ORDER BY v DESC) AS i FROM t) SELECT v FROM w WHERE i=1;' > q.sql; sqlite3 -readonly items.db '.read q.sql'", '5\n'],
+    ["sqlite3 -readonly items.db '.tables' | head", 't\n'],
   ]],
 ];
 const chosen = process.argv[3] === undefined ? cases : [cases[Number(process.argv[3])]];

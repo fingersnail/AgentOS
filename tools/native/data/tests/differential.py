@@ -55,6 +55,11 @@ def text(guest, tmp):
                      ["awk", 'BEGIN{OFS=":"}{print NR, toupper($1), $NF}'],
                      ["base64", "-w", "0"], ["jq", "-Rr", 'split(" ")[0]']):
             reference(guest, tmp, argv, rows)
+    reference(guest, tmp, ["grep", "-Eo", "a|ab|[|]"], b"ab|aba\n")
+    reference(guest, tmp, ["rg", "-o", "a|ab"], b"ab\n")
+    reference(guest, tmp, ["rg", "-c", "absent"], b"data\n")
+    reference(guest, tmp, ["wc", "-lmL"], b"x\xc3\xa9\tq\n123\r4")
+    reference(guest, tmp, ["sort", "-nu"], b"-9007199254740992\n-9007199254740993\n-01.01\n-1.010\n.5\n")
     logs = {"/work/a": file(b"x\nA 10\nA 20\n", 0o640), "/work/b": file(b"A 12\n")}
     data = reference(guest, tmp, ["grep", "-h", "^A", "a", "b"], files=logs)
     for argv in [["awk", "{print $2}"], ["sort", "-n"], ["head", "-2"], ["wc", "-c"]]:
@@ -85,6 +90,16 @@ def codecs(guest, tmp):
     result = guest(request("csvcut", "-c", "note", stdin=source.encode()))
     lines = list(csv.reader(io.StringIO(decode(result["stdout_b64"]).decode())))
     require(result["status"] == 0 and lines == [["note"], *[[r["note"]] for r in records]], "csvcut")
+
+
+def sqlite_shell(guest, tmp):
+    ddl = ("CREATE TABLE Four(x); CREATE TABLE t(n); CREATE TABLE se(y);"
+           "CREATE INDEX abc ON t(n); CREATE INDEX j ON Four(x);")
+    for cmd in (".tables", ".indexes", ".schema fo*", ".schema main.Four"):
+        reference(guest, tmp, ["sqlite3", ":memory:", ddl, cmd])
+    script = b"WITH w AS (SELECT v, row_number() OVER (ORDER BY v) AS r FROM q) SELECT v FROM w WHERE r=2;\n"
+    reference(guest, tmp, ["sqlite3", ":memory:", "CREATE TABLE q(v); INSERT INTO q VALUES(4),(5),(3);",
+                           ".read query.sql"], files={"/work/query.sql": file(script, 0o440)})
 
 
 def sql(guest):
@@ -149,6 +164,7 @@ def main():
     with probe_lease():
         text(guest, tmp)
         codecs(guest, tmp)
+        sqlite_shell(guest, tmp)
         sql(guest)
         rdf(guest)
     print(f"passed {count} data requests in fresh QEMU guests")

@@ -17,8 +17,10 @@ mod diff;
 mod jq;
 pub mod rdf;
 mod search;
+pub use search::grep_stream;
 pub mod sql;
 mod text;
+pub use text::Counts;
 pub const LIMIT: usize = 1024 * 1024;
 pub type Result<T> = core::result::Result<T, String>;
 

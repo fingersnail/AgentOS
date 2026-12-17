@@ -97,6 +97,52 @@ fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+/// Incremental wc in the C locale. Completes words at their first non-blank
+/// byte, so an empty chunk, a split word and EOF need no special handling.
+#[derive(Default, Debug, Clone)]
+pub struct Counts {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    width: u64,
+    column: u64,
+    in_word: bool,
+}
+impl Counts {
+    pub fn update(&mut self, bytes: &[u8]) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or("input too large")?;
+        for &b in bytes {
+            let word = !(b.is_ascii_whitespace() || b == 11);
+            if word && !self.in_word {
+                self.words += 1;
+            }
+            self.in_word = word;
+            match b {
+                b'\n' | b'\r' | 12 => {
+                    self.lines += u64::from(b == b'\n');
+                    self.width = self.width.max(self.column);
+                    self.column = 0;
+                }
+                b'\t' => self.column = self.column.saturating_add(8 - self.column % 8),
+                b' '..=b'~' => self.column = self.column.saturating_add(1),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    /// Newline, word, byte and maximum display-column counts so far.
+    pub fn totals(&self) -> [u64; 4] {
+        [
+            self.lines,
+            self.words,
+            self.bytes,
+            self.width.max(self.column),
+        ]
+    }
+}
 fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
     let (o, files) = opts(a, "", "cwlmL")?;
     let mask = if o.is_empty() {
@@ -106,21 +152,27 @@ fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
     };
     let named = !files.is_empty();
     let files = operands(files);
-    let mut totals = [0usize; 5];
+    let mut totals = [0u64; 5];
     let mut rows = vec![];
     let mut size = 0;
+    let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|k| c.req.env.get(*k).filter(|s| !s.is_empty()))
+        .is_some_and(|s| s.to_ascii_lowercase().replace('-', "").contains("utf8"));
     for &p in &files {
         let b = c.input(p)?;
         size += b.len();
-        let count = [
-            b.iter().filter(|v| **v == 10).count(),
-            b.split(|v| v.is_ascii_whitespace() || *v == 11)
-                .filter(|x| !x.is_empty())
-                .count(),
-            String::from_utf8_lossy(&b).chars().count(),
-            b.len(),
-            lines(&b).map(|s| body(s).len()).max().unwrap_or(0),
-        ];
+        let mut wc = Counts::default();
+        wc.update(&b)?;
+        let [newlines, words, bytes, width] = wc.totals();
+        let chars = if utf8 && mask.contains('m') {
+            b.utf8_chunks()
+                .map(|chunk| chunk.valid().chars().count() as u64)
+                .sum()
+        } else {
+            bytes
+        };
+        let count = [newlines, words, chars, bytes, width];
         for (i, n) in count.iter().enumerate() {
             if i == 4 {
                 totals[i] = totals[i].max(*n)
@@ -161,22 +213,38 @@ fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn number(b: &[u8]) -> f64 {
+// Compare decimal digits directly. Neither rounding to f64 nor an exponent is
+// part of sort -n. Trim insignificant zeroes so -u also collapses -0, 0 and .0.
+fn decimal(b: &[u8]) -> (bool, &[u8], &[u8]) {
     let b = b.trim_ascii_start();
-    let mut i = usize::from(b.starts_with(b"-"));
-    let mut dot = false;
-    while i < b.len() {
-        if b[i] == b'.' && !dot {
-            dot = true
-        } else if !b[i].is_ascii_digit() {
-            break;
-        }
-        i += 1
+    let minus = b.starts_with(b"-");
+    let b = &b[usize::from(minus)..];
+    let end = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let whole = &b[b[..end].iter().take_while(|&&c| c == b'0').count()..end];
+    let fraction = b[end..].strip_prefix(b".").unwrap_or_default();
+    let fraction = &fraction[..fraction.iter().take_while(|c| c.is_ascii_digit()).count()];
+    let fraction = &fraction[..fraction
+        .iter()
+        .rposition(|&c| c != b'0')
+        .map_or(0, |i| i + 1)];
+    (
+        minus && (!whole.is_empty() || !fraction.is_empty()),
+        whole,
+        fraction,
+    )
+}
+fn numeric_cmp(left: &[u8], right: &[u8]) -> Ordering {
+    let (neg, x, xf) = decimal(left);
+    let (other_neg, y, yf) = decimal(right);
+    if neg != other_neg {
+        return other_neg.cmp(&neg);
     }
-    core::str::from_utf8(&b[..i])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.)
+    let by_magnitude = (x.len(), x, xf).cmp(&(y.len(), y, yf));
+    if neg {
+        by_magnitude.reverse()
+    } else {
+        by_magnitude
+    }
 }
 fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
     let (o, files) = opts(a, "tko", "nrufbs")?;
@@ -241,7 +309,7 @@ fn sort(c: &mut Context, a: &[&str]) -> Result<()> {
             (x, y)
         };
         let ord = if flag('n') {
-            number(x).partial_cmp(&number(y)).unwrap_or(Ordering::Equal)
+            numeric_cmp(x, y)
         } else if flag('f') {
             x.iter()
                 .map(u8::to_ascii_lowercase)

@@ -40,7 +40,50 @@ pub(crate) fn regex(pattern: &str, case: bool) -> Result<Regex> {
         .build()
         .map_err(|e| format!("invalid regular expression: {e}"))
 }
-pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
+struct Search {
+    re: Regex,
+    alternatives: Vec<Regex>,
+    flags: String,
+    max: usize,
+    ripgrep: bool,
+}
+// Split only top-level alternatives for POSIX grep -o. Group and class
+// contents are parsed by the regular expression engine.
+fn branches(pattern: &str) -> Result<Vec<&str>> {
+    let (mut depth, mut class, mut escaped, mut start) = (0usize, 0usize, false, 0);
+    let mut parts = vec![];
+    for (i, b) in pattern.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'[' => class += 1,
+            b']' => class = class.saturating_sub(1),
+            _ if class != 0 => (),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 => {
+                if parts.len() >= 63 {
+                    return Err("too many match alternatives".into());
+                }
+                parts.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => (),
+        }
+    }
+    if !parts.is_empty() {
+        parts.push(&pattern[start..])
+    }
+    Ok(parts)
+}
+fn parse_search<'a>(
+    cmd: &str,
+    args: &[&'a str],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<(Search, Vec<&'a str>)> {
     let mut patterns = vec![];
     let mut files = vec![];
     let mut flags = String::new();
@@ -88,7 +131,7 @@ pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
                             max = v.parse().map_err(|_| "invalid max count")?
                         } else {
                             patterns.extend(
-                                String::from_utf8(c.input(v)?)
+                                String::from_utf8(read(v)?)
                                     .map_err(|_| "invalid pattern file")?
                                     .split_terminator('\n')
                                     .map(str::to_string),
@@ -135,6 +178,180 @@ pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
         pattern = format!(r"\b(?:{pattern})\b")
     }
     let re = regex(&pattern, has('i'))?;
+    let ripgrep = cmd == "rg";
+    let mut alternatives = vec![];
+    if !ripgrep && has('o') && !has('x') && !has('w') && !has('v') {
+        for p in branches(&pattern)? {
+            alternatives.push(regex(p, has('i'))?);
+        }
+    }
+    Ok((
+        Search {
+            re,
+            alternatives,
+            flags,
+            max,
+            ripgrep,
+        },
+        files,
+    ))
+}
+impl Search {
+    fn matched_parts(&self, row: &[u8], mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if self.alternatives.is_empty() {
+            for m in self.re.find_iter(row).filter(|m| !m.is_empty()) {
+                emit(m.as_bytes())?;
+            }
+            return Ok(());
+        }
+        // Use the longest match at the earliest position. Cache the next
+        // match so a failed alternative is never rescanned on a long row.
+        let mut hits: Vec<_> = self.alternatives.iter().map(|r| r.find(row)).collect();
+        while let Some(m) = hits
+            .iter()
+            .flatten()
+            .min_by_key(|m| (m.start(), core::cmp::Reverse(m.end())))
+        {
+            let next = if m.is_empty() {
+                m.end() + 1
+            } else {
+                emit(m.as_bytes())?;
+                m.end()
+            };
+            if next >= row.len() {
+                break;
+            }
+            for (hit, r) in hits.iter_mut().zip(&self.alternatives) {
+                if hit.is_some_and(|m| m.start() < next) {
+                    *hit = r.find_at(row, next)
+                }
+            }
+        }
+        Ok(())
+    }
+    fn scan<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+        &self,
+        label: &str,
+        multi: bool,
+        chunks: I,
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let has = |k| self.flags.contains(k);
+        let mut count = 0;
+        let mut n = 0u64;
+        let mut line = |row: &[u8]| -> Result<bool> {
+            n = n.checked_add(1).ok_or("too many lines")?;
+            if self.re.is_match(row) == has('v') {
+                return Ok(true);
+            }
+            count += 1;
+            if has('q') || has('l') || has('L') {
+                return Ok(false);
+            }
+            if !has('c') {
+                let mut print = |part: &[u8]| -> Result<()> {
+                    if multi {
+                        emit(label.as_bytes())?;
+                        emit(b":")?
+                    }
+                    if has('n') {
+                        emit(format!("{n}:").as_bytes())?
+                    }
+                    emit(part)?;
+                    emit(b"\n")
+                };
+                if has('o') {
+                    if !has('v') {
+                        self.matched_parts(row, print)?
+                    }
+                } else {
+                    print(row)?
+                }
+            }
+            Ok(count < self.max)
+        };
+        if self.max > 0 {
+            records(chunks, &mut line)?;
+        }
+        if !has('q') {
+            if has('l') || has('L') {
+                if (count > 0) == has('l') {
+                    emit(label.as_bytes())?;
+                    emit(b"\n")?
+                }
+            } else if has('c') && (!self.ripgrep || count > 0) {
+                if multi {
+                    emit(label.as_bytes())?;
+                    emit(b":")?
+                }
+                emit(format!("{count}\n").as_bytes())?
+            }
+        }
+        Ok(count > 0)
+    }
+}
+fn records<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+    chunks: I,
+    mut line: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
+    let mut partial = Vec::new();
+    for chunk in chunks {
+        for part in chunk.as_ref().split_inclusive(|&b| b == b'\n') {
+            let Some(row) = part.strip_suffix(b"\n") else {
+                extend(&mut partial, part)?;
+                continue;
+            };
+            if row.len() > LIMIT {
+                return Err("record limit".into());
+            }
+            let more = if partial.is_empty() {
+                line(row)?
+            } else {
+                extend(&mut partial, row)?;
+                let more = line(&partial)?;
+                partial.clear();
+                more
+            };
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+    if !partial.is_empty() {
+        line(&partial)?;
+    }
+    Ok(())
+}
+
+/// Filter stdin chunks, retaining at most one partial record. A sink error
+/// stops the pipeline. No further chunks are pulled after -q, -m or -l
+/// finishes. Use execute for named files.
+pub fn grep_stream<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+    argv: &[&str],
+    chunks: I,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<i32> {
+    let Some((&cmd, args)) = argv.split_first() else {
+        return Err("missing command".into());
+    };
+    if !matches!(cmd, "grep" | "fgrep" | "egrep" | "rg")
+        || argv.len() > 1024
+        || argv.iter().any(|s| s.len() > 65536 || s.contains('\0'))
+        || argv.iter().map(|s| s.len()).sum::<usize>() > LIMIT
+    {
+        return Err("invalid grep argv".into());
+    }
+    let (search, files) =
+        parse_search(cmd, args, |_| Err("pattern file needs a workspace".into()))?;
+    if !files.is_empty() && files != ["-"] {
+        return Err("file input needs a workspace".into());
+    }
+    let found = search.scan("(standard input)", search.flags.contains('H'), chunks, emit)?;
+    Ok(i32::from(!found))
+}
+pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
+    let (search, files) = parse_search(cmd, args, |p| c.input(p))?;
+    let has = |k| search.flags.contains(k);
     let files = operands(files);
     let multi = has('H') || files.len() > 1 && !has('h');
     let mut found = false;
@@ -150,71 +367,14 @@ pub(super) fn grep(c: &mut Context, cmd: &str, args: &[&str]) -> Result<()> {
                 continue;
             }
         };
-        let mut count = 0;
         let label = if p == "-" { "(standard input)" } else { p };
-        for (i, line) in data.split_inclusive(|b| *b == 10).enumerate() {
-            if count == max {
-                break;
-            }
-            let row = line.strip_suffix(b"\n").unwrap_or(line);
-            if re.is_match(row) == has('v') {
-                continue;
-            }
-            count += 1;
-            if has('q') {
-                c.status = 0;
-                return Ok(());
-            }
-            if has('l') || has('L') {
-                break;
-            }
-            if has('c') {
-                continue;
-            }
-            let mut print = |part: &[u8]| -> Result<()> {
-                if multi {
-                    c.emit(label.as_bytes())?;
-                    c.emit(b":")?
-                }
-                if has('n') {
-                    c.emit(format!("{}:", i + 1).as_bytes())?
-                }
-                c.emit(part)?;
-                c.emit(b"\n")
-            };
-            if has('o') {
-                if !has('v') {
-                    for m in re.find_iter(row) {
-                        if !m.is_empty() {
-                            print(m.as_bytes())?
-                        }
-                    }
-                }
-            } else {
-                print(row)?
-            }
-        }
-        found |= count > 0;
-        if has('l') || has('L') {
-            if (count > 0) == has('l') {
-                c.emit(label.as_bytes())?;
-                c.emit(b"\n")?
-            }
-        } else if has('c') && !has('q') {
-            if multi {
-                c.emit(label.as_bytes())?;
-                c.emit(b":")?
-            }
-            c.emit(format!("{count}\n").as_bytes())?
+        found |= search.scan(label, multi, [data], |b| c.emit(b))?;
+        if found && has('q') {
+            c.status = 0;
+            return Ok(());
         }
     }
-    c.status = if error {
-        2
-    } else if found {
-        0
-    } else {
-        1
-    };
+    c.status = if error { 2 } else { i32::from(!found) };
     Ok(())
 }
 

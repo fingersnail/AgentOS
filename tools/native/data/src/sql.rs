@@ -314,7 +314,16 @@ impl Shell {
                 let cond = if arg.is_empty() {
                     String::new()
                 } else {
-                    format!(" AND tbl_name LIKE {}", sql_string(arg))
+                    let pattern = sql_string(arg);
+                    if cmd == ".schema" {
+                        // The shell accepts both LIKE and lowercase glob
+                        // patterns in .schema, also against qualified names.
+                        format!(
+                            " AND (tbl_name LIKE {pattern} OR lower(tbl_name) GLOB {pattern} OR ('main.' || tbl_name) LIKE {pattern} OR ('main.' || lower(tbl_name)) GLOB {pattern})"
+                        )
+                    } else {
+                        format!(" AND tbl_name LIKE {pattern}")
+                    }
                 };
                 let query = match cmd {
                     ".schema" => format!(
@@ -347,8 +356,12 @@ impl Shell {
                                 c.emit(b"  ")?
                             }
                             c.emit(v.as_bytes())?;
-                            if i + (n + 1) * rows < names.len() {
-                                c.emit(&vec![32; width - 2 - v.len()])?
+                            // The CLI pads the last column as well.
+                            let mut pad = width - 2 - v.len();
+                            while pad > 0 {
+                                let n = pad.min(64);
+                                c.emit(&[b' '; 64][..n])?;
+                                pad -= n;
                             }
                         }
                         c.emit(b"\n")?

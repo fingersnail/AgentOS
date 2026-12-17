@@ -169,6 +169,25 @@ fn sqlite_guest_session() {
     sql_cross_invocation_window_and_transaction();
     sql_script_and_errors();
     sql_snapshot_does_not_copy_the_payload();
+    let s = "CREATE TABLE Four(x); CREATE TABLE t(n); CREATE TABLE se(y); CREATE INDEX abc ON t(n);CREATE INDEX j ON Four(x);";
+    for (cmd, expected) in [
+        (".tables", "Four  se    t   \n"),
+        (".indexes", "abc  j  \n"),
+        (
+            ".schema fo*",
+            "CREATE TABLE Four(x);\nCREATE INDEX j ON Four(x);\n",
+        ),
+        (
+            ".schema main.Four",
+            "CREATE TABLE Four(x);\nCREATE INDEX j ON Four(x);\n",
+        ),
+    ] {
+        assert_eq!(
+            pipe(&["sqlite3", ":memory:", s, cmd], b""),
+            expected.as_bytes(),
+            "{cmd}"
+        );
+    }
 }
 fn sql_cross_invocation_window_and_transaction() {
     let create = "CREATE TABLE scores(k TEXT,b INTEGER); CREATE INDEX idx ON scores(k,b);INSERT INTO scores VALUES('x',17),('x',8),('z',2);";
@@ -484,4 +503,61 @@ fn rdf_preserves_first_seen_order_after_index_lookup() {
     };
     assert_eq!(result(q), ["Zulu", "Alpha"]);
     assert_eq!(result(&format!("{q} ORDER BY ?v")), ["Alpha", "Zulu"]);
+}
+
+#[test]
+fn chunks_preserve_records_and_stop_at_the_first_satisfied_request() {
+    let mut wc = Counts::default();
+    let data = b"skip\nab\tfoo\nab\tbar";
+    for width in 1..=data.len() {
+        let mut bytes = vec![];
+        let status = grep_stream(&["grep", "-n", "^ab"], data.chunks(width), |s| {
+            extend(&mut bytes, s)
+        })
+        .unwrap();
+        assert_eq!(
+            (status, bytes.as_slice()),
+            (0, b"2:ab\tfoo\n3:ab\tbar\n".as_slice())
+        );
+    }
+    let mut pulls = 0;
+    let parts = [b"sk".as_slice(), b"ip\nab\tf", b"oo\n", b"ab\tbar"]
+        .into_iter()
+        .inspect(|_| pulls += 1);
+    assert_eq!(
+        grep_stream(&["grep", "-m1", "ab"], parts, |b| wc.update(b)).unwrap(),
+        0
+    );
+    assert_eq!(pulls, 3);
+    assert_eq!(wc.totals(), [1, 2, 7, 11]);
+    let mut parts = data.split_inclusive(|&b| b == 10);
+    assert_eq!(
+        grep_stream(&["grep", "-q", "skip"], &mut parts, |_| panic!()).unwrap(),
+        0
+    );
+    assert_eq!(parts.next(), Some(b"ab\tfoo\n".as_slice()));
+    assert!(grep_stream(&["grep", "."], [b"x"], |_| Err("broken pipe".into())).is_err());
+    assert!(grep_stream(&["grep", "."], [vec![1; LIMIT], vec![1]], |_| Ok(())).is_err());
+    let mut counts = Counts::default();
+    for b in data.chunks(1) {
+        counts.update(b).unwrap()
+    }
+    assert_eq!(counts.totals(), [2, 5, data.len() as u64, 11]);
+}
+#[test]
+fn numeric_keys_and_posix_alternatives() {
+    assert_eq!(
+        pipe(
+            &["sort", "-nu"],
+            b"0\n-0\n-.1\n-9007199254740992\n-9007199254740993\n01.0110\n1.011\n1.01101\n"
+        ),
+        b"-9007199254740993\n-9007199254740992\n-.1\n0\n01.0110\n1.01101\n"
+    );
+    assert_eq!(
+        pipe(&["grep", "-Eo", "a|ab|[|]"], b"ab|aba"),
+        b"ab\n|\nab\na\n"
+    );
+    assert_eq!(pipe(&["rg", "-o", "a|ab"], b"ab"), b"a\n");
+    assert_eq!(pipe(&["wc", "-L"], b"a\tb\n123\r4"), b"9\n");
+    assert_eq!(pipe(&["wc", "-m"], "xé\n".as_bytes()), b"4\n");
 }

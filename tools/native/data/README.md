@@ -15,10 +15,28 @@ Commit only validated response deltas to the original workspace.
 Text operations include grep/egrep/fgrep and rg searches, numeric or pattern
 sed ranges, substitutions and in-place edits, byte/line head and tail, wc,
 sort, uniq, cut and tr. Records are processed incrementally over the input
-buffer except where a command needs all rows (such as sort). This bounded
-request API does not model concurrent pipe backpressure. C-locale comparisons
-are used. Rust regex syntax supports common basic operator translations and
-extended expressions. Backreferences in regex patterns, full GNU extensions,
+buffer except where a command needs all rows (such as sort). The v1
+adapter buffers each request and reply. For a pull-based pipeline use
+`grep_stream(&argv, chunks, sink)` with a fallible byte sink. It keeps
+only an unfinished line across chunks (up to 1 MiB). It stops pulling input
+on -q, -m or -l completion or a sink error. Supply named files via execute.
+`Counts::update` accepts arbitrary chunks and `Counts::totals` gives the
+newline, word, byte and maximum column counts in the C locale. For example,
+
+```rust
+use wagent_native_data::{Counts, grep_stream};
+let mut wc = Counts::default();
+let status = grep_stream(&["grep", "-E", "^err "], [b"er".as_slice(), b"r 2\nok\n"], |b| wc.update(b))?;
+assert_eq!(status, 0);
+assert_eq!(wc.totals(), [1, 2, 6, 5]);
+# Ok::<(), String>(())
+```
+
+Numeric sorting compares decimal digits without a floating-point conversion.
+C-locale comparisons are used. Rust regex syntax supports common basic operator translations and
+extended expressions. grep -o selects the longest of up to 64 top-level
+alternatives. Nested choices use the regex engine’s first-match priority.
+Backreferences in regex patterns, full GNU extensions,
 recursive directory traversal and locale-specific collation are out of scope
 for these implementations. Unsupported options return an error.
 
@@ -58,7 +76,8 @@ to query pages in place. For an argv-based query, call
 database out of req.files and include any .read scripts and parent modes.
 The shell checks the request path, file and directory permissions and
 refuses writes. The caller supplies a pinned revision. The bounded JSON
-adapter alone cannot transport a database larger than the wire limit. GraphiteSQL 0.2's no_std stack accounting assumes a
+adapter alone cannot transport a database larger than the wire limit.
+GraphiteSQL 0.2's no_std stack accounting assumes a
 single execution stack per engine image. Keep SQL work on one worker, including
 between invocations. A caller must budget the engine's result materialization
 and VM execution in addition to the adapter's byte and statement limits.
@@ -84,7 +103,8 @@ in the edit matrix. Ambiguous shortest edits can differ from GNU diff.
 Use rdf::Graph::parse(ttl), graph.triples() and graph.select(query) for
 typed results. The sparql command accepts --data FILE (default stdin),
 --query FILE or a SELECT expression, and --results tsv or csv. The graph
-deduplicates triples and indexes all three positions in first-seen order. The query engine joins repeated variables, preserves
+deduplicates triples and indexes all three positions in first-seen order.
+The query engine joins repeated variables, preserves
 solution multiplicity, then applies group filters, ordering, projection,
 DISTINCT, OFFSET and LIMIT. It supports explicit prefixes, predicate and object lists,
 escaped strings, language tags, typed literals, STR, CONTAINS, boolean
@@ -99,7 +119,7 @@ Run the Rust library tests and build a fresh data probe as documented in
 [the native-tools harness](../../../tests/native-tools/README.md).
 Run the following as an unprivileged user with a private TMPDIR, Python
 3.11+ with SQLite serialize/deserialize and RDFLib 7, GNU text tools,
-awk, rg, jq, gzip and QEMU. The Python program uses only synthetic data.
+awk, rg, jq, gzip, the sqlite3 CLI and QEMU. The Python program uses only synthetic data.
 Reference tools run in the test process outside the guest.
 
 ```sh
@@ -115,7 +135,7 @@ For the full AgentOS path build the scenario kernel with
 Use a private Cargo target and scratch disk directory. Pass the resulting ELF
 to `python3 -B tools/native/data/tests/worker.py PATH` on a KVM host.
 The launcher reserves two local physical cores or the remote VM lease. The
-test opens three private worker assignments via the gateway, checks pipeline
+test opens four private worker assignments via the gateway, checks pipeline
 bytes and status, then reopens a SQLite file across commands. A release carrier
 has a 64 KiB stack. The compression path allocates codec state on the heap so
 the LZ buffer does not consume the entire stack on entry.
