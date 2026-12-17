@@ -9,6 +9,18 @@ is cached across requests. Execution takes ownership of file buffers and
 tracks the original presence of each touched path. Cancellation returns
 status 130 with no writes or removals.
 
+For a caller collecting execution evidence, `invoke_native_with_audit` takes
+the same request and context plus a `&mut dyn FnMut(RecipeEvent)`. Make emits
+`Enter(tool)` immediately before each selected recipe operation and
+`Return(status)` immediately after it. These are synchronous children of
+the calling make process. The events preserve ignored failures and silent
+recipes. Unselected targets and dependency discovery produce no events.
+The labels omit arguments and paths. A linked program is labelled
+`executable`. An unsupported recipe reports `unavailable` with status 127.
+An operation error reports 1 and cancellation of an operation reports 130.
+The overall make status remains separate. The ordinary entry points do
+not save or export a transcript.
+
 The standalone JSON v1 adapters `inputs`, `invoke` and `invoke_with_cancel`
 still parse one envelope per call. Build requires all seven request fields
 and both file fields, ignores extensions, and distinguishes a malformed

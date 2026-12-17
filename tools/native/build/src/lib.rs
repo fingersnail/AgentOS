@@ -269,7 +269,25 @@ fn candidate(args: &[String]) -> bool {
     args.first()
         .is_none_or(|cmd| owns(cmd) || cmd.contains('/'))
 }
+/// Recipe dispatches are observed during execution, after dependency selection
+/// and variable expansion. Never expose command arguments or workspace names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipeEvent {
+    Enter(&'static str),
+    Return(i32),
+}
+
 pub fn invoke_native(i: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
+    invoke_native_with_audit(i, ctx, &mut |_| {})
+}
+
+/// Observe make's synchronous child calls in execution order. The parent
+/// status and the workspace response retain the ordinary invoke_native ABI.
+pub fn invoke_native_with_audit(
+    i: NativeRequest,
+    ctx: Context<'_>,
+    audit: &mut dyn FnMut(RecipeEvent),
+) -> Option<NativeResponse> {
     if !candidate(&i.argv) {
         return None;
     }
@@ -277,11 +295,16 @@ pub fn invoke_native(i: NativeRequest, ctx: Context<'_>) -> Option<NativeRespons
         return Some(error(2, "empty argv"));
     }
     match validate(&i) {
-        Ok(used) => run(i, used, ctx.cancelled),
+        Ok(used) => run(i, used, ctx.cancelled, audit),
         Err(e) => Some(error(2, &e)),
     }
 }
-fn run(mut i: NativeRequest, used: usize, cancelled: &dyn Fn() -> bool) -> Option<NativeResponse> {
+fn run(
+    mut i: NativeRequest,
+    used: usize,
+    cancelled: &dyn Fn() -> bool,
+    audit: &mut dyn FnMut(RecipeEvent),
+) -> Option<NativeResponse> {
     let args = core::mem::take(&mut i.argv);
     let cmd = &args[0];
     let name = base(cmd);
@@ -292,7 +315,7 @@ fn run(mut i: NativeRequest, used: usize, cancelled: &dyn Fn() -> bool) -> Optio
     let result = match name {
         "coqc" | "coqchk" => proof::run(&mut fs, name, &args[1..]),
         "vim" | "nvim" => vim::run(&mut fs, name, &args[1..]),
-        "make" => make::run(&mut fs, &args[1..]),
+        "make" => make::run(&mut fs, &args[1..], audit),
         "gfortran" => fortran::compile(&mut fs, &args[1..]),
         _ => {
             let key = fs.path(cmd).ok()?;
@@ -360,7 +383,7 @@ pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Optio
             Ok(i) if !candidate(&i.argv) => return None,
             Ok(i) if i.argv.is_empty() => error(2, "empty argv"),
             Ok(i) => match i.decode() {
-                Ok((request, used)) => run(request, used, cancelled)?,
+                Ok((request, used)) => run(request, used, cancelled, &mut |_| {})?,
                 Err(e) => error(2, &e),
             },
         }
@@ -588,7 +611,7 @@ mod chain {
                 0o644,
             )
             .unwrap();
-            make::run(&mut fs, &[]).unwrap();
+            make::run(&mut fs, &[], &mut |_| {}).unwrap();
             fs.stdin = n.to_string().into_bytes();
             fs.out.clear();
             fortran::execute(&mut fs, "./app").unwrap();
@@ -596,7 +619,7 @@ mod chain {
         }
         fs.files.get_mut("/w/app").unwrap().data[32] ^= 8;
         assert!(fortran::execute(&mut fs, "./app").is_err());
-        make::run(&mut fs, &args("clean")).unwrap();
+        make::run(&mut fs, &args("clean"), &mut |_| {}).unwrap();
         assert_eq!(fs.files.len(), 3)
     }
     #[test]
@@ -609,7 +632,7 @@ mod chain {
             "T=$(T)\nx:\n\techo $(T)",
         ] {
             let mut fs = Fs::init(req(&[("makefile", m)]), &|| false).unwrap();
-            assert!(make::run(&mut fs, &[]).is_err());
+            assert!(make::run(&mut fs, &[], &mut |_| {}).is_err());
         }
         let mut fs = Fs::init(req(&[("x.f90", MAIN), ("a.f90", MODULE)]), &|| false).unwrap();
         assert!(fortran::compile(&mut fs, &args("-c x.f90")).is_err());

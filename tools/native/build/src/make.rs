@@ -198,6 +198,7 @@ impl Make {
         visiting: &mut Set<String>,
         done: &mut Set<String>,
         budget: &mut usize,
+        audit: &mut dyn FnMut(RecipeEvent),
     ) -> R<()> {
         fs.step()?;
         if done.contains(k) {
@@ -211,7 +212,7 @@ impl Make {
         if let Some(rule) = self.rules.get(k) {
             let deps = rule.deps.clone();
             for d in &deps {
-                self.visit(d, fs, visiting, done, budget)?
+                self.visit(d, fs, visiting, done, budget, audit)?
             }
             let rule = &self.rules[k];
             if self.force || self.phony.contains(k) || !exists || !deps.is_empty() {
@@ -237,7 +238,7 @@ impl Make {
                         fs.emit(b"\n")?
                     }
                     let args = words(&command)?;
-                    if let Err(e) = recipe(fs, &args)
+                    if let Err(e) = recipe(fs, &args, audit)
                         && !flags.contains('-')
                     {
                         return Err(format!("*** [{k}] {e}"));
@@ -254,17 +255,34 @@ impl Make {
         Ok(())
     }
 }
-fn recipe(fs: &mut Fs, argv: &[String]) -> R<()> {
+fn recipe(fs: &mut Fs, argv: &[String], audit: &mut dyn FnMut(RecipeEvent)) -> R<()> {
     let Some((cmd, a)) = argv.split_first() else {
         return Ok(());
     };
+    // Keep the return paired with the call even when a builtin exits via ?.
+    // The caller handles make's ignore-error prefix only after this event.
+    let mut observe = |tool: &'static str, execute: &mut dyn FnMut() -> R<()>| {
+        audit(RecipeEvent::Enter(tool));
+        let result = execute();
+        let status = match result.as_ref().err().map(String::as_str) {
+            None => 0,
+            Some("cancelled") => 130,
+            Some(_) if tool == "unavailable" => 127,
+            Some(_) => 1,
+        };
+        audit(RecipeEvent::Return(status));
+        result
+    };
     match cmd.as_str() {
-        "gfortran" => fortran::compile(fs, a),
-        "coqc" => proof::run(fs, "coqc", a),
-        "echo" => fs.emit(format!("{}\n", a.join(" ")).as_bytes()),
-        "true" | ":" => Ok(()),
-        "false" => Err("Error 1".into()),
-        "rm" => {
+        "gfortran" => observe("gfortran", &mut || fortran::compile(fs, a)),
+        "coqc" => observe("coqc", &mut || proof::run(fs, "coqc", a)),
+        "echo" => observe("echo", &mut || {
+            fs.emit(format!("{}\n", a.join(" ")).as_bytes())
+        }),
+        "true" => observe("true", &mut || Ok(())),
+        ":" => observe(":", &mut || Ok(())),
+        "false" => observe("false", &mut || Err("Error 1".into())),
+        "rm" => observe("rm", &mut || {
             let mut force = false;
             for name in a {
                 if name == "-f" {
@@ -297,17 +315,19 @@ fn recipe(fs: &mut Fs, argv: &[String]) -> R<()> {
                 }
             }
             Ok(())
-        }
-        s if s.starts_with("./") => fortran::execute(fs, s),
-        _ => Err(format!("{cmd}: not available in native recipes")),
+        }),
+        s if s.starts_with("./") => observe("executable", &mut || fortran::execute(fs, s)),
+        _ => observe("unavailable", &mut || {
+            Err(format!("{cmd}: not available in native recipes"))
+        }),
     }
 }
-pub(super) fn run(fs: &mut Fs, args: &[String]) -> R<()> {
+pub(super) fn run(fs: &mut Fs, args: &[String], audit: &mut dyn FnMut(RecipeEvent)) -> R<()> {
     let mut g = Make::parse(fs, args)?;
     let mut done = Set::new();
     let mut budget = LIMIT;
     for k in g.goals.clone() {
-        g.visit(&k, fs, &mut Set::new(), &mut done, &mut budget)?
+        g.visit(&k, fs, &mut Set::new(), &mut done, &mut budget, audit)?
     }
     Ok(())
 }

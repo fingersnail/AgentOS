@@ -169,3 +169,86 @@ fn wire_defaults_extensions_limits_and_errors() {
     assert!(!protocol::valid_mode(0o10000));
     assert!(!protocol::valid_path("/w/../d"));
 }
+
+#[test]
+fn observe_only_executed_recipes_in_dependency_order() {
+    use wagent_native_build::{RecipeEvent::*, invoke_native_with_audit};
+    let rules = "FC = gfortran\nall: bin bin\n\t@./bin\nbin: main.o\n\t@$(FC) -o $@ $<\nmain.o: main.f90\n\t@$(FC) -c $<\nunused:\n\tfalse";
+    for value in [12, 47] {
+        let src = format!("program p\nprint '(I0)',{value}\nend");
+        let input = request("make", &[("Makefile", rules), ("main.f90", &src)]);
+        let mut events = Vec::new();
+        let result =
+            invoke_native_with_audit(input.clone(), Context::default(), &mut |e| events.push(e))
+                .unwrap();
+        assert_eq!(result.status, 0, "{:?}", result.stderr);
+        assert_eq!(result.stdout, format!("{value}\n").as_bytes());
+        assert_eq!(result, run(input));
+        assert_eq!(
+            events,
+            [
+                Enter("gfortran"),
+                Return(0),
+                Enter("gfortran"),
+                Return(0),
+                Enter("executable"),
+                Return(0)
+            ]
+        );
+    }
+}
+
+#[test]
+fn observe_ignored_and_fatal_errors_without_executing_future_lines() {
+    use wagent_native_build::{RecipeEvent::*, invoke_native_with_audit};
+    for (line, tool, status) in [
+        ("gfortran -c bad.f90", "gfortran", 1),
+        ("rm --bad", "rm", 1),
+        ("coqc bad.v", "coqc", 1),
+        ("other-tool secret", "unavailable", 127),
+    ] {
+        let rules = format!("all:\n\t-@false\n\t@{line}\n\t@echo skipped");
+        let input = request(
+            "make",
+            &[
+                ("Makefile", &rules),
+                ("bad.f90", "not a program"),
+                ("bad.v", "Theorem t : 1 = 2. Proof. reflexivity. Qed."),
+            ],
+        );
+        let mut events = Vec::new();
+        let result =
+            invoke_native_with_audit(input.clone(), Context::default(), &mut |e| events.push(e))
+                .unwrap();
+        assert_eq!(result.status, 2);
+        assert_eq!(result, run(input));
+        assert_eq!(
+            events,
+            [Enter("false"), Return(1), Enter(tool), Return(status)]
+        );
+    }
+}
+
+#[test]
+fn no_recipe_events_on_pre_execution_failure() {
+    use wagent_native_build::invoke_native_with_audit;
+    let mut reject = |_| panic!("unexpected child command");
+    let missing = request("make", &[("Makefile", "all: missing\n\t@true")]);
+    assert_eq!(
+        invoke_native_with_audit(missing, Context::default(), &mut reject)
+            .unwrap()
+            .status,
+        2
+    );
+    let cancelled = Context {
+        cancelled: &|| true,
+        ..Default::default()
+    };
+    let req = request("make", &[("Makefile", "all:\n\t@echo ignored")]);
+    assert_eq!(
+        invoke_native_with_audit(req, cancelled, &mut reject)
+            .unwrap()
+            .status,
+        130
+    );
+}
