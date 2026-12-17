@@ -12,6 +12,8 @@ use alloc::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+mod fortran;
+mod make;
 mod proof;
 type R<T> = Result<T, String>;
 const LIMIT: usize = 1 << 20;
@@ -221,7 +223,7 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
         return Some(error(2, "empty argv"));
     };
     let name = base(cmd);
-    if !matches!(name, "coqc" | "coqchk") {
+    if !matches!(name, "coqc" | "coqchk" | "gfortran" | "make") && !cmd.contains('/') {
         return None;
     }
     let mut fs = match Fs::init(i, cancelled) {
@@ -233,7 +235,16 @@ fn run(mut i: Input, cancelled: &dyn Fn() -> bool) -> Option<Response> {
     }
     let result = match name {
         "coqc" | "coqchk" => proof::run(&mut fs, name, &args[1..]),
-        _ => return None,
+        "make" => make::run(&mut fs, &args[1..]),
+        "gfortran" => fortran::compile(&mut fs, &args[1..]),
+        _ => {
+            let key = fs.path(cmd).ok()?;
+            let (_, b) = fs.files.get(&key)?;
+            if !b.starts_with(fortran::EXE) {
+                return None;
+            }
+            fortran::execute(&mut fs, cmd)
+        }
     };
     if cancelled() {
         return Some(error(130, "cancelled"));
@@ -319,5 +330,170 @@ mod tests {
             invoke_with_cancel(&serde_json::to_vec(&request()).unwrap(), &|| true)
                 .is_some_and(|b| serde_json::from_slice::<Value>(&b).unwrap()["status"] == 130)
         )
+    }
+}
+
+/// Native command ownership. A workspace executable is selected separately by
+/// its type header, never by the filename of an application.
+pub fn owns(name: &str) -> bool {
+    matches!(name, "coqc" | "coqchk" | "make" | "gfortran")
+}
+pub fn is_executable(data: &[u8]) -> bool {
+    data.starts_with(fortran::EXE)
+}
+/// Additional paths for a sparse workspace. Repeat with newly available files
+/// until stable. Only *.mod in a clean recipe requires a directory filter.
+pub fn inputs(request: &[u8]) -> Vec<String> {
+    let Ok(mut i) = serde_json::from_slice::<Input>(request) else {
+        return Vec::new();
+    };
+    let args = core::mem::take(&mut i.argv);
+    let Some((cmd, a)) = args.split_first() else {
+        return Vec::new();
+    };
+    let Ok(fs) = Fs::init(i, &|| false) else {
+        return Vec::new();
+    };
+    let mut paths = Set::new();
+    match base(cmd) {
+        "make" => {
+            let _ = make::inputs(&fs, a, &mut paths);
+        }
+        "gfortran" => {
+            for f in a.iter().filter(|s| !s.starts_with('-')) {
+                if let Ok(p) = fs.path(f) {
+                    paths.insert(p);
+                }
+            }
+        }
+        _ if cmd.contains('/') => {
+            if let Ok(p) = fs.path(cmd) {
+                paths.insert(p);
+            }
+        }
+        _ => {}
+    }
+    for p in paths.clone() {
+        if p.to_ascii_lowercase().ends_with(".f90")
+            && let Ok(src) = fs.text(&p)
+        {
+            for line in src.lines() {
+                let mut words = line.split_whitespace();
+                if words.next().is_some_and(|s| s.eq_ignore_ascii_case("use"))
+                    && let Some(n) = words.next()
+                    && let Ok(path) = fs.path(&format!("{}.mod", n.to_ascii_lowercase()))
+                {
+                    paths.insert(path);
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|p| !fs.files.contains_key(p))
+        .take(1024)
+        .collect()
+}
+
+#[cfg(test)]
+mod chain {
+    use super::*;
+    use serde_json::{Value, json};
+    fn req(files: &[(&str, &str)]) -> Input {
+        let mut map = Map::new();
+        for (k, v) in files {
+            map.insert(
+                format!("/w/{k}"),
+                File {
+                    mode: 0o644,
+                    data_b64: B64.encode(v),
+                },
+            );
+        }
+        Input {
+            v: 1,
+            cwd: "/w".into(),
+            env: Map::new(),
+            argv: vec![],
+            dirs: Map::from([("/w".into(), 0o755)]),
+            files: map,
+            stdin_b64: String::new(),
+        }
+    }
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+    const RULES: &str = "FC=gfortran\napp: maths.o driver.o\n\t$(FC) -o $@ $^\nmaths.o: maths.f90\n\t$(FC) -c $<\ndriver.o: driver.f90 maths.o\n\t$(FC) -c $<\nclean:\n\trm -f app *.mod *.o";
+    const MODULE: &str = "module arithmetic\ncontains\nsubroutine change(x)\ninteger, intent(inout) :: x\nx=x*3\nend subroutine\nend module";
+    const MAIN: &str = "program entry\nuse arithmetic\ninteger z\nread(*,*) z\ncall change(z)\nprint '(I0)',z\nend program";
+    #[test]
+    fn changed_module() {
+        let mut fs = Fs::init(
+            req(&[
+                ("Makefile", RULES),
+                ("maths.f90", MODULE),
+                ("driver.f90", MAIN),
+            ]),
+            &|| false,
+        )
+        .unwrap();
+        for (factor, n, y) in [(3, 11, 33), (7, -8, -56)] {
+            fs.write(
+                "maths.f90",
+                MODULE.replace("*3", &format!("*{factor}")).into_bytes(),
+                0o644,
+            )
+            .unwrap();
+            make::run(&mut fs, &[]).unwrap();
+            fs.stdin = n.to_string().into_bytes();
+            fs.out.clear();
+            fortran::execute(&mut fs, "./app").unwrap();
+            assert_eq!(fs.out, format!("{y}\n").as_bytes());
+        }
+        fs.files.get_mut("/w/app").unwrap().1[32] ^= 8;
+        assert!(fortran::execute(&mut fs, "./app").is_err());
+        make::run(&mut fs, &args("clean")).unwrap();
+        assert_eq!(fs.files.len(), 3)
+    }
+    #[test]
+    fn invalid_build() {
+        for m in [
+            "x: missing\n\techo bad",
+            "x: y\ny: x",
+            "x:\n\tfalse",
+            "x:\n\tgfortran -fast f.f90",
+            "T=$(T)\nx:\n\techo $(T)",
+        ] {
+            let mut fs = Fs::init(req(&[("makefile", m)]), &|| false).unwrap();
+            assert!(make::run(&mut fs, &[]).is_err());
+        }
+        let mut fs = Fs::init(req(&[("x.f90", MAIN), ("a.f90", MODULE)]), &|| false).unwrap();
+        assert!(fortran::compile(&mut fs, &args("-c x.f90")).is_err());
+        fortran::compile(&mut fs, &args("-c a.f90")).unwrap();
+        fortran::compile(&mut fs, &args("-c x.f90")).unwrap();
+        assert!(fortran::compile(&mut fs, &args("-o app x.o")).is_err());
+        assert!(fortran::compile(&mut fs, &args("-o app a.o a.o x.o")).is_err());
+        assert!(fortran::compile(&mut fs, &args("-o x.f90 x.f90")).is_err());
+        assert_eq!(fs.text("x.f90").unwrap(), MAIN);
+    }
+    #[test]
+    fn reduction() {
+        let src = "program s\ninteger x,i\nx=17\n!$omp parallel do reduction(+:x) schedule(static)\ndo i=4,19,3\nx=x+i\nend do\n!$omp end parallel do\nprint '(I0)',x\nend";
+        let mut fs = Fs::init(req(&[("src.f90", src)]), &|| false).unwrap();
+        fs.env.insert("OMP_NUM_THREADS".into(), "4".into());
+        fortran::compile(&mut fs, &args("-fopenmp -O2 src.f90")).unwrap();
+        fortran::execute(&mut fs, "./a.out").unwrap();
+        assert_eq!(fs.out, b"86\n");
+        fs.files.get_mut("/w/a.out").unwrap().0 = 0o644;
+        assert!(fortran::execute(&mut fs, "./a.out").is_err())
+    }
+    #[test]
+    fn sparse() {
+        let r: Value = json!({"v":1,"argv":["make"],"cwd":"/work","dirs":{"/work":493},"files":{"/work/Makefile":{"mode":420,"data_b64":B64.encode(RULES)}},"env":{},"stdin_b64":""});
+        let discovered = inputs(&serde_json::to_vec(&r).unwrap());
+        assert!(
+            discovered.contains(&"/work/maths.f90".into())
+                && discovered.contains(&"/work/driver.f90".into())
+        );
     }
 }
