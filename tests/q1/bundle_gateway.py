@@ -333,6 +333,8 @@ def main():
                    help="reuse the two boot files identified by an archived gateway toolbox.json")
     p.add_argument("--full-tool-results", action="store_true",
                    help="retain complete tool replies, their UTF-8 byte lengths and digests")
+    p.add_argument("--serial-tool-audit", action="store_true",
+                   help="retain ordered guest tool-call and completion events for each replay lane")
     p.add_argument("--kernel", type=Path, required=True)
     p.add_argument("--width", type=int, choices=(1, 16, 128), required=True)
     p.add_argument("--match-host-cpus", action="store_true",
@@ -512,6 +514,7 @@ def replay(args, pack, task):
     guest_memory_mib = getattr(args, "guest_memory_mib", 4096)
     lifetime_ms = 1000 * (getattr(args, "session_timeout", None) or args.timeout)
     native_tools = getattr(args, "native_tools", False)
+    serial_audit = getattr(args, "serial_tool_audit", False)
     plan = encode(task, pack, args.bundle / "blobs", getattr(args, "shell_wait_ms", None) or 30000, lifetime_ms,
                   separate_shell_deadlines=getattr(args, "separate_shell_deadlines", False), native_tools=native_tools)
     root = args.out.resolve()
@@ -587,7 +590,7 @@ def replay(args, pack, task):
                                                          timeout=args.timeout)
             if plan.get("timed_shells"):
                 switches["CLI_MAX_JOB_LIFETIME_MS"] = plan["terminal_job_lifetime_ms"]
-            if getattr(args, "model_io", None) is not None or getattr(args, "mechanism_counts", False):
+            if serial_audit or getattr(args, "model_io", None) is not None or getattr(args, "mechanism_counts", False):
                 switches["GATEWAY_TRACE"] = 1
             if getattr(args, "model_io", None) is not None:
                 switches["agentos.model_io"] = args.model_io
@@ -599,6 +602,8 @@ def replay(args, pack, task):
                 (root / "session-clock.log").touch(exist_ok=False)
                 environment["Q1_SESSION_CLOCK"] = str(root / "session-clock.log")
             environment.update(Q1_FIXED_DIVERGENCES=str(divergence_dir), Q1_FIXED_SCRIPT=plan["sha256"])
+            if serial_audit:
+                environment["Q1_TOOL_AUDIT"] = "1"
             if interval is not None:
                 environment["Q1_TOOL_AUDIT_FILE"] = str(root / "interactive-tool-audit.jsonl")
             rows = guest_batch(

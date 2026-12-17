@@ -78,6 +78,14 @@ gateway feeds native commands the original shell text and attaches no
 Linux toolbox to this guest. Stream steps continue to use `work.run_file`.
 The default build and replay path keep the existing launcher.
 
+For a diagnostic capture, add `--serial-tool-audit` to either arm of
+`q1.bundle_gateway`. Each observed lane records ordered calls and returns
+under `mechanisms.tool_audit.inputs`. Check `serial_complete` before using
+the event sequence. A rejected operation has no executed guest command.
+Use `--full-tool-results` separately for comparing returned pages. An
+incomplete stream or a truncated page cannot establish byte equality.
+These options preserve the registered deadlines and the original checker.
+
 The worker parses each command as a Bash stdin group. The opening brace
 occupies line one. The native frontend uses `/bin/bash` for `$0` and launch
 diagnostics. Words carry source lines across multiline quotes, here-documents
