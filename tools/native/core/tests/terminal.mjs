@@ -124,6 +124,24 @@ function* packages() {
   assert.equal(root.exit_code,0);
   assert.match(root.text,/^drwxr-xr-x\s/);
   completed(yield run("mkdir d; echo x >d/in; chmod 750 d/in; find d -type d -o -perm -700 -print"),0,'d/in\n');
+  completed(yield run(`echo '@prefix k: <urn:stock:> . k:b k:color "blue" . k:a k:color "amber" .' >d/colors.ttl
+cat > select.py <<'PY'
+import rdflib
+g = rdflib.Graph()
+g.parse('d/colors.ttl',format='turtle')
+print(len(g.query('SELECT ?x WHERE { ?x k:color ?color }')))
+PY
+cat > minimize.py <<'PY'
+import cvxpy as cp
+n = int(input())
+x = cp.Variable(n)
+cp.Problem(cp.Minimize(cp.sum_squares(x)), [cp.sum(x) == 9, x >= 0]).solve()
+assert abs(x.value[0] - 4.5) < 1e-7
+print(n)
+PY
+set -o pipefail; python3 select.py | python3 minimize.py`),0,'2\n');
+  const blocked = yield run('chmod 000 d/colors.ttl && python3 select.py');
+  assert.notEqual(blocked.exit_code,0);
   completed(yield run(`mkdir -p sample/a && echo hi >sample/a/msg.txt && touch sample/.hidden && python3 - <<'PY'
 from pathlib import Path
 import shutil
@@ -224,7 +242,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,26,13,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

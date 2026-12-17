@@ -507,6 +507,42 @@ fn sparse_python_packages_follow_relative_imports_with_a_bounded_read_set() {
     assert_ne!(sh(&s.replace("-B", "-E"))["status"], 0);
 }
 #[test]
+fn language_graph_reads_only_authorized_workspace_data_and_pipes_to_optimizer() {
+    let program = r#"mkdir facts; echo '@prefix p: <urn:products:> . p:a p:owner p:alice . p:b p:owner p:bob .' > facts/items.ttl
+cat > count.py <<'PY'
+import rdflib
+g = rdflib.Graph()
+g.parse('facts/items.ttl', format='ttl')
+print(len(g.query('SELECT ?item WHERE { ?item p:owner ?user . }')))
+PY
+cat > allocate.py <<'PY'
+import cvxpy as cp
+n = int(input())
+x = cp.Variable(n)
+problem = cp.Problem(cp.Minimize(cp.sum_squares(x)), [cp.sum(x) == 7, x >= 0])
+problem.solve()
+assert abs(x.value[0] - 7 / n) < 1e-7
+print(n)
+PY
+set -o pipefail
+python3 count.py | python3 allocate.py >result && cat result"#;
+    for (data, expected) in [
+        (program.to_string(), "2\n"),
+        (program.replace("p:b p:owner", "p:b p:other"), "1\n"),
+    ] {
+        let r = sh(&data);
+        assert_eq!(r["status"], 0, "{r}");
+        assert_eq!(r["stdout_b64"], B64.encode(expected));
+        assert_eq!(r["writes"]["/w/result"]["data_b64"], B64.encode(expected));
+    }
+    let r = sh(&program.replace(
+        "set -o pipefail",
+        "chmod 000 facts/items.ttl; set -o pipefail",
+    ));
+    assert_ne!(r["status"], 0);
+    assert_eq!(r["writes"]["/w/result"]["data_b64"], "");
+}
+#[test]
 fn language_package_runs_through_dispatch_and_shell() {
     let src = "print(open('source').read().strip())";
     let mut r = json!({"v":1,"cwd":"/w","argv":["python3","-B","-c",src],
