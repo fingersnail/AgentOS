@@ -45,6 +45,7 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "printf"
             | "pwd"
             | "date"
+            | "sleep"
             | "cd"
             | "true"
             | "false"
@@ -300,6 +301,15 @@ impl Context<'_> {
                 [file, args @ ..] => return self.script_file(file, args, stdin, false),
             },
             "true" | ":" => {}
+            "sleep" => {
+                let ns = shell::duration(a)?;
+                if ns != 0 {
+                    if self.depth != 2 || self.delay.is_none() {
+                        return Err("sleep: scheduler required at a command boundary".into());
+                    }
+                    self.delay = Some(ns);
+                }
+            }
             "set" => {
                 let mut it = a.iter();
                 if a.is_empty() {

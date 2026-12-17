@@ -326,18 +326,12 @@ impl Context<'_> {
                 }
             }
             "view_image" => {
-                let [file] = a else {
-                    return Err("expected image path".into());
+                let (file, metadata) = match a {
+                    [file] => (file, false),
+                    [opt, end, file] if opt == "--metadata" && end == "--" => (file, true),
+                    _ => return Err("expected image path".into()),
                 };
-                out = self.read(&self.path(file)?)?;
-                // Return the original image for the caller's image renderer.
-                if !((out.starts_with(b"\x89PNG\r\n\x1a\n")
-                    && out.get(12..16) == Some(b"IHDR")
-                    && out.ends_with(b"IEND\xaeB`\x82"))
-                    || (out.starts_with(b"\xff\xd8\xff") && out.ends_with(b"\xff\xd9")))
-                {
-                    return Err("expected PNG or JPEG".into());
-                }
+                out = image::view(self.read(&self.path(file)?)?, metadata)?;
             }
             _ => return Err("unsupported file operation".into()),
         }

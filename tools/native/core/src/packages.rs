@@ -226,6 +226,7 @@ mod tests {
             session: &mut s,
             left: 10,
             depth: 0,
+            delay: None,
         };
         assert!(
             ctx.from_packages(&[fake], &["bad".into(), "x".into()], b"wrong")

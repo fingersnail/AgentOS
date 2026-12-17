@@ -52,3 +52,18 @@ The OS shell starts with PATH=/usr/bin:/bin. Native inspection and transfer
 commands (file, write_file, view_image) live under /native/bin. The standalone
 wire session includes this directory in its default PATH. Explicit paths and
 command discovery use the same installation directories.
+
+Top-level shell jobs use `Script::advance`. Sleep suspends the activity on
+the OS timer, saving the instruction position, branches, output and remaining
+command budget. The synchronous v1 entry point rejects a positive sleep when
+no scheduler is present. Nested scripts and pipelines cannot suspend yet.
+The image viewer reads one named file, validates and decodes PNG or JPEG
+pixels, and returns the original bytes. Use `view_image --metadata -- path`
+for format, dimensions and SHA-256. Limits are 1 MiB of input, 4096 pixels
+per dimension and 8 MiB of decoded pixels.
+
+The private-worker challenge uses the scenario kernel, which includes
+`m4-demo`. Build it with `python3 -B tests/guest-probes/build.py --features
+model-harness/native-tools` and pass the printed ELF path to
+`python3 -B tests/native-tools/worker.py --kernel PATH --out SCRATCH` on
+the test machine. Production gateway runs use the regular kernel above.

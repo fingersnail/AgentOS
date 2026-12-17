@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 export function fixedAssignment(request, role, {environment, outputs}, onSelect) {
   assert(['program', 'compute', 'general'].includes(environment));
   const input = request.messages.filter(m => m.role === 'user').map(m => m.content).join('\n');
-  const roster = input.match(/分工与积压\n([^\n]+)/);
+  const roster = input.match(/(?:分工与积压|Assignment and backlog|Worker and Backlog)\n([^\n]+)/);
   assert(roster, 'coordinator needs the offered roster');
-  const candidate = JSON.parse(roster[1]).find(row => /统计|分析|statistics|analyst/i.test(row.responsibility));
+  const candidate = JSON.parse(roster[1]).find(row => /统计|分析|statistics|analyst|analyzes input/i.test(row.responsibility));
   assert(Number.isSafeInteger(candidate?.number) && candidate.number > 0, 'missing numbered statistics worker');
   onSelect?.(candidate.recipient);
   const delivery = outputs ? {environment, outputs} : {environment};

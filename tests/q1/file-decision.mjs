@@ -157,6 +157,23 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
           const expected = plan.shell_previews?.[coordinate];
           const exitCode = plan.shell_exit_codes?.[coordinate] ?? expected?.exit_code ?? 0;
           assert.equal(job.exit_code,exitCode,call.name+' exit '+job.exit_code);
+          if (plan.execution === 'native-tools') {
+            const image = plan.image_observations?.[coordinate];
+            const denial = plan.pre_spawn_rejections?.[coordinate];
+            if (image) {
+              const observed = JSON.parse(job.text);
+              assert.equal(observed.format, image.format);
+              assert.equal(observed.sha256, image.sha256, 'viewed image differs from recording');
+              assert([observed.width, observed.height].every(n => Number.isSafeInteger(n) && n > 0));
+            }
+            if (denial) {
+              assert(job.text.startsWith('Q594 '));
+              const record = JSON.parse(job.text.slice(5));
+              assert.equal(record.state, 'rejected_before_spawn');
+              assert.equal(record.rejection_sha256, denial);
+              assert.equal(record.ordinal, round);
+            }
+          }
           if (expected && shell) {
             if (expected.clock) {
               assert(task === 'organization-json-generator' && round === 6 && index === 0

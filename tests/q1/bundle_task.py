@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 from functools import cache
 import csv
+import hashlib
 import json
 import os
 import shlex
@@ -134,10 +135,22 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
                 # execute the Linux adapters, generated wrappers or offline installers.
                 if recorded_tools:
                     from .recorded_tools import rejected
-                    result = recorded_tools.results.get(op.get("call_id"))
+                    # Logical actions omit the wire call id. Only the original
+                    # row can associate an action with a pre-spawn rejection.
+                    original = script["rounds"][i]["operations"][index]
+                    result = recorded_tools.results.get(original.get("call_id"))
                     if rejected(result):
-                        raise ValueError("native-tools: pre-spawn rejection is not executable")
+                        # Use the same non-executable event as the original
+                        # adapter. Never put the denied command into a job.
+                        event = recorded_tools.translate(i, index, op)
+                        event["pre_spawn"] = hashlib.sha256(result.encode()).hexdigest()
+                        calls.append(event)
+                        continue
                     translated = recorded_tools.translate(i, index, op)
+                    if op["tool"] == "view_image":
+                        header, data = result[0]["image_url"].split(",", 1)
+                        op["image"] = dict(format=header.removeprefix("data:image/").removesuffix(";base64").upper(),
+                                           sha256=hashlib.sha256(base64.b64decode(data, validate=True)).hexdigest())
                     if "recorded_session" in translated:
                         raise ValueError("native-tools: interactive session not supported")
                     for key in ("terminal_observation", "shell_preview", "recorded_exit"):

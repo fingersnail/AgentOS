@@ -6,10 +6,15 @@ use iface_activity::{Activity, ReleaseWhen, ResumeState};
 use wagent_native_core::Output;
 
 pub(in crate::cli) const TOKEN: &str = "native-job";
-struct Command {
-    src: String,
-    cwd: String,
-    mode: String,
+pub(super) struct Command {
+    pub(super) src: String,
+    pub(super) cwd: String,
+    pub(super) mode: String,
+    pub(super) saved: Option<Box<wagent_native_core::Script>>,
+}
+pub(super) enum Turn {
+    Sleep(u64),
+    Ready(Output),
 }
 struct Reader {
     request: ObjectId,
@@ -28,6 +33,7 @@ pub(in crate::cli) struct Job {
     command: Option<Command>,
     deadline: u64,
     wait_until: u64,
+    sleeping: Option<u64>,
     reader: Option<Reader>,
     interrupted: Arc<AtomicBool>,
     alarm: ObjectId,
@@ -136,11 +142,13 @@ impl CommandLine {
                 src: src.into(),
                 cwd: cwd.into(),
                 mode: mode.into(),
+                saved: None,
             }),
             caller: c.clone(),
             lifetime,
             deadline,
             wait_until,
+            sleeping: None,
             reader: (wait != 0).then(|| Reader {
                 request: request.clone(),
                 offset: 0,
@@ -183,6 +191,7 @@ impl CommandLine {
         cancel: bool,
     ) -> Result<CallOutcome, CallError> {
         let request = self.request_id()?;
+        let mut wake = None;
         let (result, pending) = self.native_jobs.with(|all| {
             let j = all.get_mut(id).ok_or(CallError::InvalidArguments)?;
             if j.caller.agent != c.agent || j.caller.activity != c.activity {
@@ -205,6 +214,9 @@ impl CommandLine {
             }
             if cancel {
                 j.interrupted.store(true, Ordering::Release);
+                wake = j
+                    .sleeping
+                    .map(|deadline_ns| (j.worker.clone(), WaitCondition::Timer { deadline_ns }));
             }
             if wait {
                 j.reader = Some(Reader {
@@ -216,6 +228,9 @@ impl CommandLine {
             }
             Ok((None, wait))
         })?;
+        if let Some((worker, timer)) = wake {
+            self.s.activities.interrupt_wait(&worker, &timer);
+        }
         if pending {
             Ok(CallOutcome::Pending(request))
         } else {
@@ -237,6 +252,7 @@ impl CommandLine {
                 return None;
             }
             let reader = if now >= j.wait_until
+                && j.wait_until < j.deadline
                 && j.done.is_none()
                 && j.reader.as_ref().is_some_and(|r| r.foreground)
             {
@@ -268,6 +284,7 @@ impl CommandLine {
             if j.worker != activity.id {
                 return None;
             }
+            j.sleeping = None;
             Some((
                 j.caller.clone(),
                 j.command.take()?,
@@ -276,24 +293,43 @@ impl CommandLine {
                 j.alarm.clone(),
             ))
         });
-        let Some((caller, command, deadline, interrupted, timer)) = task else {
+        let Some((caller, mut command, deadline, interrupted, timer)) = task else {
             return a
                 .finish(&activity.id, EndState::Completed(None))
                 .map_err(error);
         };
-        let mut result = match a.get_shared(&caller.activity) {
+        let turn = match a.get_shared(&caller.activity) {
             Ok(parent) if !matches!(parent.state, State::Ended(_)) => self
-                .execute_native(
-                    &caller,
-                    &parent.start,
-                    &command.src,
-                    &command.cwd,
-                    &command.mode,
-                    deadline,
-                    &interrupted,
-                )
-                .unwrap_or_else(|e| Output::error(125, reason(e))),
-            _ => Output::error(130, "owner ended"),
+                .execute_native(&caller, &parent.start, &mut command, deadline, &interrupted)
+                .unwrap_or_else(|e| Turn::Ready(Output::error(125, reason(e)))),
+            _ => Turn::Ready(Output::error(130, "owner ended")),
+        };
+        let mut result = match turn {
+            Turn::Ready(o) => o,
+            Turn::Sleep(ns) => {
+                let deadline_ns = self.s.clock.now_ns().saturating_add(ns).min(deadline);
+                let armed = self.native_jobs.with(|all| {
+                    let Some(j) = all.get_mut(id) else {
+                        return false;
+                    };
+                    j.command = Some(command);
+                    j.sleeping = Some(deadline_ns);
+                    true
+                });
+                if !armed {
+                    return a
+                        .finish(&activity.id, EndState::Completed(None))
+                        .map_err(error);
+                }
+                let on = WaitCondition::Timer { deadline_ns };
+                a.wait(&activity.id, activity.resume.clone(), on.clone())
+                    .map_err(error)?;
+                // The interrupt may have arrived after setting sleeping, before wait.
+                if interrupted.load(Ordering::Acquire) {
+                    a.interrupt_wait(&activity.id, &on);
+                }
+                return Ok(());
+            }
         };
         let mut bytes = result.stdout;
         bytes.append(&mut result.stderr);

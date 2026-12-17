@@ -15,8 +15,10 @@ mod clock;
 mod commands;
 mod files;
 mod filters;
+mod image;
 mod packages;
 mod shell;
+pub use shell::{Script, Step};
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
 pub type Result<T> = core::result::Result<T, String>;
@@ -97,6 +99,7 @@ impl Session {
             session: self,
             left: 4096,
             depth: 0,
+            delay: None,
         };
         let out = ctx.run(argv, stdin);
         ctx.session.status = out.status;
@@ -108,6 +111,7 @@ struct Context<'a> {
     session: &'a mut Session,
     left: usize,
     depth: u8,
+    delay: Option<u64>,
 }
 fn check_path(path: &str) -> Result<()> {
     if path == "/" {

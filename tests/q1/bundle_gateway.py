@@ -47,6 +47,8 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
     terminal_observations = []
     timed_shells = []
     recorded_sessions = {}
+    image_observations = {}
+    pre_spawn = {}
     native_shells = []
     for i, ops in enumerate(spec["adapter_rounds"]):
         native = spec["native_steps"].get(str(i), {})
@@ -63,6 +65,14 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                 calls.append(
                     ["file_write", [op["arguments"]["path"], op["arguments"]["text"]]]
                 )
+            elif native_tools and op["tool"] == "view_image":
+                import shlex
+                key = f"{i}/{len(calls)}"
+                image_observations[key] = op["image"]
+                terminal_observations.append(key)
+                source = shlex.join(["/native/bin/view_image", "--metadata", "--", op["arguments"]["path"]])
+                wait, lifetime = shell_deadlines(op, shell_wait_ms, job_lifetime_ms, separate_shell_deadlines)
+                calls.append(["native_run", [source, workdir, "once", wait, lifetime]])
             elif op["tool"] == "exec_command" and native.get("kind") == "compute":
                 if "io" in native:
                     route = json.dumps(compute_io(native, pack["task"], plan["script_sha256"]), separators=(",", ":"))
@@ -72,6 +82,8 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                         raise ValueError("native output is outside the declared files")
                 calls.append(["work.run_file", [native["name"], native["program"], route, native["capacity"]]])
             elif op["tool"] == "exec_command":
+                if native_tools and "pre_spawn" in op:
+                    pre_spawn[f"{i}/{len(calls)}"] = op["pre_spawn"]
                 if "recorded_session" in op:
                     recorded_sessions[f"{i}/{len(calls)}"] = op["recorded_session"]
                 # Reference Bash proceeds after this foreground invocation returns. If the
@@ -116,6 +128,8 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
     return dict(
         version="file-interface-v2",
         **({"execution": "native-tools"} if native_tools else {}),
+        **({"image_observations": image_observations} if image_observations else {}),
+        **({"pre_spawn_rejections": pre_spawn} if pre_spawn else {}),
         task=task.name,
         guest=guest,
         **({"final_tool_reply": True} if spec["file_plan"].get("final_tool_reply") else {}),

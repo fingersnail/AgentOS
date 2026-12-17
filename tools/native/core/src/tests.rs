@@ -1,6 +1,45 @@
 use super::*;
 use serde_json::{Value, json};
 #[test]
+fn scheduler_parks_before_side_effects_and_resumes_once() {
+    let mut fs = Memory::default();
+    fs.load(&mut Request {
+        cwd: "/w".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let session = Session::new("/w").unwrap();
+    let s = Script::new(
+        session,
+        "echo start >> log; if true; then sleep 1 .02m && echo ok >>log; fi; sleep .05; cat log",
+    )
+    .unwrap();
+    let Step::Sleep {
+        script,
+        nanoseconds,
+    } = s.advance(&mut fs)
+    else {
+        panic!()
+    };
+    assert_eq!(nanoseconds, 2_200_000_000);
+    assert_eq!(fs.read("/w/log").unwrap(), b"start\n");
+    let Step::Sleep {
+        script,
+        nanoseconds,
+    } = script.advance(&mut fs)
+    else {
+        panic!()
+    };
+    assert_eq!(nanoseconds, 50_000_000);
+    let Step::Done(_, o) = script.advance(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(o.stdout, b"start\nok\n");
+    for src in ["sleep -2", "sleep 12345678901234567890d", "sleep 1"] {
+        assert_ne!(sh(src)["status"], 0);
+    }
+}
+#[test]
 fn loops_and_file_filters() {
     let r = sh(
         "set -eu; for f in 'file a' fileB; do echo ok > \"$f\"; done; find . -name 'file*' -size 3c; if false; then exit 1; fi",

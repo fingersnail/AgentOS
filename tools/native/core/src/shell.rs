@@ -6,6 +6,112 @@ enum Token {
     Here(String, bool),
 }
 use Token::*;
+
+/// A saved shell turn owns the parsed input, command budget and output.
+/// Suspending never replays side effects or borrows a worker's stack.
+pub struct Script {
+    session: Session,
+    tokens: Vec<Token>,
+    cursor: Cursor,
+    fuel: usize,
+}
+pub enum Step {
+    Done(Session, Output),
+    Sleep { script: Script, nanoseconds: u64 },
+}
+struct Cursor {
+    out: Output,
+    flow: &'static str,
+    branches: Vec<(bool, bool, bool)>,
+    active: bool,
+    index: usize,
+}
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            out: Output::default(),
+            flow: ";",
+            branches: vec![],
+            active: true,
+            index: 0,
+        }
+    }
+}
+impl Script {
+    pub fn new(session: Session, source: &str) -> Result<Self> {
+        if source.len() > MAX_BYTES || source.contains('\0') {
+            return Err("invalid shell input".into());
+        }
+        Ok(Self {
+            session,
+            tokens: lex(source)?,
+            cursor: Cursor::default(),
+            fuel: 4096,
+        })
+    }
+    pub fn advance(mut self, fs: &mut dyn Workspace) -> Step {
+        let mut ctx = Context {
+            fs,
+            session: &mut self.session,
+            left: self.fuel,
+            depth: 1,
+            delay: None,
+        };
+        let out = ctx.resume_block(&self.tokens, b"", Some(&mut self.cursor));
+        self.fuel = ctx.left;
+        if let Some(nanoseconds) = ctx.delay.filter(|n| *n > 0) {
+            return Step::Sleep {
+                script: self,
+                nanoseconds,
+            };
+        }
+        let out = out.unwrap_or_else(|e| Output::error(1, e));
+        self.session.status = out.status;
+        Step::Done(self.session, out)
+    }
+}
+
+pub(super) fn duration(args: &[String]) -> Result<u64> {
+    if args.is_empty() {
+        return Err("sleep: missing operand".into());
+    }
+    fn parse(s: &str) -> Option<u64> {
+        let (v, unit) = match s.as_bytes().last()? {
+            b's' => (&s[..s.len() - 1], 1u64),
+            b'm' => (&s[..s.len() - 1], 60),
+            b'h' => (&s[..s.len() - 1], 3600),
+            b'd' => (&s[..s.len() - 1], 86400),
+            _ => (s, 1),
+        };
+        let (whole, fraction) = v.split_once('.').unwrap_or((v, ""));
+        if (whole.is_empty() && fraction.is_empty())
+            || fraction.len() > 9
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let seconds = if whole.is_empty() {
+            0
+        } else {
+            whole.parse::<u64>().ok()?
+        };
+        let nanos = if fraction.is_empty() {
+            0
+        } else {
+            fraction.parse::<u64>().ok()? * 10u64.pow(9 - fraction.len() as u32)
+        };
+        seconds
+            .checked_mul(1_000_000_000)?
+            .checked_add(nanos)?
+            .checked_mul(unit)
+    }
+    args.iter()
+        .try_fold(0u64, |sum, v| sum.checked_add(parse(v)?))
+        .ok_or_else(|| "sleep: invalid interval".into())
+}
 #[derive(Clone)]
 enum Sink {
     Stdout,
@@ -281,7 +387,7 @@ impl Context<'_> {
         }
         Ok(out)
     }
-    fn simple(&mut self, t: &[Token], stdin: &[u8]) -> Result<(Output, bool)> {
+    fn simple(&mut self, t: &[Token], stdin: &[u8], resumable: bool) -> Result<(Output, bool)> {
         let mut args = vec![];
         let mut input = None;
         let mut dst = Sink::Stdout;
@@ -359,6 +465,9 @@ impl Context<'_> {
             return Ok((Output::default(), false));
         }
         let quit = args[0] == "exit";
+        if resumable {
+            self.delay = Some(0);
+        }
         let mut output = self.run(&args, input.as_deref().unwrap_or(stdin));
         for (k, old) in saved.into_iter().rev() {
             match old {
@@ -472,13 +581,26 @@ impl Context<'_> {
         Ok((i + 1, out))
     }
     fn block(&mut self, tokens: &[Token], stdin: &[u8]) -> Result<Output> {
-        let mut out = Output::default();
-        let mut flow = ";";
+        self.resume_block(tokens, stdin, None)
+    }
+    fn resume_block(
+        &mut self,
+        tokens: &[Token],
+        stdin: &[u8],
+        mut resume: Option<&mut Cursor>,
+    ) -> Result<Output> {
+        let Cursor {
+            mut out,
+            mut flow,
+            mut branches,
+            mut active,
+            index: mut i,
+        } = resume
+            .as_deref_mut()
+            .map(core::mem::take)
+            .unwrap_or_default();
         let mut pipe = None;
         let mut pipe_error = 0;
-        let mut branches: Vec<(bool, bool, bool)> = vec![];
-        let mut active = true;
-        let mut i = 0;
         while i < tokens.len() {
             if self.fs.cancelled() {
                 return Ok(Output::error(130, "cancelled"));
@@ -587,8 +709,13 @@ impl Context<'_> {
                 let incoming: Option<Vec<u8>> = pipe.take();
                 let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
                 let (mut r, exit) = self
-                    .simple(&tokens[start..i], incoming.as_deref().unwrap_or(stdin))
+                    .simple(
+                        &tokens[start..i],
+                        incoming.as_deref().unwrap_or(stdin),
+                        resume.is_some() && isolated.is_none(),
+                    )
                     .unwrap_or_else(|e| (Output::error(1, e), false));
+                let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);
                 let exit = exit && isolated.is_none();
                 if let Some(old) = isolated {
                     *self.session = old;
@@ -622,6 +749,17 @@ impl Context<'_> {
                 }
                 if out.stdout.len() + out.stderr.len() > MAX_BYTES {
                     return Err("output limit".into());
+                }
+                if let (Some(owner), Some(ns)) = (resume.as_deref_mut(), delay) {
+                    *owner = Cursor {
+                        out,
+                        flow: next,
+                        branches,
+                        active,
+                        index: i + 1,
+                    };
+                    self.delay = Some(ns);
+                    return Ok(Output::default());
                 }
             } else if next == "|" {
                 i += 1;

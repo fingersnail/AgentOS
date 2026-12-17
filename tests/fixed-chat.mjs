@@ -19,8 +19,10 @@ export async function fixedBatch(boot, cases, {phase = 'm4-demo', route = (reque
   });
   const provider = request => {
     const system = request.messages.find(m => m.role === 'system')?.content || '';
-    const role = system.includes('你是管家') ? 'steward' : system.includes('你是路由') ? 'router' : 'worker';
-    const marker = role === 'worker' ? /^委托输入 / : /^用户原消息 message_[a-f0-9]{32}$/m;
+    const role = /你是管家|You are the steward/.test(system) ? 'steward' :
+      /你是路由|You are the router/.test(system) ? 'router' : 'worker';
+    const marker = role === 'worker' ? /^(?:委托输入|Delegate input) web-input_[a-f0-9]{32}/ :
+      /^(?:用户原消息 |User message )?message_[a-f0-9]{32}$/m;
     const input = request.messages.findLast(m => m.role === 'user' && marker.test(m.content));
     const body = input?.content;
     const subject = body?.slice(body.search(marker)).split('\n').find(line => line.startsWith('按类别执行验收 '));
