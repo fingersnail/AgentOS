@@ -1,0 +1,819 @@
+//! Lexer with indentation and logical lines, followed by a precedence parser.
+//! Token and tree depth limits apply even to code that never gets executed.
+use super::*;
+
+pub type Ex = Rc<E>;
+pub type Block = Rc<[Stmt]>;
+#[derive(Debug)]
+pub enum E {
+    Atom(String),
+    Text(String),
+    Fmt(Vec<(Ex, String)>),
+    Bytes(Vec<u8>),
+    Unary(String, Ex),
+    Binary(String, Ex, Ex),
+    Choice(Ex, Ex, Ex),
+    Dot(Ex, String),
+    Index(Ex, Ex),
+    Slice(Option<Ex>, Option<Ex>, Option<Ex>),
+    Call(Ex, Vec<(String, Ex)>),
+    Collect(char, Vec<Ex>),
+    Comp(char, Ex, Ex, Ex, Option<Ex>),
+    Lambda(Vec<String>, Ex),
+}
+#[derive(Debug)]
+pub enum Stmt {
+    Eval(Ex),
+    Set(Vec<Ex>, String, Ex),
+    If(Ex, Block, Block),
+    For(Ex, Ex, Block, Block),
+    While(Ex, Block, Block),
+    Fn(String, Vec<(String, Option<Ex>)>, Block, bool),
+    Return(Ex),
+    Import(String, String, String),
+    With(Vec<(Ex, Option<Ex>)>, Block),
+    Break,
+    Continue,
+    Raise(Option<Ex>),
+    Assert(Ex, Option<Ex>),
+    Try(Block, Vec<(Vec<String>, String, Block)>, Block, Block),
+    Scope(String, String),
+    Pass,
+}
+fn atom(x: &str) -> Ex {
+    Rc::new(E::Atom(x.into()))
+}
+fn lex(s: &str) -> R<Vec<String>> {
+    limited(s.len(), MAX / 2)?;
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut nesting = 0;
+    let mut indent = vec![0];
+    let mut new = true;
+    let mut t = Vec::new();
+    while i < b.len() {
+        limited(t.len(), ITEMS)?;
+        if new && nesting == 0 {
+            let mut n = 0;
+            while matches!(b.get(i), Some(b' ' | b'\t')) {
+                n += if b[i] == 9 { 8 - n % 8 } else { 1 };
+                i += 1
+            }
+            if i == b.len() {
+                break;
+            }
+            if !matches!(b[i], b'\n' | b'#') {
+                if n > *indent.last().unwrap() {
+                    indent.push(n);
+                    limited(indent.len(), 40)?;
+                    t.push("<indent>".into())
+                }
+                while n < *indent.last().unwrap() {
+                    indent.pop();
+                    t.push("<dedent>".into())
+                }
+                if n != *indent.last().unwrap() {
+                    return Err("IndentationError: unindent does not match".into());
+                }
+            }
+        }
+        let start = i;
+        match b[i] {
+            b' ' | b'\t' | 12 => {
+                i += 1;
+                continue;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != 10 {
+                    i += 1
+                }
+                continue;
+            }
+            b'\n' => {
+                i += 1;
+                if !new && nesting == 0 {
+                    t.push("\n".into())
+                }
+                new = true;
+                continue;
+            }
+            b'\\' if b.get(i + 1) == Some(&10) => {
+                i += 2;
+                new = false;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                nesting += 1;
+                i += 1
+            }
+            b')' | b']' | b'}' => {
+                nesting -= 1;
+                if nesting < 0 {
+                    return Err("SyntaxError: unmatched delimiter".into());
+                }
+                i += 1
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                let triple = b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q);
+                let w = if triple { 3 } else { 1 };
+                i += w;
+                loop {
+                    if i >= b.len() || (!triple && b[i] == 10) {
+                        return Err("SyntaxError: unterminated string literal".into());
+                    }
+                    if b[i] == q && b.get(i..i + w) == b.get(start..start + w) {
+                        i += w;
+                        break;
+                    }
+                    if b[i] == 92 {
+                        i += 1
+                    }
+                    i += 1;
+                }
+            }
+            x if x.is_ascii_digit()
+                || x == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) =>
+            {
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric()
+                        || matches!(b[i], b'.' | b'_')
+                        || matches!(b[i], b'+' | b'-') && matches!(b[i - 1], b'E' | b'e'))
+                {
+                    i += 1
+                }
+            }
+            x if x.is_ascii_alphabetic() || x == 95 || x >= 128 => {
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == 95 || b[i] >= 128) {
+                    i += 1
+                }
+            }
+            _ => {
+                i += [
+                    "**=", "//=", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "**", "//",
+                    "->", "<<", ">>", "|=", "&=",
+                ]
+                .iter()
+                .find(|op| s[i..].starts_with(**op))
+                .map_or(1, |s| s.len())
+            }
+        }
+        new = false;
+        t.push(s[start..i].into());
+    }
+    if nesting != 0 {
+        return Err("SyntaxError: unclosed delimiter".into());
+    }
+    if !new {
+        t.push("\n".into())
+    }
+    for _ in 1..indent.len() {
+        t.push("<dedent>".into())
+    }
+    Ok(t)
+}
+fn unquote(token: &str, raw: bool) -> R<String> {
+    let n = if token.starts_with("\"\"\"") || token.starts_with("'''") {
+        3
+    } else {
+        1
+    };
+    let s = &token[n..token.len() - n];
+    if raw {
+        return Ok(s.into());
+    }
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let d = it.next().ok_or("SyntaxError: trailing escape")?;
+        let unescaped = match d {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            'b' => '\x08',
+            'f' => '\x0c',
+            '\n' => continue,
+            '\\' | '\'' | '"' => d,
+            'x' | 'u' | 'U' => {
+                let mut x = 0;
+                for _ in 0..if d == 'x' {
+                    2
+                } else if d == 'u' {
+                    4
+                } else {
+                    8
+                } {
+                    x = x * 16
+                        + it.next()
+                            .and_then(|c| c.to_digit(16))
+                            .ok_or("SyntaxError: bad escape")?
+                }
+                char::from_u32(x).ok_or("invalid character")?
+            }
+            _ => {
+                out.push('\\');
+                d
+            }
+        };
+        out.push(unescaped);
+    }
+    Ok(out)
+}
+struct P {
+    t: Vec<String>,
+    i: usize,
+    depth: usize,
+}
+pub fn parse(s: &str) -> R<Block> {
+    P {
+        t: lex(s)?,
+        i: 0,
+        depth: 0,
+    }
+    .block(false)
+}
+impl P {
+    fn at(&self, n: usize) -> &str {
+        self.t.get(self.i + n).map_or("", String::as_str)
+    }
+    fn cur(&self) -> &str {
+        self.at(0)
+    }
+    fn take(&mut self, x: &str) -> bool {
+        if self.cur() == x {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, x: &str) -> R<()> {
+        if self.take(x) {
+            Ok(())
+        } else {
+            Err(format!("SyntaxError: expected {x} at token {}", self.i))
+        }
+    }
+    fn next(&mut self) -> R<String> {
+        if self.cur().is_empty() {
+            return Err("SyntaxError: unexpected EOF".into());
+        }
+        self.i += 1;
+        Ok(self.t[self.i - 1].clone())
+    }
+    fn id(&mut self) -> R<String> {
+        let s = self.next()?;
+        if !name(&s) {
+            return Err("SyntaxError: expected identifier".into());
+        }
+        Ok(s)
+    }
+    fn dotted(&mut self) -> R<String> {
+        let mut s = self.id()?;
+        while self.take(".") {
+            s.push('.');
+            s += &self.id()?
+        }
+        Ok(s)
+    }
+    fn end(&self) -> bool {
+        matches!(self.cur(), "" | "\n" | ";")
+    }
+    fn comma(&mut self, min: u8) -> R<Ex> {
+        let a = self.expr(min)?;
+        if !self.take(",") {
+            return Ok(a);
+        }
+        let mut v = vec![a];
+        while !self.end() && !matches!(self.cur(), ")" | "]" | "=" | "in") {
+            v.push(self.expr(min)?);
+            if !self.take(",") {
+                break;
+            }
+        }
+        Ok(Rc::new(E::Collect('(', v)))
+    }
+    fn expr(&mut self, min: u8) -> R<Ex> {
+        self.depth += 1;
+        limited(self.depth, 44)?;
+        let mut a = self.primary()?;
+        let mut chain = 0;
+        loop {
+            chain += 1;
+            limited(chain, 50)?;
+            if self.take(".") {
+                a = Rc::new(E::Dot(a, self.id()?));
+                continue;
+            }
+            if self.take("[") {
+                let mut indices = vec![];
+                loop {
+                    let lo = if self.cur() == ":" {
+                        None
+                    } else {
+                        Some(self.expr(0)?)
+                    };
+                    indices.push(if self.take(":") {
+                        let hi = if matches!(self.cur(), ":" | "]" | ",") {
+                            None
+                        } else {
+                            Some(self.expr(0)?)
+                        };
+                        let step = if self.take(":") && !matches!(self.cur(), "]" | ",") {
+                            Some(self.expr(0)?)
+                        } else {
+                            None
+                        };
+                        Rc::new(E::Slice(lo, hi, step))
+                    } else {
+                        lo.ok_or("SyntaxError: invalid slice")?
+                    });
+                    if !self.take(",") || self.cur() == "]" {
+                        break;
+                    }
+                }
+                self.need("]")?;
+                let idx = if indices.len() == 1 {
+                    indices.remove(0)
+                } else {
+                    Rc::new(E::Collect('(', indices))
+                };
+                a = Rc::new(E::Index(a, idx));
+                continue;
+            }
+            if self.take("(") {
+                let mut args = vec![];
+                while !self.take(")") {
+                    let key = if self.at(1) == "=" {
+                        let k = self.id()?;
+                        self.need("=")?;
+                        k
+                    } else if self.take("*") {
+                        "*".into()
+                    } else if self.take("**") {
+                        "**".into()
+                    } else {
+                        String::new()
+                    };
+                    let mut v = self.expr(0)?;
+                    if self.take("for") {
+                        v = self.comp('[', v)?
+                    }
+                    args.push((key, v));
+                    if !self.take(",") {
+                        self.need(")")?;
+                        break;
+                    }
+                }
+                a = Rc::new(E::Call(a, args));
+                continue;
+            }
+            if min == 0 && self.take("if") {
+                let c = self.expr(1)?;
+                self.need("else")?;
+                a = Rc::new(E::Choice(c, a, self.expr(0)?));
+                break;
+            }
+            let prec = match self.cur() {
+                "or" => 1,
+                "and" => 2,
+                "<" | ">" | "<=" | ">=" | "==" | "!=" | "in" | "is" | "not" => 4,
+                "|" => 5,
+                "^" => 6,
+                "&" => 7,
+                ">>" | "<<" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "//" | "%" | "@" => 10,
+                "**" => 12,
+                _ => break,
+            };
+            if prec < min {
+                break;
+            }
+            let mut op = self.next()?;
+            if op == "not" {
+                self.need("in")?;
+                op += " in"
+            } else if op == "is" && self.take("not") {
+                op += " not"
+            }
+            let b = self.expr(if prec == 12 { prec } else { prec + 1 })?;
+            a = Rc::new(E::Binary(op, a, b))
+        }
+        self.depth -= 1;
+        Ok(a)
+    }
+    fn primary(&mut self) -> R<Ex> {
+        let s = self.next()?;
+        Ok(Rc::new(match s.as_str() {
+            "+" | "-" | "~" | "not" | "await" => {
+                E::Unary(s.clone(), self.expr(if s == "not" { 3 } else { 11 })?)
+            }
+            "lambda" => {
+                let mut args = vec![];
+                while self.cur() != ":" {
+                    args.push(self.id()?);
+                    if !self.take(",") {
+                        break;
+                    }
+                }
+                self.need(":")?;
+                E::Lambda(args, self.expr(0)?)
+            }
+            "(" | "[" | "{" => {
+                let mut mode = s.chars().next().unwrap();
+                let close = match mode {
+                    '(' => ")",
+                    '[' => "]",
+                    _ => "}",
+                };
+                let mut v = vec![];
+                let mut comma = false;
+                while !self.take(close) {
+                    let x = self.expr(0)?;
+                    if mode == '{' && self.take(":") {
+                        v.push(x);
+                        v.push(self.expr(0)?)
+                    } else {
+                        if mode == '{' {
+                            mode = 's'
+                        }
+                        v.push(x)
+                    }
+                    if self.take("for") {
+                        let item = if mode == '{' {
+                            Rc::new(E::Collect('(', v))
+                        } else {
+                            v.pop().unwrap()
+                        };
+                        let c = self.comp(if mode == '(' { '[' } else { mode }, item)?;
+                        self.need(close)?;
+                        return Ok(c);
+                    }
+                    if !self.take(",") {
+                        self.need(close)?;
+                        break;
+                    }
+                    comma = true
+                }
+                if mode == '(' && !comma && v.len() == 1 {
+                    return Ok(v.remove(0));
+                }
+                E::Collect(mode, v)
+            }
+            x if quoted(x)
+                || matches!(x, "f" | "r" | "b" | "u" | "fr" | "rf" | "F" | "R")
+                    && quoted(self.cur()) =>
+            {
+                let (pre, raw) = if quoted(x) {
+                    ("", s.clone())
+                } else {
+                    (x, self.next()?)
+                };
+                let mut text = unquote(&raw, pre.contains(['r', 'R']))?;
+                while quoted(self.cur()) {
+                    text += &unquote(&self.next()?, false)?
+                }
+                if pre.contains(['f', 'F']) {
+                    self.format(&text)?
+                } else if pre == "b" {
+                    E::Bytes(
+                        text.chars()
+                            .map(|x| {
+                                u8::try_from(x as u32).map_err(|_| "SyntaxError: byte literal")
+                            })
+                            .collect::<Result<_, _>>()?,
+                    )
+                } else {
+                    E::Text(text)
+                }
+            }
+            x if name(x) || x.as_bytes()[0].is_ascii_digit() || x.starts_with('.') => E::Atom(s),
+            _ => return Err(format!("SyntaxError: invalid syntax at token {}", self.i)),
+        }))
+    }
+    fn format(&self, s: &str) -> R<E> {
+        let mut pieces = vec![];
+        let mut it = s.chars().peekable();
+        let mut lit = String::new();
+        while let Some(c) = it.next() {
+            if matches!(c, '{' | '}') && it.peek() == Some(&c) {
+                it.next();
+                lit.push(c);
+                continue;
+            }
+            if c == '}' {
+                return Err("SyntaxError: unmatched }".into());
+            }
+            if c != '{' {
+                lit.push(c);
+                continue;
+            }
+            if !lit.is_empty() {
+                pieces.push((Rc::new(E::Text(core::mem::take(&mut lit))), String::new()))
+            }
+            let mut code = String::new();
+            loop {
+                let d = it.next().ok_or("SyntaxError: unmatched {")?;
+                if d == '}' {
+                    break;
+                }
+                code.push(d)
+            }
+            let (src, fmt) = code.split_once(':').unwrap_or((&code, ""));
+            let mut p = P {
+                t: lex(src.trim().trim_end_matches("!r"))?,
+                i: 0,
+                depth: self.depth,
+            };
+            let e = p.expr(0)?;
+            p.need("\n")?;
+            pieces.push((
+                e,
+                if src.ends_with("!r") {
+                    "!r".into()
+                } else {
+                    fmt.into()
+                },
+            ));
+        }
+        if !lit.is_empty() {
+            pieces.push((Rc::new(E::Text(lit)), String::new()))
+        }
+        Ok(E::Fmt(pieces))
+    }
+    fn comp(&mut self, mode: char, item: Ex) -> R<Ex> {
+        let var = self.comma(5)?;
+        self.need("in")?;
+        let seq = self.expr(1)?;
+        let cond = if self.take("if") {
+            Some(self.expr(1)?)
+        } else {
+            None
+        };
+        Ok(Rc::new(E::Comp(mode, item, var, seq, cond)))
+    }
+    fn suite(&mut self) -> R<Block> {
+        self.need(":")?;
+        if self.take("\n") {
+            self.need("<indent>")?;
+            self.depth += 1;
+            limited(self.depth, 36)?;
+            let body = self.block(true)?;
+            self.depth -= 1;
+            Ok(body)
+        } else {
+            let mut out = vec![];
+            self.simple(&mut out)?;
+            Ok(out.into())
+        }
+    }
+    fn otherwise(&mut self) -> R<Block> {
+        if self.take("else") {
+            self.suite()
+        } else {
+            Ok(Rc::from([]))
+        }
+    }
+    fn block(&mut self, nested: bool) -> R<Block> {
+        let mut out = vec![];
+        while !self.cur().is_empty() && self.cur() != "<dedent>" {
+            if self.take("\n") {
+                continue;
+            }
+            let async_ = self.take("async");
+            let st = if self.take("def") {
+                let id = self.id()?;
+                self.need("(")?;
+                let mut args = vec![];
+                while !self.take(")") {
+                    let prefix = if self.take("*") {
+                        "*"
+                    } else if self.take("**") {
+                        "**"
+                    } else {
+                        ""
+                    };
+                    let n = format!("{prefix}{}", self.id()?);
+                    if self.take(":") {
+                        self.expr(0)?;
+                    }
+                    let default = if self.take("=") {
+                        Some(self.expr(0)?)
+                    } else {
+                        None
+                    };
+                    args.push((n, default));
+                    if !self.take(",") {
+                        self.need(")")?;
+                        break;
+                    }
+                }
+                if self.take("->") {
+                    self.expr(0)?;
+                }
+                Stmt::Fn(id, args, self.suite()?, async_)
+            } else if self.take("if") {
+                let mut arms = vec![(self.expr(0)?, self.suite()?)];
+                while self.take("elif") {
+                    limited(arms.len(), 20)?;
+                    arms.push((self.expr(0)?, self.suite()?))
+                }
+                let mut other = self.otherwise()?;
+                for (e, b) in arms.into_iter().rev() {
+                    other = vec![Stmt::If(e, b, other)].into()
+                }
+                out.push(Stmt::If(atom("True"), other, Rc::from([])));
+                continue;
+            } else if self.take("for") {
+                let a = self.comma(5)?;
+                self.need("in")?;
+                Stmt::For(a, self.comma(0)?, self.suite()?, self.otherwise()?)
+            } else if self.take("while") {
+                Stmt::While(self.expr(0)?, self.suite()?, self.otherwise()?)
+            } else if self.take("with") {
+                let mut items = vec![];
+                loop {
+                    let v = self.expr(0)?;
+                    let var = if self.take("as") {
+                        Some(self.expr(0)?)
+                    } else {
+                        None
+                    };
+                    items.push((v, var));
+                    if !self.take(",") {
+                        break;
+                    }
+                }
+                Stmt::With(items, self.suite()?)
+            } else if self.take("try") {
+                let b = self.suite()?;
+                let mut catches = vec![];
+                while self.take("except") {
+                    let mut types = vec![];
+                    if self.take("(") {
+                        while !self.take(")") {
+                            types.push(self.dotted()?);
+                            if !self.take(",") {
+                                self.need(")")?;
+                                break;
+                            }
+                        }
+                    } else if self.cur() != ":" {
+                        types.push(self.dotted()?)
+                    }
+                    let var = if self.take("as") {
+                        self.id()?
+                    } else {
+                        String::new()
+                    };
+                    catches.push((types, var, self.suite()?));
+                }
+                let other = self.otherwise()?;
+                let fin = if self.take("finally") {
+                    self.suite()?
+                } else {
+                    Rc::from([])
+                };
+                if catches.is_empty() && fin.is_empty() {
+                    return Err("SyntaxError: incomplete try".into());
+                }
+                Stmt::Try(b, catches, other, fin)
+            } else {
+                if async_ {
+                    return Err("SyntaxError: invalid async".into());
+                }
+                self.simple(&mut out)?;
+                continue;
+            };
+            out.push(st)
+        }
+        if nested {
+            self.need("<dedent>")?
+        }
+        Ok(out.into())
+    }
+    fn simple(&mut self, out: &mut Vec<Stmt>) -> R<()> {
+        loop {
+            let st = match self.cur() {
+                "pass" => {
+                    self.next()?;
+                    Stmt::Pass
+                }
+                "break" => {
+                    self.next()?;
+                    Stmt::Break
+                }
+                "continue" => {
+                    self.next()?;
+                    Stmt::Continue
+                }
+                "return" => {
+                    self.next()?;
+                    Stmt::Return(if self.end() {
+                        atom("None")
+                    } else {
+                        self.comma(0)?
+                    })
+                }
+                "raise" => {
+                    self.next()?;
+                    Stmt::Raise(if self.end() {
+                        None
+                    } else {
+                        Some(self.expr(0)?)
+                    })
+                }
+                "assert" => {
+                    self.next()?;
+                    Stmt::Assert(
+                        self.expr(0)?,
+                        if self.take(",") {
+                            Some(self.expr(0)?)
+                        } else {
+                            None
+                        },
+                    )
+                }
+                "global" | "nonlocal" => {
+                    let k = self.next()?;
+                    loop {
+                        out.push(Stmt::Scope(k.clone(), self.id()?));
+                        if !self.take(",") {
+                            break;
+                        }
+                    }
+                    Stmt::Pass
+                }
+                "import" | "from" => {
+                    let from = if self.take("from") {
+                        self.dotted()?
+                    } else {
+                        String::new()
+                    };
+                    self.need("import")?;
+                    let par = self.take("(");
+                    loop {
+                        let m = self.dotted()?;
+                        let alias = if self.take("as") {
+                            self.id()?
+                        } else {
+                            String::new()
+                        };
+                        out.push(Stmt::Import(from.clone(), m, alias));
+                        if !self.take(",") || self.cur() == ")" {
+                            break;
+                        }
+                    }
+                    if par {
+                        self.need(")")?
+                    }
+                    Stmt::Pass
+                }
+                _ => {
+                    let a = self.comma(0)?;
+                    let ann = self.take(":");
+                    if ann {
+                        self.expr(0)?;
+                    }
+                    if matches!(
+                        self.cur(),
+                        "=" | "+=" | "-=" | "*=" | "/=" | "//=" | "%=" | "**=" | "&=" | "|="
+                    ) {
+                        let op = self.next()?;
+                        let mut vars = vec![a];
+                        let mut val = self.comma(0)?;
+                        while op == "=" && self.take("=") {
+                            vars.push(val);
+                            val = self.comma(0)?
+                        }
+                        Stmt::Set(vars, op, val)
+                    } else if ann {
+                        Stmt::Pass
+                    } else {
+                        Stmt::Eval(a)
+                    }
+                }
+            };
+            out.push(st);
+            if !self.take(";") || self.end() {
+                break;
+            }
+        }
+        self.need("\n")
+    }
+}
+fn quoted(s: &str) -> bool {
+    s.starts_with(['\'', '"'])
+}
+fn name(s: &str) -> bool {
+    s.starts_with(|c: char| c == '_' || c.is_alphabetic())
+}

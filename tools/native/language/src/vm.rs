@@ -1,0 +1,765 @@
+use super::*;
+use syntax::{Block, E, Ex, Stmt};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum V {
+    Nil,
+    B(bool),
+    I(i64),
+    F(f64),
+    S(Rc<str>),
+    Bytes(Rc<[u8]>),
+    Obj(usize),
+    Module(String),
+    Builtin(String),
+    Method(Box<V>, String),
+    Exc(String),
+    Slice(Option<i64>, Option<i64>, i64),
+}
+use V::*;
+impl V {
+    pub fn text(x: impl AsRef<str>) -> Self {
+        S(x.as_ref().into())
+    }
+    pub fn string(&self) -> R<&str> {
+        match self {
+            S(s) => Ok(s),
+            _ => Err("TypeError: expected str".into()),
+        }
+    }
+    pub fn int(&self) -> R<i64> {
+        match self {
+            I(n) => Ok(*n),
+            B(b) => Ok(*b as i64),
+            _ => Err("TypeError: expected int".into()),
+        }
+    }
+    pub fn num(&self) -> R<f64> {
+        match self {
+            F(f) => Ok(*f),
+            _ => self.int().map(|n| n as f64),
+        }
+    }
+    pub fn id(&self) -> R<usize> {
+        match self {
+            Obj(j) => Ok(*j),
+            _ => Err("TypeError: expected object".into()),
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Func {
+    pub parent: usize,
+    pub args: Vec<(String, Option<V>)>,
+    pub body: Block,
+    pub async_: bool,
+}
+pub(crate) enum Object {
+    Array(crate::array::Array),
+    Seq(char, Vec<V>),
+    Map(Vec<(V, V)>),
+    Function(Func),
+    File {
+        path: String,
+        pos: usize,
+        mode: String,
+        closed: bool,
+    },
+}
+use Object::*;
+#[derive(Default)]
+pub(crate) struct Scope {
+    pub vars: BTreeMap<String, V>,
+    parent: Option<usize>,
+    bindings: BTreeMap<String, usize>,
+}
+pub(crate) struct Vm<'a> {
+    pub fs: &'a mut Fs,
+    pub arena: Vec<Object>,
+    pub scopes: Vec<Scope>,
+    pub at: usize,
+    pub modules: BTreeMap<String, usize>,
+    pub argv: Vec<String>,
+    pub exc: String,
+    pub left: usize,
+    pub depth: usize,
+    pub budget: usize,
+    cancelled: &'a dyn Fn() -> bool,
+}
+pub type Kw = BTreeMap<String, V>;
+pub enum Flow {
+    Next,
+    Return(V),
+    Break,
+    Continue,
+}
+use Flow::*;
+
+impl<'a> Vm<'a> {
+    pub fn new(fs: &'a mut Fs, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            fs,
+            cancelled,
+            arena: vec![],
+            scopes: vec![Scope::default()],
+            at: 0,
+            modules: BTreeMap::new(),
+            argv: vec![],
+            exc: String::new(),
+            left: 5_000_000,
+            depth: 0,
+            budget: 32 * MAX,
+        }
+    }
+    pub fn tick(&mut self) -> R<()> {
+        if (self.cancelled)() {
+            return Err("KeyboardInterrupt".into());
+        }
+        self.left = self
+            .left
+            .checked_sub(1)
+            .ok_or("TimeoutError: instruction limit")?;
+        Ok(())
+    }
+    pub fn charge(&mut self, n: usize) -> R<()> {
+        self.budget = self
+            .budget
+            .checked_sub(n)
+            .ok_or("MemoryError: allocation budget")?;
+        Ok(())
+    }
+    pub fn alloc(&mut self, o: Object) -> R<V> {
+        let size = match &o {
+            Seq(_, v) => v.len(),
+            Map(v) => v.len() * 2,
+            _ => 2,
+        };
+        limited(size, ITEMS * 2)?;
+        self.charge(128 + size * core::mem::size_of::<V>())?;
+        let id = self.arena.len();
+        self.arena.push(o);
+        Ok(Obj(id))
+    }
+    pub fn list(&mut self, v: Vec<V>) -> R<V> {
+        self.alloc(Seq('[', v))
+    }
+    pub fn define(&mut self, name: &str, v: V) {
+        let s = self.scopes[self.at]
+            .bindings
+            .get(name)
+            .copied()
+            .unwrap_or(self.at);
+        self.scopes[s].vars.insert(name.into(), v);
+    }
+    pub fn lookup(&self, n: &str) -> Option<V> {
+        let mut s = Some(self.at);
+        while let Some(i) = s {
+            let sc = &self.scopes[i];
+            let t = sc.bindings.get(n).copied().unwrap_or(i);
+            if let Some(v) = self.scopes[t].vars.get(n) {
+                return Some(v.clone());
+            }
+            s = sc.parent;
+        }
+        None
+    }
+    pub fn main(&mut self, argv: &[String]) -> R<i32> {
+        self.tick()?;
+        let cmd = argv[0].rsplit('/').next().unwrap();
+        if cmd.starts_with("pip") {
+            return self.pip(&argv[1..]);
+        }
+        let mut i = 1;
+        while let Some(opt) = argv.get(i) {
+            match opt.as_str() {
+                "-B" | "-S" | "-u" | "-E" => i += 1,
+                "--" => {
+                    i += 1;
+                    break;
+                }
+                "--version" | "-V" => {
+                    push(&mut self.fs.out, b"Python 3 (AgentOS native subset)\n")?;
+                    return Ok(0);
+                }
+                "-c" | "-m" | "-" => break,
+                x if x.starts_with('-') => {
+                    push(
+                        &mut self.fs.err,
+                        format!("Unknown option: {x}\n").as_bytes(),
+                    )?;
+                    return Ok(2);
+                }
+                _ => break,
+            }
+        }
+        let mut args = argv.iter().skip(i);
+        let src = match args.next().map(String::as_str) {
+            Some("-c") => {
+                self.argv.push("-c".into());
+                args.next().ok_or("Argument expected for -c")?.clone()
+            }
+            Some("-m") => {
+                let m = args.next().ok_or("Argument expected for -m")?;
+                if m == "pip" {
+                    return self.pip(&argv[i + 2..]);
+                }
+                if m == "py_compile" {
+                    return Err("NotImplementedError: py_compile bytecode".into());
+                }
+                let path = self.module_path(m)?;
+                self.argv.push(path.clone());
+                self.define("__file__", V::text(&path));
+                source(self.fs.read(&path)?)?
+            }
+            Some("-") | None => {
+                self.argv.push(argv.get(i).cloned().unwrap_or_default());
+                self.define("__file__", V::text("<stdin>"));
+                source(&core::mem::take(&mut self.fs.input))?
+            }
+            Some(p) => {
+                let path = self.fs.path(p)?;
+                self.argv.push(p.into());
+                self.define("__file__", V::text(&path));
+                match self.fs.read(&path) {
+                    Ok(b) => source(b)?,
+                    Err(e) => {
+                        push(
+                            &mut self.fs.err,
+                            format!("{cmd}: can't open file '{path}': {e}\n").as_bytes(),
+                        )?;
+                        return Ok(2);
+                    }
+                }
+            }
+        };
+        self.argv.extend(args.cloned());
+        self.define("__name__", V::text("__main__"));
+        let block = syntax::parse(&src)?;
+        match self.run(&block) {
+            Ok(Next) => Ok(0),
+            Ok(_) => Err("SyntaxError: flow outside block".into()),
+            Err(e) if e.starts_with("SystemExit: ") => {
+                let s = &e[12..];
+                if let Ok(v) = s.parse::<i32>() {
+                    Ok(v & 255)
+                } else {
+                    Err(s.into())
+                }
+            }
+            Err(e) if e == "KeyboardInterrupt" => {
+                push(&mut self.fs.err, b"KeyboardInterrupt\n")?;
+                Ok(130)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn module_path(&self, m: &str) -> R<String> {
+        let rel = m.replace('.', "/");
+        let mut paths = vec![self.fs.cwd.as_str()];
+        if let Some(first) = self.argv.first().filter(|x| x.contains('/')) {
+            paths.insert(0, parent(first))
+        }
+        if let Some(path) = self.fs.env.get("PYTHONPATH") {
+            paths.extend(path.split(':'))
+        }
+        for root in paths {
+            for end in [".py", "/__init__.py"] {
+                let p = self.fs.path(&format!("{root}/{rel}{end}"))?;
+                if self.fs.files.contains_key(&p) {
+                    return Ok(p);
+                }
+            }
+        }
+        Err(format!("ModuleNotFoundError: No module named '{m}'"))
+    }
+    pub fn import(&mut self, m: &str) -> R<V> {
+        if self.modules.contains_key(m) {
+            return Ok(Module(m.into()));
+        }
+        if self.native_module(m) {
+            return Ok(Module(m.into()));
+        }
+        let path = self.module_path(m)?;
+        let block = syntax::parse(&source(self.fs.read(&path)?)?)?;
+        let old = self.at;
+        self.at = self.scopes.len();
+        self.scopes.push(Scope::default());
+        self.modules.insert(m.into(), self.at);
+        self.define("__name__", V::text(m));
+        self.define("__file__", V::text(path));
+        let res = self.run(&block);
+        self.at = old;
+        if res.is_err() {
+            self.modules.remove(m);
+        }
+        res?;
+        Ok(Module(m.into()))
+    }
+    fn run(&mut self, body: &Block) -> R<Flow> {
+        if self.depth >= 44 {
+            return Err("RecursionError: maximum nesting".into());
+        }
+        self.depth += 1;
+        let result = self.block(body);
+        self.depth -= 1;
+        result
+    }
+    fn block(&mut self, body: &Block) -> R<Flow> {
+        use Stmt as T;
+        for st in body.iter() {
+            self.tick()?;
+            let f = match st {
+                T::Eval(e) => {
+                    self.eval(e)?;
+                    Next
+                }
+                T::Set(vars, op, e) => {
+                    let mut v = self.eval(e)?;
+                    for a in vars {
+                        if op != "=" {
+                            let prev = self.eval(a)?;
+                            v = self.bin(&op[..op.len() - 1], prev, v)?
+                        }
+                        self.assign(a, v.clone())?
+                    }
+                    Next
+                }
+                T::For(a, s, b, other) => {
+                    let seq = self.eval(s)?;
+                    let values = self.items(&seq)?;
+                    let mut normal = true;
+                    for item in values {
+                        self.tick()?;
+                        self.assign(a, item)?;
+                        match self.run(b)? {
+                            Break => {
+                                normal = false;
+                                break;
+                            }
+                            Return(v) => return Ok(Return(v)),
+                            _ => {}
+                        }
+                    }
+                    if normal { self.run(other)? } else { Next }
+                }
+                T::While(c, b, other) => loop {
+                    self.tick()?;
+                    let t = self.eval(c)?;
+                    if !self.truth(&t) {
+                        break self.run(other)?;
+                    }
+                    match self.run(b)? {
+                        Break => break Next,
+                        Return(v) => return Ok(Return(v)),
+                        _ => {}
+                    }
+                },
+                T::If(c, b, no) => {
+                    let v = self.eval(c)?;
+                    self.run(if self.truth(&v) { b } else { no })?
+                }
+                T::Return(x) => return Ok(Return(self.eval(x)?)),
+                T::Break => return Ok(Break),
+                T::Continue => return Ok(Continue),
+                T::Fn(n, args, b, async_) => {
+                    let mut params = vec![];
+                    for (k, e) in args {
+                        params.push((k.clone(), e.as_ref().map(|x| self.eval(x)).transpose()?))
+                    }
+                    let v = self.alloc(Function(Func {
+                        args: params,
+                        parent: self.at,
+                        body: b.clone(),
+                        async_: *async_,
+                    }))?;
+                    self.define(n, v);
+                    Next
+                }
+                T::Import(from, m, alias) => {
+                    let (name, v) = if from.is_empty() {
+                        let v = self.import(m)?;
+                        if alias.is_empty() {
+                            let base = m.split('.').next().unwrap();
+                            (base, if base == m { v } else { self.import(base)? })
+                        } else {
+                            (alias.as_str(), v)
+                        }
+                    } else {
+                        let module = self.import(from)?;
+                        (
+                            if alias.is_empty() { m } else { alias }.as_str(),
+                            self.getattr(module, m)?,
+                        )
+                    };
+                    self.define(name, v);
+                    Next
+                }
+                T::Scope(k, n) => {
+                    let mut j = self.at;
+                    while let Some(outer) = self.scopes[j].parent {
+                        j = outer;
+                        if k == "nonlocal" && self.scopes[j].vars.contains_key(n) {
+                            break;
+                        }
+                    }
+                    self.scopes[self.at].bindings.insert(n.clone(), j);
+                    Next
+                }
+                T::With(items, b) => {
+                    let mut resources = vec![];
+                    for (e, name) in items {
+                        let val = self.eval(e)?;
+                        self.enter(&val)?;
+                        if let Some(a) = name {
+                            self.assign(a, val.clone())?
+                        }
+                        resources.push(val)
+                    }
+                    let res = self.run(b);
+                    for v in resources.into_iter().rev() {
+                        self.close(v)?
+                    }
+                    res?
+                }
+                T::Assert(e, m) => {
+                    let v = self.eval(e)?;
+                    if !self.truth(&v) {
+                        let msg = if let Some(m) = m {
+                            let val = self.eval(m)?;
+                            format!(": {}", self.show(&val, false)?)
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!("AssertionError{msg}"));
+                    }
+                    Next
+                }
+                T::Raise(e) => {
+                    return Err(if let Some(e) = e {
+                        match self.eval(e)? {
+                            Exc(s) | Builtin(s) => s,
+                            _ => "TypeError: exceptions must derive from BaseException".into(),
+                        }
+                    } else if self.exc.is_empty() {
+                        "RuntimeError: No active exception".into()
+                    } else {
+                        self.exc.clone()
+                    });
+                }
+                T::Try(b, catches, other, fin) => {
+                    let mut res = self.run(b);
+                    if let Err(e) = res.as_ref() {
+                        let kind = e.split(':').next().unwrap();
+                        if self.left == 0 || self.budget == 0 {
+                            return res;
+                        }
+                        if let Some((_, n, handler)) = catches.iter().find(|(v, _, _)| {
+                            v.is_empty()
+                                || v.iter().any(|x| {
+                                    x == kind
+                                        || x == "BaseException"
+                                        || x == "Exception"
+                                            && !matches!(
+                                                kind,
+                                                "SystemExit"
+                                                    | "KeyboardInterrupt"
+                                                    | "CancelledError"
+                                            )
+                                        || x == "OSError"
+                                            && matches!(
+                                                kind,
+                                                "FileNotFoundError"
+                                                    | "PermissionError"
+                                                    | "FileExistsError"
+                                            )
+                                })
+                        }) {
+                            if !n.is_empty() {
+                                self.define(n, Exc(e.clone()))
+                            }
+                            let old = core::mem::replace(&mut self.exc, e.clone());
+                            res = self.run(handler);
+                            self.exc = old;
+                        }
+                    } else if matches!(res, Ok(Next)) {
+                        res = self.run(other)
+                    }
+                    match self.run(fin)? {
+                        Next => res?,
+                        v => v,
+                    }
+                }
+                T::Pass => Next,
+            };
+            if !matches!(f, Next) {
+                return Ok(f);
+            }
+        }
+        Ok(Next)
+    }
+    fn assign(&mut self, a: &Ex, val: V) -> R<()> {
+        match a.as_ref() {
+            E::Atom(n) => {
+                self.define(n, val);
+                Ok(())
+            }
+            E::Collect('(' | '[', v) => {
+                let items = self.items(&val)?;
+                if v.len() != items.len() {
+                    return Err("ValueError: unpacking length".into());
+                }
+                for (k, x) in v.iter().zip(items) {
+                    self.assign(k, x)?
+                }
+                Ok(())
+            }
+            E::Index(a, b) => {
+                let x = self.eval(a)?;
+                let i = self.eval(b)?;
+                self.put(x, i, val)
+            }
+            _ => Err("SyntaxError: unsupported assignment target".into()),
+        }
+    }
+    pub fn eval(&mut self, e: &Ex) -> R<V> {
+        self.tick()?;
+        if self.depth >= 56 {
+            return Err("RecursionError: expression depth".into());
+        }
+        self.depth += 1;
+        let res = self.expr(e);
+        self.depth -= 1;
+        res
+    }
+    fn expr(&mut self, e: &Ex) -> R<V> {
+        match e.as_ref() {
+            E::Atom(n) => match n.as_str() {
+                "True" => Ok(B(true)),
+                "False" => Ok(B(false)),
+                "None" => Ok(Nil),
+                _ if n.as_bytes()[0].is_ascii_digit() || n.starts_with('.') => {
+                    let s = n.replace('_', "");
+                    if let Some(x) = s.strip_prefix("0x") {
+                        return i64::from_str_radix(x, 16)
+                            .map(I)
+                            .map_err(|_| "SyntaxError: bad hex".into());
+                    }
+                    if s.contains(['.', 'e', 'E']) {
+                        s.parse()
+                            .map(F)
+                            .map_err(|_| "SyntaxError: invalid float".into())
+                    } else {
+                        s.parse()
+                            .map(I)
+                            .map_err(|_| "OverflowError: integer literal".into())
+                    }
+                }
+                _ => self
+                    .lookup(n)
+                    .or_else(|| builtin(n).then(|| Builtin(n.clone())))
+                    .ok_or_else(|| format!("NameError: name '{n}' is not defined")),
+            },
+            E::Text(s) => {
+                self.charge(s.len())?;
+                Ok(V::text(s))
+            }
+            E::Bytes(b) => {
+                self.charge(b.len())?;
+                Ok(Bytes(b.clone().into()))
+            }
+            E::Fmt(parts) => {
+                let mut s = String::new();
+                for (x, fmt) in parts {
+                    let v = self.eval(x)?;
+                    s += &self.format(&v, fmt)?;
+                    limited(s.len(), MAX)?
+                }
+                Ok(V::text(s))
+            }
+            E::Unary(op, e) => {
+                let x = self.eval(e)?;
+                match op.as_str() {
+                    "not" => Ok(B(!self.truth(&x))),
+                    "-" => self.bin("-", I(0), x),
+                    "+" => Ok(x),
+                    "~" => Ok(I(!x.int()?)),
+                    _ => Err("NotImplementedError: await".into()),
+                }
+            }
+            E::Choice(c, a, b) => {
+                let v = self.eval(c)?;
+                self.eval(if self.truth(&v) { a } else { b })
+            }
+            E::Binary(op, a, b) => {
+                if matches!(op.as_str(), "==" | "!=" | "<" | ">" | ">=" | "<=")
+                    && let E::Binary(prev, left, middle) = a.as_ref()
+                    && matches!(prev.as_str(), "==" | "!=" | "<" | ">" | ">=" | "<=")
+                {
+                    let l = self.eval(left)?;
+                    let m = self.eval(middle)?;
+                    let lower = self.bin(prev, l, m.clone())?;
+                    if !self.truth(&lower) {
+                        return Ok(lower);
+                    }
+                    let r = self.eval(b)?;
+                    return self.bin(op, m, r);
+                }
+                let x = self.eval(a)?;
+                if op == "and" || op == "or" {
+                    if self.truth(&x) == (op == "or") {
+                        return Ok(x);
+                    }
+                    return self.eval(b);
+                }
+                let y = self.eval(b)?;
+                self.bin(op, x, y)
+            }
+            E::Dot(a, n) => {
+                let v = self.eval(a)?;
+                self.getattr(v, n)
+            }
+            E::Index(a, b) => {
+                let v = self.eval(a)?;
+                let k = self.eval(b)?;
+                self.get(v, k)
+            }
+            E::Slice(a, b, c) => {
+                let mut part = |e: &Option<Ex>| e.as_ref().map(|v| self.eval(v)?.int()).transpose();
+                Ok(Slice(part(a)?, part(b)?, part(c)?.unwrap_or(1)))
+            }
+            E::Collect(k, items) => {
+                let mut v = vec![];
+                for x in items {
+                    v.push(self.eval(x)?)
+                }
+                self.collect(*k, v)
+            }
+            E::Comp(k, item, var, seq, cond) => {
+                self.charge(256)?;
+                let a = self.eval(seq)?;
+                let it = self.items(&a)?;
+                let mut out = vec![];
+                let old = self.at;
+                self.at = self.scopes.len();
+                self.scopes.push(Scope {
+                    parent: Some(old),
+                    ..Scope::default()
+                });
+                let result = (|| -> R<V> {
+                    for v in it {
+                        self.assign(var, v)?;
+                        if let Some(c) = cond {
+                            let ok = self.eval(c)?;
+                            if !self.truth(&ok) {
+                                continue;
+                            }
+                        }
+                        let value = self.eval(item)?;
+                        if *k == '{' {
+                            out.extend(self.items(&value)?)
+                        } else {
+                            out.push(value)
+                        }
+                    }
+                    self.collect(*k, out)
+                })();
+                self.at = old;
+                result
+            }
+            E::Lambda(params, e) => self.alloc(Function(Func {
+                args: params.iter().map(|n| (n.clone(), None)).collect(),
+                parent: self.at,
+                body: vec![Stmt::Return(e.clone())].into(),
+                async_: false,
+            })),
+            E::Call(func, args) => {
+                let f = self.eval(func)?;
+                let mut values = vec![];
+                let mut kwargs = Kw::new();
+                for (k, x) in args {
+                    let v = self.eval(x)?;
+                    match k.as_str() {
+                        "" => values.push(v),
+                        "*" => values.extend(self.items(&v)?),
+                        "**" => {
+                            for (key, v) in self.pairs(&v)? {
+                                kwargs.insert(key.string()?.into(), v);
+                            }
+                        }
+                        _ => {
+                            if kwargs.insert(k.clone(), v).is_some() {
+                                return Err("TypeError: duplicate keyword".into());
+                            }
+                        }
+                    }
+                    limited(values.len(), ITEMS)?;
+                }
+                self.call(f, values, kwargs)
+            }
+        }
+    }
+    pub fn call(&mut self, f: V, args: Vec<V>, mut kw: Kw) -> R<V> {
+        self.tick()?;
+        match f {
+            Builtin(n) => self.builtin(&n, args, kw),
+            Method(obj, n) => self.method(*obj, &n, args, kw),
+            Obj(i) if matches!(self.arena[i], Function(_)) => {
+                let Function(fun) = &self.arena[i] else {
+                    unreachable!()
+                };
+                let fun = fun.clone();
+                if fun.async_ {
+                    return Err("NotImplementedError: coroutine".into());
+                }
+                let mut scope = Scope {
+                    parent: Some(fun.parent),
+                    ..Scope::default()
+                };
+                let mut it = args.into_iter();
+                for (k, d) in fun.args {
+                    if let Some(n) = k.strip_prefix("**") {
+                        let pairs = core::mem::take(&mut kw)
+                            .into_iter()
+                            .map(|(n, v)| (V::text(n), v))
+                            .collect();
+                        scope.vars.insert(n.into(), self.alloc(Map(pairs))?);
+                        continue;
+                    }
+                    if let Some(n) = k.strip_prefix('*') {
+                        scope
+                            .vars
+                            .insert(n.into(), self.alloc(Seq('(', it.by_ref().collect()))?);
+                        continue;
+                    }
+                    let v = it
+                        .next()
+                        .or_else(|| kw.remove(&k))
+                        .or(d)
+                        .ok_or_else(|| format!("TypeError: missing argument {k}"))?;
+                    scope.vars.insert(k, v);
+                }
+                if it.next().is_some() || !kw.is_empty() {
+                    return Err("TypeError: unexpected argument".into());
+                }
+                self.charge(128 + scope.vars.len() * 128)?;
+                let old = self.at;
+                self.at = self.scopes.len();
+                self.scopes.push(scope);
+                let res = self.run(&fun.body);
+                self.at = old;
+                match res? {
+                    Next => Ok(Nil),
+                    Return(v) => Ok(v),
+                    _ => Err("SyntaxError: loop control".into()),
+                }
+            }
+            _ => Err("TypeError: object is not callable".into()),
+        }
+    }
+}
+fn source(b: &[u8]) -> R<String> {
+    core::str::from_utf8(b)
+        .map(|s| s.trim_start_matches('\u{feff}').into())
+        .map_err(|_| "SyntaxError: source encoding".into())
+}
+use crate::builtins::builtin;

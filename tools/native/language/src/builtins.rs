@@ -1,0 +1,1195 @@
+use super::*;
+use Object::*;
+use V::*;
+use core::cmp::Ordering;
+pub(crate) fn builtin(n: &str) -> bool {
+    matches!(
+        n,
+        "print"
+            | "open"
+            | "input"
+            | "int"
+            | "float"
+            | "str"
+            | "bool"
+            | "list"
+            | "tuple"
+            | "set"
+            | "dict"
+            | "bytes"
+            | "range"
+            | "map"
+            | "zip"
+            | "enumerate"
+            | "sorted"
+            | "round"
+            | "sum"
+            | "abs"
+            | "max"
+            | "min"
+            | "len"
+            | "any"
+            | "all"
+            | "reversed"
+            | "isinstance"
+            | "exit"
+            | "type"
+            | "repr"
+            | "ord"
+            | "chr"
+            | "divmod"
+            | "pow"
+            | "next"
+            | "iter"
+            | "SystemExit"
+            | "KeyboardInterrupt"
+            | "Exception"
+            | "BaseException"
+    ) || n.ends_with("Error")
+}
+pub(crate) fn arg(v: &[V], i: usize) -> R<&V> {
+    v.get(i).ok_or_else(|| "TypeError: missing argument".into())
+}
+fn idx(x: i64, n: usize) -> R<usize> {
+    let i = if x < 0 { x + n as i64 } else { x };
+    if i < 0 || i as usize >= n {
+        Err("IndexError: index out of range".into())
+    } else {
+        Ok(i as usize)
+    }
+}
+fn typename(vm: &Vm, x: &V) -> String {
+    match x {
+        Nil => "NoneType",
+        B(_) => "bool",
+        F(_) => "float",
+        I(_) => "int",
+        S(_) => "str",
+        Bytes(_) => "bytes",
+        Obj(i) => match &vm.arena[*i] {
+            Array(_) => "ndarray",
+            Seq('(', _) => "tuple",
+            Seq('s', _) => "set",
+            Seq(..) => "list",
+            Map(_) => "dict",
+            Function(_) => "function",
+            File { .. } => "TextIOWrapper",
+        },
+        Exc(e) => e.split(':').next().unwrap(),
+        Module(_) => "module",
+        Builtin(_) => "type",
+        Method(..) => "method",
+        Slice(..) => "slice",
+    }
+    .into()
+}
+fn floatstr(n: f64) -> String {
+    if n.is_nan() {
+        return "nan".into();
+    }
+    let mut s = format!("{n:?}");
+    if let Some((a, b)) = s.split_once('e')
+        && let Ok(i) = b.parse::<i32>()
+    {
+        s = format!("{a}e{i:+03}")
+    }
+    s
+}
+fn cmp(a: &V, b: &V) -> R<Ordering> {
+    if let (S(x), S(y)) = (a, b) {
+        Ok(x.cmp(y))
+    } else if let (I(x), I(y)) = (a, b) {
+        Ok(x.cmp(y))
+    } else {
+        a.num()?
+            .partial_cmp(&b.num()?)
+            .ok_or_else(|| "ValueError: NaN ordering".into())
+    }
+}
+impl Vm<'_> {
+    pub fn pip(&mut self, _: &[String]) -> R<i32> {
+        Err("NotImplementedError: offline installation unavailable".into())
+    }
+    pub fn native_module(&self, n: &str) -> bool {
+        matches!(
+            n,
+            "numpy" | "numpy.linalg" | "os" | "os.path" | "math" | "sys" | "__future__" | "typing"
+        )
+    }
+    pub fn truth(&self, v: &V) -> bool {
+        match v {
+            Nil => false,
+            I(x) => *x != 0,
+            B(b) => *b,
+            F(f) => *f != 0.,
+            S(s) => !s.is_empty(),
+            Bytes(b) => !b.is_empty(),
+            Obj(i) => match &self.arena[*i] {
+                Seq(_, v) => !v.is_empty(),
+                Map(v) => !v.is_empty(),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+    pub fn show(&self, v: &V, repr: bool) -> R<String> {
+        self.display(v, repr, 0)
+    }
+    fn display(&self, v: &V, repr: bool, depth: usize) -> R<String> {
+        if depth > 16 {
+            return Err("RecursionError: display".into());
+        }
+        Ok(match v {
+            Nil => "None".into(),
+            B(b) => if *b { "True" } else { "False" }.into(),
+            I(n) => n.to_string(),
+            F(n) => floatstr(*n),
+            S(s) if repr => format!(
+                "'{}'",
+                s.replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+                    .replace('\n', "\\n")
+                    .replace('\t', "\\t")
+                    .replace('\r', "\\r")
+            ),
+            S(s) => s.to_string(),
+            Bytes(b) => {
+                let mut s = String::from("b'");
+                for &v in b.iter() {
+                    match v {
+                        10 => s += "\\n",
+                        13 => s += "\\r",
+                        9 => s += "\\t",
+                        39 | 92 => {
+                            s.push('\\');
+                            s.push(v as char)
+                        }
+                        32..=126 => s.push(v as char),
+                        _ => s += &format!("\\x{v:02x}"),
+                    }
+                }
+                s.push('\'');
+                s
+            }
+            Obj(i) => {
+                let (l, r, pairs) = match &self.arena[*i] {
+                    Seq(k, v) => {
+                        let lr = match k {
+                            '(' => ("(", if v.len() == 1 { ",)" } else { ")" }),
+                            's' if v.is_empty() => ("set(", ")"),
+                            's' => ("{", "}"),
+                            _ => ("[", "]"),
+                        };
+                        (lr.0, lr.1, v.iter().map(|x| (x, None)).collect::<Vec<_>>())
+                    }
+                    Map(v) => ("{", "}", v.iter().map(|(k, x)| (k, Some(x))).collect()),
+                    _ => return Err("NotImplementedError: object representation".into()),
+                };
+                let mut s = String::from(l);
+                for (i, (x, y)) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        s += ", "
+                    }
+                    s += &self.display(x, true, depth + 1)?;
+                    if let Some(y) = y {
+                        s += ": ";
+                        s += &self.display(y, true, depth + 1)?
+                    }
+                    limited(s.len(), MAX)?
+                }
+                s + r
+            }
+            Exc(s) => s.split_once(": ").map_or("", |p| p.1).into(),
+            Builtin(n) => format!("<class '{n}'>"),
+            _ => return Err("NotImplementedError: representation".into()),
+        })
+    }
+    pub fn format(&self, v: &V, fmt: &str) -> R<String> {
+        if fmt.is_empty() || fmt == "!r" {
+            return self.show(v, fmt == "!r");
+        }
+        if let Some(s) = fmt.strip_suffix('d') {
+            let n = s.parse::<usize>().unwrap_or(0);
+            limited(n, 128)?;
+            return Ok(format!("{:0n$}", v.int()?));
+        }
+        if let Some(prec) = fmt.strip_prefix('.') {
+            let n = prec
+                .get(..prec.len().saturating_sub(1))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("ValueError: format")?;
+            limited(n, 64)?;
+            let x = v.num()?;
+            if fmt.ends_with('f') {
+                return Ok(format!("{x:.n$}"));
+            }
+            if fmt.ends_with('e') {
+                let s = format!("{x:.n$e}");
+                if let Some((a, b)) = s.split_once('e')
+                    && let Ok(i) = b.parse::<i32>()
+                {
+                    return Ok(format!("{a}e{i:+03}"));
+                }
+                return Ok(s);
+            }
+        }
+        Err(format!("NotImplementedError: format {fmt}"))
+    }
+    pub fn items(&self, v: &V) -> R<Vec<V>> {
+        match v {
+            Obj(i) => match &self.arena[*i] {
+                Array(a) => return a.values(),
+                Seq(_, a) => return Ok(a.clone()),
+                Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
+                _ => {}
+            },
+            S(s) => {
+                limited(s.len(), ITEMS)?;
+                return Ok(s.chars().map(|c| V::text(c.to_string())).collect());
+            }
+            Bytes(b) => {
+                limited(b.len(), ITEMS)?;
+                return Ok(b.iter().map(|v| I(*v as i64)).collect());
+            }
+            _ => {}
+        }
+        Err("TypeError: not iterable".into())
+    }
+    pub fn pairs(&self, v: &V) -> R<Vec<(V, V)>> {
+        if let Obj(i) = v
+            && let Map(p) = &self.arena[*i]
+        {
+            return Ok(p.clone());
+        }
+        Err("TypeError: expected mapping".into())
+    }
+    pub fn collect(&mut self, k: char, mut v: Vec<V>) -> R<V> {
+        if k == '{' {
+            let d = self.alloc(Map(vec![]))?;
+            for pair in v.chunks_exact(2) {
+                self.put(d.clone(), pair[0].clone(), pair[1].clone())?
+            }
+            Ok(d)
+        } else {
+            if k == 's' {
+                let mut seen = vec![];
+                for x in v {
+                    if !seen.contains(&x) {
+                        seen.push(x)
+                    }
+                }
+                v = seen
+            }
+            self.alloc(Seq(k, v))
+        }
+    }
+    pub fn put(&mut self, v: V, k: V, x: V) -> R<()> {
+        let i = v.id()?;
+        self.charge(128)?;
+        match &mut self.arena[i] {
+            Array(arr) => return arr.set(k, x),
+            Seq('[', a) => {
+                let j = idx(k.int()?, a.len())?;
+                a[j] = x
+            }
+            Map(p) => {
+                if let Some(pair) = p.iter_mut().find(|(key, _)| *key == k) {
+                    pair.1 = x
+                } else {
+                    limited(p.len() + 1, ITEMS)?;
+                    p.push((k, x))
+                }
+            }
+            _ => return Err("TypeError: unsupported item assignment".into()),
+        }
+        Ok(())
+    }
+    pub fn get(&mut self, v: V, k: V) -> R<V> {
+        if let Obj(i) = v
+            && let Array(a) = &self.arena[i]
+        {
+            return a.at(k);
+        }
+        if let Obj(i) = v
+            && let Map(p) = &self.arena[i]
+        {
+            return p
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, x)| x.clone())
+                .ok_or("KeyError".into());
+        }
+        if let Slice(a, b, step) = k {
+            if step == 0 {
+                return Err("ValueError: slice step cannot be zero".into());
+            }
+            let values = self.items(&v)?;
+            let n = values.len() as i64;
+            let pos = step > 0;
+            let index = |x: i64| {
+                let x = if x < 0 { x + n } else { x };
+                if pos {
+                    x.clamp(0, n)
+                } else {
+                    x.clamp(-1, n - 1)
+                }
+            };
+            let mut i = a.map(index).unwrap_or(if pos { 0 } else { n - 1 });
+            let end = b.map(index).unwrap_or(if pos { n } else { -1 });
+            let mut result = vec![];
+            while if pos { i < end } else { i > end } {
+                result.push(values[i as usize].clone());
+                i = i.saturating_add(step)
+            }
+            return match v {
+                S(_) => Ok(V::text(
+                    result
+                        .iter()
+                        .map(|t| t.string().unwrap_or(""))
+                        .collect::<String>(),
+                )),
+                Bytes(_) => Ok(Bytes(
+                    result.iter().map(|v| v.int().unwrap_or(0) as u8).collect(),
+                )),
+                Obj(i) if matches!(self.arena[i], Seq('(', _)) => self.alloc(Seq('(', result)),
+                _ => self.list(result),
+            };
+        }
+        let i = k.int()?;
+        if let Obj(x) = v
+            && let Seq(_, a) = &self.arena[x]
+        {
+            return Ok(a[idx(i, a.len())?].clone());
+        }
+        let a = self.items(&v)?;
+        Ok(a[idx(i, a.len())?].clone())
+    }
+    pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if self.array(&x).is_some() || self.array(&y).is_some() {
+            return self.array_bin(op, &x, &y);
+        }
+        if matches!(op, "==" | "!=" | "is" | "is not") {
+            let same = if op.starts_with("is") {
+                x == y
+            } else if matches!((&x, &y), (I(_), F(_)) | (F(_), I(_))) {
+                x.num()? == y.num()?
+            } else if let (Obj(a), Obj(b)) = (&x, &y)
+                && let (Seq(l, u), Seq(r, v)) = (&self.arena[*a], &self.arena[*b])
+            {
+                l == r && u == v
+            } else {
+                x == y
+            };
+            return Ok(B(same ^ matches!(op, "!=" | "is not")));
+        }
+        if matches!(op, "in" | "not in") {
+            let yes = if let S(s) = y {
+                s.contains(x.string()?)
+            } else {
+                self.items(&y)?.contains(&x)
+            };
+            return Ok(B(yes ^ (op == "not in")));
+        }
+        if matches!(op, "<" | ">" | "<=" | ">=") {
+            let ord = cmp(&x, &y)?;
+            return Ok(B(match op {
+                "<" => ord.is_lt(),
+                ">" => ord.is_gt(),
+                "<=" => !ord.is_gt(),
+                _ => !ord.is_lt(),
+            }));
+        }
+        if op == "+" {
+            match (&x, &y) {
+                (S(a), S(b)) => {
+                    limited(a.len() + b.len(), MAX)?;
+                    self.charge(a.len() + b.len())?;
+                    return Ok(V::text(format!("{a}{b}")));
+                }
+                (Obj(a), Obj(b))
+                    if let (Seq(k, u), Seq(l, v)) = (&self.arena[*a], &self.arena[*b])
+                        && k == l =>
+                {
+                    return self.alloc(Seq(*k, [&u[..], &v[..]].concat()));
+                }
+                _ => {}
+            }
+        }
+        if op == "*" {
+            let (a, b) = if matches!(x, I(_)) {
+                (&y, &x)
+            } else {
+                (&x, &y)
+            };
+            if let S(s) = a {
+                let n = b.int()?.max(0) as usize;
+                limited(n, MAX)?;
+                limited(n.saturating_mul(s.len()), MAX)?;
+                self.charge(n * s.len())?;
+                return Ok(V::text(s.repeat(n)));
+            }
+            if let Obj(i) = a
+                && let Seq(k, v) = &self.arena[*i]
+            {
+                let n = b.int()?.max(0) as usize;
+                limited(n, ITEMS)?;
+                limited(v.len() * n, ITEMS)?;
+                return self.alloc(Seq(*k, (0..n).flat_map(|_| v.iter().cloned()).collect()));
+            }
+        }
+        if let (I(a), I(b)) = (&x, &y)
+            && op != "/"
+            && !(op == "**" && *b < 0)
+        {
+            let (a, b) = (*a, *b);
+            if b == 0 && matches!(op, "//" | "%") {
+                return Err("ZeroDivisionError: integer division or modulo by zero".into());
+            }
+            return match op {
+                "+" => a.checked_add(b),
+                "-" => a.checked_sub(b),
+                "*" => a.checked_mul(b),
+                "//" => a
+                    .checked_div(b)
+                    .map(|n| n - i64::from((a ^ b) < 0 && a % b != 0)),
+                "%" => a
+                    .checked_rem(b)
+                    .map(|n| if n != 0 && (n ^ b) < 0 { n + b } else { n }),
+                "**" => u32::try_from(b).ok().and_then(|n| a.checked_pow(n)),
+                "&" => Some(a & b),
+                "|" => Some(a | b),
+                "^" => Some(a ^ b),
+                "<<" => u32::try_from(b).ok().and_then(|n| a.checked_shl(n)),
+                ">>" => u32::try_from(b).ok().and_then(|n| a.checked_shr(n)),
+                _ => return Err(format!("NotImplementedError: {op}")),
+            }
+            .map(I)
+            .ok_or_else(|| "OverflowError: integer".into());
+        }
+        let (a, b) = (x.num()?, y.num()?);
+        if b == 0. && matches!(op, "/" | "//" | "%") {
+            return Err("ZeroDivisionError: division by zero".into());
+        }
+        Ok(F(match op {
+            "+" => a + b,
+            "-" => a - b,
+            "*" => a * b,
+            "/" => a / b,
+            "//" => libm::floor(a / b),
+            "%" => a - b * libm::floor(a / b),
+            "**" => libm::pow(a, b),
+            _ => return Err(format!("NotImplementedError: {op}")),
+        }))
+    }
+    pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Some(a) = self.array(&v)
+            && name == "size"
+        {
+            return Ok(I(a.data.len() as i64));
+        }
+        if let Module(m) = v {
+            if let Some(i) = self.modules.get(&m) {
+                return self.scopes[*i]
+                    .vars
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("AttributeError: {m}.{name}"));
+            }
+            let n = format!("{m}.{name}");
+            return Ok(match n.as_str() {
+                "numpy.linalg" => Module(n),
+                "numpy.inf" => F(f64::INFINITY),
+                "numpy.float64" | "numpy.ndarray" => Builtin(n),
+                "math.pi" => F(core::f64::consts::PI),
+                "math.e" => F(core::f64::consts::E),
+                "math.inf" => F(f64::INFINITY),
+                "math.nan" => F(f64::NAN),
+                "sys.argv" => self.list(self.argv.iter().map(V::text).collect())?,
+                "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
+                "os.environ" => self.alloc(Map(self
+                    .fs
+                    .env
+                    .iter()
+                    .map(|(k, v)| (V::text(k), V::text(v)))
+                    .collect()))?,
+                _ => Builtin(n),
+            });
+        }
+        if let Builtin(k) = &v
+            && name == "__name__"
+        {
+            return Ok(V::text(k));
+        }
+        Ok(Method(Box::new(v), name.into()))
+    }
+    pub fn enter(&mut self, v: &V) -> R<()> {
+        if matches!(self.arena[v.id()?], File { .. }) {
+            Ok(())
+        } else {
+            Err("TypeError: not a context manager".into())
+        }
+    }
+    pub fn close(&mut self, v: V) -> R<()> {
+        if let File { closed, .. } = &mut self.arena[v.id()?] {
+            *closed = true
+        }
+        Ok(())
+    }
+    fn open(&mut self, path: &str, mode: &str) -> R<V> {
+        let p = self.fs.path(path)?;
+        if !matches!(
+            mode,
+            "r" | "rt"
+                | "rb"
+                | "w"
+                | "wt"
+                | "wb"
+                | "a"
+                | "at"
+                | "ab"
+                | "x"
+                | "xb"
+                | "r+"
+                | "w+"
+                | "a+"
+                | "rb+"
+                | "wb+"
+        ) {
+            return Err("ValueError: invalid mode".into());
+        }
+        if mode.starts_with('x') && self.fs.files.contains_key(&p) {
+            return Err("FileExistsError".into());
+        }
+        self.fs.access(
+            &p,
+            mode.starts_with('r') || mode.contains('+'),
+            !mode.starts_with('r') || mode.contains('+'),
+            !mode.starts_with('r'),
+        )?;
+        if mode.starts_with(['w', 'x']) || !self.fs.files.contains_key(&p) {
+            self.fs.write(&p, &[], 0, true)?
+        }
+        let pos = if mode.starts_with('a') {
+            self.fs.files[&p].1.len()
+        } else {
+            0
+        };
+        self.alloc(File {
+            path: p,
+            pos,
+            mode: mode.into(),
+            closed: false,
+        })
+    }
+    pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        let x = || arg(&a, 0);
+        match &v {
+            Obj(i) => match &self.arena[*i] {
+                Array(_) => {
+                    return self.numpy(
+                        &format!("numpy.{n}"),
+                        [&[v.clone()][..], &a[..]].concat(),
+                        kw,
+                    );
+                }
+                File {
+                    path,
+                    pos,
+                    mode,
+                    closed,
+                } => {
+                    if *closed {
+                        return Err("ValueError: I/O operation on closed file".into());
+                    }
+                    let path = path.clone();
+                    let binary = mode.contains('b');
+                    let mut offset = *pos;
+                    let ret = match n {
+                        "close" => {
+                            self.close(v)?;
+                            return Ok(Nil);
+                        }
+                        "read" | "readline" | "readlines" => {
+                            if !mode.starts_with('r') && !mode.contains('+') {
+                                return Err("UnsupportedOperation: not readable".into());
+                            }
+                            let data = self.fs.read(&path)?.get(offset..).unwrap_or_default();
+                            let len = a.first().map(V::int).transpose()?.unwrap_or(-1);
+                            let mut size = data.len().min(len as usize);
+                            if n == "readline" {
+                                size = data[..size]
+                                    .iter()
+                                    .position(|b| *b == 10)
+                                    .map_or(size, |i| i + 1)
+                            }
+                            offset += size;
+                            if binary {
+                                Bytes(data[..size].into())
+                            } else {
+                                let text = source_text(&data[..size])?;
+                                if n == "readlines" {
+                                    self.list(text.split_inclusive('\n').map(V::text).collect())?
+                                } else {
+                                    V::text(text)
+                                }
+                            }
+                        }
+                        "write" => {
+                            if mode.starts_with('r') && !mode.contains('+') {
+                                return Err("UnsupportedOperation: not writable".into());
+                            }
+                            if mode.starts_with('a') {
+                                offset = self.fs.files[&path].1.len()
+                            }
+                            let bytes = match x()? {
+                                Bytes(b) if binary => &b[..],
+                                S(s) if !binary => s.as_bytes(),
+                                _ => return Err("TypeError: write".into()),
+                            };
+                            self.fs.write(&path, bytes, offset, false)?;
+                            offset += bytes.len();
+                            I(if binary {
+                                bytes.len()
+                            } else {
+                                x()?.string()?.chars().count()
+                            } as i64)
+                        }
+                        "tell" => I(offset as i64),
+                        "flush" => Nil,
+                        "seek" => {
+                            offset = x()?.int()?.try_into().map_err(|_| "ValueError: seek")?;
+                            I(offset as i64)
+                        }
+                        _ => return Err(format!("AttributeError: file.{n}")),
+                    };
+                    if let File { pos, .. } = &mut self.arena[*i] {
+                        *pos = offset
+                    }
+                    return Ok(ret);
+                }
+                Seq(_, s) => match n {
+                    "append" | "extend" | "add" => {
+                        let vals = if n == "extend" {
+                            self.items(x()?)?
+                        } else {
+                            vec![x()?.clone()]
+                        };
+                        limited(s.len() + vals.len(), ITEMS)?;
+                        self.charge(64 * vals.len())?;
+                        if let Seq(k, b) = &mut self.arena[*i] {
+                            match (*k, n) {
+                                ('[', "append" | "extend") => b.extend(vals),
+                                ('s', "add") => {
+                                    if !b.contains(x()?) {
+                                        b.extend(vals)
+                                    }
+                                }
+                                _ => return Err("AttributeError: immutable sequence".into()),
+                            }
+                        }
+                        return Ok(Nil);
+                    }
+                    "pop" | "remove" | "index" => {
+                        let j = if n == "pop" {
+                            idx(a.first().map(V::int).transpose()?.unwrap_or(-1), s.len())?
+                        } else {
+                            s.iter()
+                                .position(|z| a.first() == Some(z))
+                                .ok_or("ValueError: not in list")?
+                        };
+                        if n == "index" {
+                            return Ok(I(j as i64));
+                        }
+                        if let Seq('[', b) = &mut self.arena[*i] {
+                            let item = b.remove(j);
+                            return Ok(if n == "pop" { item } else { Nil });
+                        }
+                    }
+                    "sort" => {
+                        let sorted = self.builtin("sorted", vec![v.clone()], kw)?;
+                        let vals = self.items(&sorted)?;
+                        if let Seq('[', b) = &mut self.arena[*i] {
+                            *b = vals;
+                            return Ok(Nil);
+                        }
+                    }
+                    _ => {}
+                },
+                Map(p) => match n {
+                    "get" | "setdefault" => {
+                        let k = x()?;
+                        if let Some((_, v)) = p.iter().find(|(key, _)| key == k) {
+                            return Ok(v.clone());
+                        }
+                        let d = a.get(1).cloned().unwrap_or(Nil);
+                        if n == "setdefault" {
+                            self.put(v, k.clone(), d.clone())?
+                        }
+                        return Ok(d);
+                    }
+                    "keys" | "values" => {
+                        return self.list(
+                            p.iter()
+                                .map(|(k, v)| if n == "keys" { k } else { v }.clone())
+                                .collect(),
+                        );
+                    }
+                    "items" => {
+                        let mut out = vec![];
+                        for (k, x) in p.clone() {
+                            out.push(self.alloc(Seq('(', vec![k, x]))?)
+                        }
+                        return self.list(out);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            },
+            S(s) => {
+                return Ok(match n {
+                    "strip" | "lstrip" | "rstrip" => {
+                        let set = a.first().map(V::string).transpose()?;
+                        let f = |c: char| set.map_or_else(|| c.is_whitespace(), |v| v.contains(c));
+                        V::text(match n {
+                            "strip" => s.trim_matches(f),
+                            "lstrip" => s.trim_start_matches(f),
+                            _ => s.trim_end_matches(f),
+                        })
+                    }
+                    "lower" => V::text(s.to_lowercase()),
+                    "upper" => V::text(s.to_uppercase()),
+                    "replace" => {
+                        let key = x()?.string()?;
+                        let value = arg(&a, 1)?.string()?;
+                        limited(
+                            s.len()
+                                .saturating_add(s.matches(key).count().saturating_mul(value.len())),
+                            MAX,
+                        )?;
+                        V::text(s.replace(key, value))
+                    }
+                    "startswith" => B(s.starts_with(x()?.string()?)),
+                    "endswith" => B(s.ends_with(x()?.string()?)),
+                    "split" | "splitlines" => {
+                        let vals = if n == "splitlines" {
+                            s.lines().take(ITEMS + 1).map(V::text).collect()
+                        } else if a.is_empty() {
+                            s.split_whitespace().take(ITEMS + 1).map(V::text).collect()
+                        } else {
+                            let sep = x()?.string()?;
+                            if sep.is_empty() {
+                                return Err("ValueError: empty separator".into());
+                            }
+                            s.splitn(
+                                a.get(1).map(V::int).transpose()?.map_or(ITEMS + 1, |n| {
+                                    if n < 0 {
+                                        ITEMS + 1
+                                    } else {
+                                        (n as usize + 1).min(ITEMS + 1)
+                                    }
+                                }),
+                                sep,
+                            )
+                            .map(V::text)
+                            .collect()
+                        };
+                        self.list(vals)?
+                    }
+                    "join" => {
+                        let mut buf = String::new();
+                        for (i, x) in self.items(x()?)?.iter().enumerate() {
+                            if i != 0 {
+                                buf += s
+                            }
+                            buf += x.string()?;
+                            limited(buf.len(), MAX)?
+                        }
+                        V::text(buf)
+                    }
+                    "isdigit" => B(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit())),
+                    "encode" => Bytes(s.as_bytes().into()),
+                    _ => return Err(format!("AttributeError: str.{n}")),
+                });
+            }
+            Bytes(b) if n == "decode" => return Ok(V::text(source_text(b)?)),
+            _ => {}
+        }
+        Err(format!("AttributeError: {}.{n}", typename(self, &v)))
+    }
+    pub fn builtin(&mut self, n: &str, a: Vec<V>, mut kw: Kw) -> R<V> {
+        let x = || arg(&a, 0);
+        let y = || arg(&a, 1);
+        if !kw.is_empty()
+            && !matches!(
+                n,
+                "print" | "open" | "dict" | "enumerate" | "max" | "min" | "sorted" | "os.makedirs"
+            )
+            && !n.starts_with("numpy.")
+        {
+            return Err(format!("TypeError: unsupported keyword for {n}"));
+        }
+        let value = match n {
+            op if op.starts_with("numpy.") => return self.numpy(n, a, kw),
+            "print" => {
+                let sep = kw.remove("sep").unwrap_or(V::text(" "));
+                let end = kw.remove("end").unwrap_or(V::text("\n"));
+                let mut buf = String::new();
+                for (i, v) in a.iter().enumerate() {
+                    if i != 0 {
+                        buf += sep.string()?
+                    }
+                    buf += &self.show(v, false)?;
+                    limited(buf.len(), MAX)?
+                }
+                buf += end.string()?;
+                match kw.remove("file") {
+                    None | Some(Nil) => push(&mut self.fs.out, buf.as_bytes())?,
+                    Some(Module(s)) if s == "sys.stderr" => push(&mut self.fs.err, buf.as_bytes())?,
+                    Some(Module(s)) if s == "sys.stdout" => push(&mut self.fs.out, buf.as_bytes())?,
+                    Some(f) => {
+                        self.method(f, "write", vec![V::text(buf)], Kw::new())?;
+                    }
+                }
+                Nil
+            }
+            "len" => I(match x()? {
+                S(s) => s.chars().count(),
+                Bytes(b) => b.len(),
+                v => self.items(v)?.len(),
+            } as i64),
+            "str" | "repr" => V::text(if a.is_empty() {
+                String::new()
+            } else {
+                self.show(x()?, n == "repr")?
+            }),
+            "bool" => B(a.first().is_some_and(|x| self.truth(x))),
+            "int" => I(match a.first() {
+                None => 0,
+                Some(S(s)) => {
+                    let radix = a.get(1).map(V::int).transpose()?.unwrap_or(10);
+                    if !(2..=36).contains(&radix) {
+                        return Err("ValueError: invalid radix".into());
+                    }
+                    i64::from_str_radix(s.trim(), radix as u32)
+                        .map_err(|_| "ValueError: invalid literal for int()")?
+                }
+                Some(v) => v.num()? as i64,
+            }),
+            "float" => F(match a.first() {
+                None => 0.,
+                Some(S(s)) => s
+                    .trim()
+                    .parse()
+                    .map_err(|_| "ValueError: could not convert string to float")?,
+                Some(v) => v.num()?,
+            }),
+            "type" => Builtin(typename(self, x()?)),
+            "isinstance" => B(match y()? {
+                Builtin(t) => typename(self, x()?) == *t,
+                _ => self.items(y()?)?.contains(&Builtin(typename(self, x()?))),
+            }),
+            "list" | "tuple" | "set" => {
+                let mut v = vec![];
+                if let Some(x) = a.first() {
+                    v = self.items(x)?
+                }
+                self.collect(
+                    match n {
+                        "tuple" => '(',
+                        "set" => 's',
+                        _ => '[',
+                    },
+                    v,
+                )?
+            }
+            "dict" => {
+                let d = if a.is_empty() {
+                    self.alloc(Map(vec![]))?
+                } else {
+                    self.alloc(Map(self.pairs(x()?)?))?
+                };
+                for (k, v) in kw {
+                    self.put(d.clone(), V::text(k), v)?
+                }
+                d
+            }
+            "range" => {
+                let mut i = if a.len() > 1 { x()?.int()? } else { 0 };
+                let stop = if a.len() > 1 {
+                    y()?.int()?
+                } else {
+                    x()?.int()?
+                };
+                let step = a.get(2).map(V::int).transpose()?.unwrap_or(1);
+                if step == 0 {
+                    return Err("ValueError: range() arg 3 must not be zero".into());
+                }
+                let mut v = vec![];
+                while if step > 0 { i < stop } else { i > stop } {
+                    limited(v.len() + 1, ITEMS)?;
+                    v.push(I(i));
+                    i = i.saturating_add(step)
+                }
+                self.list(v)?
+            }
+            "enumerate" => {
+                let start = a
+                    .get(1)
+                    .or(kw.get("start"))
+                    .map(V::int)
+                    .transpose()?
+                    .unwrap_or(0);
+                let mut v = vec![];
+                for (i, x) in self.items(x()?)?.into_iter().enumerate() {
+                    v.push(self.alloc(Seq(
+                        '(',
+                        vec![I(start.checked_add(i as i64).ok_or("OverflowError")?), x],
+                    ))?)
+                }
+                self.list(v)?
+            }
+            "map" | "zip" => {
+                let mut v = vec![];
+                let items = a
+                    .iter()
+                    .skip(usize::from(n == "map"))
+                    .map(|x| self.items(x))
+                    .collect::<R<Vec<_>>>()?;
+                for i in 0..items.iter().map(Vec::len).min().unwrap_or(0) {
+                    let row = items.iter().map(|s| s[i].clone()).collect();
+                    v.push(if n == "map" {
+                        self.call(x()?.clone(), row, Kw::new())?
+                    } else {
+                        self.alloc(Seq('(', row))?
+                    })
+                }
+                self.list(v)?
+            }
+            "sum" => {
+                let mut s = a.get(1).cloned().unwrap_or(I(0));
+                for v in self.items(x()?)? {
+                    s = self.bin("+", s, v)?
+                }
+                s
+            }
+            "any" | "all" => {
+                let items = self.items(x()?)?;
+                B(if n == "all" {
+                    items.iter().all(|x| self.truth(x))
+                } else {
+                    items.iter().any(|x| self.truth(x))
+                })
+            }
+            "max" | "min" | "sorted" => {
+                let v = if a.len() > 1 {
+                    a.clone()
+                } else {
+                    self.items(x()?)?
+                };
+                let mut keyed = vec![];
+                for z in v {
+                    let k = if let Some(f) = kw.get("key") {
+                        self.call(f.clone(), vec![z.clone()], Kw::new())?
+                    } else {
+                        z.clone()
+                    };
+                    keyed.push((k, z))
+                }
+                let rev = n == "max" || kw.get("reverse").is_some_and(|t| self.truth(t));
+                let mut bad = false;
+                keyed.sort_by(|(a, _), (b, _)| {
+                    let o = cmp(a, b).unwrap_or_else(|_| {
+                        bad = true;
+                        Ordering::Equal
+                    });
+                    if rev { o.reverse() } else { o }
+                });
+                if bad {
+                    return Err("TypeError: incomparable values".into());
+                }
+                if n == "sorted" {
+                    self.list(keyed.into_iter().map(|(_, v)| v).collect())?
+                } else {
+                    keyed
+                        .into_iter()
+                        .next()
+                        .map(|p| p.1)
+                        .or_else(|| kw.remove("default"))
+                        .ok_or("ValueError: empty sequence")?
+                }
+            }
+            "abs" => match x()? {
+                I(v) => I(v.checked_abs().ok_or("OverflowError")?),
+                v => F(v.num()?.abs()),
+            },
+            "round" => {
+                let f = x()?.num()?;
+                if a.len() > 1 {
+                    let s = libm::pow(10., y()?.num()?);
+                    F(libm::rint(f * s) / s)
+                } else {
+                    I(libm::rint(f) as i64)
+                }
+            }
+            "math.log" | "math.sqrt" | "math.exp" | "math.sin" | "math.cos" | "math.isfinite"
+            | "math.fabs" | "math.isnan" | "math.floor" | "math.ceil" => {
+                let f = x()?.num()?;
+                match n {
+                    "math.log" if f <= 0. => return Err("ValueError: math domain error".into()),
+                    "math.log" => F(if a.len() > 1 {
+                        libm::log(f) / libm::log(y()?.num()?)
+                    } else {
+                        libm::log(f)
+                    }),
+                    "math.sqrt" if f < 0. => return Err("ValueError: math domain error".into()),
+                    "math.sqrt" => F(libm::sqrt(f)),
+                    "math.exp" => F(libm::exp(f)),
+                    "math.sin" => F(libm::sin(f)),
+                    "math.cos" => F(libm::cos(f)),
+                    "math.fabs" => F(f.abs()),
+                    "math.isfinite" => B(f.is_finite()),
+                    "math.isnan" => B(f.is_nan()),
+                    "math.floor" => I(libm::floor(f) as i64),
+                    _ => I(libm::ceil(f) as i64),
+                }
+            }
+            "input" | "sys.stdin.read" | "sys.stdin.readline" => {
+                if n == "input" && !a.is_empty() {
+                    push(&mut self.fs.out, x()?.string()?.as_bytes())?
+                }
+                if n == "input" && self.fs.input.is_empty() {
+                    return Err("EOFError: EOF when reading a line".into());
+                }
+                let len = if n == "sys.stdin.read" {
+                    a.first().map(V::int).transpose()?.unwrap_or(-1) as usize
+                } else {
+                    self.fs
+                        .input
+                        .iter()
+                        .position(|x| *x == 10)
+                        .map_or(usize::MAX, |i| i + 1)
+                };
+                let data = self
+                    .fs
+                    .input
+                    .drain(..len.min(self.fs.input.len()))
+                    .collect::<Vec<_>>();
+                let text = source_text(&data)?;
+                V::text(if n == "input" {
+                    text.trim_end_matches(['\r', '\n'])
+                } else {
+                    text
+                })
+            }
+            "sys.stdout.write" | "sys.stderr.write" => {
+                let s = x()?.string()?;
+                push(
+                    if n == "sys.stdout.write" {
+                        &mut self.fs.out
+                    } else {
+                        &mut self.fs.err
+                    },
+                    s.as_bytes(),
+                )?;
+                I(s.chars().count() as i64)
+            }
+            "sys.exit" | "exit" => {
+                let status = if a.is_empty() || x()? == &Nil {
+                    String::from("0")
+                } else {
+                    self.show(x()?, false)?
+                };
+                return Err(format!("SystemExit: {status}"));
+            }
+            "open" => {
+                let mode = a
+                    .get(1)
+                    .or(kw.get("mode"))
+                    .map(V::string)
+                    .transpose()?
+                    .unwrap_or("r");
+                if kw
+                    .get("encoding")
+                    .is_some_and(|e| !matches!(e.string(), Ok("utf8" | "utf-8" | "UTF-8")))
+                {
+                    return Err("LookupError: encoding".into());
+                }
+                self.open(x()?.string()?, mode)?
+            }
+            "os.getcwd" => V::text(&self.fs.cwd),
+            "os.getenv" => self
+                .fs
+                .env
+                .get(x()?.string()?)
+                .map(V::text)
+                .unwrap_or_else(|| a.get(1).cloned().unwrap_or(Nil)),
+            "os.path.exists" | "os.path.isfile" | "os.path.isdir" => {
+                let p = self.fs.path(x()?.string()?)?;
+                B((n != "os.path.isdir" && self.fs.files.contains_key(&p))
+                    || (n != "os.path.isfile" && self.fs.dirs.contains_key(&p)))
+            }
+            "os.path.dirname" => V::text(
+                x()?.string()?
+                    .rsplit_once('/')
+                    .map_or("", |t| if t.0.is_empty() { "/" } else { t.0 }),
+            ),
+            "os.path.basename" => V::text(x()?.string()?.rsplit('/').next().unwrap_or_default()),
+            "os.path.join" => {
+                let mut path = String::new();
+                for s in &a {
+                    let s = s.string()?;
+                    if s.starts_with('/') {
+                        path.clear()
+                    } else if !path.is_empty() && !path.ends_with('/') {
+                        path.push('/')
+                    }
+                    path += s;
+                    limited(path.len(), 4096)?
+                }
+                V::text(path)
+            }
+            "os.makedirs" | "os.mkdir" => {
+                let p = self.fs.path(x()?.string()?)?;
+                let mut d = p.as_str();
+                let mut dirs = vec![];
+                while !self.fs.dirs.contains_key(d) {
+                    if self.fs.files.contains_key(d) {
+                        return Err("FileExistsError".into());
+                    }
+                    dirs.push(d);
+                    d = parent(d)
+                }
+                if dirs.is_empty() && !kw.get("exist_ok").is_some_and(|v| self.truth(v)) {
+                    return Err("FileExistsError".into());
+                }
+                if dirs.len() > 1 && n == "os.mkdir" {
+                    return Err("FileNotFoundError".into());
+                }
+                for dir in dirs.into_iter().rev() {
+                    if self.fs.dirs[parent(dir)] & 0o300 != 0o300 {
+                        return Err("PermissionError".into());
+                    }
+                    limited(self.fs.dirs.len() + 1, 4096)?;
+                    self.fs.dirs.insert(dir.into(), 0o755);
+                    self.fs.new_dirs.insert(dir.into(), 0o755);
+                }
+                Nil
+            }
+            xname
+                if xname.ends_with("Error")
+                    || matches!(xname, "Exception" | "KeyboardInterrupt") =>
+            {
+                Exc(if a.is_empty() {
+                    n.into()
+                } else {
+                    format!("{n}: {}", self.show(x()?, false)?)
+                })
+            }
+            _ => return Err(format!("NotImplementedError: {n}")),
+        };
+        Ok(value)
+    }
+}
+fn source_text(b: &[u8]) -> R<&str> {
+    core::str::from_utf8(b).map_err(|_| "UnicodeDecodeError".into())
+}
