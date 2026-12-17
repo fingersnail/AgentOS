@@ -1011,6 +1011,12 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if name == "description"
+            && let Obj(id) = v
+            && matches!(self.arena[id], Cursor(_))
+        {
+            return self.cursor_description(id);
+        }
         if let Obj(i) = v
             && let Symbol(s) = &self.arena[i]
         {

@@ -805,3 +805,32 @@ fn repeated_compile_uses_sparse_inputs_and_preserves_private_permissions() {
     assert_ne!(first, next.writes[&path].data);
     assert_eq!(next.writes[&path].mode, 0o600);
 }
+
+#[test]
+fn sqlite_description_tracks_the_statement_not_pending_rows() {
+    let x = ok(run(r#"import sqlite3
+db=sqlite3.connect(':memory:')
+a=db.cursor()
+print(a.description)
+a.execute('create table docs(v text)')
+print(a.description)
+a.execute('select v as label, v as label from docs')
+b=db.execute('select 1 as other')
+print(a.fetchall(), [d[0] for d in a.description])
+first=a.description
+print(first is a.description, first[0])
+print(b.fetchone())
+b.close()
+print(b.description)
+a.execute('select 2 as num')
+print(a.fetchone(), a.description[0][0], first[0][0])
+a.execute("insert into docs values ('v')")
+print(a.description)
+db.close()
+print(b.description[0][0])
+"#));
+    assert_eq!(
+        String::from_utf8(x.stdout).unwrap(),
+        "None\nNone\n[] ['label', 'label']\nTrue ('label', None, None, None, None, None, None)\n(1,)\n(('other', None, None, None, None, None, None),)\n(2,) num label\nNone\nother\n"
+    );
+}

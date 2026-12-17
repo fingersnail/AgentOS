@@ -18,7 +18,7 @@ pub(super) struct Store {
     writable: bool,
 }
 pub(super) enum Outcome {
-    Query(Batch),
+    Query(Batch, Vec<String>),
     Changed,
     Pending,
 }
@@ -112,7 +112,9 @@ impl Store {
                     .conn
                     .query_params_interruptible(statement, &params, &stop)
                     .map_err(error)?;
-                Batch::new(query.rows, available, cancelled).map(Outcome::Query)
+                limited(query.columns.len(), ITEMS)?;
+                Batch::new(query.rows, available, cancelled)
+                    .map(|batch| Outcome::Query(batch, query.columns))
             }
             Statement::Insert(_)
             | Statement::Update(_)

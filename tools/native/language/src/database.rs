@@ -18,7 +18,15 @@ pub struct Db {
 pub struct Rows {
     db: usize,
     batch: Batch,
+    // The description belongs to the statement, not to any particular
+    // row. Both empty SELECTs and exhausted/closed cursors retain it.
+    columns: Vec<String>,
+    description: Option<usize>,
     closed: bool,
+}
+fn column_bytes(columns: &Vec<String>) -> usize {
+    columns.capacity() * core::mem::size_of::<String>()
+        + columns.iter().map(String::capacity).sum::<usize>()
 }
 const CLOSED: &str = "ProgrammingError: closed SQLite handle";
 fn sql_value(v: &V) -> R<Scalar> {
@@ -178,12 +186,45 @@ impl Vm<'_> {
         self.charge(backend::payload(&row))?;
         self.alloc(Seq('(', row.into_iter().map(python_value).collect()))
     }
-    fn cursor(&mut self, db: usize, batch: Batch) -> R<V> {
-        let bytes = batch.bytes;
+    pub(super) fn cursor_description(&mut self, id: usize) -> R<V> {
+        let Cursor(c) = &self.arena[id] else {
+            return Err(CLOSED.into());
+        };
+        if let Some(i) = c.description {
+            return Ok(Obj(i));
+        }
+        if c.columns.is_empty() {
+            return Ok(Nil);
+        }
+        // Allocate the DB-API seven-tuples only if requested. Keep one
+        // immutable object across reads, including across EOF and close.
+        let mut desc = Vec::with_capacity(c.columns.len());
+        for i in 0..c.columns.len() {
+            self.tick()?;
+            let Cursor(c) = &self.arena[id] else {
+                unreachable!()
+            };
+            let label = V::text(&c.columns[i]);
+            self.charge(c.columns[i].len())?;
+            desc.push(self.alloc(Seq('(', vec![label, Nil, Nil, Nil, Nil, Nil, Nil]))?);
+        }
+        let value = self.alloc(Seq('(', desc))?;
+        let Cursor(c) = &mut self.arena[id] else {
+            unreachable!()
+        };
+        self.budget += column_bytes(&c.columns);
+        c.columns = Vec::new();
+        c.description = Some(value.id()?);
+        Ok(value)
+    }
+    fn cursor(&mut self, db: usize, batch: Batch, columns: Vec<String>) -> R<V> {
+        let bytes = batch.bytes + column_bytes(&columns);
         self.charge(bytes)?;
         let result = self.alloc(Cursor(Rows {
             db,
             batch,
+            columns,
+            description: None,
             closed: false,
         }));
         if result.is_err() {
@@ -239,7 +280,7 @@ impl Vm<'_> {
             }
         } else if a.is_empty() {
             if n == "cursor" {
-                return self.cursor(id, Batch::default());
+                return self.cursor(id, Batch::default(), Vec::new());
             }
             if matches!(n, "commit" | "rollback") {
                 self.tick()?;
@@ -272,13 +313,13 @@ impl Vm<'_> {
             unreachable!()
         };
         let stop = || !self.interrupted && (self.cancelled)();
-        let batch = match db.store.execute(sql, params, &stop, self.budget) {
-            Ok(Outcome::Query(rows)) => rows,
+        let (batch, columns) = match db.store.execute(sql, params, &stop, self.budget) {
+            Ok(Outcome::Query(rows, columns)) => (rows, columns),
             Ok(Outcome::Changed) => {
                 self.publish(db_id)?;
-                Batch::default()
+                (Batch::default(), Vec::new())
             }
-            Ok(Outcome::Pending) => Batch::default(),
+            Ok(Outcome::Pending) => (Batch::default(), Vec::new()),
             Err(e) => {
                 if e == "KeyboardInterrupt" {
                     return Err(self.interrupt());
@@ -287,12 +328,19 @@ impl Vm<'_> {
             }
         };
         if id == db_id {
-            self.cursor(db_id, batch)
+            self.cursor(db_id, batch, columns)
         } else {
-            self.charge(batch.bytes)?;
             let Cursor(c) = &mut self.arena[id] else {
                 unreachable!()
             };
+            self.budget += column_bytes(&c.columns);
+            c.columns = Vec::new();
+            c.description = None;
+            self.charge(batch.bytes + column_bytes(&columns))?;
+            let Cursor(c) = &mut self.arena[id] else {
+                unreachable!()
+            };
+            c.columns = columns;
             c.batch = batch;
             Ok(Obj(id))
         }

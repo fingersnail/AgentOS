@@ -173,7 +173,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
   stack budgets local to each query. It works in memory or on a supplied
   SQLite file. The interpreter binds parameters, tracks independent cursors
   and converts rows to Python tuples on fetchone, fetchmany or fetchall.
-  Read-only metadata includes PRAGMA index_list. sqlite3.sqlite_version
+  Cursor.description builds DB-API tuples lazily from result labels, including
+  for empty results. It survives fetching or closing the cursor. Re-executing
+  a statement replaces the description and preserves any earlier tuple held
+  by the program. Read-only metadata includes PRAGMA index_list. sqlite3.sqlite_version
   names the SQL engine's SQLite compatibility target, also returned by
   sqlite_version(). Write pragmas remain unavailable.
   Closing or replacing a cursor releases its pending rows. GraphiteSQL still
