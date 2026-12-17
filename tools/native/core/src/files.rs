@@ -67,6 +67,146 @@ struct Node {
     depth: usize,
 }
 impl Context<'_> {
+    pub(super) fn list_names(&self, args: &[String]) -> Result<Output> {
+        let (mut long, mut all, mut almost, mut no_walk, mut options) =
+            (false, false, false, false, true);
+        let mut paths = Vec::new();
+        for arg in args {
+            if options && arg == "--" {
+                options = false;
+            } else if options && arg.starts_with('-') && arg.len() > 1 {
+                for c in arg[1..].chars() {
+                    match c {
+                        'l' => long = true,
+                        '1' => long = false,
+                        'a' => all = true,
+                        'A' => almost = true,
+                        'd' => no_walk = true,
+                        _ => return Err("unsupported ls option".into()),
+                    }
+                }
+            } else {
+                paths.push(arg.clone());
+            }
+        }
+        if paths.is_empty() {
+            paths.push(".".into());
+        }
+        sort_names(&self.session.env, &mut paths);
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for name in &paths {
+            let path = self.path(name)?;
+            let info = self.info(&path)?;
+            if info.dir && !no_walk {
+                if info.mode & 0o400 == 0 || (long && info.mode & 0o100 == 0) {
+                    return Err(format!("{name}: Permission denied"));
+                }
+                dirs.push((name, path));
+            } else {
+                files.push((name.clone(), path, info));
+            }
+        }
+        let mut out = Vec::new();
+        let now = self.fs.unix_time();
+        let mut print = |entries: Vec<(String, String, Stat)>, root: Option<&str>| -> Result<()> {
+            if let Some(root) = root {
+                if paths.len() > 1 {
+                    if !out.is_empty() {
+                        out.push(b'\n');
+                    }
+                    out.extend(format!("{root}:\n").bytes());
+                }
+                if long {
+                    let blocks: u128 = entries
+                        .iter()
+                        .map(|(_, _, s)| {
+                            if s.dir {
+                                8
+                            } else {
+                                (s.len as u128).div_ceil(512)
+                            }
+                        })
+                        .sum();
+                    out.extend(format!("total {}\n", blocks.div_ceil(2)).bytes());
+                }
+            }
+            for (name, path, st) in entries {
+                if self.fs.cancelled() {
+                    return Err("cancelled".into());
+                }
+                if long {
+                    out.push(if st.dir { b'd' } else { b'-' });
+                    for (i, c) in b"rwxrwxrwx".iter().enumerate() {
+                        let on = st.mode & (256 >> i) != 0;
+                        out.push(match i {
+                            2 if st.mode & 0o4000 != 0 => {
+                                if on {
+                                    b's'
+                                } else {
+                                    b'S'
+                                }
+                            }
+                            5 if st.mode & 0o2000 != 0 => {
+                                if on {
+                                    b's'
+                                } else {
+                                    b'S'
+                                }
+                            }
+                            8 if st.mode & 0o1000 != 0 => {
+                                if on {
+                                    b't'
+                                } else {
+                                    b'T'
+                                }
+                            }
+                            _ => {
+                                if on {
+                                    *c
+                                } else {
+                                    b'-'
+                                }
+                            }
+                        });
+                    }
+                    // As in the guest stat interface, a private directory has
+                    // one 4096-byte block and the guest account owns the view.
+                    let size = if st.dir { 4096 } else { st.len };
+                    let time = clock::listing(self.fs.modified(&path)?, now)?;
+                    out.extend(format!("    1 agent    agent    {size:>9} {time} ").bytes());
+                }
+                out.extend(name.bytes());
+                out.push(b'\n');
+                if out.len() > MAX_BYTES {
+                    return Err("output limit".into());
+                }
+            }
+            Ok(())
+        };
+        print(files, None)?;
+        for (root, path) in dirs {
+            let mut names = self.fs.list(&path)?;
+            if all {
+                names.extend([".".into(), "..".into()]);
+            } else if !almost {
+                names.retain(|n| !n.starts_with('.'));
+            }
+            sort_names(&self.session.env, &mut names);
+            let mut entries = Vec::new();
+            for name in names {
+                if name.is_empty() || name.contains('/') {
+                    return Err("invalid child".into());
+                }
+                let p = resolve(&path, &name)?;
+                let s = self.info(&p)?;
+                entries.push((name, p, s));
+            }
+            print(entries, Some(root))?;
+        }
+        Ok(Output::bytes(out))
+    }
+
     fn walk(&mut self, name: &str, max: usize, hidden: bool) -> Result<Vec<Node>> {
         let root = self.path(name)?;
         let mut next = vec![(name.to_string(), root, 0)];

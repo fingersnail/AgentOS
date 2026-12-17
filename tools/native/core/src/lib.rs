@@ -84,6 +84,10 @@ pub trait Workspace {
     fn unix_time(&self) -> Option<u64> {
         None
     }
+    /// Seconds since the epoch. A v1 wire entry has no time metadata.
+    fn modified(&self, _path: &str) -> Result<u64> {
+        Ok(0)
+    }
 }
 #[derive(Default, Debug)]
 pub struct Output {

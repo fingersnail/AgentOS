@@ -215,6 +215,16 @@ impl Workspace for View<'_> {
         let (unix, base) = self.cli.s.env.file_time_origin()?;
         Some(unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base)) / 1_000_000_000)
     }
+    fn modified(&self, p: &str) -> CmdResult<u64> {
+        self.check()?;
+        let times = self
+            .cli
+            .s
+            .env
+            .file_times(self.env(), iface_environment::FileTimeTarget::Path(p))
+            .map_err(reason)?;
+        u64::try_from(times.modified.seconds).map_err(|_| "negative file time".into())
+    }
     fn stat(&self, p: &str) -> CmdResult<Option<Stat>> {
         let env = self.cli.s.env.as_ref();
         let (dir, len) = if p == "/" {

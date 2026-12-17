@@ -759,66 +759,7 @@ impl Context<'_> {
                     }
                 }
             }
-            "ls" => {
-                let mut long = false;
-                let mut all = false;
-                let mut paths = vec![];
-                for f in a {
-                    if let Some(flags) = f.strip_prefix('-') {
-                        for c in flags.chars() {
-                            match c {
-                                'l' => long = true,
-                                'a' => all = true,
-                                '1' => {}
-                                _ => return Err("unsupported ls option".into()),
-                            }
-                        }
-                    } else {
-                        paths.push(f.as_str())
-                    }
-                }
-                if paths.is_empty() {
-                    paths.push(".")
-                }
-                for f in paths {
-                    let p = self.path(f)?;
-                    let s = self.info(&p)?;
-                    let mut entries = if s.dir {
-                        if s.mode & 0o400 == 0 {
-                            return Err("Permission denied".into());
-                        }
-                        let mut v = self.fs.list(&p)?;
-                        if all {
-                            v.extend([".".into(), "..".into()])
-                        } else {
-                            v.retain(|n| !n.starts_with('.'))
-                        }
-                        v
-                    } else {
-                        vec![f.into()]
-                    };
-                    files::sort_names(&self.session.env, &mut entries);
-                    for e in entries {
-                        if long {
-                            let st = if s.dir {
-                                self.info(&resolve(&p, &e)?)?
-                            } else {
-                                s
-                            };
-                            out.push(if st.dir { b'd' } else { b'-' });
-                            for (i, c) in b"rwxrwxrwx".iter().enumerate() {
-                                out.push(if st.mode & (256 >> i) != 0 { *c } else { b'-' })
-                            }
-                            out.extend(format!(" 1 {} ", st.len).bytes())
-                        }
-                        out.extend(e.bytes());
-                        out.push(b'\n');
-                        if out.len() > MAX_BYTES {
-                            return Err("output limit".into());
-                        }
-                    }
-                }
-            }
+            "ls" => return self.list_names(a),
             "file" => {
                 if a.is_empty() {
                     return Err("missing operand".into());

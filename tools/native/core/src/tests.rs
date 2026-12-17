@@ -287,6 +287,27 @@ fn sh(cmd: &str) -> Value {
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
 #[test]
+fn long_listing_uses_committed_lengths_directory_blocks_and_mode_bits() {
+    let result =
+        sh("mkdir test; printf x > test/small; chmod 0750 test/small; mkdir test/sub; ls -l test");
+    assert_eq!(result["status"], 0, "{result}");
+    assert_eq!(
+        result["stdout_b64"],
+        B64.encode(concat!(
+            "total 5\n",
+            "-rwxr-x---    1 agent    agent            1 Jan  1  1970 small\n",
+            "drwxr-xr-x    1 agent    agent         4096 Jan  1  1970 sub\n",
+        ))
+    );
+    let result = sh("mkdir x; touch x/.dot; touch x/b; touch x/a; ls -A x; ls -d x; ls -l x/.dot");
+    assert_eq!(
+        result["stdout_b64"],
+        B64.encode(
+            ".dot\na\nb\nx\n-rw-r--r--    1 agent    agent            0 Jan  1  1970 x/.dot\n"
+        )
+    );
+}
+#[test]
 fn tree_format_order_and_errors() {
     let r = sh(
         "mkdir -p d/cc/inner; touch d/cc/demo d/AA d/.hidden d/!z d/b; chmod 751 d/b; LANG=en_US.UTF-8 tree -F d",
