@@ -204,7 +204,7 @@ impl Workspace for View<'_> {
         self.spawn_child(name, script)
     }
     fn signal(&self, pid: u32, sig: u8) -> CmdResult<()> {
-        self.group.signal(pid, sig)
+        self.group.signal(pid, sig, self.cli.s.activities.as_ref())
     }
     fn reap(&self, pid: Option<u32>) -> CmdResult<wagent_native_core::Output> {
         self.wait_child(pid)

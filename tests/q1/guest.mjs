@@ -100,7 +100,8 @@ export function toolAudit(records, message, complete) {
           new Set(pids).size === pids.length && observed.every(c => c?.complete);
         groups.push({activity:ticket, coordinate:reply.native_coordinate,
           complete, pids, children:observed.filter(Boolean).map(c =>
-            ({pid:c.child_pid, events:c.events, complete:c.complete}))});
+            ({pid:c.child_pid, events:c.events, complete:c.complete,
+              ...(c.detached ? {detached:true} : {})}))});
       }
       traces.push({coordinate:reply.native_coordinate, activity:r.activity,
         ...(number ? {control_number:number, control_pending:r.control_pending,

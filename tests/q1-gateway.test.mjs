@@ -195,6 +195,9 @@ test('native dispatch retains distinct child stacks without granting linear cove
   assert.equal(read([child]).native_dispatch.complete,false);
   assert.deepEqual(read([child]).native_children,[{activity:'pidtest',coordinate:[4,0],complete:true,
     pids:[2],children:[{pid:2,events:[{id:1}],complete:true}]}]);
+  const closed = read([{...child, detached:true, complete:false}]).native_children[0];
+  assert.equal(closed.complete, false);
+  assert.equal(closed.children[0].detached, true);
   for (const rows of [[],[child,child],[{...child,activity:'other'}],[{...child,complete:false}]]) {
     assert.equal(read(rows).native_children[0].complete,false);
   }

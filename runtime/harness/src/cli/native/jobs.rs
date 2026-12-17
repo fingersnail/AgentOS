@@ -334,7 +334,7 @@ impl CommandLine {
         for (_, stale) in retired {
             if stale.output.state == "running" {
                 stale.interrupted.store(true, Ordering::Release);
-                stale.group.close();
+                stale.group.close(a.as_ref());
                 if let Some(deadline_ns) = stale.sleeping {
                     a.interrupt_wait(&stale.worker, &WaitCondition::Timer { deadline_ns });
                 }
@@ -452,7 +452,9 @@ impl CommandLine {
                 ))
             });
             if let Some((c, deadline, stop, group)) = parent {
-                group.execute(self, activity, &c, deadline, &stop);
+                if group.execute(self, activity, &c, deadline, &stop) {
+                    return Ok(());
+                }
                 // Reap on the shell worker. Never wake an independent sleep
                 // or a wait whose other selected children are still live.
                 let waiter = self.native_jobs.with(|all| {
@@ -579,7 +581,7 @@ impl CommandLine {
                 return Ok(());
             }
         };
-        group.close();
+        group.close(a.as_ref());
         let finished = self.s.clock.now_ns();
         let status = result.status;
         let mut stop_timer = None;

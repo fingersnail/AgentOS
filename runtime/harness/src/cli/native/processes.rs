@@ -27,7 +27,12 @@ impl Event {
 }
 use core::sync::atomic::AtomicU8;
 use iface_activity::{Activity, ReleaseWhen, ResumeState};
-use wagent_native_core::{Output, Script, Step, Timer};
+use wagent_native_core::{DispatchLog, Output, Script, Step, Timer};
+
+struct Sleep {
+    until: u64,
+    log: Option<Box<DispatchLog>>,
+}
 
 struct Child {
     name: String,
@@ -35,6 +40,7 @@ struct Child {
     id: ObjectId,
     signal: Arc<AtomicU8>,
     pending: Option<Script>,
+    sleep: Option<Sleep>,
     completed: Option<Output>,
 }
 struct Table {
@@ -111,7 +117,7 @@ impl Group {
         self.changed.signal();
         Ok(())
     }
-    pub(super) fn close(&self) {
+    pub(super) fn close(&self, activities: &dyn Activities) {
         self.closed.store(true, Ordering::Release);
         let children = self.table.with(|t| core::mem::take(&mut t.children));
         // A pager holds its own reference to the signal and may outlive
@@ -120,6 +126,14 @@ impl Group {
             let _ = child
                 .signal
                 .compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+            if let Some(sleep) = &child.sleep {
+                activities.interrupt_wait(
+                    &child.id,
+                    &WaitCondition::Timer {
+                        deadline_ns: sleep.until,
+                    },
+                );
+            }
         }
         self.changed.signal();
     }
@@ -137,8 +151,8 @@ impl Group {
             None => t.children.values().any(|c| c.completed.is_none()),
         })
     }
-    pub(super) fn signal(&self, pid: u32, sig: u8) -> CmdResult<()> {
-        self.table.with(|t| {
+    pub(super) fn signal(&self, pid: u32, sig: u8, activities: &dyn Activities) -> CmdResult<()> {
+        let wake = self.table.with(|t| {
             let c = t
                 .children
                 .get(&pid)
@@ -146,12 +160,18 @@ impl Group {
                 .ok_or("kill: no such process")?;
             if sig != 0 && !(sig == 2 && c.ignore_int) {
                 c.signal.store(sig, Ordering::Release);
+                return Ok(c.sleep.as_ref().map(|s| (c.id.clone(), s.until)));
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(None)
         })?;
+        if let Some((id, deadline_ns)) = wake {
+            activities.interrupt_wait(&id, &WaitCondition::Timer { deadline_ns });
+        }
         self.changed.signal();
         Ok(())
     }
+    /// True means the scheduler now owns this continuation. The caller
+    /// must leave the activity alive and must not wake its parent yet.
     pub(super) fn execute(
         &self,
         cli: &CommandLine,
@@ -159,13 +179,13 @@ impl Group {
         caller: &CallContext,
         deadline: u64,
         stop: &Arc<AtomicBool>,
-    ) {
+    ) -> bool {
         let task = self.table.with(|t| {
             let (&pid, c) = t.children.iter_mut().find(|(_, c)| c.id == activity.id)?;
-            Some((pid, c.pending.take()?, c.signal.clone()))
+            Some((pid, c.pending.take()?, c.signal.clone(), c.sleep.take()))
         });
-        let Some((pid, mut script, signal)) = task else {
-            return;
+        let Some((pid, script, signal, sleep)) = task else {
+            return false;
         };
         // The monitor's input identifies the job. Only the original private
         // assignment carries the authority to fill a missing destination.
@@ -176,14 +196,18 @@ impl Group {
             // The child has been claimed. Its parent must see a terminal
             // result on every path, including failure to recover the owner.
             self.complete(pid, Output::error(125, "child assignment unavailable"));
-            return;
+            return false;
         };
         let observer = cli.dispatch_observer.with(|slot| slot.clone());
-        let mut log = observer
-            .as_ref()
-            .and_then(|_| wagent_native_core::DispatchLog::child(pid));
+        let mut log = match sleep {
+            Some(s) => s.log,
+            None => observer
+                .as_ref()
+                .and_then(|_| DispatchLog::child(pid))
+                .map(Box::new),
+        };
         let mut view = View {
-            audit: log.as_mut(),
+            audit: log.as_deref_mut(),
             cli,
             caller,
             start: &owner.start,
@@ -193,35 +217,70 @@ impl Group {
             pid: core::num::NonZeroU32::new(pid).expect("child ids start at two"),
             signal: Some(&signal),
         };
-        let result = loop {
-            if view.cancelled() || view.interrupted() {
-                break Output {
-                    status: 130,
-                    ..Output::default()
-                };
+        let result = if view.cancelled() || view.interrupted() {
+            Output {
+                status: 130,
+                ..Output::default()
             }
+        } else {
             match script.advance(&mut view) {
-                Step::Done(_, out) => break out,
+                Step::Done(_, out) => out,
                 Step::Sleep {
-                    script: s,
+                    script,
                     nanoseconds,
                 } => {
-                    script = s;
                     let until = view.now_ns().saturating_add(nanoseconds).min(deadline);
-                    while !view.cancelled() && !view.interrupted() && view.now_ns() < until {
-                        view.wait_until_ns(until);
+                    // Sleeping children must release their carrier stacks too.
+                    // Publish before registering the wait, then recheck both
+                    // cancellation sources so a signal cannot miss the timer.
+                    let saved = self.table.with(|t| {
+                        let child = t.children.get_mut(&pid)?;
+                        child.pending = Some(script);
+                        child.sleep = Some(Sleep {
+                            until,
+                            log: log.take(),
+                        });
+                        Some(())
+                    });
+                    if saved.is_none() {
+                        return false;
                     }
+                    let timer = WaitCondition::Timer { deadline_ns: until };
+                    let a = &cli.s.activities;
+                    if a.wait(&activity.id, activity.resume.clone(), timer.clone())
+                        .is_ok()
+                    {
+                        if signal.load(Ordering::Acquire) != 0
+                            || stop.load(Ordering::Acquire)
+                            || self.closed.load(Ordering::Acquire)
+                        {
+                            a.interrupt_wait(&activity.id, &timer);
+                        }
+                        return true;
+                    }
+                    log = self.table.with(|t| {
+                        let child = t.children.get_mut(&pid)?;
+                        child.pending.take();
+                        child.sleep.take()?.log
+                    });
+                    Output::error(125, "child timer unavailable")
                 }
             }
         };
-        if let Some(code) = self.complete(pid, result)
-            && let (Some(log), Some(observer)) = (log, observer)
-        {
-            let mut record = log.close(code);
+        let exit = result.status;
+        let published = self.complete(pid, result);
+        if let (Some(log), Some(observer)) = (log, observer) {
+            let mut record = log.close(published.unwrap_or(exit));
+            if published.is_none() {
+                // This is the worker's own return, never a reaped exit code.
+                record["detached"] = true.into();
+                record["complete"] = false.into();
+            }
             record["activity"] = json!(self.job.to_string());
             record["child_pid"] = json!(pid);
             observer(record);
         }
+        false
     }
     fn complete(&self, pid: u32, mut result: Output) -> Option<i32> {
         let status = self.table.with(|t| {
@@ -260,6 +319,58 @@ impl wagent_native_core::Terminal for View<'_> {
         })
     }
 }
+
+#[cfg(test)]
+#[test]
+fn interrupt_one_sleeping_child_and_close_the_rest() {
+    use crate::tests::{test_registry, wake_start};
+    let registry = test_registry();
+    let a = registry.require::<Arc<dyn Activities>>().as_ref();
+    let env = registry
+        .require::<Arc<dyn Environments>>()
+        .create()
+        .unwrap();
+    a.set_manual_claims(true);
+    let start = wake_start(&env);
+    let group = Group::new(start.agent.clone(), start.agent.clone(), false);
+    let until = 9_000_000_000;
+    let timer = WaitCondition::Timer { deadline_ns: until };
+    let child = |pid, ignore_int| {
+        let id = a.create(start.clone()).unwrap();
+        assert_eq!(a.next_shared(0).unwrap().id, id);
+        a.wait(&id, start.resume.clone(), timer.clone()).unwrap();
+        group.table.with(|t| {
+            t.children.insert(
+                pid,
+                Child {
+                    name: "sleep".into(),
+                    id: id.clone(),
+                    signal: Arc::new(AtomicU8::new(0)),
+                    ignore_int,
+                    pending: Some(Script::new(Session::new("/").unwrap(), "echo awake").unwrap()),
+                    sleep: Some(Sleep { until, log: None }),
+                    completed: None,
+                },
+            );
+        });
+        id
+    };
+    let first = child(2, false);
+    let second = child(3, true);
+    group.signal(2, 0, a).unwrap();
+    group.signal(3, 2, a).unwrap();
+    assert!(a.next_shared(0).is_none());
+    group.signal(2, 2, a).unwrap();
+    assert_eq!(a.next_shared(0).unwrap().id, first);
+    assert_eq!(group.complete(2, Output::default()), Some(130));
+    assert!(group.signal(2, 15, a).is_err());
+    assert!(a.next_shared(0).is_none());
+    group.close(a);
+    assert_eq!(a.next_shared(0).unwrap().id, second);
+    assert_eq!(group.complete(3, Output::default()), None);
+    assert!(!group.pending(None));
+    assert!(a.signal(&timer).is_empty());
+}
 impl View<'_> {
     pub(super) fn spawn_child(&self, name: &str, script: Script) -> CmdResult<u32> {
         self.check()?;
@@ -289,7 +400,10 @@ impl View<'_> {
                 },
             })
             .map_err(reason)?;
-        self.group.table.with(|t| {
+        let attached = self.group.table.with(|t| {
+            if self.group.closed.load(Ordering::Acquire) {
+                return false;
+            }
             t.children.insert(
                 pid,
                 Child {
@@ -297,11 +411,17 @@ impl View<'_> {
                     ignore_int: script.is_async_list(),
                     id: id.clone(),
                     pending: Some(script),
+                    sleep: None,
                     completed: None,
                     signal: Arc::new(AtomicU8::new(0)),
                 },
             );
+            true
         });
+        if !attached {
+            let _ = a.cancel(&id);
+            return Err("job ended".into());
+        }
         if let Err(e) = a.release(&id, ReleaseWhen::Now) {
             self.group.table.with(|t| t.children.remove(&pid));
             let _ = a.cancel(&id);

@@ -321,8 +321,10 @@ An unresolved command has no route. Missing returns and statuses 126 and
 127 receive no implementation credit. The log marks overflow and unfinished
 stacks incomplete. Each of the first 16 spawned children has its own
 stack bound by job ticket and child PID. Starting a child leaves tracing
-of later foreground commands active. A child whose owner has already
-closed the group can lack a terminal record. The worker publishes its
+of later foreground commands active. If the child returns after the
+owner has closed the group, its own return is marked `detached` and
+incomplete. Closing a suspended child may leave no return to record.
+The worker publishes its
 result and cancels the alarm before serializing the log. Auditing is opt-in
 and does not extend deadlines or grant filesystem access.
 
@@ -330,3 +332,10 @@ For native make, selected recipe commands are nested under the actual
 make call. A bounded callback collects their tool names and statuses after
 variable expansion and before make handles an ignored error. Dry runs and
 rules outside the requested dependency graph generate no child calls.
+
+An ordinary background sleep yields the child script, buffered output
+and optional dispatch stack to the scheduler until the earlier of its
+timer and the job deadline. A signal wakes the selected timer. Closing
+the group wakes every remaining child and discards its continuation.
+Nested commands that cannot suspend the script still use the carrier
+event and recheck the stop condition on wakeup.

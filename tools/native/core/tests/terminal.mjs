@@ -219,6 +219,13 @@ except KeyboardInterrupt:
   completed(yield run('printf child > child.log & p=$!; wait "$p" && cat child.log'),0,'child');
   completed(yield run('sleep .01 & a=$!; sleep .06 && printf ok >done.flag & b=$!; wait "$b" && cat done.flag && wait "$a"'),0,'ok');
   completed(yield run('sleep .01 && printf left >left & sleep .03 && printf right >right & wait && cat left right'),0,'leftright');
+  // Two resumptions must preserve the child cursor and its buffered output.
+  completed(yield run('printf a && sleep .02 && printf b && sleep .02 && echo c & wait "$!"'),0,'abc\n');
+  completed(yield run('sleep 8 && touch forbidden & p=$!; sleep .04; kill -TERM "$p"; wait "$p"; echo $?; test ! -e forbidden'),0,'143\n');
+  const children = Array(16).fill('sleep .05 && printf x >>fan &').join(' ');
+  completed(yield run(children+' wait; wc -c <fan'),0,'16\n');
+  completed(yield run('sleep .2 && touch after_close & sleep .02'),0,'');
+  completed(yield run('sleep .24; test ! -e after_close'),0,'');
   const pending = yield run('sleep 8 && touch leaked & wait "$!"','open:107', 30);
   assert.equal(pending.state,'running');
   const stopped = yield run('\x03','interrupt:107');
@@ -257,7 +264,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,29,22,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,29,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});
