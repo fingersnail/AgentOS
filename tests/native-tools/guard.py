@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 
@@ -12,7 +13,44 @@ def check(argv, native, cpus, memory_mib):
         raise ValueError("CPU affinity changed")
     if native and (os.environ.get("AGENT_OS_TOOL_VOLUME") or os.environ.get("Q1_HOST_COMPUTE")):
         raise ValueError("native host override")
-    return inspect_argv(argv, native, cpus, memory_mib)
+    record = inspect_argv(argv, native, cpus, memory_mib)
+    if native and "-qmp" in argv:
+        # Both listeners belong to the launchers. Neither may connect to
+        # an existing endpoint, a caller-selected server or a shared directory.
+        placement, gateway = launcher_sockets(argv)
+        if os.environ.get("SCENARIO_GATEWAY_QMP") != str(gateway):
+            raise ValueError("gateway monitor differs from the scenario")
+        for path in (placement, gateway):
+            parent = path.parent.lstat()
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                    or parent.st_mode & 0o077 or path.parent.resolve() != path.parent
+                    or os.path.lexists(path)):
+                raise ValueError("monitor needs a fresh private Unix socket")
+    return record
+
+
+def launcher_sockets(argv):
+    """Verify the placement and gateway arguments in the saved launch too."""
+    if (argv.count("-S") != 1 or argv.count("-qmp") != 2 or argv.count("-kernel") != 1
+            or argv[-5:-3] != ["-S", "-qmp"] or argv[-2] != "-qmp"):
+        raise ValueError("unexpected monitor layout")
+    kernel = Path(argv[argv.index("-kernel") + 1])
+    placement = kernel.with_name("qmp")
+    if not kernel.is_absolute() or kernel.name != "multiboot.elf" or ".." in kernel.parts:
+        raise ValueError("unexpected placement directory")
+    # qemu-placement.py uses a short private directory only when the
+    # launcher's own socket would exceed Linux sockaddr_un.sun_path.
+    if len(os.fsencode(placement)) >= 108:
+        short = re.fullmatch(r"unix:(/tmp/agent-qmp-[a-z0-9_]{8}/monitor),server=on,wait=off", argv[-3])
+        if not short:
+            raise ValueError("unexpected short placement monitor")
+        placement = Path(short[1])
+    if argv[-3] != f"unix:{str(placement).replace(',', ',,')},server=on,wait=off":
+        raise ValueError("unexpected placement monitor")
+    gateway = re.fullmatch(r"unix:(/tmp/agent-os-qmp-[a-zA-Z0-9]{6}/gateway\.qmp),server=on,wait=off", argv[-1])
+    if not gateway:
+        raise ValueError("unexpected gateway monitor")
+    return placement, Path(gateway[1])
 
 
 def inspect_argv(argv, native, cpus, memory_mib):
@@ -58,8 +96,10 @@ def inspect_argv(argv, native, cpus, memory_mib):
         if (drives != ["d0", "d1"] or files
                 or any(re.search("9p|vhost-user|virtiofs|drive=tools|loader,", d) for d in values("-device"))):
             raise ValueError("unexpected native drive, boot file or host mount")
+        if "-qmp" in argv or "-S" in argv:
+            launcher_sockets(argv)
         if (values("-serial") != ["stdio"] or values("-monitor") != ["none"]
-                or values("-display") != ["none"] or values("-qmp") or values("-qmp-pretty")
+                or values("-display") != ["none"] or "-qmp-pretty" in argv
                 or any(not arg.startswith(("memory-backend-ram,", "iothread,")) for arg in values("-object"))):
             raise ValueError("unapproved console or backend")
         if values("-chardev") or not re.fullmatch(

@@ -78,6 +78,9 @@ def invoke(args, settings, phase, arm, directory, bundle):
     env.update(NT_PLAN_SHA256=settings["plans"][arm], AGENT_OS_DISK_DIR=env["TMPDIR"], PYTHONDONTWRITEBYTECODE="1",
                AGENT_OS_D77_SCRIPT_SHA256=settings["script_sha256"],
                AGENT_OS_QEMU_CHECK_CPUS=",".join(map(str, settings["cpus"])))
+    # Source installations may ship the offline Linux pack separately.
+    if not native and phase == "collect" and os.environ.get("AGENT_OS_LINUX_TOOLS"):
+        env["AGENT_OS_LINUX_TOOLS"] = os.environ["AGENT_OS_LINUX_TOOLS"]
     if args.registration:
         env["AGENT_OS_REPLAY_EVIDENCE"] = str(args.registration / "replay-evidence")
     with directory.with_suffix("." + phase + ".log").open("xb") as log:

@@ -129,6 +129,14 @@ the QEMU measurement window. The supplied volume remains available to the
 original verifier. Native launch rejects a volume, boot files and unexpected
 host channels. `guard.py` checks actual emulator arguments after the gateway
 and accounting wrappers. The current native gateway records the launch once.
+CPU placement and loopback port discovery use two private Unix QMP listeners.
+The guard checks their order, addresses, server mode, private parent
+directories and the scenario's selected socket before exec. The offline check
+verifies the argument layout again. Arbitrary monitor endpoints, additional
+listeners and TCP monitors are rejected. Set `AGENT_OS_LINUX_TOOLS` to the
+existing offline toolbox directory for reference collection when the toolbox
+builder is unavailable. The paired launcher never passes this directory to
+native collection or grading.
 The comparator uses the test shim. Both plans are pinned before boot. The gateway still needs
 its fixed loopback model/control transport. The trust boundary includes QEMU,
 the measured kernels and the existing gateway and checker. This is not an

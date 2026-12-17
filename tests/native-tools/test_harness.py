@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cases import cases, encode, exercise, file, parse, request, Step, failed
 from coverage_report import matrix
 from evidence import category, compare, digest, failure_route, review, validate_plan
-from guard import check
+from guard import check, inspect_argv
 
 
 def response(**changes):
@@ -160,6 +161,43 @@ class Evidence(unittest.TestCase):
                       ["-virtfs", "host"], ["-chardev", "socket"], ["-device", "loader,file=payload"]]:
             with self.assertRaises(ValueError):
                 check(args + extra, True, cpus, 512)
+
+    def test_launch_monitors_have_fixed_purposes(self):
+        cpus = sorted(os.sched_getaffinity(0))
+        args = emulator(cpus)
+        args[args.index("-kernel")+1] = "/build/run/multiboot.elf"
+        qmp = ["-S", "-qmp", "unix:/build/run/qmp,server=on,wait=off", "-qmp",
+               "unix:/tmp/agent-os-qmp-xaAz08/gateway.qmp,server=on,wait=off"]
+        self.assertTrue(inspect_argv(args + qmp, True, cpus, 512)["native"])
+        for changed in (qmp[:3], qmp + qmp[3:], qmp[:-1] + ["tcp:localhost:1234,server=on,wait=off"],
+                        qmp[:-1] + [qmp[-1] + ",extra=on"], qmp[:-1] + [qmp[2]],
+                        qmp[:2] + [qmp[2].replace("/run/", "/other/")] + qmp[3:],
+                        ["-qmp-pretty", "stdio"] + qmp):
+            with self.assertRaises(ValueError):
+                inspect_argv(args + changed, True, cpus, 512)
+        with patch.dict(os.environ, SCENARIO_GATEWAY_QMP="/another/socket"):
+            with self.assertRaisesRegex(ValueError, "scenario"):
+                check(args + qmp, True, cpus, 512)
+        args[args.index("-kernel")+1] = "/build/" + "x"*110 + "/multiboot.elf"
+        short = qmp[:2] + ["unix:/tmp/agent-qmp-ab01_xuz/monitor,server=on,wait=off"] + qmp[3:]
+        self.assertTrue(inspect_argv(args + short, True, cpus, 512)["native"])
+        with self.assertRaises(ValueError):
+            inspect_argv(args + qmp, True, cpus, 512)
+
+    def test_offline_toolbox_is_exclusive_to_original_collection(self):
+        from paired import invoke
+        from types import SimpleNamespace
+        args = SimpleNamespace(native="new", original="old", cache="cache", checker_volume=None,
+                               registration=None)
+        settings = dict(plans={"native": "n", "original": "o"}, script_sha256="hash",
+                        bundle_sha256="bundle", cpus=[0, 1], memory_mib=4096, width=1, delay="none")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, TMPDIR=tmp, AGENT_OS_LINUX_TOOLS="ref"), patch("paired.subprocess.run") as run:
+            for arm in ("original", "native"):
+                for phase in ("collect", "grade"):
+                    invoke(args, settings, phase, arm, Path(tmp)/arm, "bundle")
+                    self.assertEqual(run.call_args.kwargs["env"].get("AGENT_OS_LINUX_TOOLS"),
+                                     "ref" if (arm, phase) == ("original", "collect") else None)
 
     def test_substitution(self):
         pack = {"provider_source": "reference_solution"}
