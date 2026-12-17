@@ -6,17 +6,6 @@ use Object::Async;
 use V::*;
 use syntax::{Block, E, Ex, Stmt};
 
-pub trait Timer {
-    fn now_ns(&self) -> u64;
-    /// Optional wall clock in whole Unix seconds. The monotonic time used
-    /// for deadlines has a different origin and cannot substitute for it.
-    fn unix_seconds(&self) -> Option<i64> {
-        None
-    }
-    /// Park until the deadline or an interruption. Early wakeups are allowed.
-    fn wait_until_ns(&self, deadline: u64);
-}
-
 const NO_TIMER: &str = "NotImplementedError: monotonic timer required";
 const CANCEL: &str = "CancelledError";
 

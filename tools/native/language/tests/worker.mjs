@@ -21,6 +21,27 @@ function* sql(n) {
   yield* check("python3 -c 'import sqlite3; c=sqlite3.connect(\":memory:\"); print(c.execute(\"select ? * ?\",("+n+",7)).fetchone()[0]); c.close()'", (n*7)+'\n');
 }
 
+function* transactions(n) {
+  yield* check(`python3 -c 'import sqlite3
+db=sqlite3.connect("rows.db")
+db.execute("create table t(k integer primary key)")
+with db:
+    db.execute("insert into t values(?)",(${n},))
+db.execute("insert into t values(?)",(${n+1},))
+db.rollback()
+db.close()'`, '');
+  yield* check(`python -c 'import sqlite3
+d=sqlite3.connect("rows.db")
+a=d.execute("select k from t")
+b=d.execute("select count(*) from t")
+print(b.fetchone(),a.fetchmany(2),a.fetchone())
+with d:
+    d.execute("delete from t")
+    raise ValueError("rollback")'`, new RegExp('^\\(1,\\) \\[\\(' + n + ',\\)\\] None\\nValueError'), 1);
+  yield* check('python3 -c \'import sqlite3; print(sqlite3.connect("rows.db").execute("select k from t").fetchall())\'', '[('+n+',)]\n');
+  return 'transactions-ok';
+}
+
 function* files(n) {
   yield* sql(n);
   yield* check("printf '%s\\n' 'import sys' 'open(\"answer\", \"w\").write(str(int(sys.argv[1])**2))' > square.py", '');
@@ -105,6 +126,7 @@ assert.equal(process.env.AGENT_OS_VM_RESERVED, '1');
 assert(!process.env.AGENT_OS_TOOL_VOLUME);
 const cases = [
   {title:'script and files', recipe:files(randomInt(3,1000)), expected:'files-ok'},
+  {title:'transactions', recipe:transactions(randomInt(3,1000)), expected:'transactions-ok'},
   {title:'arrays and timer', recipe:calls(randomInt(3,1000)), expected:'calls-ok'},
 ];
 // Pick an unprivileged loopback port under the VM lease so the runner
@@ -120,10 +142,10 @@ await runScenario('native-tools', {
   runSequence:boot => fixedBatch(boot, cases, {
     files:{},
     afterGateway:async (_guest, tasks) => {
-      assert.deepEqual(tasks.map(t => t.outcomes.length), [10,12]);
+      assert.deepEqual(tasks.map(t => t.outcomes.length), [10,3,12]);
       assert(tasks.every(t => t.outcomes.every(o => o.tool === 'native_run')));
     }
   })
 }, {hostPort, cwd:process.cwd(), runner:resolve('tools/run-qemu.sh'), kernel:resolve(process.argv[2]),
     timeoutMs:120000, onEvidence:() => {}});
-console.log('22 native worker commands passed');
+console.log('25 native worker commands passed');

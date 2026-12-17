@@ -1,114 +1,194 @@
-//! Python DB-API subset over a private, bounded SQLite file image. Only a
-//! successful commit or autocommitted schema statement emits a new revision.
+//! DB-API owns Python object lifetimes. The storage adapter only publishes
+//! committed revisions and never borrows a Python tuple or a cursor handle.
 use super::*;
 use crate::builtins::arg;
 use Object::{Cursor, Database, Seq};
 use V::*;
-use graphitesql::{Connection, Params, Value, sql::ast::Statement as Sql};
+mod backend;
+mod storage;
+use backend::{Batch, Outcome, Scalar, Store};
+use storage::Main;
 
 pub struct Db {
-    conn: Box<Connection>,
+    store: Store,
     path: Option<String>,
-    writable: bool,
+    revision: Option<alloc::rc::Weak<Vec<u8>>>,
 }
 pub struct Rows {
-    pub db: usize,
-    rows: alloc::vec::IntoIter<V>,
+    db: usize,
+    batch: Batch,
     closed: bool,
 }
 const CLOSED: &str = "ProgrammingError: closed SQLite handle";
-fn problem(e: graphitesql::Error) -> String {
-    match e {
-        graphitesql::Error::Constraint(..) | graphitesql::Error::ConstraintCode(..) => {
-            "IntegrityError: SQLite constraint".into()
-        }
-        _ => "OperationalError: SQLite operation failed".into(),
-    }
-}
-fn sql_value(v: &V) -> R<Value> {
+fn sql_value(v: &V) -> R<Scalar> {
     Ok(match v {
-        Nil => Value::Null,
-        B(b) => Value::Integer(*b as i64),
-        I(x) => Value::Integer(*x),
-        F(x) => Value::Real(*x),
-        S(s) => Value::Text(s.as_ref().into()),
-        Bytes(s) => Value::Blob(s.to_vec()),
+        Nil => Scalar::Null,
+        B(b) => Scalar::Integer(*b as i64),
+        I(x) => Scalar::Integer(*x),
+        F(x) => Scalar::Real(*x),
+        S(s) => Scalar::Text(s.as_ref().into()),
+        Bytes(s) => Scalar::Blob(s.to_vec()),
         _ => return Err("ProgrammingError: unsupported parameter".into()),
     })
 }
-fn python_value(v: Value) -> V {
+fn python_value(v: Scalar) -> V {
     match v {
-        Value::Null => Nil,
-        Value::Integer(x) => I(x),
-        Value::Real(x) => F(x),
-        Value::Text(s) => V::text(s.as_str()),
-        Value::Blob(b) => Bytes(b.into()),
+        Scalar::Null => Nil,
+        Scalar::Integer(x) => I(x),
+        Scalar::Real(x) => F(x),
+        Scalar::Text(s) => V::text(s.as_str()),
+        Scalar::Blob(b) => Bytes(b.into()),
     }
 }
-// Keep the connection and constructor temporaries out of the interpreter
-// frame before entering the recursive parser on a worker stack.
-#[inline(never)]
-fn open_db(bytes: &[u8]) -> R<Box<Connection>> {
-    let conn = if bytes.is_empty() {
-        Connection::open_memory()
-    } else {
-        Connection::deserialize(bytes)
-    };
-    conn.map(Box::new).map_err(problem)
-}
+
 impl Vm<'_> {
     pub fn connect(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         if n != "sqlite3.connect" || !kw.is_empty() || a.len() != 1 {
             return Err("NotImplementedError: SQLite connection options".into());
         }
+        self.tick()?;
+        limited(MAX, self.budget)?;
         let name = a[0].string()?;
-        let mut writable = true;
-        self.charge(MAX)?;
-        let (path, conn) = if name == ":memory:" {
-            (None, open_db(&[])?)
+        let (path, main, writable, revision) = if name == ":memory:" {
+            (None, Main::image(Rc::default()), true, None)
         } else {
             let path = self.fs.path(name)?;
-            if self
-                .arena
-                .iter()
-                .any(|o| matches!(o,Database(Some(x)) if x.path.as_ref()==Some(&path)))
+            if let Some(s) = &self.fs.snapshot
+                && s.path == path
             {
-                return Err("OperationalError: SQLite revision already open".into());
+                if s.mode & 0o400 == 0 {
+                    return Err("PermissionError: unreadable snapshot".into());
+                }
+                (Some(path), Main::Snapshot(s.pages.clone()), false, None)
+            } else {
+                if self
+                    .arena
+                    .iter()
+                    .any(|o| matches!(o,Database(Some(x)) if x.path.as_ref()==Some(&path)))
+                {
+                    return Err("OperationalError: SQLite revision already open".into());
+                }
+                if !self.fs.files.contains_key(&path) {
+                    self.fs.write(&path, &[], 0, true)?
+                }
+                let mode = self.fs.access(&path, true, false, false)?;
+                let data = &self.fs.files[&path].1;
+                (
+                    Some(path),
+                    Main::image(data.clone()),
+                    mode & 0o200 != 0,
+                    Some(Rc::downgrade(data)),
+                )
             }
-            if !self.fs.files.contains_key(&path) {
-                self.fs.write(&path, &[], 0, true)?
-            }
-            let b = self.fs.read(&path)?;
-            writable = self.fs.files[&path].0 & 0o200 != 0;
-            (Some(path), open_db(b)?)
         };
-        for (limit, value) in [
-            (0, MAX as i32),
-            (1, 65536),
-            (2, 512),
-            (3, 128),
-            (7, 0),
-            (9, 1024),
-            (10, 32),
-        ] {
-            conn.limit(limit, value);
-        }
-        self.alloc(Database(Some(Box::new(Db {
-            conn,
+        let store = Store::open(main, writable, &|| !self.interrupted && (self.cancelled)())
+            .map_err(|e| {
+                if e == "KeyboardInterrupt" {
+                    self.interrupt()
+                } else {
+                    e
+                }
+            })?;
+        self.charge(MAX)?;
+        let result = self.alloc(Database(Some(Box::new(Db {
+            store,
             path,
-            writable,
-        }))))
+            revision,
+        }))));
+        if result.is_err() {
+            self.budget += MAX;
+        }
+        result
     }
-    fn flush_db(&mut self, id: usize) -> R<()> {
-        let Database(Some(db)) = &self.arena[id] else {
-            return Err(CLOSED.into());
-        };
-        if let Some(p) = &db.path {
-            let bytes = db.conn.serialize().map_err(problem)?;
-            limited(bytes.len(), MAX)?;
-            self.fs.write(p, &bytes, 0, true)?;
+    fn close_db(&mut self, id: usize) {
+        if let Database(slot) = &mut self.arena[id]
+            && slot.take().is_some()
+        {
+            self.budget += MAX;
+            for obj in &mut self.arena {
+                if let Cursor(c) = obj
+                    && c.db == id
+                {
+                    self.budget += core::mem::take(&mut c.batch).bytes;
+                }
+            }
+        }
+    }
+    fn publish(&mut self, id: usize) -> R<()> {
+        // An engine commit is still private. Check the current workspace
+        // revision and aggregate size before replacing it atomically. If
+        // publication fails, discard the private commit and dependent rows.
+        let result = (|| {
+            let Database(Some(db)) = &mut self.arena[id] else {
+                return Err(CLOSED.into());
+            };
+            let Some(path) = db.path.as_ref() else {
+                return Ok(());
+            };
+            self.fs.access(path, false, true, false)?;
+            let current = &self.fs.files[path].1;
+            if !db
+                .revision
+                .as_ref()
+                .is_some_and(|old| old.ptr_eq(&Rc::downgrade(current)))
+            {
+                return Err("OperationalError: SQLite revision changed".into());
+            }
+            let data = db.store.revision()?;
+            limited(data.len(), self.fs.space_for(path))?;
+            db.revision = Some(Rc::downgrade(&data));
+            self.fs.files.get_mut(path).unwrap().1 = data;
+            self.fs.dirty.insert(path.clone());
+            Ok(())
+        })();
+        if result.is_err() {
+            self.close_db(id);
+        }
+        result
+    }
+    /// A connection context settles the transaction but leaves the
+    /// connection open. A failed commit also attempts a rollback.
+    pub(super) fn exit_transaction(&mut self, id: usize, success: bool) -> R<()> {
+        if success {
+            if let Err(e) = self.sql_method(id, "commit", vec![], Kw::new()) {
+                if let Database(Some(db)) = &mut self.arena[id] {
+                    db.store.finish(false)?;
+                }
+                return Err(e);
+            }
+        } else {
+            let Database(Some(db)) = &mut self.arena[id] else {
+                return Err(CLOSED.into());
+            };
+            db.store.finish(false)?;
         }
         Ok(())
+    }
+    fn fetch_row(&mut self, id: usize) -> R<V> {
+        self.tick()?;
+        let Cursor(c) = &mut self.arena[id] else {
+            unreachable!()
+        };
+        let old = c.batch.bytes;
+        let Some(row) = c.batch.take() else {
+            return Ok(Nil);
+        };
+        self.budget += old - c.batch.bytes;
+        self.charge(backend::payload(&row))?;
+        self.alloc(Seq('(', row.into_iter().map(python_value).collect()))
+    }
+    fn cursor(&mut self, db: usize, batch: Batch) -> R<V> {
+        let bytes = batch.bytes;
+        self.charge(bytes)?;
+        let result = self.alloc(Cursor(Rows {
+            db,
+            batch,
+            closed: false,
+        }));
+        if result.is_err() {
+            self.budget += bytes;
+        }
+        result
     }
     pub fn sql_method(&mut self, id: usize, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         if !kw.is_empty() {
@@ -120,13 +200,11 @@ impl Vm<'_> {
             _ => return Err(CLOSED.into()),
         };
         if n == "close" && a.is_empty() {
-            match &mut self.arena[id] {
-                Database(db) => *db = None,
-                Cursor(c) => {
-                    c.closed = true;
-                    c.rows = vec![].into_iter()
-                }
-                _ => unreachable!(),
+            if let Cursor(c) = &mut self.arena[id] {
+                self.budget += core::mem::take(&mut c.batch).bytes;
+                c.closed = true;
+            } else {
+                self.close_db(id);
             }
             return Ok(Nil);
         }
@@ -135,29 +213,40 @@ impl Vm<'_> {
         }
         if let Cursor(c) = &mut self.arena[id] {
             if n == "fetchone" && a.is_empty() {
-                return Ok(c.rows.next().unwrap_or(Nil));
+                return self.fetch_row(id);
             }
-            if n == "fetchall" && a.is_empty() {
-                let rows = c.rows.by_ref().collect();
+            let remaining = c.batch.len();
+            let count = match (n, a.as_slice()) {
+                ("fetchall", []) => Some(remaining),
+                ("fetchmany", []) => Some(remaining.min(1)),
+                ("fetchmany", [size]) => {
+                    let count = size.int()?;
+                    Some(if count <= 0 {
+                        remaining
+                    } else {
+                        remaining.min(count as usize)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(count) = count {
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    rows.push(self.fetch_row(id)?);
+                }
                 return self.list(rows);
             }
         } else if a.is_empty() {
             if n == "cursor" {
-                return self.alloc(Cursor(Rows {
-                    db: id,
-                    rows: vec![].into_iter(),
-                    closed: false,
-                }));
+                return self.cursor(id, Batch::default());
             }
             if matches!(n, "commit" | "rollback") {
+                self.tick()?;
                 let Database(Some(db)) = &mut self.arena[id] else {
                     unreachable!()
                 };
-                if !db.conn.is_autocommit() {
-                    db.conn.execute(n).map_err(problem)?;
-                    if n == "commit" {
-                        self.flush_db(id)?
-                    }
+                if db.store.finish(n == "commit")? {
+                    self.publish(id)?;
                 }
                 return Ok(Nil);
             }
@@ -167,62 +256,44 @@ impl Vm<'_> {
         }
         let sql = arg(&a, 0)?.string()?;
         limited(sql.len(), 65536)?;
-        let mut params = Params::default();
-        if let Some(args) = a.get(1) {
-            params.positional = self.items(args)?.iter().map(sql_value).collect::<R<_>>()?;
-            limited(params.positional.len(), 1024)?
+        if let Cursor(c) = &mut self.arena[id] {
+            self.budget += core::mem::take(&mut c.batch).bytes;
         }
+        let params = if let Some(args) = a.get(1) {
+            let args = self.items(args)?;
+            limited(args.len(), 1024)?;
+            args.iter().map(sql_value).collect::<R<_>>()?
+        } else {
+            Vec::new()
+        };
         self.tick()?;
-        let mut stmts = graphitesql::sql::parse(sql).map_err(problem)?;
-        if stmts.len() != 1 {
-            return Err("ProgrammingError: expected one statement".into());
-        }
-        let stmt = stmts.pop().unwrap();
         let Database(Some(db)) = &mut self.arena[db_id] else {
             unreachable!()
         };
-        let mut rows = vec![];
-        match stmt {
-            Sql::Select(_) | Sql::Explain { .. } => {
-                let result = db.conn.query_params(sql, &params).map_err(problem)?;
-                limited(result.rows.len(), ITEMS)?;
-                for r in result.rows {
-                    self.tick()?;
-                    let values = r.into_iter().map(python_value).collect();
-                    rows.push(self.alloc(Seq('(', values))?)
-                }
+        let stop = || !self.interrupted && (self.cancelled)();
+        let batch = match db.store.execute(sql, params, &stop, self.budget) {
+            Ok(Outcome::Query(rows)) => rows,
+            Ok(Outcome::Changed) => {
+                self.publish(db_id)?;
+                Batch::default()
             }
-            Sql::Insert(_)
-            | Sql::Update(_)
-            | Sql::Delete(_)
-            | Sql::CreateTable(_)
-            | Sql::CreateIndex(_)
-            | Sql::Drop(_)
-            | Sql::Alter(_) => {
-                if !db.writable {
-                    return Err("OperationalError: read-only database".into());
+            Ok(Outcome::Pending) => Batch::default(),
+            Err(e) => {
+                if e == "KeyboardInterrupt" {
+                    return Err(self.interrupt());
                 }
-                if matches!(stmt, Sql::Insert(_) | Sql::Update(_) | Sql::Delete(_))
-                    && db.conn.is_autocommit()
-                {
-                    db.conn.execute("BEGIN").map_err(problem)?;
-                }
-                db.conn.execute_params(sql, &params).map_err(problem)?;
-                if db.conn.is_autocommit() {
-                    self.flush_db(db_id)?
-                }
+                return Err(e);
             }
-            _ => return Err("NotImplementedError: SQLite statement".into()),
-        }
-        if let Cursor(c) = &mut self.arena[id] {
-            c.rows = rows.into_iter();
-            Ok(Obj(id))
+        };
+        if id == db_id {
+            self.cursor(db_id, batch)
         } else {
-            self.alloc(Cursor(Rows {
-                db: id,
-                closed: false,
-                rows: rows.into_iter(),
-            }))
+            self.charge(batch.bytes)?;
+            let Cursor(c) = &mut self.arena[id] else {
+                unreachable!()
+            };
+            c.batch = batch;
+            Ok(Obj(id))
         }
     }
 }

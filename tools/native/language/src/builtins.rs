@@ -1103,7 +1103,10 @@ impl Vm<'_> {
         Ok(Method(Box::new(v), name.into()))
     }
     pub fn enter(&mut self, v: &V) -> R<(V, Option<V>)> {
-        if matches!(self.arena[v.id()?], File { .. }) {
+        if matches!(self.arena[v.id()?], Database(None)) {
+            return Err("ProgrammingError: closed SQLite handle".into());
+        }
+        if matches!(self.arena[v.id()?], File { .. } | Database(Some(_))) {
             return Ok((v.clone(), None));
         }
         // Look up both methods before acquisition, including the exit
@@ -1118,6 +1121,12 @@ impl Vm<'_> {
     }
     pub fn exit_context(&mut self, manager: V, exit: Option<V>, flow: R<Flow>) -> R<Flow> {
         let Some(method) = exit else {
+            if let Obj(id) = manager
+                && matches!(self.arena[id], Database(_))
+            {
+                self.exit_transaction(id, flow.is_ok())?;
+                return flow;
+            }
             self.close(manager)?;
             return flow;
         };

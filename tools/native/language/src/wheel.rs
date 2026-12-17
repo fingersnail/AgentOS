@@ -206,17 +206,14 @@ impl Fs {
         let mut writes = BTreeMap::new();
         for (name, data) in files {
             let path = self.path(&format!("{root}/{name}"))?;
-            if self.files.contains_key(&path)
-                || self.dirs.contains_key(&path)
-                || dirs.contains(&path)
-            {
+            if self.is_file(&path) || self.dirs.contains_key(&path) || dirs.contains(&path) {
                 return Err("FileExistsError: install target is occupied".into());
             }
             total += data.len();
             limited(total, MAX)?;
             let mut dir = parent(&path);
             while !self.dirs.contains_key(dir) {
-                if writes.contains_key(dir) || self.files.contains_key(dir) {
+                if writes.contains_key(dir) || self.is_file(dir) {
                     return Err("NotADirectoryError".into());
                 }
                 dirs.insert(dir.to_string());
@@ -233,65 +230,91 @@ impl Fs {
             self.new_dirs.insert(d, 0o755);
         }
         for (path, bytes) in writes {
-            self.files.insert(path.clone(), (0o644, bytes));
+            self.files.insert(path.clone(), (0o644, Rc::new(bytes)));
             self.dirty.insert(path);
         }
         Ok(())
     }
 }
+/// Offline selection is shared by the interpreter and input discovery.
+/// Only the installer validates the archive and can publish its contents.
+pub struct WheelPlan<'a> {
+    pub dest: &'a str,
+    pub links: &'a str,
+    pub spec: &'a str,
+    pub no_deps: bool,
+    pub quiet: bool,
+}
+impl WheelPlan<'_> {
+    pub fn matches(&self, filename: &str) -> bool {
+        if self.spec.ends_with(".whl") {
+            return filename == self.spec.rsplit('/').next().unwrap_or_default();
+        }
+        let (want, ver) = self
+            .spec
+            .split_once("==")
+            .map_or((self.spec, None), |(name, v)| (name, Some(v)));
+        wheel_info(filename).is_ok_and(|(name, v)| {
+            normalized(name) == normalized(want) && ver.is_none_or(|s| s == v)
+        })
+    }
+}
+pub fn wheel_plan<'a>(args: &'a [String], env: &'a BTreeMap<String, String>) -> R<WheelPlan<'a>> {
+    let mut args = args.iter().map(String::as_str);
+    if args.next() != Some("install") {
+        return Err("NotImplementedError: expected pip install".into());
+    }
+    let mut dest = env.get("PIP_TARGET").map(String::as_str).unwrap_or(SITE);
+    let mut links = env.get("PIP_FIND_LINKS").map(String::as_str).unwrap_or(".");
+    let mut quiet = false;
+    let mut no_deps = false;
+    let mut spec = None;
+    while let Some(x) = args.next() {
+        match x {
+            "--no-index" | "--no-compile" | "--disable-pip-version-check" => {}
+            "--quiet" | "-q" => quiet = true,
+            "--no-deps" => no_deps = true,
+            "--target" | "-t" => dest = args.next().ok_or("ValueError: missing target")?,
+            "--find-links" | "-f" => {
+                links = args.next().ok_or("ValueError: missing wheel directory")?
+            }
+            _ if x.starts_with("--target=") => dest = &x[9..],
+            _ if x.starts_with("--find-links=") => links = &x[13..],
+            _ if x.starts_with('-') || spec.is_some() => {
+                return Err("NotImplementedError: pip arguments".into());
+            }
+            _ => spec = Some(x),
+        }
+    }
+    let spec = spec.ok_or("ValueError: no requirement")?;
+    Ok(WheelPlan {
+        dest,
+        links,
+        spec,
+        no_deps,
+        quiet,
+    })
+}
 impl Vm<'_> {
     pub fn pip(&mut self, args: &[String]) -> R<i32> {
-        let mut args = args.iter().map(String::as_str);
-        if args.next() != Some("install") {
-            return Err("NotImplementedError: expected pip install".into());
-        }
-        let mut dest = self
-            .fs
-            .env
-            .get("PIP_TARGET")
-            .map(String::as_str)
-            .unwrap_or(SITE);
-        let mut links = self
-            .fs
-            .env
-            .get("PIP_FIND_LINKS")
-            .map(String::as_str)
-            .unwrap_or(".");
-        let mut quiet = false;
-        let mut no_deps = false;
-        let mut spec = None;
-        while let Some(x) = args.next() {
-            match x {
-                "--no-index" | "--no-compile" | "--disable-pip-version-check" => {}
-                "--quiet" | "-q" => quiet = true,
-                "--no-deps" => no_deps = true,
-                "--target" | "-t" => dest = args.next().ok_or("ValueError: missing target")?,
-                "--find-links" | "-f" => {
-                    links = args.next().ok_or("ValueError: missing wheel directory")?
-                }
-                _ if x.starts_with("--target=") => dest = &x[9..],
-                _ if x.starts_with("--find-links=") => links = &x[13..],
-                _ if x.starts_with('-') || spec.is_some() => {
-                    return Err("NotImplementedError: pip arguments".into());
-                }
-                _ => spec = Some(x),
-            }
-        }
-        let spec = spec.ok_or("ValueError: no requirement")?;
+        let plan = wheel_plan(args, &self.fs.env)?;
+        let WheelPlan {
+            dest,
+            links,
+            spec,
+            no_deps,
+            quiet,
+        } = plan;
         let dest = self.fs.path(dest)?;
         let path = if spec.ends_with(".whl") {
             self.fs.path(spec)?
         } else {
-            let (want, ver) = spec
-                .split_once("==")
-                .map_or((spec, None), |(n, v)| (n, Some(v)));
             let base = self.fs.path(links)?;
-            let mut names = self.fs.files.keys().filter(|p| {
-                parent(p) == base
-                    && wheel_info(filename(p)).is_ok_and(|(name, v)| {
-                        normalized(name) == normalized(want) && ver.is_none_or(|s| s == v)
-                    })
-            });
+            let mut names = self
+                .fs
+                .files
+                .keys()
+                .filter(|p| parent(p) == base && plan.matches(filename(p)));
             let found = names
                 .next()
                 .ok_or("ERROR: No matching offline pure Python distribution")?;

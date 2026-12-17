@@ -1,5 +1,14 @@
 # Native Python command package
 
+Use `owns` and `invoke_native` with the shared protocol. The command and
+wheel_plan helpers expose interpreter options and offline wheel selection
+for workspace discovery. Context supplies the activity cancellation check,
+optional Timer, process ID and a fixed database snapshot. Timer is also
+re-exported here. Use `Interpreter::new_native` and `execute_native` to keep
+a session alive between cells. Each reply reports only new changes. Exit
+and activity interruption release the session, including any private
+uncommitted transaction.
+
 The `invoke` entry accepts a sparse v1 request as documented in ../core.
 `invoke_with_cancel` also accepts a cancellation predicate. Each ordinary
 script runs in a fresh interpreter. There is no guest executable, FFI,
@@ -132,10 +141,21 @@ is safe Rust with no_std and alloc. No program stream is generated.
   with HMAC-SHA-256. Native SQLite uses the
   [shared GraphiteSQL port](../data/graphitesql/README.md) to keep parser
   stack budgets local to each query. It works in memory or on a supplied
-  SQLite file, with parameter binding, commit and rollback. The engine
-  materializes a query before the VM checks the row count. Do not treat
-  its SQL resource limits as a global allocator cap. Concurrent connections
-  to a single workspace path are rejected.
+  SQLite file. The interpreter binds parameters, tracks independent cursors
+  and converts rows to Python tuples on fetchone, fetchmany or fetchall.
+  Closing or replacing a cursor releases its pending rows. GraphiteSQL still
+  materializes the SQL result before checking the 65,536 row and remaining
+  arena limits. Very large intermediate results can exhaust the allocator
+  first. Cancelling a scan or sort is cooperative.
+
+  A fixed snapshot supplies pages on demand. It must be a checkpointed
+  image. Writes are refused even if the supplied mode contains a write bit.
+  Ordinary files share their original bytes with the pager until a change.
+  Only committed images or autocommitted schema changes become file deltas.
+  A connection context commits on normal exit and rolls back on exception.
+  A failed workspace publication invalidates the private connection and its
+  cursors. An earlier committed revision stays visible. A second connection
+  to an ordinary open file in one session is rejected.
 * pathlib.Path, os and shutil operate on the supplied file view. Use
   explicit inputs for directory traversal. rglob supports * and simple
   extension patterns. The package can create and remove directories, set
@@ -194,14 +214,16 @@ mean absolute error per channel.
 
 Run tests/paths.py as an unprivileged user for creation, removal,
 read denial, file modes, JSON lines and decimal rounding. Run tests/stdlib.py for SQLite file integrity, read-only handling, hash
-and pattern differentials. Run tests/more.py for fractions, sorting, powers,
+and pattern differentials. Use tests/database.py for interleaved cursors,
+transaction exceptions and independent integrity checks of the resulting
+images. Run tests/more.py for fractions, sorting, powers,
 dates, iterators and CSV. Use Python 3.12 for the reference interpreter.
 
 For the full worker scenario, provide an agent-probe-kernel with acceptance,
 diagnostics and model-harness/native-tools. On a KVM test machine with the
 shared VM toolchain, run the following from the repository root. Supply
 a new private output path outside the source tree. The wrapper takes an
-exclusive VM lease. Two independent workers use generated inputs and no
+exclusive VM lease. Three independent workers use generated inputs and no
 tool volume. The worker test covers real pipes, files, permissions, array
 operations, a positive asynchronous wait, regular expressions, binary fields,
 least squares, separate SQLite connections, self-interruption, a background child

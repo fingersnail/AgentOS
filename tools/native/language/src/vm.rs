@@ -110,7 +110,7 @@ pub(crate) struct Scope {
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
     pub rng: Option<random::Generator>,
-    pub timer: Option<&'a dyn tasks::Timer>,
+    pub timer: Option<&'a dyn Timer>,
     pub pid: Option<core::num::NonZeroU32>,
     pub tasks: tasks::Scheduler,
     pub arena: Vec<Object>,
@@ -169,11 +169,14 @@ impl<'a> Vm<'a> {
             budget: 32 * MAX,
         }
     }
+    pub(super) fn interrupt(&mut self) -> String {
+        self.interrupted = true;
+        self.left = self.left.min(65536);
+        "KeyboardInterrupt".into()
+    }
     pub fn tick(&mut self) -> R<()> {
         if !self.interrupted && (self.cancelled)() {
-            self.interrupted = true;
-            self.left = self.left.min(65536);
-            return Err("KeyboardInterrupt".into());
+            return Err(self.interrupt());
         }
         self.left = self
             .left
@@ -262,33 +265,24 @@ impl<'a> Vm<'a> {
     pub fn main(&mut self, argv: &[String]) -> R<i32> {
         self.tick()?;
         let cmd = argv[0].rsplit('/').next().unwrap();
-        if cmd.starts_with("pip") {
-            return self.pip(&argv[1..]);
-        }
-        let mut i = 1;
-        let mut interactive = false;
-        let mut quiet = false;
-        while let Some(opt) = argv.get(i) {
+        let opts = match command(argv).ok_or("expected python")? {
+            Command::Pip(args) => return self.pip(args),
+            Command::Python(options) => options,
+        };
+        let i = opts.index;
+        let interactive = opts.interactive;
+        let quiet = opts.quiet;
+        self.no_site = opts.no_site;
+        self.ignore_env = opts.ignore_env;
+        if !opts.literal
+            && let Some(opt) = argv.get(i)
+        {
             match opt.as_str() {
-                s if s.starts_with('-')
-                    && s.len() > 1
-                    && s[1..].chars().all(|ch| "BuSEiq".contains(ch)) =>
-                {
-                    self.no_site |= s.contains('S');
-                    self.ignore_env |= s.contains('E');
-                    interactive |= s.contains('i');
-                    quiet |= s.contains('q');
-                    i += 1;
-                }
-                "--" => {
-                    i += 1;
-                    break;
-                }
                 "--version" | "-V" => {
                     push(&mut self.fs.out, b"Python 3 (AgentOS native subset)\n")?;
                     return Ok(0);
                 }
-                "-c" | "-m" | "-" => break,
+                "-c" | "-m" | "-" => {}
                 x if x.starts_with('-') => {
                     push(
                         &mut self.fs.err,
@@ -296,7 +290,7 @@ impl<'a> Vm<'a> {
                     )?;
                     return Ok(2);
                 }
-                _ => break,
+                _ => {}
             }
         }
         if interactive && matches!(argv.get(i).map(String::as_str), None | Some("-")) {
@@ -309,15 +303,12 @@ impl<'a> Vm<'a> {
         }
         let mut args = argv.iter().skip(i);
         let src = match args.next().map(String::as_str) {
-            Some("-c") => {
+            Some("-c") if !opts.literal => {
                 self.argv.push("-c".into());
                 args.next().ok_or("Argument expected for -c")?.clone()
             }
-            Some("-m") => {
+            Some("-m") if !opts.literal => {
                 let m = args.next().ok_or("Argument expected for -m")?;
-                if m == "pip" {
-                    return self.pip(&argv[i + 2..]);
-                }
                 if m == "py_compile" {
                     return Err("NotImplementedError: py_compile bytecode".into());
                 }
@@ -380,18 +371,6 @@ impl<'a> Vm<'a> {
         match result {
             Ok(Next) => Ok(0),
             Ok(_) => Err("SyntaxError: flow outside block".into()),
-            Err(e) if e.starts_with("SystemExit: ") => {
-                let s = &e[12..];
-                if let Ok(v) = s.parse::<i32>() {
-                    Ok(v & 255)
-                } else {
-                    Err(s.into())
-                }
-            }
-            Err(e) if e == "KeyboardInterrupt" => {
-                push(&mut self.fs.err, b"KeyboardInterrupt\n")?;
-                Ok(130)
-            }
             Err(e) => Err(e),
         }
     }

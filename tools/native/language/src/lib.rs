@@ -12,12 +12,17 @@ use alloc::{
     vec::Vec,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use serde::{Deserialize, Serialize};
+mod entry;
+pub use entry::*;
+pub use wagent_native_protocol::{
+    Context, NativeFile, NativeRequest, NativeResponse, Pages, Snapshot, Timer,
+};
+use wagent_native_protocol::{valid_mode, valid_path as valid};
 mod array;
 mod binary;
 mod random;
 mod tasks;
-pub use tasks::Timer;
+
 mod builtins;
 mod codec;
 mod data;
@@ -41,44 +46,17 @@ mod tests;
 mod vm;
 mod wheel;
 use vm::*;
+pub use wheel::{WheelPlan, wheel_plan};
 type R<T> = Result<T, String>;
 const MAX: usize = 2 * 1024 * 1024;
 const ITEMS: usize = 65536;
 
-#[derive(Deserialize)]
-struct Request {
-    v: u8,
-    argv: Vec<String>,
-    cwd: String,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
-    stdin_b64: String,
-    #[serde(default)]
-    files: BTreeMap<String, WireFile>,
-    #[serde(default)]
-    dirs: BTreeMap<String, u16>,
-}
-#[derive(Deserialize, Serialize)]
-struct WireFile {
-    mode: u16,
-    data_b64: String,
-}
-#[derive(Serialize, Default)]
-struct Response {
-    v: u8,
-    status: i32,
-    stdout_b64: String,
-    stderr_b64: String,
-    writes: BTreeMap<String, WireFile>,
-    mkdirs: BTreeMap<String, u16>,
-    removes: Vec<String>,
-}
 #[derive(Default)]
 struct Fs {
+    snapshot: Option<Snapshot>,
     cwd: String,
     env: BTreeMap<String, String>,
-    files: BTreeMap<String, (u16, Vec<u8>)>,
+    files: BTreeMap<String, (u16, Rc<Vec<u8>>)>,
     dirs: BTreeMap<String, u16>,
     dirty: BTreeSet<String>,
     created: BTreeSet<String>,
@@ -94,15 +72,6 @@ fn parent(p: &str) -> &str {
         .filter(|p| !p.is_empty())
         .unwrap_or("/")
 }
-fn valid(p: &str) -> bool {
-    p == "/"
-        || p.starts_with('/')
-            && p.len() <= 4096
-            && !p.contains('\0')
-            && p[1..]
-                .split('/')
-                .all(|c| !matches!(c, "" | "." | "..") && c.len() <= 255)
-}
 fn limited(n: usize, limit: usize) -> R<()> {
     if n > limit {
         Err("MemoryError: native allocation limit".into())
@@ -115,42 +84,55 @@ fn push(b: &mut Vec<u8>, data: &[u8]) -> R<()> {
     b.extend_from_slice(data);
     Ok(())
 }
+#[cfg(test)]
 fn decode(s: &str) -> R<Vec<u8>> {
     B64.decode(s).map_err(|_| "invalid base64".into())
 }
 impl Fs {
-    fn init(&mut self, r: Request) -> R<()> {
-        if r.v != 1 || !valid(&r.cwd) || r.files.len() + r.dirs.len() > 4096 {
+    fn init(&mut self, r: NativeRequest) -> R<()> {
+        if r.v != 1
+            || !valid(&r.cwd)
+            || r.files.len() + r.dirs.len() + usize::from(self.snapshot.is_some()) > 4096
+        {
             return Err("invalid v1 workspace".into());
         }
         self.cwd = r.cwd;
         self.env = r.env;
         self.dirs = r.dirs;
-        self.input = decode(&r.stdin_b64)?;
+        self.input = r.stdin;
         let mut total = self.input.len();
         limited(total, MAX)?;
         for (p, f) in r.files {
-            if !valid(&p) || p == "/" || self.dirs.contains_key(&p) || f.mode > 0o7777 {
+            if !valid(&p) || p == "/" || self.dirs.contains_key(&p) || !valid_mode(f.mode) {
                 return Err("invalid file".into());
             }
-            let b = decode(&f.data_b64)?;
+            let b = f.data;
             total += b.len();
             limited(total, MAX)?;
-            self.files.insert(p, (f.mode, b));
+            self.files.insert(p, (f.mode, Rc::new(b)));
         }
-        if self.dirs.iter().any(|(p, m)| !valid(p) || *m > 0o7777) {
+        if self.dirs.iter().any(|(p, m)| !valid(p) || !valid_mode(*m)) {
             return Err("invalid directory".into());
         }
         self.dirs.entry(self.cwd.clone()).or_insert(0o755);
         self.dirs.entry("/".into()).or_insert(0o755);
+        if let Some(s) = &self.snapshot
+            && (!valid(&s.path)
+                || !valid_mode(s.mode)
+                || self.dirs.contains_key(&s.path)
+                || self.files.contains_key(&s.path))
+        {
+            return Err("invalid snapshot".into());
+        }
         for p in self
             .files
             .keys()
+            .chain(self.snapshot.iter().map(|s| &s.path))
             .chain(self.dirs.keys().cloned().collect::<Vec<_>>().iter())
         {
             let mut d = parent(p);
             while d != "/" {
-                if self.files.contains_key(d) {
+                if self.is_file(d) {
                     return Err("NotADirectoryError".into());
                 }
                 if self.dirs.contains_key(d) {
@@ -185,7 +167,7 @@ impl Fs {
                     "PermissionError: [Errno 13] Permission denied: '{p}'"
                 ));
             }
-            if self.files.contains_key(dir) {
+            if self.is_file(dir) {
                 return Err("NotADirectoryError".into());
             }
             match c {
@@ -205,7 +187,21 @@ impl Fs {
         }
         Ok(a)
     }
+    fn pinned(&self, p: &str) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.path == p)
+    }
+    fn is_file(&self, p: &str) -> bool {
+        self.pinned(p) || self.files.contains_key(p)
+    }
     fn access(&self, p: &str, read: bool, write: bool, create: bool) -> R<u16> {
+        if self.pinned(p) {
+            return Err(if write || create {
+                "PermissionError: immutable snapshot"
+            } else {
+                "NotImplementedError: snapshot requires a paged reader"
+            }
+            .into());
+        }
         if self.dirs.contains_key(p) {
             return Err(format!("IsADirectoryError: '{p}'"));
         }
@@ -231,23 +227,34 @@ impl Fs {
         self.access(p, true, false, false)?;
         Ok(&self.files[p].1)
     }
-    fn write(&mut self, p: &str, b: &[u8], at: usize, truncate: bool) -> R<()> {
-        let m = self.access(p, false, true, true)?;
-        let n = at.checked_add(b.len()).ok_or("OverflowError")?;
+    fn space_for(&self, p: &str) -> usize {
         let other: usize = self
             .files
             .iter()
             .filter(|(k, _)| k.as_str() != p)
             .map(|(_, x)| x.1.len())
             .sum();
-        limited(other.saturating_add(n), MAX)?;
+        MAX.saturating_sub(other)
+    }
+    fn write(&mut self, p: &str, b: &[u8], at: usize, truncate: bool) -> R<()> {
+        let m = self.access(p, false, true, true)?;
+        let n = at.checked_add(b.len()).ok_or("OverflowError")?;
+        limited(n, self.space_for(p))?;
         if !self.files.contains_key(p) {
             limited(self.files.len() + 1, 4096)?;
             if !self.removed.contains(p) {
                 self.created.insert(p.into());
             }
         }
-        let dst = &mut self.files.entry(p.into()).or_insert((m, Vec::new())).1;
+        let dest = &mut self
+            .files
+            .entry(p.into())
+            .or_insert_with(|| (m, Rc::default()))
+            .1;
+        if truncate && Rc::strong_count(dest) > 1 {
+            *dest = Rc::default();
+        }
+        let dst = Rc::make_mut(dest);
         if truncate {
             dst.clear()
         }
@@ -259,7 +266,7 @@ impl Fs {
         self.removed.remove(p);
         Ok(())
     }
-    fn finish(&mut self, result: R<i32>) -> Vec<u8> {
+    fn finish(&mut self, result: R<i32>, retain: bool) -> NativeResponse {
         self.created.clear();
         let status = match result {
             Ok(n) => n,
@@ -273,157 +280,34 @@ impl Fs {
         let writes = core::mem::take(&mut self.dirty)
             .into_iter()
             .filter_map(|p| {
-                self.files.get(&p).map(|(mode, b)| {
-                    (
-                        p,
-                        WireFile {
-                            mode: *mode,
-                            data_b64: B64.encode(b),
-                        },
-                    )
-                })
+                // Only retained sessions still need the written bytes after delivery.
+                let (mode, data) = if retain {
+                    self.files.get(&p).cloned()
+                } else {
+                    self.files.remove(&p)
+                }?;
+                Some((
+                    p,
+                    NativeFile {
+                        mode,
+                        data: Rc::unwrap_or_clone(data),
+                    },
+                ))
             })
             .collect();
-        serde_json::to_vec(&Response {
+        NativeResponse {
             v: 1,
             status,
-            stdout_b64: B64.encode(core::mem::take(&mut self.out)),
-            stderr_b64: B64.encode(core::mem::take(&mut self.err)),
+            stdout: core::mem::take(&mut self.out),
+            stderr: core::mem::take(&mut self.err),
             writes,
             mkdirs: core::mem::take(&mut self.new_dirs),
             removes: core::mem::take(&mut self.removed)
                 .into_iter()
                 .rev()
                 .collect(),
-        })
-        .unwrap_or_default()
-    }
-}
-/// Run one isolated process. No shared mutable interpreter state.
-pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
-    invoke_with_cancel(request, &|| false)
-}
-pub fn invoke_with_cancel(request: &[u8], cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
-    invoke_timed(request, cancelled, None)
-}
-/// A timer belongs to the calling activity. No clock is invented when it is absent.
-pub fn invoke_timed(
-    request: &[u8],
-    cancelled: &dyn Fn() -> bool,
-    timer: Option<&dyn Timer>,
-) -> Option<Vec<u8>> {
-    invoke_in_process(request, cancelled, timer, None)
-}
-
-/// A process owner can supply the native command's own identifier. It is
-/// never read from argv, the environment or a script. No other process
-/// becomes visible or signalable through this entry.
-pub fn invoke_in_process(
-    request: &[u8],
-    cancelled: &dyn Fn() -> bool,
-    timer: Option<&dyn Timer>,
-    pid: Option<core::num::NonZeroU32>,
-) -> Option<Vec<u8>> {
-    let mut fs = Fs::default();
-    let parsed = (request.len() <= MAX * 2)
-        .then(|| serde_json::from_slice::<Request>(request).ok())
-        .flatten();
-    let Some(mut r) = parsed.filter(|r| !r.argv.is_empty() && r.argv.len() <= 1024) else {
-        return Some(fs.finish(Err("invalid v1 request".into())));
-    };
-    let argv = core::mem::take(&mut r.argv);
-    let cmd = argv[0].rsplit('/').next().unwrap_or_default();
-    if !matches!(cmd, "python" | "python3" | "pip" | "pip3") {
-        return None;
-    }
-    let mut vm = Vm::new(fs, cancelled);
-    vm.timer = timer;
-    vm.pid = pid;
-    let result = vm.fs.init(r).and_then(|_| vm.main(&argv));
-    let result = if vm.interrupted && result.as_ref().ok() != Some(&130) {
-        Err("KeyboardInterrupt".into())
-    } else {
-        result
-    };
-    let mut fs = vm.fs;
-    let result = if result.as_ref().err().map(String::as_str) == Some("KeyboardInterrupt") {
-        let _ = push(&mut fs.err, b"KeyboardInterrupt\n");
-        Ok(130)
-    } else {
-        result
-    };
-    Some(fs.finish(result))
-}
-
-/// An explicitly owned interactive interpreter. The embedding workspace holds
-/// this handle across input cells. A fresh handle has no access to earlier
-/// sessions. File changes are retained, but only new deltas are emitted.
-pub struct Interpreter<'a> {
-    vm: Vm<'a>,
-    closed: bool,
-}
-impl<'a> Interpreter<'a> {
-    /// Open with the v1 workspace and a single python or python3 argv entry.
-    pub fn new(
-        request: &[u8],
-        cancelled: &'a dyn Fn() -> bool,
-        timer: Option<&'a dyn Timer>,
-    ) -> Result<Self, String> {
-        limited(request.len(), MAX * 2)?;
-        let r: Request = serde_json::from_slice(request).map_err(|_| "invalid v1 request")?;
-        if r.argv.len() != 1 || !matches!(r.argv[0].rsplit('/').next(), Some("python" | "python3"))
-        {
-            return Err("expected a Python session".into());
         }
-        let mut vm = Vm::new(Fs::default(), cancelled);
-        vm.fs.init(r)?;
-        vm.timer = timer;
-        vm.argv.push(String::new());
-        vm.define("__name__", V::text("__main__"));
-        Ok(Self { vm, closed: false })
-    }
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-    /// Run a complete cell, echoing top-level expression results. stdin is
-    /// appended to any unread input. The instruction and arena budgets cover
-    /// the entire session, including parsed code retained by functions.
-    pub fn execute(&mut self, code: &str, stdin: &[u8]) -> Vec<u8> {
-        let vm = &mut self.vm;
-        let result = (|| -> R<i32> {
-            if self.closed {
-                return Err("RuntimeError: session closed".into());
-            }
-            limited(vm.fs.input.len().saturating_add(stdin.len()), MAX)?;
-            vm.charge(code.len().saturating_mul(8).saturating_add(stdin.len()))?;
-            vm.fs.input.extend_from_slice(stdin);
-            vm.tick()?;
-            let block = syntax::parse(code)?;
-            for st in block.iter() {
-                if let syntax::Stmt::Eval(e) = st {
-                    let v = vm.eval(e)?;
-                    vm.display_result(v)?;
-                } else if !matches!(vm.block(core::slice::from_ref(st))?, Flow::Next) {
-                    return Err("SyntaxError: unexpected flow".into());
-                }
-            }
-            Ok(0)
-        })();
-        let result = match result {
-            _ if vm.interrupted => {
-                self.closed = true;
-                let _ = push(&mut vm.fs.err, b"KeyboardInterrupt\n");
-                Ok(130)
-            }
-            Err(e) if e.starts_with("SystemExit: ") => {
-                self.closed = true;
-                e[12..]
-                    .parse::<i32>()
-                    .map(|v| v & 255)
-                    .map_err(|_| e[12..].into())
-            }
-            other => other,
-        };
-        vm.fs.finish(result)
     }
 }
+#[cfg(test)]
+mod runtime_tests;

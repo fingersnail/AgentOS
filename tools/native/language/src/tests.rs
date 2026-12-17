@@ -328,8 +328,12 @@ fn wheel_failures_are_atomic() {
         assert_eq!(o["mkdirs"], json!({}))
     }
     let mut fs = Fs::default();
-    fs.init(serde_json::from_value(request(&["pip"])).unwrap())
-        .unwrap();
+    fs.init(NativeRequest {
+        v: 1,
+        cwd: "/app".into(),
+        ..Default::default()
+    })
+    .unwrap();
     let files = BTreeMap::from([("foo".into(), vec![]), ("foo/pkg.py".into(), vec![])]);
     assert!(fs.install("/app/libs", files).is_err());
     assert!(fs.dirty.is_empty() && fs.new_dirs.is_empty())

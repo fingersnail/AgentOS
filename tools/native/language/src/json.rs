@@ -2,6 +2,7 @@
 //! sees a dict changes both iteration order and later dumps.
 use super::*;
 use V::*;
+use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 struct Seed<'a, 'b>(&'a mut Vm<'b>, usize);
 impl<'de> DeserializeSeed<'de> for Seed<'_, '_> {

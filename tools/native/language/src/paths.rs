@@ -85,8 +85,11 @@ impl Fs {
         if p == "/" || child(&self.cwd, p).is_some() {
             return Err("PermissionError: active directory".into());
         }
+        if self.pinned(p) {
+            return Err("PermissionError: immutable snapshot".into());
+        }
         let is_dir = self.dirs.contains_key(p);
-        if !is_dir && !self.files.contains_key(p) {
+        if !is_dir && !self.is_file(p) {
             return Err("FileNotFoundError".into());
         }
         if self.dirs[parent(p)] & 0o300 != 0o300 {
@@ -99,6 +102,7 @@ impl Fs {
             if self
                 .files
                 .keys()
+                .chain(self.snapshot.iter().map(|s| &s.path))
                 .chain(self.dirs.keys())
                 .any(|k| parent(k) == p)
             {
@@ -122,7 +126,7 @@ impl Fs {
     }
     fn tree(&self, p: &str) -> R<Vec<String>> {
         if !self.dirs.contains_key(p) {
-            return Err(if self.files.contains_key(p) {
+            return Err(if self.is_file(p) {
                 "NotADirectoryError"
             } else {
                 "FileNotFoundError"
@@ -141,12 +145,24 @@ impl Fs {
             }
         }
         names.extend(self.files.keys().filter(|k| child(k, p).is_some()).cloned());
+        if let Some(s) = &self.snapshot
+            && child(&s.path, p).is_some()
+        {
+            names.push(s.path.clone());
+        }
         names.sort_unstable();
         Ok(names)
     }
     fn rmtree(&mut self, p: &str) -> R<()> {
         if child(&self.cwd, p).is_some() {
             return Err("PermissionError: active directory".into());
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| child(&s.path, p).is_some())
+        {
+            return Err("PermissionError: immutable snapshot".into());
         }
         for k in self.tree(p)?.into_iter().rev() {
             self.unlink(&k, self.dirs.contains_key(&k))?
@@ -157,7 +173,7 @@ impl Fs {
         let mut d = p;
         let mut stack = vec![];
         while !self.dirs.contains_key(d) {
-            if self.files.contains_key(d) {
+            if self.is_file(d) {
                 return Err("FileExistsError".into());
             }
             if self.removed.contains(d) {
@@ -217,6 +233,9 @@ impl Vm<'_> {
                 }
             }
             "os.chmod" if a.len() == 2 && kw.is_empty() => {
+                if self.fs.pinned(&p) {
+                    return Err("PermissionError: immutable snapshot".into());
+                }
                 let m = mode(&a[1])?;
                 if let Some(f) = self.fs.files.get_mut(&p) {
                     if f.0 & 0o200 == 0 && !self.fs.created.contains(&p) {
@@ -322,8 +341,8 @@ impl Vm<'_> {
                 I(b.len() as i64)
             }
             ("is_dir", []) => B(self.fs.dirs.contains_key(&p)),
-            ("is_file", []) => B(self.fs.files.contains_key(&p)),
-            ("exists", []) => B(self.fs.files.contains_key(&p) || self.fs.dirs.contains_key(&p)),
+            ("is_file", []) => B(self.fs.is_file(&p)),
+            ("exists", []) => B(self.fs.is_file(&p) || self.fs.dirs.contains_key(&p)),
             ("resolve", []) => lexical(&p)?,
             ("rglob", [S(pattern)])
                 if pattern.as_ref() == "*"

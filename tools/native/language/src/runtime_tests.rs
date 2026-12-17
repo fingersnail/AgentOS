@@ -1,0 +1,458 @@
+use super::*;
+use core::{cell::Cell, num::NonZeroU32};
+
+fn request(argv: &[&str]) -> NativeRequest {
+    NativeRequest {
+        v: 1,
+        cwd: "/work".into(),
+        argv: argv.iter().map(|s| (*s).into()).collect(),
+        ..Default::default()
+    }
+}
+fn run(code: &str) -> NativeResponse {
+    invoke_native(request(&["python3", "-c", code]), Context::default()).unwrap()
+}
+fn ok(r: NativeResponse) -> NativeResponse {
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    r
+}
+
+#[test]
+fn raw_entry_ownership_and_offline_policy() {
+    for name in ["python", "/bin/python3", "pip", "pip3"] {
+        assert!(owns(name));
+    }
+    for name in ["python3.13", "/usr/bin/pipx", "other"] {
+        assert!(!owns(name));
+        assert!(invoke_native(request(&[name]), Context::default()).is_none());
+    }
+    let mut bad = request(&["python"]);
+    bad.v = 2;
+    assert_eq!(invoke_native(bad, Context::default()).unwrap().status, 1);
+    assert_eq!(
+        invoke_native(request(&[]), Context::default())
+            .unwrap()
+            .status,
+        1
+    );
+    let mut opts = request(&[
+        "python3",
+        "-uES",
+        "-m",
+        "pip",
+        "install",
+        "-f",
+        "wheels",
+        "distro==1.1",
+    ]);
+    opts.env.insert("PIP_TARGET".into(), "dest".into());
+    let plan = wheel_plan(pip_args(&opts.argv).unwrap(), &opts.env).unwrap();
+    assert_eq!((plan.dest, plan.links), ("dest", "wheels"));
+    assert!(plan.matches("distro-1.1-py3-none-any.whl"));
+    assert!(!plan.matches("distro-1.2-py3-none-any.whl"));
+    assert!(!plan.matches("distro-1.1-cp310-abi3-linux.whl"));
+    assert_eq!(
+        pip_args(&request(&["pip3", "install", "thing"]).argv).unwrap(),
+        ["install", "thing"]
+    );
+    assert!(pip_args(&request(&["python", "--", "-m", "pip"]).argv).is_none());
+    assert_eq!(invoke_native(opts, Context::default()).unwrap().status, 1);
+}
+#[test]
+fn same_process_identity_file_delta_and_exit_across_entries() {
+    let source = "import os,sys\nprint(os.getpid(),input())\nopen('out','wb').write(b'\\x00\\xff')\nsys.exit(261)";
+    let mut r = request(&["/bin/python3", "script.py"]);
+    r.stdin = b"testing\n".to_vec();
+    r.files.insert(
+        "/work/script.py".into(),
+        NativeFile {
+            data: source.as_bytes().to_vec(),
+            mode: 0o400,
+        },
+    );
+    let ctx = Context {
+        pid: NonZeroU32::new(421),
+        ..Default::default()
+    };
+    let direct = invoke_native(r, ctx.clone()).unwrap();
+    assert_eq!(
+        direct.status,
+        5,
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert_eq!(direct.stdout, b"421 testing\n");
+    assert_eq!(direct.writes["/work/out"].data, [0, 255]);
+    let mut session = Interpreter::new_native(request(&["python"]), ctx).unwrap();
+    let cell = session.execute_native(
+        &source.replace("open('out','wb').write", "n=open('out','wb').write"),
+        b"testing\n",
+    );
+    assert_eq!(cell, direct);
+    assert!(session.is_closed());
+    assert_eq!(session.execute_native("print(1)", b"").status, 1);
+    let mut r = request(&["python3", "-c", "pass"]);
+    r.stdin = vec![0; MAX];
+    r.files.insert(
+        "/work/z".into(),
+        NativeFile {
+            data: vec![1],
+            mode: 0o600,
+        },
+    );
+    assert!(
+        invoke_native(r, Context::default())
+            .unwrap()
+            .stderr
+            .starts_with(b"MemoryError")
+    );
+}
+fn sample(n: usize) -> NativeFile {
+    let mut reply = ok(run(&format!(
+        "import sqlite3
+d=sqlite3.connect('sample')
+d.execute('create table t(id integer primary key,v text)')
+c=d.cursor()
+for i in range({n}):
+    c.execute('insert into t values(?,?)',(i,str(i)*45))
+d.commit()"
+    )));
+    reply.writes.remove("/work/sample").unwrap()
+}
+struct Source {
+    data: Vec<u8>,
+    reads: Cell<usize>,
+    bytes: Cell<usize>,
+    fail: Cell<bool>,
+}
+impl Pages for Source {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn read_exact_at(&self, off: u64, dst: &mut [u8]) -> R<()> {
+        if self.fail.get() {
+            return Err("unavailable".into());
+        }
+        self.reads.set(self.reads.get() + 1);
+        self.bytes.set(self.bytes.get() + dst.len());
+        dst.copy_from_slice(&self.data[off as usize..off as usize + dst.len()]);
+        Ok(())
+    }
+}
+fn pages() -> Rc<Source> {
+    Rc::new(Source {
+        data: sample(600).data,
+        reads: Cell::new(0),
+        bytes: Cell::new(0),
+        fail: Cell::new(false),
+    })
+}
+fn snapshot(src: &Rc<Source>, mode: u16) -> Snapshot {
+    Snapshot {
+        path: "/work/db".into(),
+        mode,
+        pages: src.clone(),
+    }
+}
+#[test]
+fn fixed_pages_are_sparse_and_never_writable_even_with_write_bit() {
+    let src = pages();
+    let ctx = Context {
+        snapshot: Some(snapshot(&src, 0o600)),
+        ..Default::default()
+    };
+    let mut s = Interpreter::new_native(request(&["python"]), ctx.clone()).unwrap();
+    assert_eq!(src.bytes.get(), 0);
+    let r=ok(s.execute_native("import sqlite3\nd=sqlite3.connect('db')\nprint(d.execute('select id from t where id=500').fetchone())",b""));
+    assert_eq!(r.stdout, b"(500,)\n");
+    assert!(src.bytes.get() > 0 && src.bytes.get() < src.data.len());
+    let r=ok(s.execute_native("b=sqlite3.connect('db')\nprint(b.execute('select count(*) from t').fetchone())\nb.commit()",b""));
+    assert_eq!(r.stdout, b"(600,)\n");
+    assert!(r.writes.is_empty());
+    for rejected in [
+        "d.execute('delete from t')",
+        "open('db','w')",
+        "import os; os.remove('db')",
+        "import os; os.mkdir('db')",
+        "import os; os.chmod('db',511)",
+    ] {
+        let r = s.execute_native(rejected, b"");
+        assert_ne!(r.status, 0, "{rejected}");
+        assert!(r.writes.is_empty() && r.removes.is_empty() && r.mkdirs.is_empty());
+    }
+    let mut collision = request(&["python", "-c", "pass"]);
+    collision
+        .files
+        .insert("/work/db".into(), NativeFile::default());
+    assert_eq!(invoke_native(collision, ctx.clone()).unwrap().status, 1);
+    let q = request(&["python", "-c", "import sqlite3; sqlite3.connect('db')"]);
+    let no_read = Context {
+        snapshot: Some(snapshot(&src, 0o200)),
+        ..Default::default()
+    };
+    assert!(
+        invoke_native(q.clone(), no_read)
+            .unwrap()
+            .stderr
+            .starts_with(b"PermissionError")
+    );
+    assert_eq!(s.execute_native("import sys; sys.exit(0)", b"").status, 0);
+    assert_eq!(Rc::strong_count(&src), 2); // test fixture and context only
+    src.fail.set(true);
+    assert!(
+        invoke_native(q, ctx)
+            .unwrap()
+            .stderr
+            .starts_with(b"OperationalError")
+    );
+}
+#[test]
+fn engine_cancel_aborts_before_python_fetch_and_preserves_earlier_deltas() {
+    let src = pages();
+    let cancel = || src.bytes.get() > 16 * 1024;
+    let q = request(&[
+        "python3",
+        "-c",
+        "import sqlite3\nopen('before','w').write('ok')\nd=sqlite3.connect('db')\nc=d.execute('select count(*) from t a,t b where a.id < b.id')\nprint('after')",
+    ]);
+    let r = invoke_native(
+        q,
+        Context {
+            snapshot: Some(snapshot(&src, 0o400)),
+            cancelled: &cancel,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130, "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(r.stdout.is_empty());
+    assert_eq!(r.stderr, b"KeyboardInterrupt\n");
+    assert_eq!(r.writes.len(), 1);
+    assert_eq!(r.writes["/work/before"].data, b"ok");
+    assert!(
+        src.bytes.get() < src.data.len(),
+        "query read {} of {}",
+        src.bytes.get(),
+        src.data.len()
+    );
+}
+#[test]
+fn independent_cursors_discard_unfetched_rows_and_reject_expired_handles() {
+    let r = ok(run("import sqlite3
+d=sqlite3.connect(':memory:')
+a=d.execute('select 1 union all select 2 union all select 3')
+b=d.execute('select 7 union all select 8')
+print(a.fetchmany(2),b.fetchone(),a.fetchone(),a.fetchone(),b.fetchall())
+a.execute('select 4')
+try:
+    a.execute('select * from missing')
+except Exception:
+    print(a.fetchone())
+a.close()
+d.close()
+try:
+    b.fetchone()
+except Exception:
+    print('closed')"));
+    assert_eq!(
+        r.stdout,
+        b"[(1,), (2,)] (7,) (3,) None [(8,)]\nNone\nclosed\n"
+    );
+}
+#[test]
+fn database_cells_commit_rollback_and_exception_are_isolated() {
+    let mut req = request(&["python3"]);
+    req.files.insert("/work/db".into(), sample(3));
+    let mut s = Interpreter::new_native(req.clone(), Context::default()).unwrap();
+    let start = "import sqlite3\nd=sqlite3.connect('db')";
+    let count = "print(d.execute('select count(*) from t').fetchone()[0])";
+    let r = ok(s.execute_native(
+        &format!("{start}\nc=d.execute('delete from t where id=1')"),
+        b"",
+    ));
+    assert!(r.writes.is_empty());
+    assert_eq!(ok(s.execute_native(count, b"")).stdout, b"2\n");
+    assert_eq!(
+        ok(s.execute_native(&format!("d.rollback()\n{count}"), b"")).stdout,
+        b"3\n"
+    );
+    let failed=s.execute_native("c=d.execute('delete from t where id=1')\nd.commit()\nc=d.execute('delete from t')\nraise ValueError('failed')",b"");
+    assert_eq!(failed.status, 1);
+    assert!(failed.stderr.starts_with(b"ValueError"));
+    assert_eq!(failed.writes.len(), 1);
+    let check = format!("{start}\n{count}");
+    req.argv.extend(["-c".into(), check]);
+    assert_eq!(
+        ok(invoke_native(req.clone(), Context::default()).unwrap()).stdout,
+        b"3\n"
+    );
+    req.files = failed.writes;
+    assert_eq!(
+        ok(invoke_native(req, Context::default()).unwrap()).stdout,
+        b"2\n"
+    );
+    assert!(ok(s.execute_native("d.close()", b"")).writes.is_empty());
+    assert_eq!(
+        ok(s.execute_native(
+            "d=sqlite3.connect('db')\nprint(d.execute('select count(*) from t').fetchone()[0])",
+            b""
+        ))
+        .stdout,
+        b"2\n"
+    );
+}
+#[test]
+fn rejected_publication_discards_private_commit_and_unread_cursor() {
+    let db = sample(2);
+    let mut req = request(&["python"]);
+    req.files.insert(
+        "/work/pad".into(),
+        NativeFile {
+            data: vec![0; MAX - db.data.len()],
+            mode: 0o400,
+        },
+    );
+    req.files.insert("/work/db".into(), db);
+    let mut s = Interpreter::new_native(req, Context::default()).unwrap();
+    let r=s.execute_native("import sqlite3\nd=sqlite3.connect('db')\nc=d.execute('insert into t values(?,?)',(22,'x'*25000))\nr=d.execute('select * from t')\nd.commit()",b"");
+    assert!(
+        r.stderr.starts_with(b"MemoryError"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(r.writes.is_empty());
+    assert_eq!(s.execute_native("r.fetchone()", b"").status, 1);
+    assert_eq!(
+        ok(s.execute_native(
+            "d=sqlite3.connect('db')\nprint(d.execute('select count(*) from t').fetchone())",
+            b""
+        ))
+        .stdout,
+        b"(2,)\n"
+    );
+}
+
+#[test]
+fn cursor_budget_tracks_only_outstanding_rows_and_tuple_conversions() {
+    let mut fs = Fs::default();
+    let mut q = request(&["python"]);
+    q.files.insert("/work/sample".into(), sample(260));
+    fs.init(q).unwrap();
+    let mut vm = Vm::new(fs, &|| false);
+    let db = vm
+        .connect("sqlite3.connect", vec![V::text("sample")], Kw::new())
+        .unwrap()
+        .id()
+        .unwrap();
+    let c = vm
+        .sql_method(db, "cursor", vec![], Kw::new())
+        .unwrap()
+        .id()
+        .unwrap();
+    let query = || vec![V::text("select id,v from t")];
+    let base = vm.budget;
+    let entries = vm.arena.len();
+    for _ in 0..5 {
+        vm.sql_method(c, "execute", query(), Kw::new()).unwrap();
+        assert_eq!(vm.arena.len(), entries);
+    }
+    let cost = base - vm.budget;
+    assert!(cost >= 260 * 45);
+    vm.sql_method(c, "fetchone", vec![], Kw::new()).unwrap();
+    assert_eq!(vm.arena.len(), entries + 1);
+    vm.sql_method(c, "close", vec![], Kw::new()).unwrap();
+    assert!(base - vm.budget < cost / 4);
+    vm.budget = cost - 1;
+    let error = vm
+        .sql_method(db, "execute", query(), Kw::new())
+        .err()
+        .unwrap();
+    assert!(error.starts_with("MemoryError"));
+    assert_eq!(vm.budget, cost - 1);
+    let other = vm
+        .sql_method(db, "execute", vec![V::text("select 12")], Kw::new())
+        .unwrap();
+    assert!(
+        vm.sql_method(other.id().unwrap(), "fetchone", vec![], Kw::new())
+            .is_ok()
+    );
+}
+
+#[test]
+fn context_transactions_and_conflicting_writes() {
+    let r = ok(run("import sqlite3
+c=sqlite3.connect('test.db')
+c.execute('create table a(k integer primary key)')
+with c as d:
+    d.execute('insert into a values(4)')
+try:
+    with c:
+        c.execute('insert into a values(5)')
+        c.execute('insert into a values(4)')
+except Exception:
+    print(c.execute('select * from a').fetchall())
+c.close()"));
+    assert_eq!(r.stdout, b"[(4,)]\n");
+    let mut q = request(&[
+        "python",
+        "-c",
+        "import sqlite3
+c=sqlite3.connect('test.db')
+c.execute('insert into a values(7)')
+open('test.db','wb').write(b'external')
+c.commit()",
+    ]);
+    q.files = r.writes;
+    let err = invoke_native(q, Context::default()).unwrap();
+    assert_eq!(err.status, 1);
+    assert_eq!(err.writes["/work/test.db"].data, b"external");
+}
+#[test]
+fn native_session_interrupt_rolls_back_and_closes_once() {
+    let cancel = Cell::new(false);
+    let cb = || cancel.get();
+    let ctx = Context {
+        cancelled: &cb,
+        ..Default::default()
+    };
+    let mut i = Interpreter::new_native(request(&["python3"]), ctx).unwrap();
+    let r=ok(i.execute_native("import sqlite3\nd=sqlite3.connect('sample')\nc=d.execute('create table x(v text)')\nc=d.execute(\"insert into x values('pending')\")",b""));
+    cancel.set(true);
+    let stop = i.execute_native("d.commit()", b"");
+    assert_eq!(stop.status, 130);
+    assert!(stop.writes.is_empty() && i.is_closed());
+    assert_eq!(i.execute_native("d.commit()", b"").status, 1);
+    let mut q = request(&[
+        "python",
+        "-c",
+        "import sqlite3\nprint(sqlite3.connect('sample').execute('select count(*) from x').fetchone())",
+    ]);
+    q.files = r.writes;
+    assert_eq!(
+        ok(invoke_native(q, Context::default()).unwrap()).stdout,
+        b"(0,)\n"
+    );
+}
+
+#[test]
+fn cancelled_header_prevents_schema_read_and_any_later_side_effects() {
+    let src = pages();
+    let cancel = || src.reads.get() > 0;
+    let q = request(&[
+        "python",
+        "-c",
+        "import sqlite3; sqlite3.connect('db'); open('late','w')",
+    ]);
+    let r = invoke_native(
+        q,
+        Context {
+            snapshot: Some(snapshot(&src, 0o400)),
+            cancelled: &cancel,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130);
+    assert!(r.writes.is_empty());
+    assert_eq!(src.reads.get(), 1);
+}
