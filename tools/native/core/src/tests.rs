@@ -1,6 +1,27 @@
 use super::*;
 use serde_json::{Value, json};
 #[test]
+fn data_package_processes_binary_pipes_and_edits() {
+    let result = sh(
+        "printf 'x\\nY\\nxy\\n' > values; sed -i 's/x/X/g' values; grep -n X values | tail -1 | tr a-z A-Z",
+    );
+    assert_eq!(result["stdout_b64"], B64.encode("3:XY\n"), "{result}");
+    assert_eq!(
+        result["writes"]["/w/values"]["data_b64"],
+        B64.encode("X\nY\nXy\n")
+    );
+    assert_eq!(sh("grep -n missing start")["status"], 1);
+}
+#[test]
+fn proof_package_checks_native_objects_and_rejects_false_claims() {
+    let ok = sh("echo 'Goal 7 = 7. Proof. reflexivity. Qed.' > num.v; coqc num.v && coqchk num.vo");
+    assert_eq!(ok["status"], 0, "{ok}");
+    assert_eq!(ok["writes"]["/w/num.vo"]["mode"], 420);
+    let bad = sh("echo 'Goal 7 = 6. Proof. reflexivity. Qed.' > num.v; coqc num.v");
+    assert_ne!(bad["status"], 0);
+    assert!(bad["writes"].get("/w/num.vo").is_none());
+}
+#[test]
 fn language_package_runs_through_dispatch_and_shell() {
     let src = "print(open('source').read().strip())";
     let mut r = json!({"v":1,"cwd":"/w","argv":["python3","-B","-c",src],

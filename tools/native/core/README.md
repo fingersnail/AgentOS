@@ -76,3 +76,8 @@ and byte limits, then validates deltas against the current workspace. It does
 not scan the directory tree. Dynamically constructed input paths and transitive
 imports absent from this sparse view can still fail. The Python implementation
 is a subset and package installation reports an error.
+
+The [build package](../build/README.md) owns coqc and coqchk for the
+documented natural number fragment and recheckable native proof objects.
+The [data package](../data/README.md) provides filters, search and edits.
+Each package owns its commands once. No fallback interpreter is invoked.

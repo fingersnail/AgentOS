@@ -52,9 +52,6 @@ pub(super) fn owns(cmd: &str) -> bool {
             | ":"
             | "exit"
             | "cat"
-            | "tr"
-            | "head"
-            | "sed"
             | "chmod"
             | "ls"
             | "mkdir"
@@ -549,7 +546,6 @@ impl Context<'_> {
                     }
                 }
             }
-            "head" | "tr" | "sed" => return self.filter(name, a, stdin),
             "write_file" => {
                 let [path, text] = a else {
                     return Err("expected path and text".into());

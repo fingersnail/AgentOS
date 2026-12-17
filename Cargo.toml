@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["agents/*", "components/*", "iface/*", "runtime/*", "base", "base/assembly", "base/stream-entry", "kernel", "tools/native/core", "tools/native/language"]
+members = ["agents/*", "components/*", "iface/*", "runtime/*", "base", "base/assembly", "base/stream-entry", "kernel",
+    "tools/native/core", "tools/native/language", "tools/native/build", "tools/native/data"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +11,8 @@ publish = false
 [workspace.dependencies]
 wagent-native-core = { path = "tools/native/core" }
 wagent-native-language = { path = "tools/native/language" }
+wagent-native-build = { path = "tools/native/build" }
+wagent-native-data = { path = "tools/native/data" }
 operation-order = { path = "runtime/operation-order" }
 agent-assembly = { path = "base/assembly" }
 iface-object = { path = "iface/object" }

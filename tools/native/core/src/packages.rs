@@ -9,6 +9,10 @@ type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
 pub(super) fn package(name: &str) -> Option<Package> {
     match name {
         "python" | "python3" | "pip" | "pip3" => Some(wagent_native_language::invoke_with_cancel),
+        "coqc" | "coqchk" => Some(wagent_native_build::invoke_with_cancel),
+        name if wagent_native_data::owns(name) => {
+            Some(|request, _| wagent_native_data::invoke(request))
+        }
         _ => None,
     }
 }

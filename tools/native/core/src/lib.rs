@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 mod clock;
 mod commands;
 mod files;
-mod filters;
 mod image;
 mod inputs;
 mod packages;
