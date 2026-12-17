@@ -161,7 +161,9 @@ file operations and module names. The v1 bridge checks search, owner permissions
 and byte limits, then validates deltas against the current workspace. It does
 not scan the directory tree. Literal import hints follow regular packages,
 relative modules and package entry points in the interpreter's search order,
-including `-S` and `-E`. A cyclic import loads each source into the adapter
+including grouped options such as `-BuSE`. With `-i` the startup input and
+finite console transcript share the same sparse view and lookup limits.
+A cyclic import loads each source into the adapter
 once. The limits are 128 sources, 4096 module path probes and 256 hints.
 Literal `Path` roots and slash joins can use up to 128 named paths and
 32 components per expression. Each file lookup still uses the worker's

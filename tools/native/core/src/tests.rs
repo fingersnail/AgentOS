@@ -180,6 +180,14 @@ fn interactive_interpreter_keeps_state_on_its_input_pipe() {
     assert_eq!(out["status"], 0, "{out}");
 }
 #[test]
+fn console_and_startup_code_share_sparse_inputs_after_combined_flags() {
+    let out = sh(r#"printf 41 > seed; echo 'value=1' > extra.py
+printf 'import extra\nprint(n+extra.value)\n' | python3 -Biuq -c 'n=int(open("seed").read())' 2>prompts
+printf 'print(open("seed").read())\n' | python3 -iq 2>>prompts"#);
+    assert_eq!(out["status"], 0, "{out}");
+    assert_eq!(out["stdout_b64"], B64.encode("42\n41\n"), "{out}");
+}
+#[test]
 fn typed_paths_from_templates_and_dictionaries_are_sparse() {
     let r = json!({"v":1,"cwd":"/w","argv":["python3","-c",
         "source = {'value':'/d/config.txt'}\nk = 'blue'\nprint(open(source['value']).read(),open(f'/d/color_{k}.txt').read())"],

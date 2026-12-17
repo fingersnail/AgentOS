@@ -277,8 +277,6 @@ impl Context<'_> {
         };
         if matches!(name, "pip" | "pip3") {
             self.wheel_inputs(&argv[1..], &mut paths)?;
-        } else if python && matches!(&argv[1..],[m,p,..] if m=="-m" && p=="pip") {
-            self.wheel_inputs(&argv[3..], &mut paths)?;
         }
         if matches!(name, "vim" | "nvim") {
             for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]

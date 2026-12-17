@@ -123,12 +123,19 @@ impl Context<'_> {
         paths: &mut BTreeSet<String>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut args = argv[1..].iter().map(String::as_str).peekable();
-        let (mut site, mut use_env) = (true, true);
+        let (mut site, mut use_env, mut interactive) = (true, true, false);
+        // Scan the same startup options as the interpreter. A grouped flag
+        // must not hide a later script, module or inline command.
         while let Some(opt) = args.peek() {
             match *opt {
-                "-S" => site = false,
-                "-E" => use_env = false,
-                "-B" | "-u" => {}
+                s if s.starts_with('-')
+                    && s.len() > 1
+                    && s[1..].chars().all(|c| "BuSEiq".contains(c)) =>
+                {
+                    site &= !s.contains('S');
+                    use_env &= !s.contains('E');
+                    interactive |= s.contains('i');
+                }
                 "--" => {
                     args.next();
                     break;
@@ -163,7 +170,9 @@ impl Context<'_> {
             None | Some("-") => stdin,
             Some("-m") => {
                 let name = args.next().unwrap_or("");
-                if imports.module(self, name)? {
+                if name == "pip" {
+                    self.wheel_inputs(&argv[argv.len() - args.len()..], paths)?;
+                } else if imports.module(self, name)? {
                     imports.module(self, &format!("{name}.__main__"))?;
                 }
                 &[][..]
@@ -171,6 +180,11 @@ impl Context<'_> {
             _ => &[][..],
         };
         self.python_hints(inline, "", paths, &mut imports)?;
+        // With -i, startup and the following console share one interpreter.
+        // The stdin-only form has already accounted for the console above.
+        if interactive && !matches!(main, None | Some("-")) {
+            self.python_hints(stdin, "", paths, &mut imports)?;
+        }
         let mut total = stdin.len();
         while let Some((p, package)) = imports.pending.pop_first() {
             if staged.contains_key(&p) {
