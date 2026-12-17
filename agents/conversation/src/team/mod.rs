@@ -334,6 +334,16 @@ fn mount_desk(
         updates: ThreadLock::new(Vec::new()),
         stamps: ThreadLock::new(BTreeSet::new()),
     });
+    if trace_enabled && desk.audit_tools && model_harness::cli::NATIVE_TOOLS
+        && let Some(cli) = r.get::<Arc<model_harness::cli::CommandLine>>()
+    {
+        let owner = Arc::downgrade(&desk);
+        cli.observe_native_dispatch(Arc::new(move |row| {
+            if let Some(desk) = owner.upgrade() {
+                desk.trace("native-dispatch", || row);
+            }
+        }));
+    }
     let catalog = r.require::<Arc<dyn Builtins>>().as_ref();
     for spec in [&display::PUBLISH, &display::PROGRESS, &delivery::DECLARE, &delivery::BUFFER, &delivery::SAVE] {
         spec.register(catalog, desk.clone()).map_err(err)?;

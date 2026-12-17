@@ -286,3 +286,16 @@ stack budgets. Python sqlite3 can read one pinned revision for a literal
 connect path to a large or read-only file. Other large files stay subject to
 the normal file limit. A pinned connection cannot commit changes. The SQL
 VM also checks for cancellation while computing between page reads.
+
+## Optional dispatch log
+
+An audited workspace can lend a job its own `DispatchLog`. The log keeps
+the shell's call stack across yields and binds the root to the SHA-256 of
+the original command. Enter and return records identify the parent call,
+resolved package, tool and exit status. They omit argument vectors, input,
+environment and file contents. The root counts towards the 256-call limit.
+An unresolved command has no route. Missing returns and statuses 126 and
+127 receive no implementation credit. The log marks overflow, unfinished
+stacks and untracked background work incomplete. The worker publishes its
+result and cancels the alarm before serializing the log. Auditing is opt-in
+and does not extend deadlines or grant filesystem access.

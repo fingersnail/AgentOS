@@ -1,0 +1,146 @@
+//! A job owns its dispatch stack across scheduler suspensions. A shell
+//! command reserves an entry before PATH lookup and identifies its actual
+//! handler only after resolution. Unresolved calls cannot count as executed.
+use super::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const MAX_CALLS: usize = 256;
+
+#[derive(Default)]
+struct Call {
+    id: usize,
+    parent: Option<usize>,
+    route: &'static str,
+    tool: String,
+    status: Option<i32>,
+}
+
+pub struct DispatchLog {
+    source: String,
+    calls: Vec<Call>,
+    stack: Vec<usize>,
+    // Keep actual return positions, including sibling calls in pipelines.
+    events: Vec<(usize, bool)>,
+    complete: bool,
+}
+
+impl DispatchLog {
+    pub fn new(source: &str) -> Self {
+        let mut log = Self {
+            source: format!("{:x}", Sha256::digest(source.as_bytes())),
+            calls: Vec::new(),
+            stack: Vec::new(),
+            events: Vec::new(),
+            complete: true,
+        };
+        log.enter();
+        log.resolve("bash", "core");
+        log
+    }
+    pub(crate) fn incomplete(&mut self) {
+        self.complete = false;
+    }
+    pub(crate) fn enter(&mut self) {
+        if !self.complete || self.calls.len() >= MAX_CALLS {
+            self.incomplete();
+            return;
+        }
+        let id = self.calls.len();
+        self.calls.push(Call {
+            id,
+            parent: self.stack.last().copied(),
+            ..Default::default()
+        });
+        self.stack.push(id);
+        self.events.push((id, true));
+    }
+    pub(crate) fn resolve(&mut self, tool: &str, route: &'static str) {
+        if self.complete
+            && let Some(&id) = self.stack.last()
+        {
+            self.calls[id].tool = tool.into();
+            self.calls[id].route = route;
+        }
+    }
+    pub(crate) fn finish(&mut self, status: i32) {
+        if self.complete {
+            if let Some(id) = self.stack.pop() {
+                let call = &mut self.calls[id];
+                call.status = Some(status);
+                self.events.push((id, false));
+            } else {
+                self.incomplete();
+            }
+        }
+    }
+    pub fn close(mut self, status: i32) -> Value {
+        self.finish(status);
+        let mut events = Vec::new();
+        for (id, enter) in self.events {
+            let call = &self.calls[id];
+            if !enter {
+                events.push(json!({"kind":"return","id":id,"status":call.status}));
+                continue;
+            }
+            events.push(json!({
+                "kind":"enter", "id":call.id, "parent":call.parent, "attempt":1,
+                "route":call.route, "tool":call.tool, "interface":"workspace",
+                "implemented":!call.route.is_empty() && !matches!(call.status, Some(126 | 127) | None),
+            }));
+        }
+        json!({"command_sha256": self.source, "events": events,
+            "complete": self.complete && self.stack.is_empty()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(src: &str) -> Value {
+        let mut fs = Memory {
+            log: Some(DispatchLog::new(src)),
+            ..Default::default()
+        };
+        fs.dirs.insert("/".into(), 0o755);
+        let script = Script::bash_group(Session::new("/").unwrap(), src).unwrap();
+        let Step::Done(_, output) = script.advance(&mut fs) else {
+            panic!("unexpected suspension")
+        };
+        fs.log.take().unwrap().close(output.status)
+    }
+
+    #[test]
+    fn actual_calls_are_nested_and_skipped_commands_and_private_args_are_absent() {
+        let detail = capture("false && uname; bash -c 'echo private-value | tr a-z A-Z'; true");
+        assert_eq!(detail["complete"], true);
+        let events = detail["events"].as_array().unwrap();
+        let calls = events
+            .iter()
+            .filter(|e| e["kind"] == "enter")
+            .map(|e| (&e["tool"], &e["route"], &e["parent"]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            json!(calls),
+            json!([
+                ["bash", "core", null],
+                ["false", "core", 0],
+                ["bash", "core", 0],
+                ["echo", "core", 2],
+                ["tr", "data", 2],
+                ["true", "core", 0]
+            ])
+        );
+        assert_eq!(events[2]["status"], 1);
+        assert_eq!(events[8]["id"], 2);
+        assert!(!detail.to_string().contains("private-value"));
+        let missing = capture("no_such_command || true");
+        assert_eq!(missing["events"][1]["implemented"], false);
+        assert_eq!(missing["events"][2]["status"], 127);
+        assert!(!missing.to_string().contains("no_such_command"));
+        let full = capture(&"true;".repeat(MAX_CALLS + 1));
+        assert_eq!(full["complete"], false);
+        assert!(full["events"].as_array().unwrap().len() <= MAX_CALLS * 2);
+    }
+}

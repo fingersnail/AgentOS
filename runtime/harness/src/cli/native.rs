@@ -33,6 +33,7 @@ pub(super) struct Shell {
     value: Option<Session>,
 }
 struct View<'a> {
+    audit: Option<&'a mut wagent_native_core::DispatchLog>,
     cli: &'a CommandLine,
     caller: &'a CallContext,
     start: &'a Start,
@@ -184,6 +185,9 @@ impl wagent_native_core::Timer for View<'_> {
     }
 }
 impl Workspace for View<'_> {
+    fn dispatch_log(&mut self) -> Option<&mut wagent_native_core::DispatchLog> {
+        self.audit.as_deref_mut()
+    }
     fn terminal(&self) -> Option<&dyn wagent_native_core::Terminal> {
         (self.signal.is_none() && self.group.terminal()).then_some(self)
     }
@@ -427,6 +431,7 @@ impl CommandLine {
         let mode = command.mode.as_str();
         let cwd = command.cwd.as_str();
         let mut view = View {
+            audit: command.audit.as_deref_mut(),
             cli: self,
             caller: c,
             start,

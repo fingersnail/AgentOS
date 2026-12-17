@@ -51,14 +51,38 @@ function auditEvent(r, ordinal) {
 // Preserve observed ordering separately for each concurrently running input.
 export function toolAudit(records, message, complete) {
   const ordinal = labels(), sequences = new Map();
+  const tickets = new Map(), jobs = [];
+  let valid = complete;
   for (const r of records) {
+    // A worker can finish after its polling response. Join by the OS
+    // ticket, independent of other lanes and the serial flush order.
+    if (r.kind === 'native-dispatch') {
+      tickets.set(r.activity, tickets.has(r.activity) ? null : r);
+      continue;
+    }
     if (!message || r.message !== message || !r.input) continue;
+    if (r.kind === 'tool' && r.tool === 'native_run') jobs.push(r);
     const event = auditEvent(r, ordinal);
     if (!event) continue;
     if (!sequences.has(r.input)) sequences.set(r.input, []);
     sequences.get(r.input).push(event);
   }
-  return {serial_complete: complete, inputs: [...sequences.values()]};
+  const audit = {serial_complete: complete, inputs: [...sequences.values()]};
+  if (tickets.size && jobs.length) {
+    const traces = [];
+    for (const reply of jobs) {
+      const r = tickets.get(reply.native_activity);
+      if (!r || !reply.native_coordinate || !r.complete) {
+        valid = false;
+        continue;
+      }
+      tickets.delete(r.activity);
+      traces.push({coordinate:reply.native_coordinate, activity:r.activity,
+        command_sha256:r.command_sha256, events:r.events});
+    }
+    audit.native_dispatch = {complete:valid, jobs:traces};
+  }
+  return audit;
 }
 
 export function mechanisms(records, message, count, complete) {

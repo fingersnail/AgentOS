@@ -189,6 +189,9 @@ impl Context<'_> {
         options: Option<Options>,
     ) -> Result<Output> {
         let exec = options.is_none();
+        if exec && let Some(log) = self.fs.dispatch_log() {
+            log.resolve("script", "core");
+        }
         let path = self.path(name)?;
         let Some(info) = self.fs.stat(&path)? else {
             return Ok(self.launch_error(127, name, "No such file or directory"));
@@ -201,6 +204,9 @@ impl Context<'_> {
         }
         let bytes = self.read(&path)?;
         if exec && wagent_native_build::is_executable(&bytes) {
+            if let Some(log) = self.fs.dispatch_log() {
+                log.resolve("executable", "build");
+            }
             return self.native_executable(path, bytes, args, stdin.take());
         }
         if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
@@ -286,6 +292,23 @@ impl Context<'_> {
             }
             None => cmd.as_str(),
         };
+        if let Some(log) = self.fs.dispatch_log() {
+            if owns(name) {
+                log.resolve(name, "core");
+            } else if let Some(owner) = packages::package(name) {
+                use packages::Package;
+                log.resolve(
+                    name,
+                    match owner {
+                        Package::Data => "data",
+                        Package::Language => "language",
+                        Package::Build => "build",
+                        #[cfg(test)]
+                        Package::Test(_) => "test",
+                    },
+                );
+            }
+        }
         let mut out = vec![];
         match name {
             "sh" | "bash" => return self.interpreter(cmd, a, stdin),

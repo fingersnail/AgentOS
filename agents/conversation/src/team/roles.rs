@@ -723,6 +723,7 @@ impl Observer for RoleObserver {
                 })
             }
             Notice::Result {
+                id,
                 name,
                 success,
                 values,
@@ -734,6 +735,9 @@ impl Observer for RoleObserver {
                 }
                 self.tool_trace(source, name, Some((success, text)), |row| {
                     tool_audit::outcome(row, name, success, text);
+                    if name == "native_run" && success {
+                        tool_audit::native_coordinate(row, id, text);
+                    }
                 })
             }
             Notice::Finished(text) if self.role == Role::Worker => {

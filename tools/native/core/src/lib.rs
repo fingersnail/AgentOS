@@ -12,6 +12,8 @@ use alloc::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use wagent_native_protocol::{self as protocol, File, Request, Response};
+mod audit;
+pub use audit::DispatchLog;
 mod clock;
 mod commands;
 mod files;
@@ -40,6 +42,11 @@ pub trait Terminal {
     fn publish(&self, part: Output) -> Result<()>;
 }
 pub trait Workspace {
+    /// Optional execution evidence owned by this job. No arguments or file
+    /// contents are recorded, and the CLI never returns this to the program.
+    fn dispatch_log(&mut self) -> Option<&mut DispatchLog> {
+        None
+    }
     fn terminal(&self) -> Option<&dyn Terminal> {
         None
     }
@@ -324,19 +331,28 @@ impl Context<'_> {
         }
         self.left -= 1;
         self.depth += 1;
+        if let Some(log) = self.fs.dispatch_log() {
+            log.enter();
+        }
         let result = self
             .command(argv, stdin, redirect)
             .unwrap_or_else(|e| Output::error(1, e));
         self.depth -= 1;
-        if result.stdout.len() + result.stderr.len() > MAX_BYTES {
+        let result = if result.stdout.len() + result.stderr.len() > MAX_BYTES {
             Output::error(125, "output limit")
         } else {
             result
+        };
+        if let Some(log) = self.fs.dispatch_log() {
+            log.finish(result.status);
         }
+        result
     }
 }
 #[derive(Default)]
 struct Memory<'a> {
+    #[cfg(test)]
+    log: Option<DispatchLog>,
     caps: protocol::Context<'a>,
     files: BTreeMap<String, NativeFile>,
     // Updated when a file is replaced, extended, removed or displaced.
@@ -347,6 +363,10 @@ struct Memory<'a> {
     removed_dirs: alloc::collections::BTreeSet<String>,
 }
 impl Workspace for Memory<'_> {
+    #[cfg(test)]
+    fn dispatch_log(&mut self) -> Option<&mut DispatchLog> {
+        self.log.as_mut()
+    }
     fn timer(&self) -> Option<&dyn Timer> {
         self.caps.timer
     }

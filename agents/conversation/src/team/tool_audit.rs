@@ -64,9 +64,58 @@ pub(super) fn outcome(row: &mut Json, name: &str, success: bool, text: &str) {
     }
 }
 
+/// Retain only numeric gateway coordinates and the kernel ticket. Arbitrary
+/// model-supplied IDs, shell source and user paths stay out of the trace.
+pub(super) fn native_coordinate(row: &mut Json, id: &str, text: &str) {
+    let Some(rest) = id.strip_prefix("file_") else {
+        return;
+    };
+    let mut parts = rest.split('_');
+    let (Some(lane), Some(i), Some(j), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return;
+    };
+    if lane.len() != 32 || !lane.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let (Ok(i), Ok(j), Ok(job)) = (
+        i.parse::<u32>(),
+        j.parse::<u32>(),
+        serde_json::from_str::<Json>(text),
+    ) else {
+        return;
+    };
+    if let Some(activity) = job["activity"].as_str()
+        && activity
+            .strip_prefix("native-job_")
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        row["native_coordinate"] = json!([i, j]);
+        row["native_activity"] = activity.into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_coordinates_retain_only_a_kernel_ticket_and_numeric_indices() {
+        let mut row = json!({});
+        let activity = format!("native-job_{}", "a".repeat(32));
+        let text = json!({"activity":activity, "text":"private"}).to_string();
+        native_coordinate(&mut row, "private", &text);
+        assert_eq!(row, json!({}));
+        let id = format!("file_{}_7_3", "b".repeat(32));
+        native_coordinate(&mut row, &id, &json!({"activity":"private"}).to_string());
+        assert_eq!(row, json!({}));
+        native_coordinate(&mut row, &id, &text);
+        assert_eq!(
+            row,
+            json!({"native_coordinate":[7,3],"native_activity":activity})
+        );
+    }
 
     #[test]
     fn diagnostic_retains_exit_and_argument_shape_without_their_contents() {

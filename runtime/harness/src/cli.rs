@@ -265,7 +265,11 @@ pub struct CommandLine {
     native_sessions: ThreadLock<BTreeMap<ObjectId, native::Shell>>,
     #[cfg(feature = "native-tools")]
     native_jobs: ThreadLock<BTreeMap<ObjectId, native::Job>>,
+    #[cfg(feature = "native-tools")]
+    dispatch_observer: ThreadLock<Option<DispatchObserver>>,
 }
+
+type DispatchObserver = Arc<dyn Fn(Json) + Send + Sync>;
 
 impl CommandLine {
     pub fn install(s: ShellServices) -> Result<Arc<Self>, CallError> {
@@ -293,6 +297,8 @@ impl CommandLine {
             native_sessions: ThreadLock::new(BTreeMap::new()),
             #[cfg(feature = "native-tools")]
             native_jobs: ThreadLock::new(BTreeMap::new()),
+            #[cfg(feature = "native-tools")]
+            dispatch_observer: ThreadLock::new(None),
         });
         service.register_monitor()?;
         for spec in SPECS {
@@ -300,6 +306,13 @@ impl CommandLine {
                 .map_err(error)?;
         }
         Ok(service)
+    }
+    /// Optional guest-side evidence channel. It never changes program replies.
+    pub fn observe_native_dispatch(&self, observer: DispatchObserver) {
+        #[cfg(feature = "native-tools")]
+        self.dispatch_observer.with(|slot| *slot = Some(observer));
+        #[cfg(not(feature = "native-tools"))]
+        let _ = observer;
     }
     pub fn bind_files(&self, files: Arc<dyn iface_harness::BoundFiles>) {
         self.files.call_once(|| files);

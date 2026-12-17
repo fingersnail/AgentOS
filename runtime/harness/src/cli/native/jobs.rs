@@ -7,6 +7,7 @@ use wagent_native_core::Output;
 
 pub(in crate::cli) const TOKEN: &str = "native-job";
 pub(super) struct Command {
+    pub(super) audit: Option<Box<wagent_native_core::DispatchLog>>,
     pub(super) src: String,
     pub(super) cwd: String,
     pub(super) mode: String,
@@ -250,8 +251,13 @@ impl CommandLine {
                 return Err(e);
             }
         };
+        let audit = self
+            .dispatch_observer
+            .with(|slot| slot.is_some())
+            .then(|| Box::new(wagent_native_core::DispatchLog::new(src)));
         let job = Job {
             command: Some(Command {
+                audit,
                 src: src.into(),
                 cwd: cwd.into(),
                 mode: if label.is_some() { "once" } else { mode }.into(),
@@ -536,6 +542,7 @@ impl CommandLine {
         };
         group.close();
         let finished = self.s.clock.now_ns();
+        let status = result.status;
         let mut stop_timer = None;
         // Deciding who owns the first reply and publishing the result are
         // one operation. A late alarm cannot send another running response.
@@ -572,6 +579,15 @@ impl CommandLine {
         });
         if let Some(timer) = stop_timer {
             let _ = a.cancel(&timer);
+        }
+        // Publish and disarm before formatting trace data. A foreground
+        // alarm must not win simply because a large audit took time to encode.
+        if let Some(log) = command.audit.take()
+            && let Some(observer) = self.dispatch_observer.with(|slot| slot.clone())
+        {
+            let mut record = log.close(status);
+            record["activity"] = json!(id.to_string());
+            observer(record);
         }
         if let Some((r, done)) = ready {
             self.send_native(

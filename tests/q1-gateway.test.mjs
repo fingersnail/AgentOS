@@ -152,6 +152,20 @@ test('tool audit separates overlapping inputs and retains only equality labels',
     [{kind: 'request'}, {kind: 'tool', tool_id: 1, success: false, error_prefix_id: 2}]]});
 });
 
+test('native dispatch is bound by the observed OS ticket, once and across worker flushes', () => {
+  const job = {kind:'native-dispatch', activity:'one', command_sha256:'digest', events:[{id:7}], complete:true};
+  const reply = {kind:'tool', input:'x', message:'m', tool:'native_run', success:true,
+    native_activity:'one', native_coordinate:[2,3]};
+  const other = {...job, activity:'two'};
+  const read = rows => toolAudit(rows, 'm', true).native_dispatch;
+  assert.deepEqual(read([reply, other, job]), {complete:true, jobs:[
+    {coordinate:[2,3], activity:'one', command_sha256:'digest', events:[{id:7}]}]});
+  for (const rows of [[other,reply],[job,job,reply],[job,reply,reply],[{...job,complete:false},reply]]) {
+    assert.equal(read(rows).complete,false);
+  }
+  assert.equal(read([reply]), undefined);
+});
+
 test('quality tool receipts retain safe argument lengths and process results', () => {
   const common = {message: 'a', input: 'b', tool: 'shell_run'};
   const events = [{...common, kind: 'tool-call', arguments: [['text', 18]]},

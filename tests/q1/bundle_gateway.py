@@ -598,6 +598,8 @@ def replay(args, pack, task):
                 switches["CLI_MAX_JOB_LIFETIME_MS"] = plan["terminal_job_lifetime_ms"]
             if serial_audit or getattr(args, "model_io", None) is not None or getattr(args, "mechanism_counts", False):
                 switches["GATEWAY_TRACE"] = 1
+            if serial_audit and getattr(args, "native_isolation", False):
+                switches["GATEWAY_TOOL_AUDIT"] = 1
             if getattr(args, "model_io", None) is not None:
                 switches["agentos.model_io"] = args.model_io
             cfg = rec.guest_config(tmp, switches, None, port)
@@ -693,6 +695,18 @@ def replay(args, pack, task):
             raise ValueError("gateway did not report the requested agentos.model_io state")
     if getattr(args, "native_isolation", False):
         from .native_launch import verify_events
+        for row in rows:
+            audit = (row.get("mechanisms") or {}).get("tool_audit") or {}
+            detail = audit.get("native_dispatch")
+            if detail and plan.get("pre_spawn_rejections"):
+                # Denial adapters emit a receipt without executing the denied command.
+                # Retain their dispatches separately, never count them as tool coverage.
+                rejected = plan["pre_spawn_rejections"]
+                jobs = detail["jobs"]
+                def denied(job):
+                    return "/".join(map(str, job["coordinate"])) in rejected
+                audit["denial_dispatch"] = [j for j in jobs if denied(j)]
+                detail["jobs"] = [j for j in jobs if not denied(j)]
         result.update(execution="native-tools", launch_sha256=digest_file(root / "native-launch.json"))
         try:
             verify_events(plan, rows, physical)

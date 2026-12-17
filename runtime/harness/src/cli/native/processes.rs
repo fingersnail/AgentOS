@@ -172,6 +172,7 @@ impl Group {
             return;
         };
         let mut view = View {
+            audit: None,
             cli,
             caller,
             start: &owner.start,
