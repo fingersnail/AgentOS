@@ -149,6 +149,76 @@ impl Windows {
         self.windows.insert(id, b);
         Ok(())
     }
+    // :buffer selects existing buffers. Do not send unmatched names to
+    // :edit, which would create a new buffer even on a failed lookup.
+    pub(super) fn select(&mut self, arg: &str, alternate: &str) -> R<()> {
+        if arg.is_empty() {
+            return Ok(());
+        }
+        let target = if arg.bytes().all(|c| c.is_ascii_digit()) {
+            let id = arg.parse::<Id>().map_err(|_| "buffer number overflow")?;
+            check(id != 0, "E939: Positive count required")?;
+            if !self.buffers.contains_key(&id) {
+                return Err(format!("E86: Buffer {id} does not exist"));
+            }
+            id
+        } else {
+            let query = if arg == "#" {
+                check(
+                    !alternate.is_empty(),
+                    "E194: No alternate file name to substitute for '#'",
+                )?;
+                alternate
+            } else {
+                check(
+                    !arg.contains(['*', '?', '[', ']']),
+                    "unsupported buffer pattern",
+                )?;
+                arg
+            };
+            // Vim disambiguates a literal fragment by anchoring it first
+            // at both ends, then the start, then the end of the file name.
+            let mut best = None;
+            let mut ambiguous = false;
+            for (&id, name) in &self.buffers {
+                let rank = if name == query {
+                    0
+                } else if arg == "#" {
+                    continue;
+                } else if name.starts_with(query) {
+                    1
+                } else if name.ends_with(query) {
+                    2
+                } else if name.contains(query) {
+                    3
+                } else {
+                    continue;
+                };
+                match best {
+                    Some((score, _)) if rank > score => {}
+                    Some((score, _)) if rank == score => ambiguous = true,
+                    _ => {
+                        best = Some((rank, id));
+                        ambiguous = false;
+                    }
+                }
+            }
+            if ambiguous {
+                return Err(format!("E93: More than one match for {query}"));
+            }
+            best.ok_or_else(|| format!("E94: No matching buffer for {query}"))?
+                .1
+        };
+        let current = self.buffer();
+        if target != current
+            && self.values.contains_key(&current)
+            && self.windows.values().filter(|&&id| id == current).count() == 1
+        {
+            return Err("E37: No write since last change".into());
+        }
+        self.windows.insert(self.tab().active, target);
+        Ok(())
+    }
     pub(super) fn split(&mut self, vertical: bool, after: bool, tab: bool) -> R<()> {
         check(self.windows.len() < 64, "window limit")?;
         let n = self.next;

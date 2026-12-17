@@ -530,12 +530,38 @@ impl Editor<'_, '_> {
         self.depth -= 1;
         r
     }
+    // Sourced Ex files can still run independent commands on later
+    // lines. Preserve the failure for the eventual editor exit.
+    fn ex_error(&mut self, message: String) -> R<()> {
+        if self.locals.is_empty() && self.depth > 1 {
+            self.failure = Some(message);
+            Ok(())
+        } else {
+            Err(message)
+        }
+    }
     fn exec(&mut self, lines: &[String]) -> R<Option<Value>> {
         let mut pc = 0;
         while pc < lines.len() && !self.quit {
             self.fs.step()?;
             let s = &lines[pc];
             pc += 1;
+            // An Ex abbreviation can touch its argument, as in :buf3
+            // or :b.log. Match the full alphabetic token so :bnext and
+            // user-defined commands never turn into buffer selectors.
+            if s.starts_with('b') {
+                let n = s.bytes().take_while(u8::is_ascii_alphabetic).count();
+                if "buffer".starts_with(&s[..n]) {
+                    let old = self.windows.name().to_string();
+                    let arg = unescape(s[n..].trim_start())?;
+                    if let Err(message) = self.windows.select(&arg, &self.alt) {
+                        self.ex_error(message)?;
+                    } else if old != self.windows.name() {
+                        self.alt = old;
+                    }
+                    continue;
+                }
+            }
             let (op, arg) = split(s);
             match op {
                 "if" | "while" | "for" | "function!" | "function" => {
@@ -783,9 +809,12 @@ impl Editor<'_, '_> {
                     self.windows.edit(self.fs, &path)?
                 }
                 "silent" | "silent!" => {
-                    let r = self.script(arg);
-                    if op == "silent" {
-                        r?;
+                    if op == "silent!" {
+                        let previous = self.failure.take();
+                        let _ = self.script(arg);
+                        self.failure = previous;
+                    } else {
+                        self.script(arg)?;
                     }
                 }
                 "qa!" | "qall!" | "q!" | "quit!" | "qa" | "qall" | "q" => self.quit = true,
@@ -798,6 +827,9 @@ impl Editor<'_, '_> {
                     };
                     self.fs
                         .write(if arg.is_empty() { &current } else { arg }, data, 0o644)?;
+                    if arg.is_empty() || arg == current {
+                        self.windows.values.remove(&self.windows.buffer());
+                    }
                     self.quit = op == "wq"
                 }
                 _ if s.starts_with("%s/") => {
@@ -835,13 +867,8 @@ impl Editor<'_, '_> {
                 }
                 _ => {
                     let Some(template) = self.commands.get(op) else {
-                        // In sourced files an Ex error is reported on exit.
-                        // Subsequent independent commands can still write files.
-                        if self.locals.is_empty() && self.depth > 1 {
-                            self.failure = Some(format!("unsupported Ex command {op}"));
-                            continue;
-                        }
-                        return Err(format!("unsupported Ex command {op}"));
+                        self.ex_error(format!("unsupported Ex command {op}"))?;
+                        continue;
                     };
                     check(
                         !arg.is_empty()
@@ -1106,6 +1133,48 @@ mod tests {
             f.text("out").unwrap(),
             "three\nfile2\nfile1\n['row', [['col', [['leaf', 1002], ['leaf', 1001]]], ['leaf', 1000]]]\n"
         );
+    }
+    #[test]
+    fn buffer_selectors() {
+        for (selector, expected) in [
+            ("b", "notes"),
+            ("buffer 1", "alpha.log"),
+            ("buf1", "alpha.log"),
+            ("b.log", "alpha.log"),
+            ("bu alp", "alpha.log"),
+            ("b #", "alpha.log"),
+            ("b1 | b #", "notes"),
+            ("silent! b.missing", "notes"),
+        ] {
+            let fs = edit(&format!(
+                "edit alpha.log | edit notes | {selector} | call writefile([expand('%')], 'out')"
+            ))
+            .unwrap();
+            assert_eq!(fs.text("out").unwrap(), format!("{expected}\n"));
+        }
+        for (cmd, code) in [
+            ("edit left.log | edit right.log | b.log", "E93"),
+            ("edit a|b.none", "E94"),
+            ("edit alpha | buffer 99", "E86"),
+            ("edit beta | buffer 0", "E939"),
+            ("bnext", "unsupported Ex command"),
+        ] {
+            assert!(edit(cmd).err().unwrap().starts_with(code));
+        }
+    }
+    #[test]
+    fn failed_buffer_selection_keeps_current_window() {
+        let mut fs = edit("").unwrap();
+        let source = b"b.unknown\ncall writefile([expand('%')], 'chosen')\n";
+        fs.write("src", source.to_vec(), 0o644).unwrap();
+        let err = run(
+            &mut fs,
+            "vim",
+            &["-c".into(), "edit a | edit b | source src".into()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("E94"));
+        assert_eq!(fs.text("chosen").unwrap(), "b\n");
     }
     #[test]
     fn compatibility_and_error_state() {

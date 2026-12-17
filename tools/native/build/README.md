@@ -94,7 +94,13 @@ lists and dictionaries, functions and recursion, if/else, while, for, options,
 sourcing, file output, tabs, window splits, layout queries and navigation.
 Vi compatibility with -u NONE disables backslash continuation unless -N is
 given. Errors remain visible even in batch mode. Logs, help and version banners
-are native. This is not a full Vim installation or a Neovim runtime.
+are native. The Ex buffer command accepts numeric IDs, the alternate
+buffer (#) and literal name fragments. An abbreviation may touch its
+argument, so a command like `:b.log` selects a matching filename. Exact,
+prefix, suffix and substring matches have decreasing priority. Missing or
+ambiguous matches report an error and preserve the current window.
+Buffer pattern wildcards and forced replacement of modified buffers are
+outside this subset.
 
 Specific limits include a 64 KiB script, 64 windows, 24 function frames and
 40 nested Ex blocks. Screen positions assume an 80 by 24 terminal with
