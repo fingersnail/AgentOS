@@ -124,7 +124,7 @@ function* packages() {
   assert.equal(root.exit_code,0);
   assert.match(root.text,/^drwxr-xr-x\s/);
   completed(yield run("mkdir d; echo x >d/in; chmod 750 d/in; find d -type d -o -perm -700 -print"),0,'d/in\n');
-  completed(yield run("mkdir -p batch1/sub batch2/sub; touch batch1/sub/a batch2/sub/b; chmod 000 batch2; printf '%s\\n' batch?/s*/* batch*/sub/b"),0,'batch1/sub/a\nbatch*/sub/b\n');
+  completed(yield run("mkdir -p batch1/sub batch2/sub; touch batch1/sub/a batch2/sub/b; chmod 000 batch2; printf '%s\\n' batch?/s*/* batch*/sub/b && chmod 700 batch2 && rm -r batch1 batch2"),0,'batch1/sub/a\nbatch*/sub/b\n');
   completed(yield run(`echo '@prefix k: <urn:stock:> . k:b k:color "blue" . k:a k:color "amber" .' >d/colors.ttl
 cat > select.py <<'PY'
 import rdflib
