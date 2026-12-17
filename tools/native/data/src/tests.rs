@@ -289,7 +289,28 @@ fn sql_snapshot_does_not_copy_the_payload() {
         sql::Value::Integer(17)
     );
     assert!(src.read.get() < src.bytes.len() / 4);
-    assert!(snapshot.execute("DELETE FROM t").is_err())
+    assert!(snapshot.execute("DELETE FROM t").is_err());
+    let mut req: Request = serde_json::from_value(
+        json!({"v":1,"cwd":"/work","argv":["sqlite3","state",".read q"],"files":{
+          "/work/q":{"mode":384,"data_b64":B64.encode("SELECT k FROM t;")}
+        }}),
+    )
+    .unwrap();
+    let run = |r: &Request, path: &str, mode| sql::execute_snapshot(r, path, mode, src.clone());
+    let bytes = src.read.get();
+    assert_eq!(out(run(&req, "/work/state", 0o444)), b"17\n");
+    assert!(src.read.get() - bytes < src.bytes.len() / 4);
+    let bytes = src.read.get();
+    assert_ne!(run(&req, "/work/other", 0o400).status, 0);
+    assert_ne!(run(&req, "/work/state", 0o200).status, 0);
+    req.dirs.insert("/work".into(), 0o600);
+    assert_ne!(run(&req, "/work/state", 0o400).status, 0);
+    assert_eq!(src.read.get(), bytes);
+    req.dirs.clear();
+    req.argv[2] = "DELETE FROM t;".into();
+    let denied = run(&req, "/work/state", 0o644);
+    assert_ne!(denied.status, 0);
+    assert!(denied.writes.is_empty());
 }
 
 #[test]
@@ -440,4 +461,27 @@ fn deflate_multiple_output_blocks_and_limits() {
     let mut data = codec::gzip(&vec![b'a'; LIMIT], 6).unwrap();
     data.extend(codec::gzip(&[1], 1).unwrap());
     assert!(codec::gunzip(&data).is_err());
+}
+
+#[test]
+fn rdf_preserves_first_seen_order_after_index_lookup() {
+    let g = rdf::Graph::parse(
+        r#"@prefix e: <urn:e:> .
+      e:z e:p e:m ; e:name "Zulu" .
+      e:a e:p e:m ; e:name "Alpha" .
+      e:z e:p e:m .
+      e:m e:type e:t ."#,
+    )
+    .unwrap();
+    let q = "PREFIX e: <urn:e:> SELECT ?v WHERE { ?u e:p ?x ; e:name ?v . ?x e:type e:t }";
+    let result = |s: &str| {
+        g.select(s)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row[0].as_ref().unwrap().value().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(result(q), ["Zulu", "Alpha"]);
+    assert_eq!(result(&format!("{q} ORDER BY ?v")), ["Alpha", "Zulu"]);
 }

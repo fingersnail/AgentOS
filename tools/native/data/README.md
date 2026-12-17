@@ -53,8 +53,12 @@ diagnostics and some SQLite extensions differ from upstream SQLite.
 
 For larger read-only inputs, implement sql::Pages on an authorized pinned
 revision and pass it to sql::open_snapshot. Use the returned Connection
-to query pages in place. This path requires direct caller integration outside
-the bounded JSON adapter. GraphiteSQL 0.2's no_std stack accounting assumes a
+to query pages in place. For an argv-based query, call
+`sql::execute_snapshot(&req, absolute_path, mode, revision)`. Keep the
+database out of req.files and include any .read scripts and parent modes.
+The shell checks the request path, file and directory permissions and
+refuses writes. The caller supplies a pinned revision. The bounded JSON
+adapter alone cannot transport a database larger than the wire limit. GraphiteSQL 0.2's no_std stack accounting assumes a
 single execution stack per engine image. Keep SQL work on one worker, including
 between invocations. A caller must budget the engine's result materialization
 and VM execution in addition to the adapter's byte and statement limits.
@@ -80,7 +84,7 @@ in the edit matrix. Ambiguous shortest edits can differ from GNU diff.
 Use rdf::Graph::parse(ttl), graph.triples() and graph.select(query) for
 typed results. The sparql command accepts --data FILE (default stdin),
 --query FILE or a SELECT expression, and --results tsv or csv. The graph
-deduplicates triples. The query engine joins repeated variables, preserves
+deduplicates triples and indexes all three positions in first-seen order. The query engine joins repeated variables, preserves
 solution multiplicity, then applies group filters, ordering, projection,
 DISTINCT, OFFSET and LIMIT. It supports explicit prefixes, predicate and object lists,
 escaped strings, language tags, typed literals, STR, CONTAINS, boolean

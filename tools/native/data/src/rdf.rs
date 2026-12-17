@@ -97,7 +97,10 @@ impl Term {
 pub type Triple = [Term; 3];
 #[derive(Default)]
 pub struct Graph {
-    triples: BTreeSet<Triple>,
+    // Posting lists point into first-seen order. A lookup on a bound
+    // term must not reorder a join relative to scanning the Turtle stream.
+    triples: Vec<Triple>,
+    by_term: [BTreeMap<Term, Vec<usize>>; 3],
 }
 #[derive(Debug)]
 pub struct Selection {
@@ -639,11 +642,18 @@ impl Graph {
             }
         }
         let mut g = Self::default();
+        let mut seen = BTreeSet::new();
         for pat in patterns {
             let [Slot::Value(s), Slot::Value(p), Slot::Value(o)] = pat else {
                 return Err("variable in Turtle".into());
             };
-            g.triples.insert([s, p, o]);
+            let triple = [s, p, o];
+            if seen.insert(triple.clone()) {
+                for (index, t) in g.by_term.iter_mut().zip(&triple) {
+                    index.entry(t.clone()).or_default().push(g.triples.len());
+                }
+                g.triples.push(triple);
+            }
         }
         Ok(g)
     }
@@ -660,7 +670,16 @@ impl Graph {
             let mut next = vec![];
             let mut cells = 0;
             for row in &rows {
-                for triple in &self.triples {
+                let candidates = pattern
+                    .iter()
+                    .zip(&self.by_term)
+                    .filter_map(|(slot, index)| {
+                        slot.get(row)
+                            .map(|key| index.get(key).map_or(&[][..], Vec::as_slice))
+                    })
+                    .min_by_key(|list| list.len());
+                for n in 0..candidates.map_or(self.triples.len(), <[usize]>::len) {
+                    let triple = &self.triples[candidates.map_or(n, |idx| idx[n])];
                     work += 1;
                     if work > 8 * LIMIT {
                         return Err("join work limit".into());

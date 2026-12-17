@@ -389,14 +389,43 @@ impl Shell {
         self.statement(c, db, &pending)
     }
 }
+/// Run the sqlite3 shell over one pinned read-only workspace file. The
+/// revision is supplied separately from the sparse v1 files (e.g. .read
+/// scripts). Never infer a file from a host path or ignore a path mismatch.
+pub fn execute_snapshot(req: &Request, path: &str, mode: u16, revision: Rc<dyn Pages>) -> Reply {
+    let mut c = Context::new(req);
+    let result = c.validate().and_then(|_| {
+        if req.argv[0].rsplit('/').next() != Some("sqlite3")
+            || !canonical(path)
+            || mode > 0o7777
+            || req.files.contains_key(path)
+        {
+            return Err("invalid database snapshot".into());
+        }
+        if mode & 0o400 == 0 {
+            return Err(format!("{path}: Permission denied"));
+        }
+        let args: Vec<_> = req.argv[1..].iter().map(String::as_str).collect();
+        run_db(&mut c, &args, Some((path, revision)))
+    });
+    if let Err(e) = result {
+        c.error(1, &format!("sqlite3: {e}"))
+    }
+    c.reply()
+}
 pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
+    run_db(c, a, None)
+}
+fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) -> Result<()> {
     let mut shell = Shell::default();
     shell.mode("list")?;
     let mut commands = vec![];
+    let mut positional = false;
     let mut args = a.iter().copied();
     let mut name = None;
     while let Some(s) = args.next() {
         if name.is_some() {
+            positional = true;
             commands.push(s.to_string());
             continue;
         }
@@ -416,25 +445,34 @@ pub(super) fn run(c: &mut Context, a: &[&str]) -> Result<()> {
     let name = name.unwrap_or(":memory:");
     let in_memory = name == ":memory:" || name.is_empty();
     let mut original = vec![];
-    if !in_memory {
-        let p = c.path(name)?;
-        if let Some(f) = c.file(&p) {
-            shell.readonly |= f.mode & 0o200 == 0;
-            original = c.read(name)?
-        } else if shell.readonly {
-            return Err(format!("{name}: No such file or directory"));
-        } else {
-            c.check(parent(&p), 0o300)?
+    let mut db = if let Some((path, revision)) = snapshot {
+        if in_memory || c.path(name)? != path {
+            return Err("database path does not match snapshot".into());
         }
-    }
-    let mut db = if original.is_empty() {
-        Connection::open_memory()
+        shell.readonly = true;
+        open_snapshot(revision)?
     } else {
-        Connection::deserialize(&original)
-    }
-    .map_err(|e| e.to_string())?;
-    limits(&db);
-    if commands.is_empty() || !c.stdin.is_empty() {
+        if !in_memory {
+            let p = c.path(name)?;
+            if let Some(f) = c.file(&p) {
+                shell.readonly |= f.mode & 0o200 == 0;
+                original = c.read(name)?
+            } else if shell.readonly {
+                return Err(format!("{name}: No such file or directory"));
+            } else {
+                c.check(parent(&p), 0o300)?
+            }
+        }
+        let db = if original.is_empty() {
+            Connection::open_memory()
+        } else {
+            Connection::deserialize(&original)
+        }
+        .map_err(|e| e.to_string())?;
+        limits(&db);
+        db
+    };
+    if !positional {
         commands.push(
             String::from_utf8(core::mem::take(&mut c.stdin)).map_err(|_| "SQL must be UTF-8")?,
         )
