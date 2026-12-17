@@ -749,6 +749,19 @@ fn find_short_circuits_and_rejects_incomplete_expressions() {
     }
 }
 #[test]
+fn directory_expansion_skips_inaccessible_branches_and_respects_quoted_stars() {
+    let r = sh(
+        r#"mkdir -p db1/sub db2/sub 'db*'/sub; touch db1/sub/a db2/sub/b 'db*'/sub/c
+        chmod 000 db2
+        printf '%s\n' db?/sub/* db"*"/s*/c db2/*/* /w/db?/sub/a db?/missing"#,
+    );
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("db*/sub/c\ndb1/sub/a\ndb*/sub/c\ndb2/*/*\n/w/db1/sub/a\ndb?/missing\n")
+    );
+}
+#[test]
 fn files_and_wildcards() {
     let r =
         sh("mkdir a && cp start a/x && mv a/x a/y && cat a/* && find . -name y -type f && rm -r a");

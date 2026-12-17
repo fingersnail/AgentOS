@@ -124,6 +124,7 @@ function* packages() {
   assert.equal(root.exit_code,0);
   assert.match(root.text,/^drwxr-xr-x\s/);
   completed(yield run("mkdir d; echo x >d/in; chmod 750 d/in; find d -type d -o -perm -700 -print"),0,'d/in\n');
+  completed(yield run("mkdir -p batch1/sub batch2/sub; touch batch1/sub/a batch2/sub/b; chmod 000 batch2; printf '%s\\n' batch?/s*/* batch*/sub/b"),0,'batch1/sub/a\nbatch*/sub/b\n');
   completed(yield run(`echo '@prefix k: <urn:stock:> . k:b k:color "blue" . k:a k:color "amber" .' >d/colors.ttl
 cat > select.py <<'PY'
 import rdflib
@@ -242,7 +243,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,26,13,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,27,13,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

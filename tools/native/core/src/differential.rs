@@ -15,6 +15,10 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"mkdir -p d2/k d1/k d3/no; touch d1/k/b d2/k/a d2/k/.hidden; printf '%s\n' d?/k/* d*/k/a d?/no/ d*/none d*/k/.h* >dest; cat dest"#,
+        r#"mkdir -p 'x*'/one x2/two; touch 'x*'/one/a x2/two/a; printf '%s\n' x"*"/?*/a ./x*/*/a missing/*/b >dest; cat dest"#,
+        r#"mkdir -p a/b a/c; touch a/b/name a/i; printf '%s\n' a/*/../i a/*/name a/*/ a/*/*/ >dest; cat dest"#,
+        r#"mkdir -p 'root 1/dir' 'root 2/dir'; touch 'root 1/dir/f 1' 'root 2/dir/f 2'; p='root '; printf '[%s]\n' "$p"?/*/f* >dest; cat dest"#,
         r#"printf 'first\nsecond\n' | bash -c 'x=$(read line; echo "$line"); echo "$x"; cat' >dest; cat dest"#,
         r#"printf 'alpha\n' | echo "[$(cat)]" >dest; cat dest"#,
         r#"printf 'one\ntwo\n' | bash -c 'echo "$(cat <<<local)"; cat' >dest; cat dest"#,

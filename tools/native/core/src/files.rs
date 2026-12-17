@@ -284,39 +284,97 @@ impl Context<'_> {
         self.glob_quoted(p, &[])
     }
     pub(super) fn glob_quoted(&self, p: &str, quoted: &[u8]) -> Result<Vec<String>> {
-        let (prefix, pattern) = p
-            .rsplit_once('/')
-            .map_or(("", p), |(d, s)| (&p[..d.len() + 1], s));
-        let quoted = quoted.get(prefix.len()..).unwrap_or_default();
-        if !pattern
-            .bytes()
-            .enumerate()
-            .any(|(i, b)| matches!(b, b'*' | b'?') && quoted.get(i) != Some(&1))
-        {
+        let active = |offset: usize, part: &str| {
+            part.bytes()
+                .enumerate()
+                .any(|(i, b)| matches!(b, b'*' | b'?') && quoted.get(offset + i) != Some(&1))
+        };
+        if !active(0, p) {
             return Ok(vec![p.into()]);
         }
-        let parent = self.path(if prefix.is_empty() { "." } else { prefix })?;
-        if self.info(&parent)?.mode & 0o500 != 0o500 {
-            return Err(format!("{parent}: Permission denied"));
+        if p.len() > 4096 || p.contains('\0') {
+            return Err("invalid path".into());
         }
-        let mut paths = vec![];
-        let mut size = 0;
-        for name in self.fs.list(&parent)? {
-            if (pattern.starts_with('.') || !name.starts_with('.'))
-                && matches_quoted(pattern, &name, quoted)
-            {
-                size += name.len() + prefix.len();
-                if paths.len() >= MAX_ARGS || size > MAX_BYTES {
-                    return Err("wildcard limit".into());
+        // Keep the spelling passed to argv separate from the authorized lookup
+        // path. Each component uses the original word's byte mask, even when
+        // the preceding directory matched a name of a different length.
+        let root = if p.starts_with('/') {
+            "/"
+        } else {
+            &self.session.cwd
+        };
+        let mut paths = vec![(String::new(), root.to_string())];
+        let mut offset = 0;
+        let mut remaining = 4096usize;
+        for part in p.split_inclusive('/') {
+            let pattern = part.trim_end_matches('/');
+            let directory = part.ends_with('/');
+            let wildcard = active(offset, pattern);
+            let mask = quoted.get(offset..).unwrap_or_default();
+            offset += part.len();
+            let mut next = Vec::new();
+            let mut size = 0;
+            for (prefix, parent) in paths {
+                if self.fs.cancelled() || self.fs.interrupted() {
+                    return Err("cancelled".into());
                 }
-                paths.push(format!("{prefix}{name}"));
+                let required = if wildcard { 0o500 } else { 0o100 };
+                if !self
+                    .fs
+                    .stat(&parent)?
+                    .is_some_and(|s| s.dir && s.mode & required == required)
+                {
+                    continue;
+                }
+                let mut visit = |name: &str| -> Result<()> {
+                    remaining = remaining.checked_sub(1).ok_or("wildcard limit")?;
+                    if wildcard {
+                        if name.contains('/')
+                            || name.contains('\0')
+                            || matches!(name, "" | "." | "..")
+                        {
+                            return Err("invalid child".into());
+                        }
+                        if (name.starts_with('.') && !pattern.starts_with('.'))
+                            || !matches_quoted(pattern, name, mask)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    let path = if name.is_empty() {
+                        parent.clone()
+                    } else {
+                        resolve(&parent, name)?
+                    };
+                    if (directory || !wildcard)
+                        && !self.fs.stat(&path)?.is_some_and(|s| !directory || s.dir)
+                    {
+                        return Ok(());
+                    }
+                    size += prefix.len() + name.len() + usize::from(directory);
+                    if next.len() >= MAX_ARGS || size > MAX_BYTES {
+                        return Err("wildcard limit".into());
+                    }
+                    let slash = if directory { "/" } else { "" };
+                    next.push((format!("{prefix}{name}{slash}"), path));
+                    Ok(())
+                };
+                if wildcard {
+                    for name in self.fs.list(&parent)? {
+                        visit(&name)?;
+                    }
+                } else {
+                    visit(pattern)?;
+                }
             }
+            if next.is_empty() {
+                return Ok(vec![p.into()]);
+            }
+            paths = next;
         }
-        if paths.is_empty() {
-            paths.push(p.into())
-        }
-        paths.sort();
-        Ok(paths)
+        let mut matches: Vec<_> = paths.into_iter().map(|(name, _)| name).collect();
+        sort_names(&self.session.env, &mut matches);
+        Ok(matches)
     }
 
     pub(super) fn files(&mut self, name: &str, a: &[String]) -> Result<Output> {
