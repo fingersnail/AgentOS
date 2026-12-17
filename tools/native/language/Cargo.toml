@@ -16,3 +16,6 @@ zune-core = { version = "0.5.4", default-features = false }
 zune-png = { version = "0.5.3", default-features = false }
 zune-jpeg = { version = "0.5.17", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false }
+fancy-regex = { version = "0.21", default-features = false, features = ["unicode"] }
+graphitesql = { version = "0.2.0", default-features = false }
+hmac = { version = "0.12", default-features = false }

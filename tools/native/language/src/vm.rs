@@ -4,9 +4,11 @@ use syntax::{Block, E, Ex, Stmt};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
     Stamp(crate::data::Date),
+    Delta(i64),
     Nil,
     B(bool),
     I(i64),
+    Fraction(i64, i64),
     F(f64),
     S(Rc<str>),
     Bytes(Rc<[u8]>),
@@ -37,6 +39,7 @@ impl V {
     }
     pub fn num(&self) -> R<f64> {
         match self {
+            Fraction(n, d) => Ok(*n as f64 / *d as f64),
             F(f) => Ok(*f),
             _ => self.int().map(|n| n as f64),
         }
@@ -56,6 +59,13 @@ pub(crate) struct Func {
     pub async_: bool,
 }
 pub(crate) enum Object {
+    CsvWriter(V, char),
+    Iter(Vec<V>, core::cell::Cell<usize>),
+    Hash(Box<sha2::Sha256>),
+    Pattern(Rc<fancy_regex::Regex>),
+    Groups(Vec<V>),
+    Database(Option<Box<database::Db>>),
+    Cursor(database::Rows),
     Async(tasks::Awaitable),
     Grid(crate::grid::Tensor),
     Picture(crate::picture::Picture),
@@ -87,6 +97,7 @@ pub(crate) struct Vm<'a> {
     pub at: usize,
     pub modules: BTreeMap<String, usize>,
     pub argv: Vec<String>,
+    pub search: Option<usize>,
     pub exc: String,
     pub left: usize,
     pub depth: usize,
@@ -115,6 +126,7 @@ impl<'a> Vm<'a> {
             scopes: vec![Scope::default()],
             at: 0,
             modules: BTreeMap::new(),
+            search: None,
             argv: vec![],
             exc: String::new(),
             left: 5_000_000,
@@ -143,7 +155,7 @@ impl<'a> Vm<'a> {
     }
     pub fn alloc(&mut self, o: Object) -> R<V> {
         let size = match &o {
-            Seq(_, v) => v.len(),
+            Seq(_, v) | Iter(v, _) => v.len(),
             Map(v) => v.len() * 2,
             _ => 2,
         };
@@ -266,8 +278,7 @@ impl<'a> Vm<'a> {
             Err(e) => Err(e),
         }
     }
-    fn module_path(&self, m: &str) -> R<String> {
-        let rel = m.replace('.', "/");
+    pub fn import_path(&self) -> Vec<&str> {
         let mut paths = vec![self.fs.cwd.as_str()];
         if let Some(first) = self.argv.first().filter(|x| x.contains('/')) {
             paths.insert(0, parent(first))
@@ -276,6 +287,17 @@ impl<'a> Vm<'a> {
             paths.extend(path.split(':'))
         }
         paths.push(wheel::SITE);
+        paths
+    }
+    fn module_path(&self, m: &str) -> R<String> {
+        let rel = m.replace('.', "/");
+        let paths = if let Some(i) = self.search
+            && let Seq(_, xs) = &self.arena[i]
+        {
+            xs.iter().filter_map(|v| v.string().ok()).collect()
+        } else {
+            self.import_path()
+        };
         for root in paths {
             for end in [".py", "/__init__.py"] {
                 let p = self.fs.path(&format!("{root}/{rel}{end}"))?;

@@ -63,12 +63,25 @@ is safe Rust with no_std and alloc. No program stream is generated.
   indices, sum packed boolean masks and compare broadcast integer grids.
   JPEG results can differ after decoding. Axis support is limited and
   argsort uses stable ordering even for ties.
+* Sequence sorting accepts tuple and list keys. Iterators, reduce, chain,
+  rational arithmetic, compensated floating sums and calendar operations
+  cover common in-memory loops. Generator comprehensions currently evaluate
+  the source eagerly. Fractions use reduced signed 64-bit components.
+  Date arithmetic supports naive Gregorian values to whole seconds.
+* UTF-8 regular expressions support captures and lookaround within the
+  fancy-regex dialect and limits. Hashing supports SHA-256 and PBKDF2
+  with HMAC-SHA-256. Native SQLite works in memory or on a supplied
+  SQLite file, with parameter binding, commit and rollback. The engine
+  materializes a query before the VM checks the row count. Do not treat
+  its SQL resource limits as a global allocator cap. Concurrent connections
+  to a single workspace path are rejected.
 * Unsupported packages and unsupported install options give errors.
   This package does not yet provide the full standard library, full data libraries
   or a CPython-compatible terminal console.
 
 The interpreter is an original implementation. Dependencies
-include libm (MIT), base64 (MIT or Apache-2.0), serde and serde_json
+include fancy-regex (MIT), graphitesql (blessing), hmac (MIT or
+Apache-2.0), libm (MIT), base64 (MIT or Apache-2.0), serde and serde_json
 (MIT or Apache-2.0). Wheel and image handling use crc32fast and sha2
 (MIT or Apache-2.0), miniz_oxide and Zune decoders (MIT, Apache-2.0 or
 Zlib), and jpeg-encoder ((MIT or Apache-2.0) and IJG). This software is
@@ -103,3 +116,19 @@ Use tests/wheels.py for offline install and import checks with pip. Use
 tests/pictures.py with Pillow and NumPy for pixel and grid checks. JPEG
 comparisons check dimensions and quantization tables and report decoded
 mean absolute error per channel.
+
+Run tests/stdlib.py for SQLite file integrity, read-only handling, hash
+and pattern differentials. Run tests/more.py for fractions, sorting, powers,
+dates, iterators and CSV. Use Python 3.12 for the reference interpreter.
+
+For the full worker scenario, provide an agent-probe-kernel with acceptance,
+diagnostics and model-harness/native-tools. On a KVM test machine with the
+shared VM toolchain, run the following from the repository root. Supply
+a new private output path outside the source tree. The wrapper takes an
+exclusive VM lease. Two independent workers use generated inputs and no
+tool volume. The worker test covers real pipes, files, permissions, array
+operations, a positive asynchronous wait, regular expressions and exit codes.
+
+```sh
+python3 -B tools/native/language/tests/worker.py "$KERNEL" "$OUT"
+```

@@ -322,3 +322,62 @@ fn wheel_failures_are_atomic() {
     assert!(fs.install("/app/libs", files).is_err());
     assert!(fs.dirty.is_empty() && fs.new_dirs.is_empty())
 }
+
+#[test]
+fn bounded_library_calls() {
+    assert_eq!(
+        success("import re\nprint(re.findall(r'(?<=X)[0-9]+','X44 X5 Y7'))"),
+        "['44', '5']\n"
+    );
+    assert_eq!(
+        success("import hashlib\nprint(hashlib.sha256(b'abc').hexdigest())"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+    );
+    assert_eq!(
+        success(
+            "import sqlite3\nd=sqlite3.connect(':memory:')\nprint(d.execute('select ? + 7',(3,)).fetchone())"
+        ),
+        "(10,)\n"
+    );
+    for src in [
+        "import re; re.compile('(')",
+        "import sqlite3; sqlite3.connect(':memory:').execute('select * from nonexistent')",
+        "import hashlib; hashlib.pbkdf2_hmac('sha256',b'k',b's',0)",
+        "import hashlib; hashlib.pbkdf2_hmac('sha256',b'k',b's',1000001)",
+    ] {
+        assert_ne!(run(src)["status"], 0)
+    }
+}
+
+#[test]
+fn sequence_order_and_reduced_fractions() {
+    assert_eq!(
+        success("print(sorted([(1,4),(0,9),(1,3),(1,)]))\nprint([2,1] < [2,3])"),
+        "[(0, 9), (1,), (1, 3), (1, 4)]\nTrue\n"
+    );
+    assert_eq!(
+        success("from fractions import Fraction as F\nprint(F(2,-4)+F('3/5'),F(7,9)*F(3,2))"),
+        "1/10 7/6\n"
+    );
+    for code in [
+        "sorted([(1,), (None,)])",
+        "a=[];b=[];a.append(a);b.append(b);a<b",
+        "from fractions import Fraction; Fraction(5,0)",
+        "0.0**-2",
+    ] {
+        assert_ne!(run(code)["status"], 0, "{code}");
+    }
+}
+#[test]
+fn datetime_replacement_is_checked() {
+    assert_eq!(
+        success(
+            "from datetime import datetime, timedelta\nd=datetime(2024,3,1)-timedelta(seconds=1)\nprint(d.year,d.month,d.day,d.hour,d.weekday())"
+        ),
+        "2024 2 29 23 3\n"
+    );
+    assert_ne!(
+        run("from datetime import datetime;datetime(2024,2,29).replace(year=2100)")["status"],
+        0
+    );
+}

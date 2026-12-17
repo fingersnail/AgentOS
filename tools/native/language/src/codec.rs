@@ -151,6 +151,30 @@ impl Vm<'_> {
         }
         limited(s.len(), MAX)
     }
+    pub fn csv_row(&mut self, file: V, sep: char, row: &V) -> R<V> {
+        let mut out = String::new();
+        let items = self.items(row)?;
+        for (i, v) in items.iter().enumerate() {
+            if i != 0 {
+                out.push(sep)
+            }
+            let s = if *v == Nil {
+                String::new()
+            } else {
+                self.show(v, false)?
+            };
+            if s.contains([sep, '"', '\r', '\n']) || s.is_empty() && items.len() == 1 {
+                out.push('"');
+                out += &s.replace('"', "\"\"");
+                out.push('"')
+            } else {
+                out += &s
+            }
+            limited(out.len(), MAX)?
+        }
+        out.push_str("\r\n");
+        self.method(file, "write", vec![V::text(out)], Kw::new())
+    }
     pub fn codec(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = arg(&a, 0)?;
         for key in kw.keys() {
@@ -159,7 +183,7 @@ impl Vm<'_> {
                 (
                     "json.dump" | "json.dumps",
                     "indent" | "ensure_ascii" | "sort_keys"
-                ) | ("csv.reader" | "csv.DictReader", "delimiter")
+                ) | ("csv.writer" | "csv.reader" | "csv.DictReader", "delimiter")
             ) {
                 return Err(format!("NotImplementedError: {n} {key}"));
             }
@@ -211,7 +235,7 @@ impl Vm<'_> {
                         .into(),
                 ))
             }
-            "csv.reader" | "csv.DictReader" => {
+            "csv.writer" | "csv.reader" | "csv.DictReader" => {
                 let sep = kw
                     .get("delimiter")
                     .map(V::string)
@@ -219,6 +243,9 @@ impl Vm<'_> {
                     .unwrap_or(",");
                 if sep.chars().count() != 1 {
                     return Err("TypeError: invalid delimiter".into());
+                }
+                if n == "csv.writer" {
+                    return self.alloc(CsvWriter(x.clone(), sep.chars().next().unwrap()));
                 }
                 let text = self.method(x.clone(), "read", vec![], Kw::new())?;
                 let mut rows = csv_rows(text.string()?, sep.chars().next().unwrap())?.into_iter();

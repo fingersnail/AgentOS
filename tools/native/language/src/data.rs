@@ -8,6 +8,75 @@ use V::*;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date([u32; 6]);
 impl Date {
+    pub fn component(&self, key: &str) -> Option<V> {
+        ["year", "month", "day", "hour", "minute", "second"]
+            .iter()
+            .position(|s| *s == key)
+            .map(|i| I(self.0[i] as i64))
+    }
+    // Count days from the Monday at the start of year 1 in the proleptic
+    // Gregorian calendar. One leap day is suppressed in three centuries
+    // out of every four, including for dates before 1582.
+    fn first(year: i64) -> i64 {
+        let y = year - 1;
+        y * 365 + y / 4 - y / 100 + y / 400
+    }
+    pub fn seconds(&self) -> i64 {
+        let [year, m, d, h, min, s] = self.0.map(i64::from);
+        let mut days = Self::first(year)
+            + [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][m as usize - 1]
+            + d
+            - 1;
+        if m > 2 && Self::first(year + 1) - Self::first(year) == 366 {
+            days += 1
+        }
+        days * 86400 + h * 3600 + min * 60 + s
+    }
+    pub fn shift(&self, seconds: i64) -> R<V> {
+        let total = self
+            .seconds()
+            .checked_add(seconds)
+            .ok_or("OverflowError: date")?;
+        if !(0..Self::first(10000) * 86400).contains(&total) {
+            return Err("OverflowError: date".into());
+        }
+        let (mut y, mut hi) = (1, 10000);
+        while y + 1 < hi {
+            let mid = (hi + y) / 2;
+            if Self::first(mid) <= total / 86400 {
+                y = mid
+            } else {
+                hi = mid
+            }
+        }
+        let mut date = Self([y as u32, 1, 1, 0, 0, 0]);
+        for month in (1..=12).rev() {
+            date.0[1] = month;
+            if date.seconds() <= total {
+                break;
+            }
+        }
+        let rem = (total - date.seconds()) as u32;
+        date.0[2] = 1 + rem / 86400;
+        date.0[3] = rem / 3600 % 24;
+        date.0[4] = rem / 60 % 60;
+        date.0[5] = rem % 60;
+        Self::checked(date.0).map(Stamp)
+    }
+    pub fn change(&self, kw: Kw) -> R<V> {
+        let mut date = self.0;
+        for (k, v) in kw {
+            if k == "microsecond" && v.int()? == 0 {
+                continue;
+            }
+            let i = ["year", "month", "day", "hour", "minute", "second"]
+                .iter()
+                .position(|s| *s == k)
+                .ok_or("NotImplementedError: date field")?;
+            date[i] = u32::try_from(v.int()?).map_err(|_| "ValueError: date field")?
+        }
+        Self::checked(date).map(Stamp)
+    }
     fn checked(a: [u32; 6]) -> R<Self> {
         let [y, m, d, h, i, s] = a;
         let max = match m {
@@ -445,6 +514,37 @@ impl Vm<'_> {
     pub fn data_call(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
         match n {
+            "datetime.datetime" if (3..=6).contains(&a.len()) => {
+                let mut parts = [0u32; 6];
+                for (i, v) in a.iter().enumerate() {
+                    parts[i] = u32::try_from(v.int()?).map_err(|_| "ValueError: date")?
+                }
+                Date::checked(parts)?.change(kw)
+            }
+            "datetime.timedelta" if a.len() <= 2 => {
+                let mut total = 0i64;
+                for (name, v) in a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (["days", "seconds"][i], v))
+                    .chain(kw.iter().map(|(k, v)| (k.as_str(), v)))
+                {
+                    let multiplier = match name {
+                        "days" => 86400,
+                        "hours" => 3600,
+                        "minutes" => 60,
+                        "seconds" => 1,
+                        "weeks" => 604800,
+                        _ => return Err("NotImplementedError: timedelta unit".into()),
+                    };
+                    total = v
+                        .int()?
+                        .checked_mul(multiplier)
+                        .and_then(|x| total.checked_add(x))
+                        .ok_or("OverflowError: timedelta")?;
+                }
+                Ok(Delta(total))
+            }
             "datetime.datetime.strptime" => Ok(Stamp(Date::parse(
                 x()?.string()?,
                 Some(arg(&a, 1)?.string()?),

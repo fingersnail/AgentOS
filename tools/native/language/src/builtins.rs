@@ -60,6 +60,8 @@ pub(crate) fn idx(x: i64, n: usize) -> R<usize> {
 }
 fn typename(vm: &Vm, x: &V) -> String {
     match x {
+        Fraction(..) => "Fraction",
+        Delta(_) => "timedelta",
         Stamp(_) => "datetime",
         Nil => "NoneType",
         B(_) => "bool",
@@ -68,6 +70,13 @@ fn typename(vm: &Vm, x: &V) -> String {
         S(_) => "str",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
+            CsvWriter(..) => "writer",
+            Iter(..) => "iterator",
+            Hash(_) => "HASH",
+            Pattern(_) => "Pattern",
+            Groups(_) => "Match",
+            Database(_) => "Connection",
+            Cursor(_) => "Cursor",
             Picture(_) => "Image",
             Async(_) => "awaitable",
             Data(t) => t.name(),
@@ -100,6 +109,14 @@ fn floatstr(n: f64) -> String {
     s
 }
 pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
+    if (matches!(a, Fraction(..)) || matches!(b, Fraction(..)))
+        && !matches!((a, b), (F(_), _) | (_, F(_)))
+    {
+        return numbers::compare(a, b);
+    }
+    if let (Stamp(x), Stamp(y)) = (a, b) {
+        return Ok(x.cmp(y));
+    }
     if let (S(x), S(y)) = (a, b) {
         Ok(x.cmp(y))
     } else if let (I(x), I(y)) = (a, b) {
@@ -111,10 +128,44 @@ pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
     }
 }
 impl Vm<'_> {
+    // Container references are arena indices. Compare their contents in
+    // order, including when used as sort keys. Self-references and very
+    // deep nesting must not grow the carrier stack without bound.
+    fn order(&self, a: &V, b: &V, depth: usize) -> R<Ordering> {
+        if let (Obj(i), Obj(j)) = (a, b)
+            && let (Seq(kind @ ('(' | '['), left), Seq(other, right)) =
+                (&self.arena[*i], &self.arena[*j])
+            && kind == other
+        {
+            if i == j {
+                return Ok(Ordering::Equal);
+            }
+            if depth >= 16 {
+                return Err("RecursionError: comparing sequences".into());
+            }
+            for (x, y) in left.iter().zip(right) {
+                if x == y {
+                    continue;
+                }
+                let ord = self.order(x, y, depth + 1)?;
+                if !ord.is_eq() {
+                    return Ok(ord);
+                }
+            }
+            return Ok(left.len().cmp(&right.len()));
+        }
+        cmp(a, b)
+    }
     pub fn native_module(&self, n: &str) -> bool {
         matches!(
             n,
-            "PIL"
+            "fractions"
+                | "itertools"
+                | "functools"
+                | "sqlite3"
+                | "hashlib"
+                | "re"
+                | "PIL"
                 | "PIL.Image"
                 | "asyncio"
                 | "time"
@@ -140,7 +191,7 @@ impl Vm<'_> {
     pub fn truth(&self, v: &V) -> bool {
         match v {
             Nil => false,
-            I(x) => *x != 0,
+            I(x) | Fraction(x, _) => *x != 0,
             B(b) => *b,
             F(f) => *f != 0.,
             S(s) => !s.is_empty(),
@@ -161,9 +212,22 @@ impl Vm<'_> {
             return Err("RecursionError: display".into());
         }
         Ok(match v {
+            Delta(v) => {
+                let days = v.div_euclid(86400);
+                let s = v.rem_euclid(86400);
+                let prefix = if days == 0 {
+                    String::new()
+                } else {
+                    format!("{days} day{}, ", if days.abs() == 1 { "" } else { "s" })
+                };
+                format!("{prefix}{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+            }
             Stamp(d) => d.format("%Y-%m-%d %H:%M:%S")?,
             Nil => "None".into(),
             B(b) => if *b { "True" } else { "False" }.into(),
+            Fraction(a, b) if repr => format!("Fraction({a}, {b})"),
+            Fraction(a, 1) => a.to_string(),
+            Fraction(a, b) => format!("{a}/{b}"),
             I(n) => n.to_string(),
             F(n) => floatstr(*n),
             S(s) if repr => format!(
@@ -261,6 +325,7 @@ impl Vm<'_> {
     pub fn items(&self, v: &V) -> R<Vec<V>> {
         match v {
             Obj(i) => match &self.arena[*i] {
+                Iter(xs, pos) => return Ok(xs[pos.replace(xs.len())..].to_vec()),
                 Data(t) => return t.values(),
                 Grid(g) => return g.items(),
                 Array(a) => return a.values(),
@@ -289,6 +354,9 @@ impl Vm<'_> {
         Err("TypeError: expected mapping".into())
     }
     pub fn collect(&mut self, k: char, mut v: Vec<V>) -> R<V> {
+        if k == 'g' {
+            return self.alloc(Iter(v, core::cell::Cell::new(0)));
+        }
         if k == '{' {
             let d = self.alloc(Map(vec![]))?;
             for pair in v.chunks_exact(2) {
@@ -404,6 +472,14 @@ impl Vm<'_> {
         Ok(a[idx(i, a.len())?].clone())
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        match (&x, op, &y) {
+            (Stamp(dt), "+", Delta(s)) | (Delta(s), "+", Stamp(dt)) => return dt.shift(*s),
+            (Stamp(dt), "-", Delta(s)) => {
+                return dt.shift(s.checked_neg().ok_or("OverflowError: duration")?);
+            }
+            (Stamp(l), "-", Stamp(r)) => return Ok(Delta(l.seconds() - r.seconds())),
+            _ => {}
+        }
         if self.tensor(&x).is_some() || self.tensor(&y).is_some() {
             return self.grid_bin(op, &x, &y);
         }
@@ -412,6 +488,22 @@ impl Vm<'_> {
         }
         if self.array(&x).is_some() || self.array(&y).is_some() {
             return self.array_bin(op, &x, &y);
+        }
+        if matches!(x, Fraction(..)) || matches!(y, Fraction(..)) {
+            if matches!(
+                (&x, &y),
+                (I(_) | B(_) | Fraction(..), I(_) | B(_) | Fraction(..))
+            ) {
+                match op {
+                    "==" | "!=" => {
+                        return Ok(B((numbers::compare(&x, &y)?.is_eq()) ^ (op == "!=")));
+                    }
+                    "+" | "-" | "*" | "/" => return numbers::binary(op, &x, &y),
+                    _ => {}
+                }
+            } else if matches!((&x, &y), (F(_), _) | (_, F(_))) {
+                return self.bin(op, F(x.num()?), F(y.num()?));
+            }
         }
         if matches!(op, "==" | "!=" | "is" | "is not") {
             let same = if op.starts_with("is") {
@@ -436,7 +528,7 @@ impl Vm<'_> {
             return Ok(B(yes ^ (op == "not in")));
         }
         if matches!(op, "<" | ">" | "<=" | ">=") {
-            let ord = cmp(&x, &y)?;
+            let ord = self.order(&x, &y, 0)?;
             return Ok(B(match op {
                 "<" => ord.is_lt(),
                 ">" => ord.is_gt(),
@@ -522,11 +614,31 @@ impl Vm<'_> {
             "/" => a / b,
             "//" => libm::floor(a / b),
             "%" => a - b * libm::floor(a / b),
-            "**" => libm::pow(a, b),
+            "**" if a == 0. && b < 0. => {
+                return Err("ZeroDivisionError: zero to negative power".into());
+            }
+            "**" => numbers::power(a, b),
             _ => return Err(format!("NotImplementedError: {op}")),
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if let Stamp(d) = &v
+            && let Some(part) = d.component(name)
+        {
+            return Ok(part);
+        }
+        if let Delta(s) = &v
+            && name == "days"
+        {
+            return Ok(I(s.div_euclid(86400)));
+        }
+        if let Fraction(a, b) = v {
+            return match name {
+                "numerator" => Ok(I(a)),
+                "denominator" => Ok(I(b)),
+                _ => Err("AttributeError: Fraction".into()),
+            };
+        }
         if let Obj(i) = v
             && matches!(self.arena[i], Grid(_))
         {
@@ -545,7 +657,7 @@ impl Vm<'_> {
         if let Builtin(ref n) = v
             && matches!(
                 n.as_str(),
-                "datetime.datetime" | "datetime.date" | "pyarrow.Table"
+                "bytes" | "datetime.datetime" | "datetime.date" | "pyarrow.Table"
             )
         {
             return Ok(Builtin(format!("{n}.{name}")));
@@ -565,6 +677,13 @@ impl Vm<'_> {
             }
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
+                "re.MULTILINE" | "re.M" => I(8),
+                "re.IGNORECASE" | "re.I" => I(2),
+                "re.S" | "re.DOTALL" => I(16),
+                "re.X" | "re.VERBOSE" => I(64),
+                "sqlite3.sqlite_version" => {
+                    return Err("NotImplementedError: native SQLite engine version".into());
+                }
                 "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" => Module(n),
                 "pandas.__version__" | "pyarrow.__version__" | "numpy.__version__" => {
                     V::text("native-subset")
@@ -575,6 +694,15 @@ impl Vm<'_> {
                 "math.e" => F(core::f64::consts::E),
                 "math.inf" => F(f64::INFINITY),
                 "math.nan" => F(f64::NAN),
+                "sys.path" => {
+                    if let Some(i) = self.search {
+                        Obj(i)
+                    } else {
+                        let v = self.list(self.import_path().into_iter().map(V::text).collect())?;
+                        self.search = Some(v.id()?);
+                        v
+                    }
+                }
                 "sys.argv" => self.list(self.argv.iter().map(V::text).collect())?,
                 "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
                 "os.environ" => self.alloc(Map(self
@@ -655,12 +783,43 @@ impl Vm<'_> {
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
         let x = || arg(&a, 0);
         if let Stamp(d) = &v
+            && a.is_empty()
+        {
+            if n == "weekday" && kw.is_empty() {
+                return Ok(I(d.seconds() / 86400 % 7));
+            }
+            if n == "replace" {
+                return d.change(kw);
+            }
+        }
+        if let Delta(s) = &v
+            && n == "total_seconds"
+            && a.is_empty()
+        {
+            return Ok(F(*s as f64));
+        }
+        if let Stamp(d) = &v
             && n == "strftime"
         {
             return Ok(V::text(d.format(x()?.string()?)?));
         }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                CsvWriter(file, sep) if n == "writerow" && a.len() == 1 => {
+                    return self.csv_row(file.clone(), *sep, &a[0]);
+                }
+                Database(_) | Cursor(_) => return self.sql_method(*i, n, a, kw),
+                Hash(_) if kw.is_empty() => return self.hash_method(*i, n, &a),
+                Groups(g) if n == "group" && a.len() <= 1 && kw.is_empty() => {
+                    let key = a.first().map(V::int).transpose()?.unwrap_or(0);
+                    return g
+                        .get(key as usize)
+                        .cloned()
+                        .ok_or_else(|| "IndexError: no such group".into());
+                }
+                Pattern(r) if a.len() == 1 && kw.is_empty() => {
+                    return self.matches(&r.clone(), n, x()?.string()?);
+                }
                 Picture(_) => return self.pic_method(*i, n, a, kw),
                 Async(_) => return self.async_method(*i, n, a),
                 Data(_) => return self.data_method(*i, n, a, kw),
@@ -746,7 +905,44 @@ impl Vm<'_> {
                     }
                     return Ok(ret);
                 }
-                Seq(_, s) => match n {
+                Seq(kind, s) => match n {
+                    "copy" if *kind != '(' && a.is_empty() => {
+                        return self.alloc(Seq(*kind, s.clone()));
+                    }
+                    "insert" if *kind == '[' && a.len() == 2 => {
+                        let count = s.len() as i64;
+                        limited(s.len() + 1, ITEMS)?;
+                        let j = a[0].int()?;
+                        let j = if j < 0 {
+                            (j + count).max(0)
+                        } else {
+                            j.min(count)
+                        };
+                        self.charge(64)?;
+                        if let Seq(_, b) = &mut self.arena[*i] {
+                            b.insert(j as usize, a[1].clone())
+                        }
+                        return Ok(Nil);
+                    }
+                    "update" | "union" if *kind == 's' => {
+                        let mut vals = s.clone();
+                        for q in &a {
+                            for item in self.items(q)? {
+                                if !vals.contains(&item) {
+                                    limited(vals.len() + 1, ITEMS)?;
+                                    vals.push(item)
+                                }
+                            }
+                        }
+                        if n == "union" {
+                            return self.alloc(Seq('s', vals));
+                        }
+                        self.charge((vals.len() - s.len()) * 64)?;
+                        if let Seq(_, b) = &mut self.arena[*i] {
+                            *b = vals
+                        }
+                        return Ok(Nil);
+                    }
                     "append" | "extend" | "add" => {
                         let vals = if n == "extend" {
                             self.items(x()?)?
@@ -835,6 +1031,16 @@ impl Vm<'_> {
                             _ => s.trim_end_matches(f),
                         })
                     }
+                    "find" | "index" if a.len() == 1 => {
+                        let pos = s
+                            .find(x()?.string()?)
+                            .map(|j| s[..j].chars().count() as i64)
+                            .unwrap_or(-1);
+                        if pos < 0 && n == "index" {
+                            return Err("ValueError: substring not found".into());
+                        }
+                        I(pos)
+                    }
                     "lower" => V::text(s.to_lowercase()),
                     "upper" => V::text(s.to_uppercase()),
                     "replace" => {
@@ -890,6 +1096,7 @@ impl Vm<'_> {
                     _ => return Err(format!("AttributeError: str.{n}")),
                 });
             }
+            Bytes(b) if n == "hex" && a.is_empty() => return Ok(V::text(crate::hashing::hex(b)?)),
             Bytes(b) if n == "decode" => return Ok(V::text(source_text(b)?)),
             _ => {}
         }
@@ -899,6 +1106,9 @@ impl Vm<'_> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
         match n.split('.').next().unwrap_or("") {
+            "re" => return self.re_call(n, a, kw),
+            "hashlib" => return self.hash_call(n, a, kw),
+            "sqlite3" => return self.connect(n, a, kw),
             "PIL" => return self.picture(n, a, kw),
             "asyncio" | "time" => return self.async_call(n, a, kw),
             "pyarrow" => return self.arrow(n, a, kw),
@@ -917,6 +1127,55 @@ impl Vm<'_> {
             return Err(format!("TypeError: unsupported keyword for {n}"));
         }
         let value = match n {
+            "fractions.Fraction" => return numbers::construct(&a),
+            "iter" if a.len() == 1 => {
+                if let Obj(i) = x()?
+                    && matches!(self.arena[*i], Iter(..))
+                {
+                    return Ok(x()?.clone());
+                }
+                self.alloc(Iter(self.items(x()?)?, core::cell::Cell::new(0)))?
+            }
+            "next" if a.len() <= 2 => {
+                let Iter(values, pos) = &self.arena[x()?.id()?] else {
+                    return Err("TypeError: expected iterator".into());
+                };
+                if let Some(v) = values.get(pos.get()) {
+                    pos.set(pos.get() + 1);
+                    v.clone()
+                } else {
+                    a.get(1).cloned().ok_or("StopIteration")?
+                }
+            }
+            "functools.reduce" if (2..=3).contains(&a.len()) => {
+                let mut vals = self.items(y()?)?.into_iter();
+                let mut value = a
+                    .get(2)
+                    .cloned()
+                    .or_else(|| vals.next())
+                    .ok_or("TypeError: reduce of empty iterable")?;
+                for v in vals {
+                    value = self.call(x()?.clone(), vec![value, v], Kw::new())?
+                }
+                value
+            }
+            "itertools.chain" => {
+                let mut out = vec![];
+                for arg in &a {
+                    out.extend(self.items(arg)?);
+                    limited(out.len(), ITEMS)?
+                }
+                self.alloc(Iter(out, core::cell::Cell::new(0)))?
+            }
+            "math.gcd" => {
+                let mut g = 0;
+                for arg in &a {
+                    g = numbers::gcd(g, arg.int()?.unsigned_abs() as u128)
+                }
+                I(g.try_into().map_err(|_| "OverflowError: gcd")?)
+            }
+            "os.path.abspath" if a.len() == 1 => V::text(self.fs.path(x()?.string()?)?),
+            "bytes.fromhex" if a.len() == 1 => return hashing::unhex(x()?.string()?),
             op if op.starts_with("numpy.") => return self.numpy(n, a, kw),
             "print" => {
                 let sep = kw.remove("sep").unwrap_or(V::text(" "));
@@ -1055,10 +1314,33 @@ impl Vm<'_> {
             }
             "sum" => {
                 let mut s = a.get(1).cloned().unwrap_or(I(0));
+                // Python 3.12 accumulates the low-order remainder for
+                // heterogeneous int/float sequences after promotion.
+                let mut low = 0.;
                 for v in self.items(x()?)? {
-                    s = self.bin("+", s, v)?
+                    self.tick()?;
+                    if matches!((&s, &v), (F(_), I(_) | F(_)) | (I(_), F(_))) {
+                        let (x, y) = (s.num()?, v.num()?);
+                        let z = x + y;
+                        low += if x.abs() >= y.abs() {
+                            (x - z) + y
+                        } else {
+                            (y - z) + x
+                        };
+                        s = F(z)
+                    } else {
+                        if low.is_finite() && low != 0. {
+                            s = F(s.num()? + low)
+                        }
+                        low = 0.;
+                        s = self.bin("+", s, v)?
+                    }
                 }
-                s
+                if low.is_finite() && low != 0. {
+                    F(s.num()? + low)
+                } else {
+                    s
+                }
             }
             "any" | "all" => {
                 let items = self.items(x()?)?;
@@ -1084,16 +1366,16 @@ impl Vm<'_> {
                     keyed.push((k, z))
                 }
                 let rev = n == "max" || kw.get("reverse").is_some_and(|t| self.truth(t));
-                let mut bad = false;
+                let mut bad = None;
                 keyed.sort_by(|(a, _), (b, _)| {
-                    let o = cmp(a, b).unwrap_or_else(|_| {
-                        bad = true;
+                    let o = self.order(a, b, 0).unwrap_or_else(|e| {
+                        bad = Some(e);
                         Ordering::Equal
                     });
                     if rev { o.reverse() } else { o }
                 });
-                if bad {
-                    return Err("TypeError: incomparable values".into());
+                if let Some(e) = bad {
+                    return Err(e);
                 }
                 if n == "sorted" {
                     self.list(keyed.into_iter().map(|(_, v)| v).collect())?

@@ -19,8 +19,12 @@ pub use tasks::Timer;
 mod builtins;
 mod codec;
 mod data;
+mod database;
 mod grid;
+mod hashing;
+mod numbers;
 mod parquet;
+mod pattern;
 mod picture;
 mod syntax;
 #[cfg(test)]

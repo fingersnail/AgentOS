@@ -365,7 +365,7 @@ impl P {
                     };
                     let mut v = self.expr(0)?;
                     if self.take("for") {
-                        v = self.comp('[', v)?
+                        v = self.comp('g', v)?
                     }
                     args.push((key, v));
                     if !self.take(",") {
@@ -460,7 +460,7 @@ impl P {
                         } else {
                             v.pop().unwrap()
                         };
-                        let c = self.comp(if mode == '(' { '[' } else { mode }, item)?;
+                        let c = self.comp(if mode == '(' { 'g' } else { mode }, item)?;
                         self.need(close)?;
                         return Ok(c);
                     }
