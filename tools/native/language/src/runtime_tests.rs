@@ -834,3 +834,63 @@ print(b.description[0][0])
         "None\nNone\n[] ['label', 'label']\nTrue ('label', None, None, None, None, None, None)\n(1,)\n(('other', None, None, None, None, None, None),)\n(2,) num label\nNone\nother\n"
     );
 }
+
+#[test]
+fn grouped_series_retains_order_and_calls_real_python_functions() {
+    let r = ok(run(r#"import pandas as pd
+f=pd.DataFrame({'g':['z','a','z',None],'v':[3,1,2,9]})
+print(f.head(3))
+print(len(f),len(f.head(-2)),len(f.head(0)))
+print(f['g'].nunique(),f['g'].nunique(dropna=False))
+groups=f.groupby('g')
+print(groups['v'].apply(list).to_dict())
+print(groups['v'].apply(lambda x: max(x)).to_dict())
+for k, rows in groups:
+    print(k, len(rows))
+"#));
+    assert_eq!(
+        String::from_utf8(r.stdout).unwrap(),
+        "   g  v\n0  z  3\n1  a  1\n2  z  2\n4 2 0\n2 3\n{'a': [1], 'z': [3, 2]}\n{'a': 1, 'z': 3}\na 1\nz 2\n"
+    );
+}
+
+#[test]
+fn groupby_handles_explicit_dropna_and_first_seen_order() {
+    let code = r#"import pandas as pd
+f=pd.DataFrame({'g':['z',None,'a','z',None],'v':[3,9,1,2,8]})
+print(f.groupby('g',dropna=True)['v'].apply(list).to_dict())
+for k, rows in f.groupby('g', dropna=False, sort=False):
+    print(list(rows['v']))
+for k, rows in f.groupby('g', sort=True, dropna=False):
+    print(list(rows['v']))
+"#;
+    assert_eq!(
+        ok(run(code)).stdout,
+        b"{'a': [1], 'z': [3, 2]}\n[3, 2]\n[9, 8]\n[1]\n[1]\n[3, 2]\n[9, 8]\n"
+    );
+    let bad = run(&code.replace("dropna=True", "dropna='False'"));
+    assert_eq!(bad.status, 1);
+    assert!(bad.stderr.starts_with(b"TypeError"));
+}
+
+#[test]
+fn csv_dates_convert_whole_columns_and_preserve_invalid_text() {
+    let code = r#"import pandas as pd
+f=pd.read_csv('log.csv',parse_dates=['d','other'])
+print(f['d'][1].strftime('%Y/%m/%d'),f['other'][0],f['d'].nunique())
+"#;
+    let mut r = request(&["python3", "-c", code]);
+    r.files.insert(
+        "/work/log.csv".into(),
+        NativeFile {
+            mode: 0o444,
+            data: b"d,other\n2023-05-01,2023-11-01\n2024-02-29,not-a-date\n2023-05-01,\n".to_vec(),
+        },
+    );
+    let out = ok(invoke_native(r.clone(), Context::default()).unwrap());
+    assert_eq!(out.stdout, b"2024/02/29 2023-11-01 2\n");
+    r.argv[2] = code.replace("['d','other']", "['absent']");
+    let err = invoke_native(r, Context::default()).unwrap();
+    assert_eq!(err.status, 1);
+    assert!(err.stderr.starts_with(b"ValueError"));
+}

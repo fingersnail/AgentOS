@@ -93,7 +93,15 @@ is safe Rust with no_std and alloc. No program stream is generated.
   characters with validate=True. Wire base64 always uses strict decoding.
 * Native CSV, JSON, base64, calendar and frame operators include timestamp
   parsing, normalization, inner joins, filtering, nullable conversions,
-  grouping, column mapping and record conversion. The flat Parquet reader
+  grouping, column mapping and record conversion. read_csv can parse named
+  date columns in the supported calendar formats. One invalid entry leaves
+  the column unchanged. Frame.head slices rows, Series.nunique drops missing
+  entries by default. Single-key groupby supports dropna and sort flags,
+  retaining row order inside each group. It supports selecting a column,
+  calling apply with a Python function and converting its keyed results
+  to a dictionary. Preview formatting covers small scalar tables, without
+  terminal-width folding or pandas dtype-specific formatting.
+  The flat Parquet reader
   accepts plain and dictionary V1 pages, uncompressed or raw Snappy. The
   writer emits uncompressed V1 columns with an explicit schema.
   ParquetFile exposes schema, schema_arrow and read for flat boolean,

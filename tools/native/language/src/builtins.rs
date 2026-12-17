@@ -433,6 +433,7 @@ impl Vm<'_> {
                 let (l, r, pairs) = match &self.arena[*i] {
                     TermValue(t) => return t.show(self, repr),
                     Grid(g) => return g.display(),
+                    Data(crate::data::Data::Frame(frame)) => return frame.preview(self),
                     Data(crate::data::Data::ParquetSchema(layout)) => return layout.render(),
                     Data(crate::data::Data::Schema(fields)) => {
                         return crate::parquet::arrow_schema(fields);
@@ -1900,6 +1901,9 @@ impl Vm<'_> {
                 Bytes(b) => b.len(),
                 Obj(i) => match &self.arena[*i] {
                     Seq(_, v) => v.len(),
+                    Data(crate::data::Data::Frame(f)) => f.rows.len(),
+                    Data(crate::data::Data::Series(v) | crate::data::Data::Groups(_, v)) => v.len(),
+                    Data(crate::data::Data::Indexed(v)) => v.len(),
                     Map(v) => v.len(),
                     Deque(v) => v.len(),
 

@@ -299,6 +299,57 @@ pub struct Frame {
     pub rows: Vec<Vec<V>>,
 }
 impl Frame {
+    // Compact, index-bearing previews for scalar columns. Large tables
+    // must be sliced explicitly, rather than silently clipping output.
+    pub(super) fn preview(&self, vm: &Vm<'_>) -> R<String> {
+        if self.rows.is_empty() || self.cols.is_empty() {
+            return Ok(format!(
+                "Empty DataFrame\nColumns: [{}]\nIndex: []",
+                self.cols.join(", ")
+            ));
+        }
+        if self.rows.len() > 60 {
+            return Err("NotImplementedError: truncated DataFrame display".into());
+        }
+        let mut widths = self
+            .cols
+            .iter()
+            .map(|s| s.chars().count())
+            .collect::<Vec<_>>();
+        let mut rendered = Vec::with_capacity(self.rows.len());
+        let mut total = 0;
+        for row in &self.rows {
+            let mut cells = Vec::with_capacity(row.len());
+            for (j, v) in row.iter().enumerate() {
+                let val = match v {
+                    Nil => "NaN".into(),
+                    S(s) => s.replace('\n', "\\n").replace('\t', "\\t"),
+                    I(_) | F(_) | Stamp(_) | B(_) => vm.show(v, false)?,
+                    _ => return Err("NotImplementedError: nested frame display".into()),
+                };
+                total += val.len();
+                limited(total, MAX)?;
+                widths[j] = widths[j].max(val.chars().count());
+                cells.push(val);
+            }
+            rendered.push(cells)
+        }
+        let index = (self.rows.len() - 1).to_string().len();
+        let line = widths.iter().sum::<usize>() + widths.len() * 2 + index + 1;
+        limited(line.saturating_mul(self.rows.len() + 1), MAX)?;
+        let mut text = " ".repeat(index);
+        for (j, label) in self.cols.iter().enumerate() {
+            text.push_str(&format!("  {label:>width$}", width = widths[j]));
+        }
+        for (i, row) in rendered.iter().enumerate() {
+            text.push_str(&format!("\n{i:<index$}"));
+            for (j, value) in row.iter().enumerate() {
+                text.push_str(&format!("  {value:>width$}", width = widths[j]));
+            }
+        }
+        limited(text.len(), MAX)?;
+        Ok(text)
+    }
     pub(super) fn pos(&self, n: &str) -> R<usize> {
         self.cols
             .iter()
@@ -408,6 +459,10 @@ pub enum Data {
     ParquetSchema(Rc<crate::parquet::Layout>),
     Frame(Frame),
     Series(Vec<V>),
+    // Groups retain ordered (label, table/column) pairs. Selecting a
+    // column preserves the key and row order for each callback.
+    Groups(Option<Vec<String>>, Vec<V>),
+    Indexed(Vec<(V, V)>),
     Iloc(usize),
 }
 impl Data {
@@ -418,14 +473,17 @@ impl Data {
             Self::ParquetFile(..) => "ParquetFile",
             Self::ParquetSchema(_) => "ParquetSchema",
             Self::Frame(_) => "DataFrame",
-            Self::Series(_) => "Series",
+            Self::Series(_) | Self::Indexed(_) => "Series",
+            Self::Groups(Some(_), _) => "DataFrameGroupBy",
+            Self::Groups(None, _) => "SeriesGroupBy",
             Self::Iloc(_) => "iloc",
         }
     }
     pub fn values(&self) -> R<Vec<V>> {
         match self {
             Self::Frame(f) => Ok(f.cols.iter().map(V::text).collect()),
-            Self::Series(v) => Ok(v.clone()),
+            Self::Series(v) | Self::Groups(_, v) => Ok(v.clone()),
+            Self::Indexed(v) => Ok(v.iter().map(|(_, val)| val.clone()).collect()),
             _ => Err("TypeError: not iterable".into()),
         }
     }
@@ -593,6 +651,32 @@ impl Vm<'_> {
                 let j = f.pos(key.string()?)?;
                 self.column(f.rows.iter().map(|r| r[j].clone()).collect())
             }
+            D(Data::Groups(Some(cols), pairs)) => {
+                let name = key.string()?;
+                let pos = cols
+                    .iter()
+                    .position(|c| c == name)
+                    .ok_or("KeyError: group column")?;
+                let mut groups = Vec::with_capacity(pairs.len());
+                for pair in pairs.clone() {
+                    self.tick()?;
+                    let pair = self.items(&pair)?;
+                    let values = self
+                        .frame(&pair[1])?
+                        .rows
+                        .iter()
+                        .map(|row| row[pos].clone())
+                        .collect();
+                    let column = self.column(values)?;
+                    groups.push(self.alloc(Seq('(', vec![pair[0].clone(), column]))?);
+                }
+                self.charge(groups.len() * size_of::<V>())?;
+                self.alloc(D(Data::Groups(None, groups)))
+            }
+            D(Data::Indexed(entries)) => entries
+                .iter()
+                .find_map(|(k, x)| if k == &key { Some(x.clone()) } else { None })
+                .ok_or_else(|| "KeyError".into()),
             D(Data::Iloc(j)) => {
                 let f = self.frame(&Obj(*j))?;
                 let row = f.rows.get(key.int()? as usize).ok_or("IndexError")?;
@@ -758,7 +842,10 @@ impl Vm<'_> {
                 )?))
             }
             "pandas.read_csv" => {
-                if !kw.keys().all(|k| k == "sep") {
+                if !kw
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "sep" | "parse_dates"))
+                {
                     return Err("NotImplementedError: CSV option".into());
                 }
                 let p = self.fs.path(x()?.string()?)?;
@@ -768,7 +855,41 @@ impl Vm<'_> {
                 if sep.chars().count() != 1 {
                     return Err("ValueError: separator".into());
                 }
-                self.table(Frame::read_csv(s, sep.chars().next().unwrap())?)
+                let mut frame = Frame::read_csv(s, sep.chars().next().unwrap())?;
+                frame.check()?;
+                if let Some(keys) = kw.get("parse_dates") {
+                    let mut requested = BTreeSet::new();
+                    for k in self.items(keys)? {
+                        let name = k.string()?;
+                        let pos = frame
+                            .pos(name)
+                            .map_err(|_| format!("ValueError: missing date column {name}"))?;
+                        if !requested.insert(pos) {
+                            continue;
+                        }
+                        // A failed conversion leaves the original column intact.
+                        let mut values = Vec::with_capacity(frame.rows.len());
+                        for (j, row) in frame.rows.iter().enumerate() {
+                            if j % 128 == 0 {
+                                self.tick()?
+                            }
+                            match &row[pos] {
+                                Nil => values.push(Nil),
+                                S(s) => match Date::parse(s, None) {
+                                    Ok(v) => values.push(Stamp(v)),
+                                    Err(_) => break,
+                                },
+                                _ => break,
+                            }
+                        }
+                        if values.len() == frame.rows.len() {
+                            for (row, val) in frame.rows.iter_mut().zip(values) {
+                                row[pos] = val;
+                            }
+                        }
+                    }
+                }
+                self.table(frame)
             }
             "pandas.read_json" => {
                 let p = self.fs.path(x()?.string()?)?;
@@ -857,7 +978,45 @@ impl Vm<'_> {
             }
             return Err(format!("NotImplementedError: Arrow.{n}"));
         }
+        if let D(Data::Groups(None, pairs)) = &self.arena[i] {
+            if n != "apply" || a.len() != 1 || !kw.is_empty() {
+                return Err(format!("NotImplementedError: SeriesGroupBy.{n}"));
+            }
+            let pairs = pairs.clone();
+            self.charge(pairs.len() * size_of::<(V, V)>())?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for pair in &pairs {
+                let pair = self.items(pair)?;
+                let result = self.call(a[0].clone(), vec![pair[1].clone()], Kw::new())?;
+                out.push((pair[0].clone(), result));
+            }
+            return self.alloc(D(Data::Indexed(out)));
+        }
+        if let D(Data::Indexed(entries)) = &self.arena[i] {
+            if n == "to_dict" && a.is_empty() && kw.is_empty() {
+                return self.alloc(Map(entries.clone()));
+            }
+            return Err(format!("NotImplementedError: indexed Series.{n}"));
+        }
         if let Some(s) = self.series(&Obj(i)) {
+            if n == "nunique" {
+                let dropna = match (a.as_slice(), kw.get("dropna")) {
+                    ([], None) if kw.is_empty() => true,
+                    ([], Some(B(b))) if kw.len() == 1 => *b,
+                    ([B(b)], None) if kw.is_empty() => *b,
+                    _ => return Err("TypeError: nunique(dropna=True)".into()),
+                };
+                let mut values = s.iter().filter(|v| !na(v)).collect::<Vec<_>>();
+                let missing = !dropna && values.len() != s.len();
+                if let Some(first) = values.first() {
+                    for v in &values {
+                        cmp(first, v)?;
+                    }
+                }
+                values.sort_unstable_by(|a, b| cmp(a, b).unwrap_or(core::cmp::Ordering::Equal));
+                values.dedup_by(|a, b| cmp(a, b).is_ok_and(|v| v.is_eq()));
+                return Ok(I((values.len() + usize::from(missing)) as i64));
+            }
             let mut out = vec![];
             if n == "mean" || n == "sum" {
                 let mut sum = 0.;
@@ -921,6 +1080,20 @@ impl Vm<'_> {
             }
             return self.column(out);
         }
+        if n == "head" && a.len() <= 1 && kw.is_empty() {
+            let count = a.first().map(V::int).transpose()?.unwrap_or(5);
+            let frame = self.frame(&Obj(i))?;
+            let len = frame.rows.len();
+            let end = if count < 0 {
+                len.saturating_sub(count.unsigned_abs() as usize)
+            } else {
+                len.min(count as usize)
+            };
+            return self.table(Frame {
+                cols: frame.cols.clone(),
+                rows: frame.rows[..end].to_vec(),
+            });
+        }
         let mut f = self.frame(&Obj(i))?.clone();
         match n {
             "rename" => {
@@ -973,31 +1146,69 @@ impl Vm<'_> {
                 f.rows = kept;
                 self.table(f)
             }
-            "groupby" => {
+            "groupby" if a.len() == 1 => {
                 let idx = f.pos(x()?.string()?)?;
-                let mut groups: Vec<(V, Vec<Vec<V>>)> = vec![];
-                limited(f.rows.len() * f.rows.len(), 8 * MAX)?;
-                for row in f.rows {
-                    let key = &row[idx];
-                    if na(key) {
-                        continue;
-                    }
-                    if let Some((_, g)) = groups.iter_mut().find(|(k, _)| k == key) {
-                        g.push(row)
-                    } else {
-                        groups.push((key.clone(), vec![row]))
+                let (mut dropna, mut sort) = (true, true);
+                for (key, value) in &kw {
+                    match (key.as_str(), value) {
+                        ("dropna", B(b)) => dropna = *b,
+                        ("sort", B(b)) => sort = *b,
+                        _ => return Err(format!("TypeError: unsupported groupby argument {key}")),
                     }
                 }
-                groups.sort_by(|a, b| cmp(&a.0, &b.0).unwrap_or(core::cmp::Ordering::Equal));
+                // Match the order of first appearance when sort=False. Keep
+                // row positions as a tiebreaker, including within the NA group.
+                self.charge(f.rows.len() * size_of::<(usize, Vec<V>)>())?;
+                let mut keyed = Vec::with_capacity(f.rows.len());
+                let mut missing = Vec::new();
+                let mut missing_start = None;
+                let mut first = None;
+                for (pos, row) in f.rows.into_iter().enumerate() {
+                    self.tick()?;
+                    let key = &row[idx];
+                    if na(key) {
+                        if !dropna {
+                            missing_start.get_or_insert(pos);
+                            missing.push(row);
+                        }
+                    } else {
+                        cmp(first.get_or_insert_with(|| key.clone()), key)?;
+                        keyed.push((pos, row));
+                    }
+                }
+                keyed.sort_unstable_by(|(i, a), (j, b)| {
+                    cmp(&a[idx], &b[idx])
+                        .unwrap_or(core::cmp::Ordering::Equal)
+                        .then(i.cmp(j))
+                });
+                let mut groups: Vec<(usize, V, Vec<Vec<V>>)> = Vec::new();
+                for (pos, row) in keyed {
+                    let key = &row[idx];
+                    if let Some((_, last, rows)) = groups.last_mut()
+                        && cmp(key, last)?.is_eq()
+                    {
+                        rows.push(row)
+                    } else {
+                        groups.push((pos, key.clone(), vec![row]))
+                    }
+                }
+                if let Some(pos) = missing_start {
+                    groups.push((pos, F(f64::NAN), missing));
+                }
+                if !sort {
+                    groups.sort_unstable_by_key(|g| g.0);
+                }
                 let mut values = vec![];
-                for (k, rows) in groups {
+                for (_, k, rows) in groups {
+                    self.tick()?;
                     let group = self.table(Frame {
                         cols: f.cols.clone(),
                         rows,
                     })?;
                     values.push(self.alloc(Seq('(', vec![k, group]))?)
                 }
-                self.list(values)
+                self.charge(values.len() * size_of::<V>())?;
+                self.alloc(D(Data::Groups(Some(f.cols), values)))
             }
             "to_string" if kw.get("index") == Some(&B(false)) => {
                 let mut names = f.cols.clone();
