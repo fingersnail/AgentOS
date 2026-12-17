@@ -47,7 +47,7 @@ def run(command, image, phase="all", checker_timeout=None):
         checked = grade_vm(args)
     else:
         with grade_lease():
-            checked = subprocess.call([*command, "--grade-only"])
+            checked = subprocess.call([arg for arg in command if arg != "--native-isolation"] + ["--grade-only"])
     return rc or checked
 
 

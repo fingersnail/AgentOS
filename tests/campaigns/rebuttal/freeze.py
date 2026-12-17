@@ -17,7 +17,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def freeze(destination):
+def freeze(destination, *, native_tools=False):
     if socket.gethostname().split(".")[0] != "gpusrv62":
         raise ValueError("freeze requires the gpusrv62 build worker")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -35,13 +35,21 @@ def freeze(destination):
     # Direct launchers can still export a target in an old control directory.
     # Publish both images outside this per-freeze build before releasing it.
     with TemporaryDirectory(prefix="freeze-", dir=parent()) as work:
-        build_images(destination, commit, build_env(Path(work)))
+        build_images(destination, commit, build_env(Path(work)), native_tools=native_tools)
 
 
-def build_images(destination, commit, env):
+def build_commands(native_tools):
     stock_command = ["cargo", "build", "--locked", "--release", "-p", "agent-kernel",
                      "--target", "x86_64-unknown-none"]
     probe_command = [sys.executable, "-B", "tests/guest-probes/build.py"]
+    if native_tools:
+        stock_command.extend(["-p", "model-harness", "--features", "model-harness/native-tools"])
+        probe_command.extend(["--features", "linux-scenarios,model-harness/native-tools"])
+    return stock_command, probe_command
+
+
+def build_images(destination, commit, env, *, native_tools=False):
+    stock_command, probe_command = build_commands(native_tools)
     subprocess.run(stock_command, check=True, env=env)
     stock = Path(env["CARGO_TARGET_DIR"]) / "x86_64-unknown-none/release/agent-kernel"
     probe = Path(subprocess.check_output(probe_command, text=True, env=env).strip())
@@ -50,6 +58,8 @@ def build_images(destination, commit, env):
         stage = Path(tmp) / "images"
         stage.mkdir()
         record = dict(kernel_commit=commit, stock_command=stock_command, probe_command=probe_command)
+        if native_tools:
+            record["execution"] = "native-tools"
         for role, source in (("stock", stock), ("probe", probe)):
             target = stage / source.name
             shutil.copyfile(source, target)
@@ -71,9 +81,16 @@ def verify(record):
     return {k: record[k] for k in IDENTITY}
 
 
-def identify(stock, probe, manifest):
+def identify(stock, probe, manifest, *, native_tools=False):
     record = json.loads(manifest.read_bytes())
     identity = verify(record)
+    if record.get("execution", "legacy") != ("native-tools" if native_tools else "legacy"):
+        raise ValueError("kernel execution mode does not match campaign")
+    if native_tools:
+        stock_command, probe_command = build_commands(True)
+        if record.get("stock_command") != stock_command or record.get("probe_command", [])[1:] != probe_command[1:]:
+            raise ValueError("both kernel builds must select native tools")
+        identity["execution"] = "native-tools"
     for role, path in (("stock", stock), ("probe", probe)):
         if digest(path) != identity[role + "_elf_sha256"]:
             raise ValueError(f"{role} ELF differs from the frozen build")
@@ -96,4 +113,6 @@ def cell_identity(build, experiment, key):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
-    freeze(p.parse_args().out)
+    p.add_argument("--native-tools", action="store_true")
+    args = p.parse_args()
+    freeze(args.out, native_tools=args.native_tools)

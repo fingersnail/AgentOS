@@ -39,6 +39,8 @@ def run_cell(cell):
         os.environ.update(TMPDIR=str(work.parent), REBUTTAL_PHASE="grade")
         os.environ.pop("AGENT_OS_VM_RESERVED", None)
         os.environ.pop("REBUTTAL_CAPTURE_OWNER", None)
+        if campaign and reg.get("execution") != plan["identity"].get("execution"):
+            raise ValueError("capture execution mode differs from registration")
         if campaign:
             from campaign import execute_cell, prepare_home
             a.smoke = reg["smoke"]

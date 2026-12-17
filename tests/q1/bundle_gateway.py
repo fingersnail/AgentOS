@@ -331,6 +331,8 @@ def main():
                    help="use an opt-in native-tools kernel, with no guest Linux toolbox or launcher")
     p.add_argument("--boot-toolbox-receipt", type=Path,
                    help="reuse the two boot files identified by an archived gateway toolbox.json")
+    p.add_argument("--native-isolation", action="store_true",
+                   help="require audited native KVM capture with the pinned kernel and no tool disks")
     p.add_argument("--full-tool-results", action="store_true",
                    help="retain complete tool replies, their UTF-8 byte lengths and digests")
     p.add_argument("--serial-tool-audit", action="store_true",
@@ -360,6 +362,10 @@ def main():
     phase.add_argument("--collect-only", action="store_true")
     phase.add_argument("--grade-only", action="store_true")
     args = p.parse_args()
+    if args.native_isolation:
+        if not (args.native_tools and args.collect_only) or args.boot_toolbox_receipt or os.environ.get("AGENT_OS_TOOL_VOLUME"):
+            p.error("isolated native capture requires --native-tools and --collect-only without a boot toolbox or mounted volume")
+        args.full_tool_results = args.serial_tool_audit = True
     if not 32 <= args.guest_memory_mib <= 32768:
         p.error("--guest-memory-mib must fit the launcher's range of 32 to 32768 MiB")
     pack = validate(args.bundle, args.sha256)
@@ -602,6 +608,9 @@ def replay(args, pack, task):
                 (root / "session-clock.log").touch(exist_ok=False)
                 environment["Q1_SESSION_CLOCK"] = str(root / "session-clock.log")
             environment.update(Q1_FIXED_DIVERGENCES=str(divergence_dir), Q1_FIXED_SCRIPT=plan["sha256"])
+            if getattr(args, "native_isolation", False):
+                from .native_launch import launch_spec
+                environment["Q1_NATIVE_LAUNCH"] = launch_spec(root, args.kernel, host_cpus, guest_memory_mib)
             if serial_audit:
                 environment["Q1_TOOL_AUDIT"] = "1"
             if interval is not None:
@@ -624,6 +633,10 @@ def replay(args, pack, task):
                 collect_only=args.collect_only,
                 boot_files={name: entry["path"] for name, entry in toolbox.items()},
             )
+    if getattr(args, "native_isolation", False):
+        proof = json.loads((root / "native-launch.json").read_bytes())
+        if not proof["native"] or proof["elf_sha256"] != digest_file(args.kernel):
+            raise ValueError("missing native launch evidence")
     if interval is not None:
         (root / "interactive-waits.json").write_bytes(canonical(interactive_waits(root, interval, returns)))
     expected = args.width * len(plan["rounds"])
@@ -678,6 +691,13 @@ def replay(args, pack, task):
         if any((r.get("effective") or {}).get("agentos.model_io") != args.model_io for r in rows):
             (root / "switch-mismatch.json").write_bytes(canonical(result))
             raise ValueError("gateway did not report the requested agentos.model_io state")
+    if getattr(args, "native_isolation", False):
+        from .native_launch import verify_events
+        result.update(execution="native-tools", launch_sha256=digest_file(root / "native-launch.json"))
+        try:
+            verify_events(plan, rows)
+        except ValueError as error:
+            result["native_evidence_error"] = str(error)
     if args.collect_only:
         return write_capture(root, result, args.width)
     return finish(root, result, plan, args.width)
@@ -685,6 +705,8 @@ def replay(args, pack, task):
 
 def write_capture(root, result, width):
     errors = []
+    if "native_evidence_error" in result:
+        errors.append(result["native_evidence_error"])
     if "observer_error" in result:
         errors.append(f"gateway observation interrupted ({result['observer_error']})")
     if len(result["rows"]) != width:

@@ -17,7 +17,7 @@ from freeze import cell_identity, identify
 from campaigns.rebuttal.quality_check import image_identity, pair_evidence
 from campaigns.rebuttal import waiting_memory
 from benchmarks.core import measurement_gap
-from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs
+from schedule import EXPERIMENTS, qualified_points, quality_roster, required_inputs, schedule, distinct_jobs, require_native_arms
 from model_pair import DEFAULT_CELL_TIMEOUT, replay_pair_result
 from slots import HELPERS, capture_lease, pinned, timing_cpus
 from worker_scratch import workspace
@@ -45,8 +45,10 @@ def main(a):
         raise ValueError("the selected measurements require " + ", ".join(missing))
     os.sched_setaffinity(0, HELPERS)
     manifest = a.kernel_build or a.kernel.with_name("kernel-build.json")
-    build = identify(a.kernel, a.probe_kernel, manifest)
+    build = identify(a.kernel, a.probe_kernel, manifest, native_tools=getattr(a, "native_tools", False))
     revision = source_revision(ROOT)
+    if build.get("execution") == "native-tools" and build["kernel_commit"] != revision:
+        raise ValueError("native kernel and capture adapter differ")
     out = RESULTS / a.run_id
     a.budget_ledger = a.budget_ledger or out / "e2-budget.sqlite"
     identity = dict(**build, kernel_build_sha256=digest_file(manifest), adapter_commit=revision,
@@ -152,6 +154,8 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
     identity = plan["identity"]
     build = {k: identity[k] for k in ("kernel_commit","stock_elf_sha256","probe_elf_sha256")}
     exp, key, arms = plan["experiment"], plan["key"], plan["arms"]
+    if identity.get("execution") == "native-tools":
+        require_native_arms(exp, key, arms)
     grade_deadline = time.monotonic() + a.timeout if exp == "E6" and phase == "grade" else None
     python_paths = dict.fromkeys([ROOT / "tests", SUITE_ROOT / "tests", SUITE_ROOT / "tests/campaigns/rebuttal"])
     launcher = Path(__file__).with_name("launch.py")
@@ -329,6 +333,7 @@ def parse_args(argv=None):
     p.add_argument("--cell", help="run one registered key in the selected experiment")
     p.add_argument("--profile-suite", action="store_true", help="run the registered C+ E1/E3/E5/E6 profiling cells")
     p.add_argument("--smoke", action="store_true")
+    p.add_argument("--native-tools", action="store_true", help="require native stock and probe images, preserve Linux reference arms")
     p.add_argument("--capture-only", action="store_true", help="seal grading inputs for score.py")
     p.add_argument("--plan", action="store_true")
     args = p.parse_args(argv)

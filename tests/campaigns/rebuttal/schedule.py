@@ -18,6 +18,24 @@ CPLUS_CELLS = {
 }
 
 
+def terminal_cell(experiment, key):
+    return experiment == "E1" or (experiment == "E6" and key.startswith(("model-io-", "native-")))
+
+
+def require_native_arms(experiment, key, arms):
+    if not terminal_cell(experiment, key):
+        return
+    sides = ["pair"] if experiment == "E1" else (["off", "on"] if key.startswith("model-io-") else ["A", "B"])
+    if sorted(side for side, _ in arms) != sides:
+        raise ValueError("missing native terminal arms")
+    module = "q1.stage_terminal" if experiment == "E1" else "q1.bundle_gateway"
+    for _, cmd in arms:
+        if (module not in cmd or cmd.count("--native-tools") != 1
+                or "--boot-toolbox-receipt" in cmd
+                or (experiment == "E6" and ("--native-isolation" not in cmd or cmd.index("--native-tools") < cmd.index("--")))):
+            raise ValueError("native terminal path lost or replaced")
+
+
 def required_inputs(a):
     if getattr(a, "profile_suite", False):
         if a.smoke or a.experiment or getattr(a, "cell", None):
@@ -25,6 +43,8 @@ def required_inputs(a):
         return {"inventory", "cache", "checker_image", "publication"}
     experiments = set(a.experiment or EXPERIMENTS)
     cell = getattr(a, "cell", None)
+    if getattr(a, "native_tools", False) and "E2" in experiments:
+        raise ValueError("native E2 uses frozen inputs only, live recording disabled")
     if cell is not None and (len(experiments) != 1 or not cell):
         raise ValueError("--cell needs one --experiment and a cell key")
 
@@ -88,6 +108,12 @@ def schedule(a, points=None):
         for _, command in arms:
             if command[:len(BENCH)] == BENCH and command[len(BENCH)].startswith(("q2-", "q3-", "q4-", "q5-")):
                 command.append("--require-complete")
+        if getattr(a, "native_tools", False) and terminal_cell(exp, key):
+            for _, command in arms:
+                command.append("--native-tools")
+                if exp == "E6":
+                    command.append("--native-isolation")
+            require_native_arms(exp, key, arms)
         yield exp, key, arms
     if cell is not None and not found:
         raise ValueError(f"{a.experiment[0]}: no registered cell {cell!r} in this run")

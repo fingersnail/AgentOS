@@ -186,6 +186,8 @@ def run_pair(args):
                                           "tests/q1/fixed_gateway.py", "tools/linux-ext/host_fixture.py",
                                           "tools/linux-ext/cohort.py", "tools/linux-ext/guest.py",
                                           SERIES_ADAPTER)})
+    if getattr(args, "native_tools", False):
+        provider["execution"] = "native-tools"
     if arm_set in SUPPLEMENTS:
         verify_supplement_provider(root / "provider.json", provider, arm_set)
     elif phase == "grade":
@@ -199,6 +201,10 @@ def run_pair(args):
     gw = [sys.executable, "-Bm", "q1.bundle_gateway", "--bundle", str(args.bundle),
           "--sha256", args.sha256, "--kernel", str(args.kernel), "--width", str(args.width),
           "--out", str(root/"gateway"), "--delay", args.delay, "--guest-memory-mib", str(memory_mib), *volume]
+    if getattr(args, "native_tools", False):
+        if toolbox:
+            raise ValueError("native collection cannot boot a toolbox")
+        gw.extend(["--native-tools", "--native-isolation"])
     if toolbox:
         gw.extend(["--boot-toolbox-receipt", str(toolbox.resolve(strict=True))])
     if not args.smoke or getattr(args, "task_vm", False):
@@ -237,6 +243,8 @@ def run_pair(args):
         cpus = sorted(os.sched_getaffinity(0))
         log = root / f"{side}-{flag[2:]}.log"
         argv = [*command, flag]
+        if side == "gateway" and flag == "--grade-only" and "--native-isolation" in argv:
+            argv.remove("--native-isolation")
         with log.open("wb") as stream:
             if not args.smoke and flag == "--collect-only":
                 from experiments.e1_window import capture as timed_capture
@@ -392,6 +400,7 @@ def arguments(argv=None):
                    help="memory for each sequential wAgent and Linux guest (default 32768 MiB)")
     p.add_argument("--pair", type=int, required=True)
     p.add_argument("--delay", choices=("none","uniform","recorded"), required=True)
+    p.add_argument("--native-tools", action="store_true")
     p.add_argument("--mode", choices=("A","B"), required=True)
     p.add_argument("--tool-volume", type=Path)
     p.add_argument("--boot-toolbox-receipt", type=Path,

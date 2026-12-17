@@ -72,6 +72,9 @@ def qemu_account(directory, account_dir, env=None):
         raise FileNotFoundError("qemu-system-x86_64")
     env.update(PATH=str(directory)+os.pathsep+search_path, Q1_EMULATOR=emulator,
                Q1_USAGE=str(account_dir/"usage.json"))
+    if "Q1_NATIVE_LAUNCH" in env:
+        env["Q1_NATIVE_EMULATOR"] = emulator
+        env["Q1_EMULATOR"] = str(Path(__file__).with_name("native_launch.py").resolve())
     return env, str(account_dir/"qemu-host.json")
 
 
