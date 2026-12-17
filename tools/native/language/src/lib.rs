@@ -19,11 +19,14 @@ pub use tasks::Timer;
 mod builtins;
 mod codec;
 mod data;
+mod grid;
 mod parquet;
+mod picture;
 mod syntax;
 #[cfg(test)]
 mod tests;
 mod vm;
+mod wheel;
 use vm::*;
 type R<T> = Result<T, String>;
 const MAX: usize = 2 * 1024 * 1024;

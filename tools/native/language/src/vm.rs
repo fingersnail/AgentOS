@@ -57,6 +57,8 @@ pub(crate) struct Func {
 }
 pub(crate) enum Object {
     Async(tasks::Awaitable),
+    Grid(crate::grid::Tensor),
+    Picture(crate::picture::Picture),
     Data(crate::data::Data),
     Array(crate::array::Array),
     Seq(char, Vec<V>),
@@ -273,6 +275,7 @@ impl<'a> Vm<'a> {
         if let Some(path) = self.fs.env.get("PYTHONPATH") {
             paths.extend(path.split(':'))
         }
+        paths.push(wheel::SITE);
         for root in paths {
             for end in [".py", "/__init__.py"] {
                 let p = self.fs.path(&format!("{root}/{rel}{end}"))?;

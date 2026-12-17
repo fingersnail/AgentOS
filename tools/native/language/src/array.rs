@@ -179,6 +179,17 @@ impl Vm<'_> {
     }
     pub fn numpy(&mut self, n: &str, args: Vec<V>, kw: Kw) -> R<V> {
         let x = arg(&args, 0)?;
+        if let Obj(i) = x
+            && let Object::Picture(pic) = &self.arena[*i]
+            && matches!(n, "numpy.array" | "numpy.asarray")
+            && args.len() == 1
+            && kw.is_empty()
+        {
+            return self.alloc(Object::Grid(crate::grid::Tensor::Pixels(pic.clone())));
+        }
+        if self.tensor(x).is_some() {
+            return self.grid_call(n, &args, &kw);
+        }
         for (k, v) in &kw {
             match (k.as_str(), n) {
                 ("dtype", "numpy.array" | "numpy.empty" | "numpy.zeros") if matches!(v,Builtin(s)if s=="float"||s=="numpy.float64") =>

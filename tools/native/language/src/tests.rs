@@ -276,3 +276,49 @@ asyncio.run(main())"#;
     assert_eq!(b["status"], 130);
     assert_eq!(stream(&b, "stdout_b64"), "0\n1\n");
 }
+
+#[test]
+fn image_limits_and_channel_values() {
+    let image=decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+    let mut r = request(&[
+        "python3",
+        "-c",
+        "from PIL import Image\nim=Image.open('x.png').convert('RGB')\nprint(im.size, im.getpixel((0,0)))",
+    ]);
+    r["files"] = json!({"/app/x.png":{"mode":256,"data_b64":B64.encode(&image)}});
+    assert_eq!(stream(&wire(r.clone()), "stdout_b64"), "(1, 1) (0, 0, 0)\n");
+    for n in [0, 8, 34, image.len() - 1] {
+        r["files"]["/app/x.png"]["data_b64"] = B64.encode(&image[..n]).into();
+        assert_eq!(wire(r.clone())["status"], 1)
+    }
+    assert_eq!(
+        success(
+            "import numpy as np\ny,x=np.ogrid[:4,:5]\na=(x-1)**2+(y-2)**2 <= 1\nprint(a.sum(),a.sum(axis=0).tolist())"
+        ),
+        "5 [1, 3, 1, 0, 0]\n"
+    );
+    assert_ne!(
+        run("import numpy as np\nx,y=np.ogrid[:9999999,:2]")["status"],
+        0
+    )
+}
+#[test]
+fn wheel_failures_are_atomic() {
+    for spec in [
+        "example-1-cp312-cp312-manylinux.whl",
+        "example-1-py3-none-any.whl",
+    ] {
+        let mut r = request(&["python", "-m", "pip", "install", spec]);
+        r["files"] = json!({format!("/app/{spec}"):{"mode":420,"data_b64":B64.encode([0u8;32])}});
+        let o = wire(r);
+        assert_eq!(o["status"], 1);
+        assert_eq!(o["writes"], json!({}));
+        assert_eq!(o["mkdirs"], json!({}))
+    }
+    let mut fs = Fs::default();
+    fs.init(serde_json::from_value(request(&["pip"])).unwrap())
+        .unwrap();
+    let files = BTreeMap::from([("foo".into(), vec![]), ("foo/pkg.py".into(), vec![])]);
+    assert!(fs.install("/app/libs", files).is_err());
+    assert!(fs.dirty.is_empty() && fs.new_dirs.is_empty())
+}

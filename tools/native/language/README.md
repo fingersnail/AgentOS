@@ -49,14 +49,32 @@ is safe Rust with no_std and alloc. No program stream is generated.
   supplied by the embedding activity. Without it the request fails.
   A deadlocked event loop is reported as an error. There is no support
   for socket event loops, OS signals or general asynchronous iterators.
-* Unsupported packages and offline installation currently fail explicitly.
+* pip, pip3 and python -m pip can install a single offline pure Python wheel.
+  Supply a .whl path or a name with optional exact version, --find-links
+  and --target. Without a target the local .native/site-packages directory
+  is used. The workspace must supply the selected archive and later expose
+  the installed modules. ZIP storage and deflate, checksums and SHA-256
+  RECORD entries are checked before writing. No index, executable extension,
+  dependency solver, entry point installation or native package upgrade is
+  provided. A binary wheel cannot enable new interpreter modules.
+* PIL.Image opens bounded JPEG and non-animated 8-bit grayscale and truecolor
+  PNG. The native operators convert modes, access pixels and encode PNG or
+  JPEG. The NumPy subset can expose pixel channels, count unique rows, sort
+  indices, sum packed boolean masks and compare broadcast integer grids.
+  JPEG results can differ after decoding. Axis support is limited and
+  argsort uses stable ordering even for ties.
+* Unsupported packages and unsupported install options give errors.
   This package does not yet provide the full standard library, full data libraries
   or a CPython-compatible terminal console.
 
-The interpreter and operators are original implementations. Dependencies
+The interpreter is an original implementation. Dependencies
 include libm (MIT), base64 (MIT or Apache-2.0), serde and serde_json
-(MIT or Apache-2.0). The differential tests use external CPython and NumPy
-as references only.
+(MIT or Apache-2.0). Wheel and image handling use crc32fast and sha2
+(MIT or Apache-2.0), miniz_oxide and Zune decoders (MIT, Apache-2.0 or
+Zlib), and jpeg-encoder ((MIT or Apache-2.0) and IJG). This software is
+based in part on the work of the Independent JPEG Group. All of these
+libraries are built without std. The differential tests use external
+Python packages only as references and to generate input data.
 
 ## Independent validation
 
@@ -79,3 +97,9 @@ line and a reference environment with pandas and PyArrow as well as NumPy.
 Use tests/async_cases.py for cooperative cancellation and scheduling.
 The table test reads output with an independent Parquet reader. It compares values,
 field order, types and nullability. Encodings need not be byte-identical.
+
+
+Use tests/wheels.py for offline install and import checks with pip. Use
+tests/pictures.py with Pillow and NumPy for pixel and grid checks. JPEG
+comparisons check dimensions and quantization tables and report decoded
+mean absolute error per channel.

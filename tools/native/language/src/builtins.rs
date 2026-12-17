@@ -50,7 +50,7 @@ pub(crate) fn builtin(n: &str) -> bool {
 pub(crate) fn arg(v: &[V], i: usize) -> R<&V> {
     v.get(i).ok_or_else(|| "TypeError: missing argument".into())
 }
-fn idx(x: i64, n: usize) -> R<usize> {
+pub(crate) fn idx(x: i64, n: usize) -> R<usize> {
     let i = if x < 0 { x + n as i64 } else { x };
     if i < 0 || i as usize >= n {
         Err("IndexError: index out of range".into())
@@ -68,9 +68,10 @@ fn typename(vm: &Vm, x: &V) -> String {
         S(_) => "str",
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
+            Picture(_) => "Image",
             Async(_) => "awaitable",
             Data(t) => t.name(),
-            Array(_) => "ndarray",
+            Array(_) | Grid(_) => "ndarray",
             Seq('(', _) => "tuple",
             Seq('s', _) => "set",
             Seq(..) => "list",
@@ -110,13 +111,12 @@ pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
     }
 }
 impl Vm<'_> {
-    pub fn pip(&mut self, _: &[String]) -> R<i32> {
-        Err("NotImplementedError: offline installation unavailable".into())
-    }
     pub fn native_module(&self, n: &str) -> bool {
         matches!(
             n,
-            "asyncio"
+            "PIL"
+                | "PIL.Image"
+                | "asyncio"
                 | "time"
                 | "collections"
                 | "collections.abc"
@@ -195,6 +195,7 @@ impl Vm<'_> {
             }
             Obj(i) => {
                 let (l, r, pairs) = match &self.arena[*i] {
+                    Grid(g) => return g.display(),
                     Seq(k, v) => {
                         let lr = match k {
                             '(' => ("(", if v.len() == 1 { ",)" } else { ")" }),
@@ -261,6 +262,7 @@ impl Vm<'_> {
         match v {
             Obj(i) => match &self.arena[*i] {
                 Data(t) => return t.values(),
+                Grid(g) => return g.items(),
                 Array(a) => return a.values(),
                 Seq(_, a) => return Ok(a.clone()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
@@ -329,6 +331,14 @@ impl Vm<'_> {
         Ok(())
     }
     pub fn get(&mut self, v: V, k: V) -> R<V> {
+        if matches!(&v,Builtin(s) if s=="numpy.ogrid") {
+            return self.ogrid(k);
+        }
+        if let Obj(i) = v
+            && matches!(self.arena[i], Grid(_))
+        {
+            return self.grid_get(i, k);
+        }
         if let Obj(i) = v
             && matches!(self.arena[i], Data(_))
         {
@@ -394,6 +404,9 @@ impl Vm<'_> {
         Ok(a[idx(i, a.len())?].clone())
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        if self.tensor(&x).is_some() || self.tensor(&y).is_some() {
+            return self.grid_bin(op, &x, &y);
+        }
         if self.series(&x).is_some() || self.series(&y).is_some() {
             return self.series_bin(op, &x, &y);
         }
@@ -515,6 +528,16 @@ impl Vm<'_> {
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
         if let Obj(i) = v
+            && matches!(self.arena[i], Grid(_))
+        {
+            return self.grid_attr(i, name);
+        }
+        if let Obj(i) = v
+            && matches!(self.arena[i], Picture(_))
+        {
+            return self.pic_attr(i, name);
+        }
+        if let Obj(i) = v
             && matches!(self.arena[i], Data(_))
         {
             return self.data_attr(i, name);
@@ -542,7 +565,7 @@ impl Vm<'_> {
             }
             let n = format!("{m}.{name}");
             return Ok(match n.as_str() {
-                "numpy.linalg" | "pyarrow.parquet" => Module(n),
+                "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" => Module(n),
                 "pandas.__version__" | "pyarrow.__version__" | "numpy.__version__" => {
                     V::text("native-subset")
                 }
@@ -638,9 +661,10 @@ impl Vm<'_> {
         }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                Picture(_) => return self.pic_method(*i, n, a, kw),
                 Async(_) => return self.async_method(*i, n, a),
                 Data(_) => return self.data_method(*i, n, a, kw),
-                Array(_) => {
+                Array(_) | Grid(_) => {
                     return self.numpy(
                         &format!("numpy.{n}"),
                         [&[v.clone()][..], &a[..]].concat(),
@@ -875,6 +899,7 @@ impl Vm<'_> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
         match n.split('.').next().unwrap_or("") {
+            "PIL" => return self.picture(n, a, kw),
             "asyncio" | "time" => return self.async_call(n, a, kw),
             "pyarrow" => return self.arrow(n, a, kw),
             "pandas" if n == "pandas.read_parquet" => return self.arrow(n, a, kw),
