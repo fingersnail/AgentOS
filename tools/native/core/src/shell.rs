@@ -461,7 +461,7 @@ impl Context<'_> {
         t: &[Token],
         stdin: &mut Input<'_>,
         piped: bool,
-        stream: Option<(&mut Output, &mut usize)>,
+        stream: Option<&mut usize>,
     ) -> Result<Output> {
         let resumable = stream.is_some();
         let mut args = vec![];
@@ -487,9 +487,9 @@ impl Context<'_> {
                     let values = if args.first().is_some_and(|cmd: &String| cmd == "export")
                         && w.contains('=')
                     {
-                        vec![self.scalar(w, false, &mut expansion)?]
+                        vec![self.scalar(w, false, &mut expansion, stdin)?]
                     } else {
-                        self.words(w, &mut expansion)?
+                        self.words(w, &mut expansion, stdin)?
                     };
                     bytes += values.iter().map(String::len).sum::<usize>();
                     if bytes > MAX_BYTES || assignments.len() + args.len() + values.len() > MAX_ARGS
@@ -501,48 +501,35 @@ impl Context<'_> {
                     }
                     args.extend(values)
                 }
-                _ => io.open(self, a, &mut it, &mut expansion)?,
+                _ => io.open(self, a, &mut it, &mut expansion, stdin)?,
             }
         }
-        // Redirections and pipelines supply their own stdin. A foreground
-        // read or plain cat on a labelled terminal waits for real input.
+        // Only plain foreground cat can publish each terminal line as
+        // it arrives. Redirects, substitutions and pipes own their output.
         if io.input.is_none()
+            && io.stdout()
             && stdin.terminal
-            && let Some((out, published)) = stream
+            && let Some(published) = stream
             && let Some(tty) = self.fs.terminal()
             && let [cmd, rest @ ..] = args.as_slice()
-            && (cmd == "read"
-                || cmd == "cat" && (rest.is_empty() || matches!(rest,[dash] if dash=="-")))
+            && cmd == "cat"
+            && (rest.is_empty() || matches!(rest,[dash] if dash=="-"))
         {
-            let flush = |part: Output, total: &mut usize| -> Result<()> {
-                *total += part.stdout.len() + part.stderr.len();
-                if *total > MAX_BYTES {
+            while let Some(line) = tty.read_line()? {
+                *published += line.len();
+                if *published > MAX_BYTES {
                     return Err("output limit".into());
                 }
-                tty.publish(part)
-            };
-            flush(core::mem::take(out), published)?;
-            if cmd == "cat" {
-                let mut data = Vec::new();
-                while let Some(line) = tty.read_line()? {
-                    if io.stdout() {
-                        flush(Output::bytes(line), published)?;
-                    } else {
-                        if data.len() + line.len() > MAX_BYTES {
-                            return Err("input limit".into());
-                        }
-                        data.extend(line);
-                    }
-                }
-                io.input = Some(data);
+                tty.publish(Output::bytes(line))?;
             }
+            io.input = Some(Vec::new());
         }
         // Expand argv before temporary command assignments. Process right
         // hand sides in order so later assignments see earlier bindings.
         let mut saved = vec![];
         let applied = (|| {
             for (name, raw) in assignments {
-                let value = self.scalar(raw, false, &mut expansion)?;
+                let value = self.scalar(raw, false, &mut expansion, stdin)?;
                 bytes += name.len() + 1 + value.len();
                 if bytes > MAX_BYTES {
                     return Err(String::from("assignment limit"));
@@ -602,7 +589,7 @@ impl Context<'_> {
         let mut expansion = Expansion::default();
         let mut bytes = 0;
         while let Some(Word(w, _)) = t.get(i) {
-            let values = self.words(w, &mut expansion)?;
+            let values = self.words(w, &mut expansion, stdin)?;
             bytes += values.iter().map(String::len).sum::<usize>();
             if bytes > MAX_BYTES || words.len() + values.len() > MAX_ARGS {
                 return Err("loop argument limit".into());
@@ -731,7 +718,7 @@ impl Context<'_> {
         let mut expansion = Expansion::default();
         let mut it = t[close + 1..].iter();
         while let Some(token) = it.next() {
-            if let Err(e) = io.open(self, token, &mut it, &mut expansion) {
+            if let Err(e) = io.open(self, token, &mut it, &mut expansion, stdin) {
                 return Ok(Output::error(1, e));
             }
         }
@@ -931,6 +918,19 @@ impl Context<'_> {
                 let mut incoming = pipe.take().map(|bytes| Input::new(Cow::Owned(bytes)));
                 let isolated = (next == "|" || flow == "|").then(|| self.session.clone());
                 let input = incoming.as_mut().unwrap_or(stdin);
+                // A command can wait for input during expansion, before a
+                // builtin has even been selected. Publish only completed
+                // top-level output, never a pipe or a substitution's capture.
+                if resume.is_some()
+                    && input.terminal
+                    && (!out.stdout.is_empty() || !out.stderr.is_empty())
+                    && let Some(tty) = self.fs.terminal()
+                {
+                    let previous = core::mem::take(&mut out);
+                    published += previous.stdout.len() + previous.stderr.len();
+                    out.status = previous.status;
+                    tty.publish(previous)?;
+                }
                 let result = if let Some(close) = compound {
                     self.compound(
                         &tokens[start..i],
@@ -945,8 +945,7 @@ impl Context<'_> {
                             &tokens[start..i],
                             input,
                             next == "|",
-                            (resume.is_some() && isolated.is_none())
-                                .then_some((&mut out, &mut published)),
+                            (resume.is_some() && isolated.is_none()).then_some(&mut published),
                         )
                         .unwrap_or_else(|e| Output::error(1, e)))
                 };

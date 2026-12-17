@@ -107,12 +107,18 @@ impl Context<'_> {
         raw: &str,
         here: bool,
         expansion: &mut Expansion,
+        stdin: &mut Input<'_>,
     ) -> Result<String> {
-        let mut fields = self.expand_text(raw, here, false, expansion)?;
+        let mut fields = self.expand_text(raw, here, false, expansion, stdin)?;
         Ok(fields.pop().unwrap_or_default().value)
     }
-    pub(super) fn words(&mut self, raw: &str, expansion: &mut Expansion) -> Result<Vec<String>> {
-        let fields = self.expand_text(raw, false, true, expansion)?;
+    pub(super) fn words(
+        &mut self,
+        raw: &str,
+        expansion: &mut Expansion,
+        stdin: &mut Input<'_>,
+    ) -> Result<Vec<String>> {
+        let fields = self.expand_text(raw, false, true, expansion, stdin)?;
         let mut out = Vec::new();
         let mut bytes = 0;
         for field in fields {
@@ -136,6 +142,7 @@ impl Context<'_> {
         here: bool,
         fields: bool,
         expansion: &mut Expansion,
+        stdin: &mut Input<'_>,
     ) -> Result<Vec<Field>> {
         let mut quote = None;
         let mut out = Fields::default();
@@ -210,9 +217,9 @@ impl Context<'_> {
                     && sub.starts_with('<')
                     && matches!(lex(sub, 1)?.as_slice(), [Op("<"), Word(..)])
                 {
-                    self.substitution(&format!("cat {sub}"))?
+                    self.substitution(&format!("cat {sub}"), stdin)?
                 } else {
-                    self.substitution(sub)?
+                    self.substitution(sub, stdin)?
                 };
                 expansion.status = Some(result.status);
                 if expansion.diagnostics.len() + result.stderr.len() > MAX_BYTES {
@@ -329,7 +336,7 @@ impl Context<'_> {
         out.end()?;
         Ok(out.words)
     }
-    fn substitution(&mut self, src: &str) -> Result<Output> {
+    fn substitution(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
         if self.depth >= 8 || self.left == 0 {
             return Err("substitution depth or budget".into());
         }
@@ -338,7 +345,10 @@ impl Context<'_> {
         self.left -= 1;
         self.session.errexit = false;
         let combined = core::mem::replace(&mut self.combined, false);
-        let result = self.script(src, &mut Input::default());
+        // The child owns a copy of shell variables but inherits the open
+        // input description. A read advances the caller's cursor, while
+        // an explicit redirect inside the substitution replaces it locally.
+        let result = self.script(src, stdin);
         self.combined = combined;
         self.depth -= 1;
         *self.session = old;

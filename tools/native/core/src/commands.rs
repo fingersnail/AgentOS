@@ -576,7 +576,7 @@ impl Context<'_> {
                     .chain(files.is_empty().then_some("-"))
                 {
                     let data = if f == "-" {
-                        stdin.take().into_owned()
+                        stdin.cat(self.fs)?
                     } else {
                         self.read(&self.path(f)?)?
                     };

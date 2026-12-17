@@ -64,7 +64,10 @@ stage runs with a private copy of the shell state. A redirect after done
 or fi opens once for the whole block. A skipped pipeline leaves every file
 untouched, including redirects inside a nested loop.
 A finite input has one read position across successive reads, sourced
-scripts and plain cat. Redirects give the command its own descriptor.
+scripts, command substitutions and plain cat. A substitution inherits
+the caller's input position and keeps its own captured stdout. Redirects
+inside it give the child a separate input. A labelled terminal publishes
+earlier top-level output before a substitution can wait for input.
 Package calls consume a whole input buffer. Data filters with only named
 data files leave stdin in place. Partial consumption inside an external
 package cannot be reported through v1. Multi-byte separators, wildcard directory

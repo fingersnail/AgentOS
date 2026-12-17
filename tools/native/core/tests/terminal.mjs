@@ -74,6 +74,23 @@ function* input() {
   const fields = yield run('up  a b\nx:y:z\n', 'send:73');
   assert.equal(more.activity,fields.activity);
   completed(fields,0,'joinedup|a b\nx|y:z\n');
+  const capture = yield run('printf "collect> "; v=$(cat); echo "got [$v]"', 'open:74',150);
+  assert.equal(capture.state,'running');
+  const sent = yield run('left\npart','send:74',150);
+  assert.equal(sent.state,'running');
+  assert.equal(sent.activity,capture.activity);
+  assert.equal(capture.text+sent.text,'collect> ');
+  const captured = yield run('','eof:74');
+  assert.equal(captured.activity,capture.activity);
+  assert.equal(captured.offset,sent.next_offset);
+  completed(captured,0,'got [left\npart]\n');
+  const pending = yield run('v=$(read x; echo "$x"); echo "$v" > never-created', 'open:75',10);
+  assert.equal(pending.state,'running');
+  const cancelled = yield run('\x03','interrupt:75');
+  assert.equal(cancelled.state,'cancelled');
+  assert.equal(cancelled.exit_code,130);
+  completed(yield run('test ! -e never-created'),0,'');
+  completed(yield run(`printf 'one\\ntwo\\n' | bash -c 'x=$(read a; echo "$a"); echo "[$x]"; cat'`),0,'[one]\ntwo\n');
   completed(yield run(`x=before; printf 'a b\\nc d\\n' | while read x y; do echo "$x/$y"; done; echo "$x"`),0,'a/b\nc/d\nbefore\n');
   completed(yield run(`printf 'one\\ntwo\\ntail' | bash -c 'read a; read b; echo "$a/$b"; cat; cat'`),0,'one/two\ntail');
   completed(yield run('false && echo skip | while read x; do echo bad >unexpected; done || echo skipped; test ! -e unexpected'),0,'skipped\n');
@@ -207,7 +224,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,19,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,24,13,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

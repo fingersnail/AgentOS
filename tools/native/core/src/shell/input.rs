@@ -28,6 +28,24 @@ impl<'a> Input<'a> {
             }
         }
     }
+    // Nested cat captures its output rather than publishing terminal lines
+    // to the caller. Regular inputs still move the unread bytes directly.
+    pub(crate) fn cat(&mut self, fs: &dyn Workspace) -> Result<Vec<u8>> {
+        if !self.terminal {
+            return Ok(self.take().into_owned());
+        }
+        let mut bytes = Vec::new();
+        while let Some(line) = self.line(fs)? {
+            if fs.cancelled() || fs.interrupted() {
+                return Err("cancelled".into());
+            }
+            if bytes.len() + line.len() > MAX_BYTES {
+                return Err("input limit".into());
+            }
+            bytes.extend_from_slice(&line);
+        }
+        Ok(bytes)
+    }
     fn line(&mut self, fs: &dyn Workspace) -> Result<Option<Cow<'_, [u8]>>> {
         if self.terminal {
             return fs

@@ -15,6 +15,15 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"printf 'first\nsecond\n' | bash -c 'x=$(read line; echo "$line"); echo "$x"; cat' >dest; cat dest"#,
+        r#"printf 'alpha\n' | echo "[$(cat)]" >dest; cat dest"#,
+        r#"printf 'one\ntwo\n' | bash -c 'echo "$(cat <<<local)"; cat' >dest; cat dest"#,
+        r#"echo 'x=$(cat); echo "$x"' >reader; printf 'rows\n' | . ./reader >dest; cat dest"#,
+        r#"printf 'alpha beta\n' | for x in $(cat); do echo "$x"; done >dest; cat dest"#,
+        r#"printf 'dest\n' | echo 'redirected' >"$(cat)"; cat dest"#,
+        r#"printf 'abc\ndef\n' | bash -c 'echo "$(cat)" <<< ignored; cat' >dest; cat dest"#,
+        r#"printf 'first\nsecond\n' | bash -c 'x=$(read a; echo "$a") y=$(cat); echo "$x:$y"' >dest; cat dest"#,
+        r#"printf 'one\ntwo\n' | bash -c 'x=$(read line; echo "$line"; exit 9); echo "$?:$x"; read more; echo "$more"' >dest; cat dest"#,
         r#"IFS=:; x=':a::b:'; printf '<%s>\n' $x "$x" >dest; cat dest"#,
         r#"IFS=' :'; x=' :a :  : b  :    '; set -- $x; echo "$#" >dest; printf '<%s>\n' "$@" >>dest; cat dest"#,
         r#"IFS=' :'; x='a '; y=':b'; printf '<%s>\n' $x$y >dest; x='a:'; printf '<%s>\n' $x$y >>dest; cat dest"#,

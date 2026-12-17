@@ -38,6 +38,7 @@ impl Redirects {
         token: &Token,
         it: &mut Iter<'_, Token>,
         expansion: &mut Expansion,
+        stdin: &mut Input<'_>,
     ) -> Result<()> {
         let Self { input, dst, err } = self;
         match token {
@@ -45,7 +46,7 @@ impl Redirects {
                 let Some(Word(w, _)) = it.next() else {
                     return Err("missing here-string".into());
                 };
-                let mut data = ctx.scalar(w, false, expansion)?.into_bytes();
+                let mut data = ctx.scalar(w, false, expansion, stdin)?.into_bytes();
                 data.push(b'\n');
                 *input = Some(data);
             }
@@ -54,7 +55,7 @@ impl Redirects {
                     return Err("missing here-document".into());
                 };
                 *input = Some(if *expand {
-                    ctx.scalar(body, true, expansion)?.into_bytes()
+                    ctx.scalar(body, true, expansion, stdin)?.into_bytes()
                 } else {
                     body.as_bytes().to_vec()
                 });
@@ -66,7 +67,7 @@ impl Redirects {
                 let Some(Word(w, _)) = it.next() else {
                     return Err("missing redirect operand".into());
                 };
-                let mut redirects = ctx.words(w, expansion)?;
+                let mut redirects = ctx.words(w, expansion, stdin)?;
                 if redirects.len() != 1 {
                     return Err("ambiguous redirect".into());
                 }
