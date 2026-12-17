@@ -65,6 +65,9 @@ function* input() {
   return 'stdin';
 }
 function* pages() {
+  completed(yield run("cat <<'END' >plain\nhello\nEND\nsleep .01\n./plain"),126,'/bin/bash: line 6: ./plain: Permission denied\n');
+  completed(yield run("echo 'exit 22' >stop; for x in a b; do echo $x; . ./stop; done; echo unreachable"),22,'a\n');
+  completed(yield run("false; true | echo \"$?\"; exit 9 | cat; echo text"),0,'1\ntext\n');
   const payload = Buffer.from([0,255,65,66,0,27,90]);
   completed(yield run(String.raw`printf '\0\377AB' | cat >raw; printf '%b' '\0\eZ\cignored' >>raw; base64 <raw`),0,payload.toString('base64')+'\n');
   completed(yield run(': >>empty && wc -c <empty'),0,'0\n');

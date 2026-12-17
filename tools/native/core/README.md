@@ -42,6 +42,12 @@ gateway feeds native commands the original shell text and attaches no
 Linux toolbox to this guest. Stream steps continue to use `work.run_file`.
 The default build and replay path keep the existing launcher.
 
+The worker parses each command as a Bash stdin group. The opening brace
+occupies line one. The native frontend uses `/bin/bash` for `$0` and launch
+diagnostics. Words carry source lines across multiline quotes, here-documents
+and suspended activities. Explicit exit propagates through loops and sourced
+files. Each pipeline stage and subshell keeps its own exit state.
+
 `native_run(command, cwd, session, wait_ms, lifetime_ms)` requires a private
 assignment. Use `once` for an independent shell or `start`, `resume`, `end`
 on one worker activity for a stateful sequence. Reads pin a revision and

@@ -127,12 +127,13 @@ impl Context<'_> {
             if let Some(body) = raw.strip_prefix('(') {
                 let i = close(body)?;
                 let sub = body[..i].trim();
-                let result =
-                    if sub.starts_with('<') && matches!(lex(sub)?.as_slice(), [Op("<"), Word(_)]) {
-                        self.substitution(&format!("cat {sub}"))?
-                    } else {
-                        self.substitution(sub)?
-                    };
+                let result = if sub.starts_with('<')
+                    && matches!(lex(sub, 1)?.as_slice(), [Op("<"), Word(..)])
+                {
+                    self.substitution(&format!("cat {sub}"))?
+                } else {
+                    self.substitution(sub)?
+                };
                 expansion.status = Some(result.status);
                 if expansion.diagnostics.len() + result.stderr.len() > MAX_BYTES {
                     return Err("substitution diagnostics limit".into());

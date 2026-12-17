@@ -171,6 +171,14 @@ impl Context<'_> {
             _ => return Err("invalid test".into()),
         })
     }
+    fn launch_error(&self, status: i32, name: &str, reason: &str) -> Output {
+        let line = self.session.line;
+        if line == 0 {
+            return Output::error(status, format!("{name}: {reason}"));
+        }
+        let shell = &self.session.positional[0];
+        Output::error(status, format!("{shell}: line {line}: {name}: {reason}"))
+    }
     fn script_file(
         &mut self,
         name: &str,
@@ -180,13 +188,13 @@ impl Context<'_> {
     ) -> Result<Output> {
         let path = self.path(name)?;
         let Some(info) = self.fs.stat(&path)? else {
-            return Ok(Output::error(
-                127,
-                format!("{name}: No such file or directory"),
-            ));
+            return Ok(self.launch_error(127, name, "No such file or directory"));
         };
-        if exec && (info.mode & 0o100 == 0 || info.dir) {
-            return Ok(Output::error(126, format!("{name}: Permission denied")));
+        if info.dir {
+            return Ok(self.launch_error(126, name, "Is a directory"));
+        }
+        if exec && info.mode & 0o100 == 0 {
+            return Ok(self.launch_error(126, name, "Permission denied"));
         }
         let bytes = self.read(&path)?;
         if exec && wagent_native_build::is_executable(&bytes) {
@@ -258,7 +266,7 @@ impl Context<'_> {
                     }
                 }
                 if !present {
-                    return Ok(Output::error(127, format!("{cmd}: command not found")));
+                    return Ok(self.launch_error(127, cmd, "command not found"));
                 }
                 cmd.as_str()
             }
@@ -270,7 +278,7 @@ impl Context<'_> {
                 [flag, src, rest @ ..] if flag == "-c" => {
                     let (zero, args) = rest
                         .split_first()
-                        .map_or((name, &[][..]), |(z, a)| (z.as_str(), a));
+                        .map_or((cmd.as_str(), &[][..]), |(z, a)| (z.as_str(), a));
                     return self.subshell(zero, args, src, stdin);
                 }
                 [] => {
@@ -517,6 +525,7 @@ impl Context<'_> {
                 });
             }
             "exit" => {
+                self.session.exiting = true;
                 return Ok(Output {
                     status: a
                         .first()

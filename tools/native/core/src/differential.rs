@@ -40,6 +40,13 @@ fn bash_bytes_exit_mode_and_cwd() {
         r#"printf '%c:%i:%x:%o:%u\n' abc -010 0x1f 8 -1 >dest; cat dest"#,
         r#"echo -ne 'a\0b%v\033\cignored' >dest; printf -- '--%b\n' 'hi\c' unused >>dest; cat dest"#,
         r#"printf '%b' 'end\0' | cat >dest; printf '%c%s\n' X Y Z; cat dest"#,
+        "cat <<'END' >dest\nnot executable\nEND\n./dest; echo $?",
+        "echo 'first\nsecond' >dest\n\n# comment\n./missing",
+        "echo failed >dest; false; true | echo \"$?\"; exit 21 | cat; echo continued",
+        "for arg in one two; do echo \"$arg\" >>dest; exit 24; done; echo bad",
+        "echo 'exit 23' >child; echo start >dest; . ./child; echo bad >>dest",
+        "echo 'exit 9' >child; bash child; echo $? >dest; echo alive",
+        "for x in one two; do for y in a b; do echo \"$x$y\" >>dest; exit 0; done; done; echo bad",
     ]
     .iter()
     .enumerate()
@@ -55,7 +62,7 @@ fn bash_bytes_exit_mode_and_cwd() {
             .args(["-c", &format!("umask 022; {src}")])
             .output()
             .unwrap();
-        let req = serde_json::json!({"v":1,"argv":["bash","-c",src],"cwd":"/w","env":{"V":value}});
+        let req = serde_json::json!({"v":1,"argv":["/bin/bash","-c",src],"cwd":"/w","env":{"V":value}});
         let response: Response =
             serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap();
         assert_eq!(Some(response.status), reference.status.code(), "case {i}");

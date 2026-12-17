@@ -137,6 +137,10 @@ pub struct Session {
     pipefail: bool,
     nounset: bool,
     last_pid: Option<u32>,
+    // An explicit exit crosses sourced files and loops, but a forked
+    // pipeline stage or command substitution owns a copy of this state.
+    exiting: bool,
+    line: u32,
     // Zero is the script name. Positional arguments are never environment keys.
     positional: Vec<String>,
 }
@@ -152,10 +156,13 @@ impl Session {
             pipefail: false,
             nounset: false,
             last_pid: None,
+            exiting: false,
+            line: 0,
             positional: vec!["sh".into()],
         })
     }
     pub fn run(&mut self, fs: &mut dyn Workspace, argv: &[String], stdin: &[u8]) -> Output {
+        self.exiting = false;
         let mut ctx = Context {
             fs,
             session: self,
