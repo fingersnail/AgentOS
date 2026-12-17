@@ -49,6 +49,16 @@ struct Branch {
     invert: bool,
 }
 
+// A command normally produces a single buffer. Keep its allocation until
+// concatenation is actually needed, including across descriptor routing.
+fn collect(dst: &mut Vec<u8>, src: &mut Vec<u8>) {
+    if dst.is_empty() {
+        *dst = core::mem::take(src);
+    } else {
+        dst.append(src);
+    }
+}
+
 fn accepts(flow: &str, status: i32) -> bool {
     match flow {
         "&&" => status == 0,
@@ -402,7 +412,7 @@ impl Context<'_> {
     fn simple(
         &mut self,
         t: &[Token],
-        stdin: &[u8],
+        stdin: Cow<'_, [u8]>,
         piped: bool,
         stream: Option<(&mut Output, &mut usize)>,
     ) -> Result<Output> {
@@ -551,7 +561,7 @@ impl Context<'_> {
         self.combined = dst == err
             || (combined && !piped && matches!(dst, Sink::Stdout) && matches!(err, Sink::Stderr));
         let old_line = core::mem::replace(&mut self.session.line, source_line);
-        let mut output = self.run(&args, input.as_deref().unwrap_or(stdin));
+        let mut output = self.run(&args, input.map(Cow::Owned).unwrap_or(stdin));
         self.session.line = old_line;
         self.combined = combined;
         for (k, old) in saved.into_iter().rev() {
@@ -574,8 +584,8 @@ impl Context<'_> {
         }
         for (target, mut data) in [(dst, stdout), (err, stderr)] {
             match target {
-                Sink::Stdout => output.stdout.append(&mut data),
-                Sink::Stderr => output.stderr.append(&mut data),
+                Sink::Stdout => collect(&mut output.stdout, &mut data),
+                Sink::Stderr => collect(&mut output.stderr, &mut data),
                 Sink::File(p, append) if p != "/dev/null" && !data.is_empty() => {
                     self.write(&p, data, append || written.as_ref() == Some(&p))?;
                     written = Some(p);
@@ -639,8 +649,8 @@ impl Context<'_> {
             let part = self.resume_block(&t[start..], stdin, None, tested);
             self.depth -= 1;
             let mut part = part?;
-            out.stdout.append(&mut part.stdout);
-            out.stderr.append(&mut part.stderr);
+            collect(&mut out.stdout, &mut part.stdout);
+            collect(&mut out.stderr, &mut part.stderr);
             if out.stdout.len() + out.stderr.len() > MAX_BYTES {
                 return Err("output limit".into());
             }
@@ -714,10 +724,10 @@ impl Context<'_> {
                             }
                             self.session.status = part.status;
                             out.status = part.status;
-                            out.stdout.append(&mut part.stdout);
-                            out.stderr.append(&mut part.stderr);
+                            collect(&mut out.stdout, &mut part.stdout);
+                            collect(&mut out.stderr, &mut part.stderr);
                             if self.combined {
-                                out.stdout.append(&mut out.stderr);
+                                collect(&mut out.stdout, &mut out.stderr);
                             }
                             if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                                 return Err("output limit".into());
@@ -854,7 +864,7 @@ impl Context<'_> {
                 let mut r = self
                     .simple(
                         &tokens[start..i],
-                        incoming.as_deref().unwrap_or(stdin),
+                        incoming.map(Cow::Owned).unwrap_or(Cow::Borrowed(stdin)),
                         next == "|",
                         (resume.is_some() && isolated.is_none())
                             .then_some((&mut out, &mut published)),
@@ -879,14 +889,14 @@ impl Context<'_> {
                     self.session.status = r.status;
                 }
                 out.status = r.status;
-                out.stderr.append(&mut r.stderr);
+                collect(&mut out.stderr, &mut r.stderr);
                 if next == "|" {
                     pipe = Some(r.stdout)
                 } else {
-                    out.stdout.append(&mut r.stdout)
+                    collect(&mut out.stdout, &mut r.stdout)
                 }
                 if self.combined {
-                    out.stdout.append(&mut out.stderr);
+                    collect(&mut out.stdout, &mut out.stderr);
                 }
                 if published + out.stdout.len() + out.stderr.len() > MAX_BYTES {
                     return Err("output limit".into());

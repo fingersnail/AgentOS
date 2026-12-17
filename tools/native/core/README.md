@@ -32,6 +32,9 @@ the program stream interfaces.
   Workspaces may consume a producer buffer via `write_owned` or
   `append_owned`. Borrowed adapters remain supported. On native-only workers
   the assignment root inherits the workspace byte quota for local files.
+  The shell moves a single output buffer through plain cat, pipe consumers
+  and file redirects. Combining fragments, transforming bytes or handing
+  a borrowed input to an owning package may still allocate a new buffer.
   An empty redirect can grow beyond the initial page. More specific quota
   declarations take precedence. The command size and output limits still apply.
 

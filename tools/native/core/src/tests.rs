@@ -21,6 +21,29 @@ fn independent_sql_workers_have_private_connections_and_stack_budgets() {
     });
 }
 #[test]
+fn owned_stdin_survives_plain_cat_and_a_redirect_takes_precedence_over_a_pipe() {
+    let input = vec![0xff; MAX_BYTES];
+    let ptr = input.as_ptr();
+    let out = dispatch_native(
+        NativeRequest {
+            v: 1,
+            cwd: "/d".into(),
+            argv: vec!["cat".into(), "-".into(), "-".into()],
+            stdin: input,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stdout.len(), MAX_BYTES);
+    assert_eq!(out.stdout.as_ptr(), ptr);
+    assert!(out.stdout.iter().all(|&b| b == 0xff));
+    let out = sh("printf 'x' > f; printf 'discard' | cat <f | cat - - | base64");
+    assert_eq!(out["status"], 0);
+    assert_eq!(out["stdout_b64"], B64.encode(b"eA==\n"));
+}
+
+#[test]
 fn handing_off_an_owned_buffer_retains_the_allocation_and_the_limits() {
     let mut fs = Memory::default();
     let bytes = vec![42; MAX_BYTES];

@@ -111,7 +111,11 @@ impl Context<'_> {
         }
         Ok(db)
     }
-    pub(super) fn external(&mut self, argv: &[String], stdin: &[u8]) -> Result<Option<Output>> {
+    pub(super) fn external(
+        &mut self,
+        argv: &[String],
+        stdin: Cow<'_, [u8]>,
+    ) -> Result<Option<Output>> {
         let Some(owner) = package(argv[0].rsplit('/').next().unwrap()) else {
             return Ok(None);
         };
@@ -122,7 +126,7 @@ impl Context<'_> {
         path: String,
         data: Vec<u8>,
         args: &[String],
-        stdin: &[u8],
+        stdin: Cow<'_, [u8]>,
     ) -> Result<Output> {
         let mut argv = vec![path.clone()];
         argv.extend_from_slice(args);
@@ -133,7 +137,7 @@ impl Context<'_> {
         &mut self,
         owner: Package,
         argv: &[String],
-        stdin: &[u8],
+        stdin: Cow<'_, [u8]>,
         executable: Option<(String, Vec<u8>)>,
     ) -> Result<Option<Output>> {
         let name = argv[0].rsplit('/').next().unwrap();
@@ -152,9 +156,10 @@ impl Context<'_> {
             argv: argv.to_vec(),
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
-            stdin: stdin.to_vec(),
+            stdin: stdin.into_owned(),
             ..Default::default()
         };
+        let stdin = req.stdin.as_slice();
         let mut size = stdin.len();
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
@@ -505,20 +510,23 @@ mod tests {
             ctx.from_package(
                 Package::Test(fake),
                 &["bad".into(), "x".into()],
-                b"wrong",
+                Cow::Borrowed(b"wrong"),
                 None
             )
             .is_err()
         );
         assert!(ctx.fs.stat("/d/y").unwrap().is_none());
+        let payload = Vec::from(&b"payload"[..]);
+        let ptr = payload.as_ptr();
         ctx.from_package(
             Package::Test(fake),
             &["ok".into(), "x".into()],
-            b"payload",
+            Cow::Owned(payload),
             None,
         )
         .unwrap()
         .unwrap();
         assert_eq!(ctx.fs.read("/d/y").unwrap(), b"payload");
+        assert_eq!(fs.files["/d/y"].data.as_ptr(), ptr);
     }
 }

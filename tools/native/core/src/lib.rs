@@ -5,6 +5,7 @@
 #[macro_use]
 extern crate alloc;
 use alloc::{
+    borrow::Cow,
     collections::BTreeMap,
     string::{String, ToString},
     vec::Vec,
@@ -170,6 +171,14 @@ impl Session {
         })
     }
     pub fn run(&mut self, fs: &mut dyn Workspace, argv: &[String], stdin: &[u8]) -> Output {
+        self.run_input(fs, argv, Cow::Borrowed(stdin))
+    }
+    fn run_input(
+        &mut self,
+        fs: &mut dyn Workspace,
+        argv: &[String],
+        stdin: Cow<'_, [u8]>,
+    ) -> Output {
         self.exiting = false;
         let mut ctx = Context {
             fs,
@@ -285,7 +294,7 @@ impl Context<'_> {
             self.fs.write_owned(p, data, mode)
         }
     }
-    fn run(&mut self, argv: &[String], stdin: &[u8]) -> Output {
+    fn run(&mut self, argv: &[String], stdin: Cow<'_, [u8]>) -> Output {
         if self.fs.cancelled() {
             return Output::error(130, "cancelled");
         }
@@ -579,7 +588,7 @@ pub fn dispatch_native(mut r: NativeRequest, ctx: protocol::Context<'_>) -> Nati
         let mut s = Session::new(&r.cwd)?;
         fs.load(&mut r)?;
         s.env = r.env;
-        Ok::<_, String>(s.run(&mut fs, &r.argv, &r.stdin))
+        Ok::<_, String>(s.run_input(&mut fs, &r.argv, Cow::Owned(r.stdin)))
     })()
     .unwrap_or_else(|e| Output::error(2, e));
     fs.finish(result)
