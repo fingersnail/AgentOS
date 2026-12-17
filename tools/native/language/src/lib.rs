@@ -44,6 +44,7 @@ mod parquet;
 mod paths;
 mod pattern;
 mod picture;
+mod schema;
 mod syntax;
 #[cfg(test)]
 mod tests;

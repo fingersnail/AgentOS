@@ -894,3 +894,119 @@ print(f['d'][1].strftime('%Y/%m/%d'),f['other'][0],f['d'].nunique())
     assert_eq!(err.status, 1);
     assert!(err.stderr.starts_with(b"ValueError"));
 }
+
+#[test]
+fn schema_checks_nested_arrays_types_omissions_and_schema_errors() {
+    let result = ok(run(r#"import jsonschema
+from jsonschema import validate, ValidationError
+s={'type':'object','required':['p'],'additionalProperties':False,
+   'properties':{'p':{'type':'array','minItems':1,'items':{'type':['integer','null'],'minimum':2}}}}
+print(validate(instance={'p':[None,2,3.0]},schema=s))
+for v in [{},{'p':[]},{'p':[1]},{'p':[True]},{'p':[3],'q':0}]:
+    try:
+        validate(v,s)
+    except ValidationError:
+        print('invalid')
+try:
+    validate({}, {'properties':{'missing':{'type':'int'}}})
+except jsonschema.SchemaError:
+    print('bad schema')
+try:
+    validate([False],{'enum':[[0]]})
+except jsonschema.ValidationError:
+    print('distinct')
+"#));
+    assert_eq!(
+        result.stdout,
+        b"None\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\nbad schema\ndistinct\n"
+    );
+    let err = run("import jsonschema\njsonschema.validate({}, {'properties':{'a':{'$ref':'#'}}})");
+    assert_eq!(err.status, 1);
+    assert!(err.stderr.starts_with(b"NotImplementedError"));
+}
+
+#[test]
+fn frame_connections_bind_data_and_execute_real_window_queries() {
+    let r = ok(run(r#"import duckdb, pandas as pd
+f=pd.DataFrame({'g':['a','b','a','a'],'v':[7,20,8,7]})
+c=duckdb.connect()
+c.register('values table',f)
+q='WITH s AS (SELECT g,v,ROW_NUMBER() OVER(PARTITION BY g ORDER BY v DESC) AS pos FROM "values table" WHERE v>?) SELECT g,v FROM s WHERE pos=1 ORDER BY g'
+print(c.execute(q,[3]).df()['v'].sum(),c.df())
+print(c.execute(q,[10]).df()['g'][0])
+c.register('values table',pd.DataFrame({'g':["'a"],'v':[90]}))
+print(c.execute(q,[0]).df()['g'][0])
+c.close()
+try:
+    c.execute('select 1')
+except Exception:
+    print('closed')
+"#));
+    assert_eq!(r.stdout, b"28.0 None\nb\n'a\nclosed\n");
+}
+#[test]
+fn frame_select_is_private_and_dates_are_tokenized() {
+    let r = ok(run(r#"import duckdb, pandas as pd
+from datetime import date
+c=duckdb.connect()
+c.register('t',pd.DataFrame({'d':[date(2020,2,28),date(2020,2,29)]}))
+print(c.execute("SELECT 'date ''bad''' as label FROM t WHERE d>=date /*a*/ '2020-02-29'").df()['label'][0])
+for sql in ["drop table t","select DATE '2021-02-29'","select 1;select 2"]:
+    try:
+        c.execute(sql)
+    except Exception:
+        print('error',c.df())
+try:
+    duckdb.connect().execute("select * from t")
+except Exception:
+    print('isolated')
+"#));
+    assert_eq!(
+        r.stdout,
+        b"date 'bad'\nerror None\nerror None\nerror None\nisolated\n"
+    );
+}
+
+#[test]
+fn frame_connection_bounds_and_cancellation() {
+    for query in ["select ?", "select :name", "select ?5"] {
+        let r = run(&format!(
+            "import duckdb\nduckdb.connect().execute('{query}')"
+        ));
+        assert_eq!(r.status, 1);
+        assert!(r.stderr.starts_with(b"ProgrammingError"));
+    }
+    let r = run(r#"import duckdb, pandas as pd
+f=pd.DataFrame({'x':[1]*34000})
+duckdb.connect().register('l',f).register('r',f).execute('select x from l')
+"#);
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.starts_with(b"MemoryError"));
+    let polls = Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 600
+    };
+    let r = invoke_native(
+        request(&[
+            "python3",
+            "-c",
+            r#"import duckdb, pandas as pd
+f=pd.DataFrame({'x':[1]*2000})
+c=duckdb.connect()
+c.register('t',f)
+print('registered')
+c.execute('select sum(x) from t')
+print('done')
+"#,
+        ]),
+        Context {
+            cancelled: &cancel,
+            ..Context::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130);
+    assert_eq!(r.stdout, b"registered\n");
+    assert!(r.writes.is_empty());
+}

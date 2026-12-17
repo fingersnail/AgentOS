@@ -20,6 +20,8 @@ fn exported(module: &str, name: &str) -> bool {
         "itertools" => "chain",
         "inspect" => "getsource signature isfunction iscoroutinefunction",
         "json" => "dump dumps load loads",
+        "duckdb" => "connect",
+        "jsonschema" => "validate ValidationError SchemaError",
         "math" => "ceil cos exp fabs floor gcd isfinite isnan log sin sqrt",
         "numpy" => {
             "argsort array asarray copy dot empty exp eye isfinite load log max maximum mean min minimum ogrid ones ones_like reshape save savetxt sqrt sum unique zeros zeros_like"
@@ -135,6 +137,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Groups(_) => "Match",
             Database(_) => "Connection",
             Cursor(_) => "Cursor",
+            FrameQuery(_) => "DuckDBPyConnection",
             Picture(_) => "Image",
             Async(_) => "awaitable",
             Data(t) => t.name(),
@@ -327,6 +330,8 @@ impl Vm<'_> {
                 | "pyarrow"
                 | "pyarrow.parquet"
                 | "json"
+                | "jsonschema"
+                | "duckdb"
                 | "base64"
                 | "csv"
                 | "datetime"
@@ -1114,7 +1119,9 @@ impl Vm<'_> {
                 "re.X" | "re.VERBOSE" => I(64),
                 "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
                 "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
-                "rdflib.__version__"
+                "duckdb.__version__" => V::text("native-subset-graphitesql"),
+                "jsonschema.__version__"
+                | "rdflib.__version__"
                 | "cvxpy.__version__"
                 | "pandas.__version__"
                 | "pyarrow.__version__"
@@ -1346,6 +1353,7 @@ impl Vm<'_> {
                 CsvWriter(file, sep) if n == "writerow" && a.len() == 1 => {
                     return self.csv_row(file.clone(), *sep, &a[0]);
                 }
+                FrameQuery(_) => return self.frame_method(*i, n, a, kw),
                 Database(_) | Cursor(_) => return self.sql_method(*i, n, a, kw),
                 Hash(_) if kw.is_empty() => return self.hash_method(*i, n, &a),
                 Groups(g) if n == "group" && a.len() <= 1 && kw.is_empty() => {
@@ -1724,6 +1732,7 @@ impl Vm<'_> {
             "hashlib" => return self.hash_call(n, a, kw),
             "rdflib" => return self.graph_call(n, a, kw),
             "cvxpy" => return self.convex_call(n, a, kw),
+            "duckdb" if n == "duckdb.connect" => return self.frame_connect(a, kw),
             "sqlite3" => return self.connect(n, a, kw),
             "PIL" => return self.picture(n, a, kw),
             "os" if matches!(n, "os.getpid" | "os.kill") => return self.async_call(n, a, kw),
@@ -1731,6 +1740,7 @@ impl Vm<'_> {
             "pyarrow" => return self.arrow(n, a, kw),
             "pandas" if n == "pandas.read_parquet" => return self.arrow(n, a, kw),
             "pandas" | "datetime" => return self.data_call(n, a, kw),
+            "jsonschema" if n == "jsonschema.validate" => return self.validate_json(n, a, kw),
             "json" | "base64" | "csv" => return self.codec(n, a, kw),
             _ => {}
         }

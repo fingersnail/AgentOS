@@ -91,6 +91,21 @@ is safe Rust with no_std and alloc. No program stream is generated.
   integer d, f and e with optional precision, and doubled percent signs.
   base64.b64decode accepts wrapped input by default and rejects non-alphabet
   characters with validate=True. Wire base64 always uses strict decoding.
+* jsonschema.validate provides a bounded subset over JSON values. It checks
+  object properties, required keys, additional properties, homogeneous
+  arrays, scalar types, enum/const, numeric bounds and sizes. Format is an
+  annotation without a format checker. Unsupported schema keywords fail
+  even in an unused branch. The module reports native-subset.
+* duckdb.connect exposes a subset of the Python frame API implemented by
+  GraphiteSQL (version marker native-subset-graphitesql). A private memory
+  connection keeps frame references with register/unregister. execute
+  snapshots their rows for one SELECT, including joins, CTEs, aggregates,
+  windows, anonymous bindings and ISO DATE literals. df or fetchdf consumes
+  the result. The input limit across registered frames is 65,536 cells and
+  2 MiB of scalar payload. Dates use ISO text, booleans use integers and
+  NaN maps to NULL. SQL affinity, aggregates and unordered output follow
+  the linked engine. This does not supply DuckDB storage, external files,
+  extensions, arbitrary DuckDB syntax or full dtype compatibility.
 * Native CSV, JSON, base64, calendar and frame operators include timestamp
   parsing, normalization, inner joins, filtering, nullable conversions,
   grouping, column mapping and record conversion. read_csv can parse named

@@ -86,6 +86,8 @@ pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &str) -> bool {
                 "asyncio.CancelledError" => "CancelledError",
                 "numpy.linalg.LinAlgError" => "LinAlgError",
                 "re.error" => "error",
+                "jsonschema.SchemaError" => "SchemaError",
+                "jsonschema.ValidationError" => "ValidationError",
                 n if n.starts_with("sqlite3.") => &n["sqlite3.".len()..],
                 other => other,
             };

@@ -79,6 +79,7 @@ pub(crate) enum Object {
     Groups(Vec<V>),
     Database(Option<Box<database::Db>>),
     Cursor(database::Rows),
+    FrameQuery(Option<Box<database::frames::Connection>>),
     Async(tasks::Awaitable),
     Grid(crate::grid::Tensor),
     Picture(crate::picture::Picture),

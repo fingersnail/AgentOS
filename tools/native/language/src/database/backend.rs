@@ -197,3 +197,47 @@ impl Batch {
         self.rows.len()
     }
 }
+
+/// Translate typed date literals into the same canonical ISO representation
+/// used for frame values. Do not interpret comments, quoted names or strings
+/// as SQL keywords. Reject statements with side effects before loading rows.
+pub(super) fn frame_statement(sql: &str, arity: usize) -> R<String> {
+    use graphitesql::sql::token::{Param, Token, tokenize};
+    limited(sql.len(), 65536)?;
+    let tokens = tokenize(sql).map_err(problem)?;
+    let mut params = 0;
+    for t in &tokens {
+        if let Token::Param(p) = &t.token {
+            if !matches!(p, Param::Anonymous) {
+                return Err("ProgrammingError: anonymous parameters only".into());
+            }
+            params += 1;
+        }
+    }
+    if params != arity {
+        return Err("ProgrammingError: incorrect parameter count".into());
+    }
+    let mut start = 0;
+    let mut query = String::new();
+    for pair in tokens.windows(2) {
+        if let Token::Word(k) = &pair[0].token
+            && k.eq_ignore_ascii_case("date")
+            && let Token::Str(v) = &pair[1].token
+        {
+            let date = crate::data::Date::iso(v, true)?;
+            if date.isoformat(false)? != *v {
+                return Err("ValueError: invalid date literal".into());
+            }
+            query.push_str(&sql[start..pair[0].start]);
+            start = pair[1].start;
+        }
+    }
+    query.push_str(&sql[start..]);
+    if !matches!(
+        sql::parse_one(&query).map_err(problem)?,
+        Statement::Select(_)
+    ) {
+        return Err("NotImplementedError: only SELECT and its CTEs are supported".into());
+    }
+    Ok(query)
+}

@@ -74,7 +74,7 @@ impl Date {
         }
         Ok(F((self.seconds() - Self::epoch().seconds()) as f64))
     }
-    fn iso(text: &str, day: bool) -> R<Self> {
+    pub(super) fn iso(text: &str, day: bool) -> R<Self> {
         // ISO constructors are stricter than the table reader. In
         // particular, never discard a numeric offset to make a naive date.
         let bad = "ValueError: invalid ISO date";

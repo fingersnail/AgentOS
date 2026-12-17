@@ -5,6 +5,7 @@ use crate::builtins::arg;
 use Object::{Cursor, Database, Seq};
 use V::*;
 mod backend;
+pub(crate) mod frames;
 mod storage;
 pub(crate) use backend::SQLITE_VERSION;
 use backend::{Batch, Outcome, Scalar, Store};
