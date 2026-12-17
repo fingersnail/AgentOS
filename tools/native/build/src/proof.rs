@@ -21,10 +21,19 @@ enum Rule {
     Apply(String),
 }
 #[derive(Serialize, Deserialize, Debug)]
+enum Atom {
+    True,
+    False,
+}
+#[derive(Serialize, Deserialize, Debug)]
 struct Theorem {
     name: String,
     arity: u8,
-    goal: Eqn,
+    // Preserve the original equation wire representation. Exactly one
+    // proposition constructor is admitted by the kernel.
+    goal: Option<Eqn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    atom: Option<Atom>,
     derivation: Vec<Rule>,
 }
 #[derive(Serialize, Deserialize)]
@@ -40,7 +49,7 @@ fn plus(a: N, b: N) -> N {
 }
 impl N {
     fn valid(&self, arity: u8, depth: u16, budget: &mut usize) -> R<()> {
-        check(depth <= 96 && *budget > 0, "term limit")?;
+        check(depth <= 112 && *budget > 0, "term limit")?;
         *budget -= 1;
         match self {
             Var(i) => check(*i < arity, "unbound term"),
@@ -133,8 +142,10 @@ fn verify(t: &Theorem, ctx: &mut Env) -> R<()> {
         t.arity <= 24 && !ctx.contains_key(&t.name),
         "invalid binder or duplicate theorem",
     )?;
-    valid(&t.goal, t.arity)?;
-    let mut stack = vec![(normal(&t.goal), Env::new())];
+    check(t.atom.is_none(), "ambiguous proposition")?;
+    let goal = t.goal.as_ref().ok_or("missing equation")?;
+    valid(goal, t.arity)?;
+    let mut stack = vec![(normal(goal), Env::new())];
     for rule in &t.derivation {
         let (mut eq, mut locals) = stack.pop().ok_or("no open goal")?;
         match rule {
@@ -187,7 +198,7 @@ fn verify(t: &Theorem, ctx: &mut Env) -> R<()> {
         stack.push((eq, locals))
     }
     check(stack.is_empty(), "incomplete proof")?;
-    ctx.insert(t.name.clone(), (t.arity, normal(&t.goal)));
+    ctx.insert(t.name.clone(), (t.arity, normal(goal)));
     Ok(())
 }
 fn kernel(lib: &Library) -> R<()> {
@@ -215,7 +226,8 @@ fn kernel(lib: &Library) -> R<()> {
                 &Theorem {
                     name: name.into(),
                     arity,
-                    goal: goal.clone(),
+                    goal: Some(goal.clone()),
+                    atom: None,
                     derivation: vec![
                         Rule::Induct(0, "ih".into()),
                         Rule::Refl,
@@ -232,8 +244,31 @@ fn kernel(lib: &Library) -> R<()> {
         !lib.theorems.is_empty() && lib.theorems.len() <= 64,
         "expected proof",
     )?;
+    // Logical constants have no coercion to equations. True has the
+    // single constructor I; False has no introduction rule.
+    let mut truth = Set::from([String::from("I")]);
     for t in &lib.theorems {
-        verify(t, &mut ctx)?
+        check(
+            !truth.contains(&t.name) && !ctx.contains_key(&t.name),
+            "duplicate name",
+        )?;
+        if let Some(atom) = &t.atom {
+            check(
+                t.goal.is_none() && t.arity == 0,
+                "invalid logical statement",
+            )?;
+            let [Rule::Apply(name)] = t.derivation.as_slice() else {
+                return Err("expected closed term of proposition type".into());
+            };
+            check(truth.contains(name), "unknown proof of proposition")?;
+            check(
+                matches!(atom, Atom::True),
+                "term has type True but expected False",
+            )?;
+            truth.insert(t.name.clone());
+        } else {
+            verify(t, &mut ctx)?
+        }
     }
     Ok(())
 }
@@ -332,7 +367,7 @@ impl Parse {
         }
         let x = self.take()?;
         if let Ok(n) = x.parse::<usize>() {
-            check(n <= 96, "numeral limit")?;
+            check(n <= 112, "numeral limit")?;
             return Ok((0..n).fold(Zero, |a, _| succ(a)));
         }
         Ok(Var(self.var(&x)?))
@@ -374,9 +409,15 @@ impl Parse {
             self.want("nat")?;
             self.want(",")?
         }
-        let x = self.expr(0)?;
-        self.want("=")?;
-        let y = self.expr(0)?;
+        let (goal, atom) = if self.eat("True") {
+            (None, Some(Atom::True))
+        } else if self.eat("False") {
+            (None, Some(Atom::False))
+        } else {
+            let x = self.expr(0)?;
+            self.want("=")?;
+            (Some((x, self.expr(0)?)), None)
+        };
         self.want(".")?;
         if self.eat("Proof") {
             self.want(".")?
@@ -441,7 +482,8 @@ impl Parse {
         Ok(Theorem {
             name,
             arity,
-            goal: (x, y),
+            goal,
+            atom,
             derivation,
         })
     }
@@ -490,6 +532,18 @@ pub(super) fn run(fs: &mut Fs, cmd: &str, a: &[String]) -> R<()> {
 mod tests {
     use super::*;
     #[test]
+    fn constants() {
+        let b =
+            compile("Lemma unit : True. Proof. exact I. Qed. Goal True. exact unit. Qed.").unwrap();
+        load(&b).unwrap();
+        assert!(
+            compile("Goal False. Proof. exact I. Qed.")
+                .unwrap_err()
+                .contains("expected False")
+        );
+        load(&compile("Goal 99 + 1 = 100. Proof. reflexivity. Qed.").unwrap()).unwrap();
+    }
+    #[test]
     fn arithmetic() {
         let s = "Require Import Arith. Lemma id : forall k : nat, k + 0 = k. Proof. intros n. induction n as [|p H]. - reflexivity. - simpl. rewrite H. reflexivity. Qed.";
         let b = compile(s).unwrap();
@@ -504,7 +558,7 @@ mod tests {
         for s in [
             "Goal 1 = 2. reflexivity. Qed.",
             "Goal 1 = 1. admit. Qed.",
-            "Goal True. exact I. Qed.",
+            "Goal False. exact I. Qed.",
             "Goal x = x. reflexivity. Qed.",
             "Goal 1 = 1. Qed.",
         ] {
