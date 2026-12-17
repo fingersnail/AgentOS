@@ -137,6 +137,9 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  completed(yield run(`echo 'printf "%s\\n" "$(($1 * 4 + 3))"' > number.sh
+sh number.sh 13 > computed && /bin/busybox grep -Fq '55' computed &&
+chmod 0510 computed && stat -c '%s %a' computed`),0,'3 510\n');
   completed(yield run(`touch private; chmod 000 private
 printf 'first\\n.read private\\n' | sh -c 'read label; sqlite3 :memory: "select 31;"; cat'
 echo 'select 11;' >inner; echo '.read inner' >outer
@@ -285,7 +288,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,30,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,15,31,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

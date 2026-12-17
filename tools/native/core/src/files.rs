@@ -2,6 +2,7 @@
 //! names returned by a provider outside their own parent.
 use super::*;
 mod find;
+mod stat;
 
 // English ASCII names compare on the base letters and digits first. Case
 // and punctuation only break ties. Keep byte order for the C locale. The
@@ -380,6 +381,7 @@ impl Context<'_> {
     pub(super) fn files(&mut self, name: &str, a: &[String]) -> Result<Output> {
         let mut out = vec![];
         match name {
+            "stat" => return self.stat_files(a),
             "cp" | "mv" => {
                 let mut preserve = false;
                 let mut args = a;

@@ -1070,6 +1070,60 @@ fn shell_writes_and_reads() {
     assert_eq!(r["writes"]["/w/my file"]["mode"], 420);
 }
 #[test]
+fn arithmetic_parameters_have_no_secondary_shell_evaluation() {
+    let r = sh(
+        r#"set -- 17 -2; x=3; echo "$(($1 * x + $2)):$((1 || 3/0))"; echo '$((2 + 1))'; echo "$((1<<3 | 2))""#,
+    );
+    assert_eq!(r["stdout_b64"], B64.encode("49:1\n$((2 + 1))\n10\n"), "{r}");
+    for expr in [
+        "1/0",
+        "08",
+        "10#",
+        "1 +",
+        "x++",
+        "1 = 4",
+        "x",
+        "$(touch leak)",
+        "1.0",
+        "000+0x",
+        "1/",
+    ] {
+        let r = sh(&format!(
+            "x='$(touch leak)'; echo $(({expr})); echo reached"
+        ));
+        assert_ne!(r["status"], 0, "{expr} {r}");
+        assert_eq!(r["writes"], json!({}));
+    }
+    assert_ne!(sh("set -u; echo $((absent+1))")["status"], 0);
+    assert_ne!(sh(&format!("echo $(({}0))", "!".repeat(100)))["status"], 0);
+}
+
+#[test]
+fn stat_and_multicall_commands_respect_workspace_permissions() {
+    let r = sh(r#"mkdir sub; printf 'two [a]\n' > sub/input; chmod 711 sub
+PATH=/nowhere; /bin/busybox grep -Fq '[a]' sub/input && /bin/busybox stat -c '%a %n' sub sub/input
+/bin/chmod 000 sub/input
+/bin/stat --format='%a %% %s' -- sub/input
+/bin/chmod 600 sub; /bin/stat -c %a sub/input"#);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("711 sub\n644 sub/input\n0 % 8\n"),
+        "{r}"
+    );
+    assert_eq!(r["status"], 1);
+    assert_eq!(sh("busybox nosuch")["status"], 127);
+    assert_eq!(sh("busybox ./start")["status"], 127);
+    assert_eq!(sh("echo hello | busybox grep -Fq absent")["status"], 1);
+    assert_eq!(sh("stat -c %a start/")["status"], 1);
+    let part = sh("stat -c%s missing start");
+    assert_eq!(part["status"], 1);
+    assert_eq!(
+        part["stdout_b64"],
+        B64.encode(format!("{}\n", "#!/bin/bash\necho \"$V\"".len()))
+    );
+}
+
+#[test]
 fn path_and_explicit_invocation_agree() {
     assert_eq!(sh("PATH=/empty; cat start")["status"], 127);
     let r = sh(

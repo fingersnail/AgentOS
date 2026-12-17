@@ -207,6 +207,16 @@ impl Context<'_> {
             } else if let Some(body) = raw.strip_prefix('(') {
                 let i = close(body)?;
                 raw = &body[i + 1..];
+                if let Some(expr) = body[..i]
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    let value = arithmetic::evaluate(expr, self.session).inspect_err(|_| {
+                        self.session.exiting = true;
+                    })?;
+                    out.add(&value.to_string(), split, self.session)?;
+                    continue;
+                }
                 Some(&body[..i])
             } else {
                 None

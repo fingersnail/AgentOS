@@ -63,6 +63,8 @@ pub fn owns(cmd: &str) -> bool {
             | "exit"
             | "cat"
             | "chmod"
+            | "stat"
+            | "busybox"
             | "ls"
             | "mkdir"
             | "set"
@@ -400,7 +402,20 @@ impl Context<'_> {
                 self.session.positional.drain(1..1 + n);
             }
             "set" => self.set_options(a)?,
-            "rm" | "rmdir" | "touch" | "mv" | "cp" | "find" | "tree" | "view_image" => {
+            // A multi-call binary resolves an applet internally. Never look up
+            // a workspace executable or run an arbitrary command through PATH.
+            "busybox" => {
+                let Some(applet) = a.first() else {
+                    return Err("busybox: expected applet".into());
+                };
+                if !matches!(applet.as_str(), "grep" | "awk" | "stat") {
+                    return Ok(Output::error(127, format!("{applet}: applet not found")));
+                }
+                let mut cmd = a.to_vec();
+                cmd[0] = format!("/bin/{applet}");
+                return Ok(self.run(&cmd, stdin, redirect));
+            }
+            "rm" | "rmdir" | "touch" | "mv" | "cp" | "find" | "tree" | "view_image" | "stat" => {
                 return self.files(name, a);
             }
             "source" | "." => {

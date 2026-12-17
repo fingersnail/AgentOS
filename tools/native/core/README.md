@@ -74,8 +74,8 @@ inside it give the child a separate input. A labelled terminal publishes
 earlier top-level output before a substitution can wait for input.
 Package calls consume a whole input buffer. Data filters with only named
 data files leave stdin in place. Partial consumption inside an external
-package cannot be reported through v1. Multi-byte separators, bracket expressions,
-arithmetic expansion and general job control
+package cannot be reported through v1. Multi-byte separators, bracket expressions
+and general job control
 are outside this subset.
 
 ## Guest entry
@@ -87,6 +87,21 @@ ordinary bundle, checker volume, budget, cache and output arguments. The
 gateway feeds native commands the original shell text and attaches no
 Linux toolbox to this guest. Stream steps continue to use `work.run_file`.
 The default build and replay path keep the existing launcher.
+
+The shell supports read-only integer expansion with `$((expression))`.
+It accepts decimal, octal and hexadecimal integers, numeric shell and
+positional parameters, parentheses, unary signs, arithmetic, bitwise,
+comparison and short-circuit logical operators. Signed operations wrap
+at 64 bits. The parser limits the source to 4096 bytes, 512 operands
+and 20 nesting levels. Assignment, exponentiation, increment, recursive
+evaluation of variable contents and command substitution inside arithmetic
+are unsupported.
+
+`stat -c FORMAT` reads mode, length and type through workspace metadata.
+It accepts `%a`, `%s`, `%n`, `%F` and `%%`. The native `busybox` entry
+provides the grep, awk and stat applets using their linked implementations.
+The applet name is resolved independently of PATH. Other applets fail
+explicitly.
 
 For a diagnostic capture, add `--serial-tool-audit` to either arm of
 `q1.bundle_gateway`. Each observed lane records ordered calls and returns

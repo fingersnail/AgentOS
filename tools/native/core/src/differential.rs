@@ -32,6 +32,11 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"n=7; set -- 23 -3; printf '%d\n' "$(($1 + $2 * n))" "$((0x10 + 031))" "$((2 * (9 - n)))" >dest; cat dest"#,
+        r#"x=2; while [ "$x" -lt 18 ]; do x=$((x * 2 + 1)); echo "$x"; done >dest; cat dest"#,
+        r#"echo "$((1 || 4/0)) $((7 % 3 + 2 << 1)) $((~2 & 7)) $((-3 < 0 && 4 != 1))" >dest; cat dest"#,
+        r#"echo 'printf "%s\n" "$(($1-9))"' >worker; sh worker 44 >dest; cat dest"#,
+        r#"mkdir d; printf 'ab\000cd' >d/x; chmod 0510 d/x; stat -c '%n %a %s %%' d/x >dest; stat -c %a d d/x; cat dest"#,
         r#"umask 027; printf 'ab\000cd\n' | gzip -c >part.gz; cat part.gz part.gz | gzip -d >dest; wc -c dest; cat dest"#,
         r#"printf 'xy\377' | gzip -c >in.gz; echo seed >dest; chmod 600 dest; gunzip -c in.gz >dest; cat dest"#,
         r#"printf 'hello\n' | gzip -c >in.gz; zcat in.gz >dest; wc -l dest; test -f in.gz"#,
