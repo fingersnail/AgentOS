@@ -59,6 +59,10 @@ fn file_error(cmd: &FileCommand, writing: bool, errno: i32) -> iface_harness::Fi
 }
 
 impl iface_harness::BoundFiles for Linux {
+    fn logical_size(&self, region: &iface_environment::Region) -> u64 {
+        iface_harness::FileMetadata::committed_len(self, region)
+    }
+
     fn readable(
         &self,
         env: &ObjectId,
@@ -82,7 +86,7 @@ impl iface_harness::BoundFiles for Linux {
         cmd: &FileCommand,
     ) -> Result<iface_harness::FileResult, CallError> {
         use iface_harness::{FileBytes, FileResult, FileSlice};
-        let writing = matches!(cmd.operation, FileOperation::Write(_));
+        let writing = matches!(cmd.operation, FileOperation::Write(_) | FileOperation::WriteBytes(_));
         let path = match self.resolve_name(&vfs::JobEnvironment::attach(self, env), "", &cmd.path, vfs::FinalLink::Follow) {
             Ok(path) => path,
             Err(errno) => return Ok(file_error(cmd, writing, errno)),
@@ -97,6 +101,7 @@ impl iface_harness::BoundFiles for Linux {
             let replacement_bytes;
             let bytes = match &cmd.operation {
                 FileOperation::Write(text) => text.as_bytes(),
+                FileOperation::WriteBytes(data) => data.as_slice(),
                 operation => {
                     let source = self.mapper.bound_file_snapshot(&backing.object)?;
                     let length =

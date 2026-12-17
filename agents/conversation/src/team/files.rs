@@ -188,6 +188,7 @@ impl<'a> CandidateTrial<'a> {
         let env = &self.desk.env;
         for name in [
             "shell_run",
+            "native_run",
             "linux.run",
             "linux.mount_tools",
             "file_write",

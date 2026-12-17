@@ -129,7 +129,7 @@ export function fileDecision(plans, wire, model, begin, now = Date.now(), checkp
       const index = pending.indexOf(call);
       const coordinate = round+'/'+index;
       const rejected = item.content.startsWith('tool error:');
-      const shell = call.name === 'shell_run';
+      const shell = call.name === 'shell_run' || call.name === 'native_run';
       let job, sourceJob, pageBytes;
       try {
         assert(!rejected, 'worker rejected '+call.name);

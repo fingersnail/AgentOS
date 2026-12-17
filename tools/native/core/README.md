@@ -24,3 +24,23 @@ the program stream interfaces.
 Run `cargo test --locked -p wagent-native-core` for working examples. The
 shell subset is under development. Recursive script entry, pipelines, basic
 redirection, status tests and permission changes use the same command API.
+
+## Guest entry
+
+Build a separate guest with `cargo build --locked -j6 --release -p agent-kernel
+-p model-harness --features model-harness/native-tools --target x86_64-unknown-none`.
+Use that image with `python3 -m q1.bundle_gateway --native-tools` and the
+ordinary bundle, checker volume, budget, cache and output arguments. The
+gateway feeds native commands the original shell text and attaches no
+Linux toolbox to this guest. Stream steps continue to use `work.run_file`.
+The default build and replay path keep the existing launcher.
+
+`native_run(command, cwd, session, wait_ms, lifetime_ms)` requires a private
+assignment. Use `once` for an independent shell or `start`, `resume`, `end`
+on one worker activity for a stateful sequence. Reads pin a revision and
+use its committed length. Binary writes share the file service and its
+permission, copy-on-write and quota checks. The foreground implementation
+supports positive waits and checks lifetime and parent cancellation between
+commands and at file operations. It cannot yet yield a partial interactive
+job at the wait boundary. A missing package or unsupported syntax is an
+error. The shell does not execute machine code or consult the host.

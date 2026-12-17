@@ -111,6 +111,8 @@ pub enum FileOperation {
     Read,
     Write(String),
     Edit { old: String, new: String },
+    /// Binary content from a native workspace command. No UTF-8 conversion.
+    WriteBytes(Vec<u8>),
 }
 
 /// An immutable backing version, shared by all pages of a file result.
@@ -140,6 +142,9 @@ pub enum FileResult {
 
 /// File tools and shell descriptors use the same view, permissions and EOF.
 pub trait BoundFiles: Send + Sync {
+    fn logical_size(&self, region: &iface_environment::Region) -> u64 {
+        region.length
+    }
     fn execute(
         &self,
         caller: &CallContext,

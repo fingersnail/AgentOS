@@ -303,7 +303,9 @@ fn mount_desk(
         trace_rows: TraceRows::new(),
         toolbox: has_tools.then(|| Arc::clone(r.require())),
         streams: r.get::<Arc<dyn iface_stream::ProgramStreams>>().cloned(),
-        file_metadata: has_tools.then(|| Arc::clone(r.require())),
+        // Native commands publish logical EOF without a Linux boot toolbox.
+        file_metadata: (has_tools || model_harness::cli::NATIVE_TOOLS)
+            .then(|| Arc::clone(r.require())),
         metrics: metrics::Metrics::default(),
         chat: chat.clone(),
         store,

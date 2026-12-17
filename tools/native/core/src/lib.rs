@@ -11,7 +11,9 @@ use alloc::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
+mod clock;
 mod commands;
+mod packages;
 mod shell;
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;

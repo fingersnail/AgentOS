@@ -1,0 +1,277 @@
+//! Foreground native commands use the worker's current activity and bound
+//! regions. Never hold the session lock while dispatching or accessing a file.
+use super::*;
+use iface_activity::{ReclamationResult, Start};
+use iface_harness::FileResult;
+use wagent_native_core::{MAX_BYTES, Result as CmdResult, Session, Stat, Workspace};
+
+pub(super) const SPEC: CallSpec = CallSpec {
+    name: "native_run",
+    description: "Run a bounded native shell command in this assignment. No external program launcher.",
+    parameters: &[
+        ("command", Text, "Native shell source."),
+        ("cwd", Text, "Initial absolute working directory."),
+        (
+            "session",
+            Text,
+            "once, start, resume or end. Persistent sessions belong to this activity.",
+        ),
+        ("wait_ms", U64, "Foreground wait in milliseconds."),
+        ("lifetime_ms", U64, "Maximum job lifetime in milliseconds."),
+    ],
+    returns: &[Text],
+};
+
+pub(super) struct Shell {
+    lifetime: Arc<dyn ReclamationResult>,
+    // None while a command is using the session.
+    value: Option<Session>,
+}
+struct View<'a> {
+    cli: &'a CommandLine,
+    caller: &'a CallContext,
+    start: &'a Start,
+    deadline: u64,
+}
+fn reason(e: impl core::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+impl View<'_> {
+    fn env(&self) -> &ObjectId {
+        &self.start.environment
+    }
+    fn file(&self, path: &str, op: FileOperation) -> CmdResult<FileResult> {
+        self.check()?;
+        self.cli
+            .execute_bound(
+                self.caller,
+                self.start,
+                &FileCommand {
+                    path: path.into(),
+                    operation: op,
+                },
+            )
+            .map_err(reason)
+    }
+    fn check(&self) -> CmdResult<()> {
+        if self.cancelled() {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Workspace for View<'_> {
+    fn cancelled(&self) -> bool {
+        self.cli.s.clock.now_ns() >= self.deadline
+            || !self
+                .cli
+                .s
+                .activities
+                .get_shared(&self.caller.activity)
+                .is_ok_and(|a| !matches!(a.state, State::Ended(_)))
+    }
+    fn unix_time(&self) -> Option<u64> {
+        let (unix, base) = self.cli.s.env.file_time_origin()?;
+        Some(unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base)) / 1_000_000_000)
+    }
+    fn stat(&self, p: &str) -> CmdResult<Option<Stat>> {
+        let env = self.cli.s.env.as_ref();
+        let (dir, len) = if p == "/" {
+            (true, 0)
+        } else {
+            match env.observe_native_file(self.env(), p).map_err(reason)? {
+                FileEntry::Directory => (true, 0),
+                FileEntry::File(b) => match b.target {
+                    Target::Region(r) => (
+                        false,
+                        self.cli
+                            .files
+                            .get()
+                            .ok_or("unbound file service")?
+                            .logical_size(&r) as usize,
+                    ),
+                    Target::Open(_) => return Ok(None),
+                    _ => return Err("not a region".into()),
+                },
+                FileEntry::Absent => return Ok(None),
+            }
+        };
+        let mode = env
+            .file_mode(self.env(), p)
+            .map_err(reason)?
+            .unwrap_or(if dir { 0o777 } else { 0o666 });
+        Ok(Some(Stat { dir, mode, len }))
+    }
+    fn read(&self, p: &str) -> CmdResult<Vec<u8>> {
+        match self.file(p, FileOperation::Read)? {
+            FileResult::Read(slice)
+                if slice.length <= MAX_BYTES && slice.length as u64 <= slice.region.length =>
+            {
+                let mut bytes = vec![0; slice.length];
+                slice
+                    .source
+                    .read(slice.region.offset as usize, &mut bytes)
+                    .map_err(reason)?;
+                Ok(bytes)
+            }
+            FileResult::Completed { text, .. } => Err(text),
+            _ => Err(format!("{p}: missing or too large")),
+        }
+    }
+    fn list(&self, p: &str) -> CmdResult<Vec<String>> {
+        self.check()?;
+        let mut names = vec![];
+        let prefix = format!("{}/", p.trim_end_matches('/'));
+        self.cli
+            .s
+            .env
+            .visit_directory_children(self.env(), &prefix, &mut |name, _| {
+                if names.len() >= 4096 {
+                    return Err(iface_environment::EnvironmentError::Exhausted);
+                }
+                names.push(name.into());
+                Ok(())
+            })
+            .map_err(reason)?;
+        Ok(names)
+    }
+    fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
+        let previous = self.stat(p)?;
+        match self.file(p, FileOperation::WriteBytes(data.to_vec()))? {
+            FileResult::Completed { code: 0, .. } if previous.is_some_and(|s| s.mode == mode) => {
+                Ok(())
+            }
+            FileResult::Completed { code: 0, .. } => self.chmod(p, mode),
+            FileResult::Completed { text, .. } if !text.is_empty() => Err(text),
+            _ => Err(format!("{p}: write failed")),
+        }
+    }
+    fn mkdir(&mut self, p: &str, mode: u16) -> CmdResult<()> {
+        self.check()?;
+        self.cli.s.env.mkdir(self.env(), p, mode).map_err(reason)
+    }
+    fn chmod(&mut self, p: &str, mode: u16) -> CmdResult<()> {
+        self.check()?;
+        self.cli.s.env.chmod(self.env(), p, mode).map_err(reason)
+    }
+    fn remove(&mut self, p: &str) -> CmdResult<()> {
+        self.check()?;
+        if self.stat(p)?.is_some_and(|s| s.dir) {
+            self.cli.s.env.rmdir(self.env(), p)
+        } else {
+            self.cli.s.env.unlink_file(self.env(), p)
+        }
+        .map_err(reason)
+    }
+}
+
+impl CommandLine {
+    pub(super) fn native_run(
+        &self,
+        c: &CallContext,
+        start: &Start,
+        src: &str,
+        cwd: &str,
+        mode: &str,
+        wait: u64,
+        life: u64,
+    ) -> Result<CallOutcome, CallError> {
+        if !self.s.workspaces.owns_view(start)?
+            || life == 0
+            || wait == 0
+            || src.contains('\0')
+            || src.len() > MAX_BYTES
+            || self.s.max_job_lifetime_ms.is_some_and(|max| life > max)
+        {
+            return Err(CallError::InvalidArguments);
+        }
+        let deadline = life
+            .checked_mul(1_000_000)
+            .and_then(|n| self.s.clock.now_ns().checked_add(n))
+            .ok_or(CallError::InvalidArguments)?;
+        let mut view = View {
+            cli: self,
+            caller: c,
+            start,
+            deadline,
+        };
+        let mut shell = match mode {
+            "once" | "start" => {
+                let mut session = Session::new(cwd).map_err(error)?;
+                if !view
+                    .stat(cwd)
+                    .map_err(error)?
+                    .is_some_and(|s| s.dir && s.mode & 0o100 != 0)
+                {
+                    return Ok(answer(file::reply(
+                        "completed",
+                        Some(1),
+                        0,
+                        20,
+                        b"invalid working dir\n",
+                    )));
+                }
+                session.env.insert("HOME".into(), "/tmp".into());
+                session.env.insert("PATH".into(), "/usr/bin:/bin".into());
+                if mode == "start" {
+                    let lifetime = self
+                        .s
+                        .activities
+                        .watch_reclamation(&c.activity)
+                        .map_err(error)?
+                        .ok_or(CallError::InvalidArguments)?
+                        .result;
+                    self.native_sessions.with(|all| {
+                        all.retain(|_, s| s.lifetime.terminal().is_none());
+                        if all.len() >= 1024 || all.contains_key(&c.activity) {
+                            return Err(CallError::InvalidArguments);
+                        }
+                        all.insert(
+                            c.activity.clone(),
+                            Shell {
+                                lifetime,
+                                value: None,
+                            },
+                        );
+                        Ok(())
+                    })?;
+                }
+                session
+            }
+            "resume" | "end" => self
+                .native_sessions
+                .with(|all| all.get_mut(&c.activity)?.value.take())
+                .ok_or(CallError::InvalidArguments)?,
+            _ => return Err(CallError::InvalidArguments),
+        };
+        let mut result = shell.run(&mut view, &["bash".into(), "-c".into(), src.into()], &[]);
+        let cancelled = view.cancelled();
+        if mode != "once" {
+            self.native_sessions.with(|all| {
+                if cancelled || mode == "end" {
+                    all.remove(&c.activity);
+                } else if let Some(s) = all.get_mut(&c.activity) {
+                    s.value = Some(shell);
+                }
+            });
+        }
+        let mut bytes = result.stdout;
+        bytes.append(&mut result.stderr);
+        let state = if self.s.clock.now_ns() >= deadline {
+            "timed_out"
+        } else if cancelled {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        Ok(answer(file::reply(
+            state,
+            (!cancelled).then_some(result.status as i64),
+            0,
+            bytes.len(),
+            &bytes[..bytes.len().min(OutputPage::PREVIEW.limit)],
+        )))
+    }
+}

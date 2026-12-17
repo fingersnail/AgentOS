@@ -22,7 +22,7 @@ from .bundle_task import checked_task, participant
 from .workloads import guest_batch
 
 
-def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, separate_shell_deadlines=False):
+def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, separate_shell_deadlines=False, native_tools=False):
     from .recorded_tools import ordinary_terminal_command, shell_deadlines
     from .task_protocol import declaration
     if separate_shell_deadlines and (type(job_lifetime_ms) is not int or job_lifetime_ms <= 0):
@@ -31,7 +31,8 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
     plan = json.loads((blobs / pack["script"]).read_bytes())
     outputs = task.delivery_paths
     rounds = plan["rounds"]
-    spec = participant(pack, blobs, job_lifetime_ms=job_lifetime_ms, terminal_images=separate_shell_deadlines)
+    spec = participant(pack, blobs, job_lifetime_ms=job_lifetime_ms, terminal_images=separate_shell_deadlines,
+                       native_tools=native_tools)
     session = plan.get("terminal_session")
     if session is not None:
         interval = session["yield_time_ms"]
@@ -46,6 +47,7 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
     terminal_observations = []
     timed_shells = []
     recorded_sessions = {}
+    native_shells = []
     for i, ops in enumerate(spec["adapter_rounds"]):
         native = spec["native_steps"].get(str(i), {})
         calls = []
@@ -86,22 +88,34 @@ def encode(task, pack, blobs, shell_wait_ms=30000, job_lifetime_ms=None, *, sepa
                         from .recorded_listing import gateway_listing_command, registered_listing
                         if not registered_listing(task.name, plan["script_sha256"], i, len(calls), op["arguments"], preview):
                             raise ValueError("unregistered log listing")
-                        command = gateway_listing_command(command, preview)
+                        if not native_tools:
+                            command = gateway_listing_command(command, preview)
                     shell_previews[f"{i}/{len(calls)}"] = preview
                 # Each replay environment owns its /tmp. Match the native shell
                 # even when the guest has no passwd database. Commands and
                 # tool volumes can still export their own HOME afterwards.
-                source = ("export HOME=/tmp PATH=/opt/d70/bin:/usr/bin:/bin PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1\n"
-                          f"cd {workdir} || exit 1\n" + bash_heredoc(command))
                 if separate_shell_deadlines and ordinary_terminal_command(op):
                     timed_shells.append(f"{i}/{len(calls)}")
                 wait, lifetime = shell_deadlines(op, shell_wait_ms, job_lifetime_ms, separate_shell_deadlines)
-                calls.append(["shell_run", [source, wait, lifetime, True]])
+                if native_tools:
+                    directory = op["arguments"].get("workdir", workdir)
+                    args = [command, directory, "once", wait, lifetime]
+                    native_shells.append(args)
+                    calls.append(["native_run", args])
+                else:
+                    source = ("export HOME=/tmp PATH=/opt/d70/bin:/usr/bin:/bin PYTHONHOME=/usr PYTHONDONTWRITEBYTECODE=1\n"
+                              f"cd {workdir} || exit 1\n" + bash_heredoc(command))
+                    calls.append(["shell_run", [source, wait, lifetime, True]])
             elif op["tool"] != "complete":
                 raise ValueError(f"unknown reference operation {op['tool']}")
         guest.append(calls)
+    if pack["provider_source"] == "reference_solution" and len(native_shells) > 1:
+        for args in native_shells:
+            args[2] = "resume"
+        native_shells[0][2], native_shells[-1][2] = "start", "end"
     return dict(
         version="file-interface-v2",
+        **({"execution": "native-tools"} if native_tools else {}),
         task=task.name,
         guest=guest,
         **({"final_tool_reply": True} if spec["file_plan"].get("final_tool_reply") else {}),
@@ -278,6 +292,8 @@ def main():
     p.add_argument("--sha256", required=True)
     p.add_argument("--cache", type=Path, default=CACHE)
     p.add_argument("--tool-volume", type=Path)
+    p.add_argument("--native-tools", action="store_true",
+                   help="use an opt-in native-tools kernel, with no guest Linux toolbox or launcher")
     p.add_argument("--boot-toolbox-receipt", type=Path,
                    help="reuse the two boot files identified by an archived gateway toolbox.json")
     p.add_argument("--full-tool-results", action="store_true",
@@ -460,12 +476,16 @@ def replay(args, pack, task):
     guest_vcpus = min(8, len(host_cpus)) if getattr(args, "match_host_cpus", False) else 8
     guest_memory_mib = getattr(args, "guest_memory_mib", 4096)
     lifetime_ms = 1000 * (getattr(args, "session_timeout", None) or args.timeout)
+    native_tools = getattr(args, "native_tools", False)
     plan = encode(task, pack, args.bundle / "blobs", getattr(args, "shell_wait_ms", None) or 30000, lifetime_ms,
-                  separate_shell_deadlines=getattr(args, "separate_shell_deadlines", False))
+                  separate_shell_deadlines=getattr(args, "separate_shell_deadlines", False), native_tools=native_tools)
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    toolbox, volume = gateway_material(root, args.bundle, pack, args.tool_volume,
-                                       getattr(args, "boot_toolbox_receipt", None))
+    if native_tools:
+        toolbox, volume = {}, None  # The pinned checker volume stays outside the guest.
+    else:
+        toolbox, volume = gateway_material(root, args.bundle, pack, args.tool_volume,
+                                           getattr(args, "boot_toolbox_receipt", None))
     file = root / "logical-plans.json"
     file.write_bytes(canonical({task.name: plan}))
     from .clock_fields import rule_for
@@ -501,7 +521,7 @@ def replay(args, pack, task):
                             continue
                         turn, index = map(int, coord.groups()) if coord else (-1, -1)
                         if (0 <= turn < len(plan["guest"]) and 0 <= index < len(plan["guest"][turn])
-                                and plan["guest"][turn][index][0] == "shell_run"):
+                                and plan["guest"][turn][index][0] in ("shell_run", "native_run")):
                             try:
                                 job = json.loads(message["content"])
                             except (TypeError, json.JSONDecodeError):

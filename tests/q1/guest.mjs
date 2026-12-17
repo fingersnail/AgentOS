@@ -17,7 +17,7 @@ const fields = ['segments', 'code_missing', 'environment_missing', 'rebinds', 's
 
 // Dynamic bound tool names may contain filenames. Stable built-ins keep their
 // names, and other tools receive equality labels within this receipt.
-const namedTools = new Set(('shell_run shell_output shell_cancel file_list file_read file_search file_write file_edit file_bind ' +
+const namedTools = new Set(('native_run shell_run shell_output shell_cancel file_list file_read file_search file_write file_edit file_bind ' +
   'linux.mount_tools work.buffer work.compute work.declare_delivery work.run_file work.save clock.now ' +
   'display.publish stream.submit stream.start stream.frame.read env.bind env.list').split(' '));
 

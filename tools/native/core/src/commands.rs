@@ -6,6 +6,7 @@ pub(super) fn owns(cmd: &str) -> bool {
             | "echo"
             | "printf"
             | "pwd"
+            | "date"
             | "cd"
             | "true"
             | "false"
@@ -213,6 +214,10 @@ impl Context<'_> {
                 [file, args @ ..] => return self.script_file(file, args, stdin, false),
             },
             "true" | ":" => {}
+            "date" => {
+                let seconds = self.fs.unix_time().ok_or("UTC clock unavailable")?;
+                out = super::clock::date(seconds, a)?.into_bytes();
+            }
             "false" => {
                 return Ok(Output {
                     status: 1,
@@ -434,8 +439,12 @@ impl Context<'_> {
                     out.extend(format!("{f}: {kind}\n").bytes())
                 }
             }
-            _ if cmd.contains('/') => return self.script_file(cmd, a, stdin, true),
-            _ => return Ok(Output::error(127, format!("{cmd}: command not found"))),
+            _ if name.contains('/') => return self.script_file(cmd, a, stdin, true),
+            _ => {
+                return Ok(self
+                    .external(argv, stdin)?
+                    .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))));
+            }
         }
         Ok(Output::bytes(out))
     }

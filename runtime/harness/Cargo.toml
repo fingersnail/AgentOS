@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+wagent-native-core = { workspace = true, optional = true }
 operation-order.workspace = true
 agent-base.workspace = true
 iface-activity.workspace = true
@@ -27,4 +28,5 @@ agent-services = { path = "../install" }
 iface-serial.workspace = true
 
 [features]
+native-tools = ["dep:wagent-native-core"]
 observations = []

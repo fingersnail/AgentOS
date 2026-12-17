@@ -3,13 +3,66 @@ use super::*;
 enum Token {
     Word(String),
     Op(&'static str),
+    Here(String, bool),
 }
 use Token::*;
+// Bodies start after the entire command line. The delimiter undergoes quote
+// removal only; any quoted character suppresses expansion in its body.
+fn documents<'a>(mut rest: &'a str, tokens: &mut [Token]) -> Result<&'a str> {
+    let mut i = 0;
+    while i < tokens.len() {
+        if !matches!(tokens[i], Op("<<" | "<<-")) {
+            i += 1;
+            continue;
+        }
+        let tabs = tokens[i] == Op("<<-");
+        let Some(Word(delimiter)) = tokens.get(i + 1) else {
+            return Err("missing here-document delimiter".into());
+        };
+        let mut name = String::new();
+        let mut quote = None;
+        let mut chars = delimiter.chars();
+        while let Some(c) = chars.next() {
+            if quote == Some(c) {
+                quote = None
+            } else if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c)
+            } else if c == '\\' && quote != Some('\'') {
+                name.push(chars.next().ok_or("invalid delimiter")?)
+            } else {
+                name.push(c)
+            }
+        }
+        let expand = name == *delimiter;
+        let mut body = String::new();
+        loop {
+            if rest.is_empty() {
+                return Err("unterminated here-document".into());
+            }
+            let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+            let line = if tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            rest = next;
+            if line == name {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+        tokens[i + 1] = Here(body, expand);
+        i += 2;
+    }
+    Ok(rest)
+}
 fn lex(src: &str) -> Result<Vec<Token>> {
     let mut rest = src;
     let mut quote = None;
     let mut word = String::new();
     let mut tokens = vec![];
+    let mut line = 0;
     while !rest.is_empty() {
         if tokens.len() > 4096 {
             return Err("too many tokens".into());
@@ -39,13 +92,12 @@ fn lex(src: &str) -> Result<Vec<Token>> {
         }
         if quote.is_none() {
             if word.is_empty() && ch == '#' {
-                rest = rest.split_once('\n').map_or("", |(_, s)| s);
-                tokens.push(Op(";"));
+                rest = rest.find('\n').map_or("", |n| &rest[n..]);
                 continue;
             }
             let op = [
-                "2>&1", "2>>", "2>", "&&", "||", ">>", "<<", ";", "|", "<", ">", "\n", "&", "(",
-                ")",
+                "2>&1", "2>>", "2>", "&&", "||", ">>", "<<-", "<<", ";", "|", "<", ">", "\n", "&",
+                "(", ")",
             ]
             .into_iter()
             .find(|o| rest.starts_with(o) && (!o.starts_with('2') || word.is_empty()));
@@ -55,7 +107,11 @@ fn lex(src: &str) -> Result<Vec<Token>> {
                 }
                 if let Some(op) = op {
                     tokens.push(Op(if op == "\n" { ";" } else { op }));
-                    rest = &rest[op.len()..]
+                    rest = &rest[op.len()..];
+                    if op == "\n" {
+                        rest = documents(rest, &mut tokens[line..])?;
+                        line = tokens.len();
+                    }
                 } else {
                     rest = &rest[ch.len_utf8()..]
                 }
@@ -114,7 +170,10 @@ pub(crate) fn ident(s: &str) -> bool {
             .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i != 0 && c.is_ascii_digit())
 }
 impl Context<'_> {
-    fn expand(&mut self, mut raw: &str) -> Result<String> {
+    fn expand(&mut self, raw: &str) -> Result<String> {
+        self.expand_text(raw, false)
+    }
+    fn expand_text(&mut self, mut raw: &str, here: bool) -> Result<String> {
         let mut quote = None;
         let mut out = String::new();
         while !raw.is_empty() {
@@ -124,7 +183,7 @@ impl Context<'_> {
                 quote = None;
                 continue;
             }
-            if quote.is_none() && matches!(c, '\'' | '"') {
+            if !here && quote.is_none() && matches!(c, '\'' | '"') {
                 quote = Some(c);
                 continue;
             }
@@ -134,12 +193,21 @@ impl Context<'_> {
             }
             if c == '\\' {
                 let n = raw.chars().next().ok_or("unfinished escape")?;
-                if quote.is_some() && !matches!(n, '$' | '"' | '\\' | '`') {
+                if here && n == '\n' {
+                    raw = &raw[1..];
+                    continue;
+                }
+                if here && !matches!(n, '$' | '\\' | '`')
+                    || quote.is_some() && !matches!(n, '$' | '"' | '\\' | '`')
+                {
                     out.push(c)
                 }
                 out.push(n);
                 raw = &raw[n.len_utf8()..];
                 continue;
+            }
+            if c == '`' {
+                return Err("backtick substitution unsupported".into());
             }
             if c != '$' {
                 out.push(c);
@@ -202,12 +270,28 @@ impl Context<'_> {
         let mut err = None;
         let mut merge = false;
         let mut it = t.iter();
+        let mut bytes = 0usize;
         while let Some(a) = it.next() {
             match a {
                 Word(w) => {
                     let val = self.expand(w)?;
+                    bytes += val.len();
+                    if bytes > MAX_BYTES || args.len() >= MAX_ARGS {
+                        return Err("argument limit".into());
+                    }
                     args.push(val)
                 }
+                Op("<<" | "<<-") => {
+                    let Some(Here(body, expand)) = it.next() else {
+                        return Err("missing here-document".into());
+                    };
+                    input = Some(if *expand {
+                        self.expand_text(body, true)?.into_bytes()
+                    } else {
+                        body.as_bytes().to_vec()
+                    });
+                }
+                Here(..) => return Err("unexpected here-document".into()),
                 Op("2>&1") => merge = true,
                 Op(op @ (">" | ">>" | "2>" | "2>>" | "<")) => {
                     let Some(Word(w)) = it.next() else {

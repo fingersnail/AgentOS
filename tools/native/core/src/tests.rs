@@ -32,6 +32,14 @@ fn errors() {
     );
 }
 #[test]
+fn heredoc_quoting_and_pipeline() {
+    let r =
+        sh("cat <<'DONE' | cat > tmp\n$V\nDONE\ncat tmp; cat <<-END\n\t'$V' $(echo yes)\n\tEND\n");
+    assert_eq!(r["status"], 0);
+    assert_eq!(r["stdout_b64"], B64.encode("$V\n'two words' yes\n"));
+    assert_ne!(sh("cat <<Q\nno terminator")["status"], 0);
+}
+#[test]
 fn script_control() {
     let r = sh(
         "mkdir -p child; if [ -d child ]; then echo yes; else exit 9; fi; echo $(printf ok) >> child/seen",

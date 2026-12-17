@@ -25,9 +25,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 mod file;
+#[cfg(feature = "native-tools")]
+mod native;
 mod readiness;
 
 const OUTPUT_CHUNK: usize = 32 * 1024;
+pub const NATIVE_TOOLS: bool = cfg!(feature = "native-tools");
 
 #[derive(Clone, Copy)]
 struct OutputPage {
@@ -52,6 +55,8 @@ const JOB: (&str, iface_environment::ValueType, &str) =
     ("activity", Object, "Activity ID returned by the command.");
 
 pub const SPECS: &[CallSpec] = &[
+    #[cfg(feature = "native-tools")]
+    native::SPEC,
     CallSpec {
         name: "shell_run",
         description: "Run /bin/sh -c in the working environment. Returns an activity ID and up to 4096 published bytes. Use shell_output to resume reading the same job after the initial wait.",
@@ -256,6 +261,8 @@ pub struct CommandLine {
     this: Weak<Self>,
     delivery_error: ThreadLock<Option<CallError>>,
     file_tickets: ThreadLock<BTreeMap<ObjectId, file::Ticket>>,
+    #[cfg(feature = "native-tools")]
+    native_sessions: ThreadLock<BTreeMap<ObjectId, native::Shell>>,
 }
 
 impl CommandLine {
@@ -280,6 +287,8 @@ impl CommandLine {
             this: this.clone(),
             delivery_error: ThreadLock::new(None),
             file_tickets: ThreadLock::new(BTreeMap::new()),
+            #[cfg(feature = "native-tools")]
+            native_sessions: ThreadLock::new(BTreeMap::new()),
         });
         service.register_monitor()?;
         for spec in SPECS {
@@ -873,6 +882,10 @@ impl KernelInterface for CommandLine {
         let args = call.arguments.as_slice();
         agent_base::timing::mark("cli.enter", 0, 0);
         let outcome = match (call.name.as_str(), args) {
+            #[cfg(feature = "native-tools")]
+            ("native_run", [Value::Text(cmd), Value::Text(cwd), Value::Text(mode), Value::U64(wait), Value::U64(lifetime)]) => {
+                self.native_run(c, &a.start, cmd, cwd, mode, *wait, *lifetime)
+            }
             ("shell_run", [Value::Text(cmd), Value::U64(wait), Value::U64(lifetime), Value::Bool(closed)]) => {
                 self.start(c, env, cmd, *wait, *lifetime, *closed)
             }

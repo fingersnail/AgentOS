@@ -1,0 +1,240 @@
+//! Bridge for optional no_std command packages. Forward only named files and
+//! their parent metadata. The original Workspace remains the authority for
+//! every change. A package error never selects another implementation.
+use super::*;
+use alloc::collections::BTreeSet;
+pub type Package = fn(&[u8]) -> Option<Vec<u8>>;
+
+const PACKAGES: &[Package] = &[];
+
+impl Context<'_> {
+    pub(super) fn external(&mut self, argv: &[String], stdin: &[u8]) -> Result<Option<Output>> {
+        self.from_packages(PACKAGES, argv, stdin)
+    }
+    pub(super) fn from_packages(
+        &mut self,
+        packages: &[Package],
+        argv: &[String],
+        stdin: &[u8],
+    ) -> Result<Option<Output>> {
+        if packages.is_empty() {
+            return Ok(None);
+        }
+        let mut req = Request {
+            v: 1,
+            argv: argv.to_vec(),
+            env: self.session.env.clone(),
+            cwd: self.session.cwd.clone(),
+            stdin_b64: B64.encode(stdin),
+            ..Default::default()
+        };
+        let mut size = stdin.len();
+        let mut paths = BTreeSet::new();
+        paths.insert(req.cwd.clone());
+        for s in &argv[1..] {
+            if s == "-" || s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
+                continue;
+            }
+            if let Ok(p) = self.path(s) {
+                paths.insert(p);
+            }
+        }
+        for p in paths {
+            if self.fs.cancelled() {
+                return Ok(Some(Output::error(130, "cancelled")));
+            }
+            let mut dir = parent(&p);
+            while !req.dirs.contains_key(dir) {
+                if req.dirs.len() >= 4096 {
+                    return Err("directory limit".into());
+                }
+                let d = self.info(dir)?;
+                if !d.dir || d.mode & 0o100 == 0 {
+                    return Err(format!("{dir}: not searchable"));
+                }
+                req.dirs.insert(dir.into(), d.mode);
+                if dir == "/" {
+                    break;
+                }
+                dir = parent(dir);
+            }
+            if let Some(st) = self.fs.stat(&p)? {
+                if st.dir {
+                    req.dirs.insert(p, st.mode);
+                } else if st.mode & 0o400 != 0 {
+                    size = size
+                        .checked_add(st.len)
+                        .filter(|n| *n <= MAX_BYTES)
+                        .ok_or("package input limit")?;
+                    let data_b64 = B64.encode(self.read(&p)?);
+                    req.files.insert(
+                        p,
+                        File {
+                            mode: st.mode,
+                            data_b64,
+                        },
+                    );
+                } else {
+                    return Err(format!("{p}: Permission denied"));
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;
+        if bytes.len() > 3 * MAX_BYTES {
+            return Err("package input limit".into());
+        }
+        drop(req);
+        for invoke in packages {
+            if let Some(reply) = invoke(&bytes) {
+                if reply.len() > 3 * MAX_BYTES {
+                    return Err("package reply limit".into());
+                }
+                let r: Response =
+                    serde_json::from_slice(&reply).map_err(|_| "invalid package response")?;
+                return self.apply(r).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn apply(&mut self, r: Response) -> Result<Output> {
+        if r.v != 1
+            || !(0..=255).contains(&r.status)
+            || r.writes.len() + r.mkdirs.len() + r.removes.len() > MAX_ARGS
+        {
+            return Err("invalid package response".into());
+        }
+        let output = Output {
+            status: r.status,
+            stdout: decode(&r.stdout_b64)?,
+            stderr: decode(&r.stderr_b64)?,
+        };
+        let mut size = output.stdout.len() + output.stderr.len();
+        if size > MAX_BYTES {
+            return Err("package output limit".into());
+        }
+        let mut seen = BTreeSet::new();
+        let mut writes = Vec::new();
+        // Validate the entire delta before the first side effect, including
+        // search and creation permissions under newly planned directories.
+        for p in r.mkdirs.keys().chain(r.writes.keys()).chain(&r.removes) {
+            check_path(p)?;
+            if p == "/" || !seen.insert(p) {
+                return Err("invalid delta path".into());
+            }
+            let mut dir = parent(p);
+            loop {
+                let mode = match r.mkdirs.get(dir) {
+                    Some(m) => *m,
+                    None => {
+                        let d = self.info(dir)?;
+                        if !d.dir {
+                            return Err("not a directory".into());
+                        }
+                        d.mode
+                    }
+                };
+                if mode & 0o100 == 0
+                    || (dir == parent(p)
+                        && mode & 0o200 == 0
+                        && (!r.writes.contains_key(p) || self.fs.stat(p)?.is_none()))
+                {
+                    return Err(format!("{p}: Permission denied"));
+                }
+                if dir == "/" {
+                    break;
+                }
+                dir = parent(dir);
+            }
+        }
+        for (p, m) in &r.mkdirs {
+            if *m > 0o777 || self.fs.stat(p)?.is_some() {
+                return Err("invalid directory creation".into());
+            }
+        }
+        for (p, f) in &r.writes {
+            if f.mode > 0o777
+                || self
+                    .fs
+                    .stat(p)?
+                    .is_some_and(|s| s.dir || s.mode & 0o200 == 0)
+            {
+                return Err(format!("{p}: Permission denied"));
+            }
+            let data = decode(&f.data_b64)?;
+            size += data.len();
+            if size > MAX_BYTES {
+                return Err("package output limit".into());
+            }
+            writes.push((p, data, f.mode));
+        }
+        for p in &r.removes {
+            self.info(p)?;
+        }
+        if self.fs.cancelled() {
+            return Ok(Output::error(130, "cancelled"));
+        }
+        for (p, m) in &r.mkdirs {
+            self.fs.mkdir(p, *m)?;
+        }
+        for (p, data, mode) in writes {
+            self.fs.write(p, &data, mode)?;
+        }
+        for p in &r.removes {
+            self.fs.remove(p)?;
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fake(request: &[u8]) -> Option<Vec<u8>> {
+        let r: Request = serde_json::from_slice(request).unwrap();
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files["/d/x"].data_b64, B64.encode("seed"));
+        let mut response = Response {
+            v: 1,
+            ..Default::default()
+        };
+        response.writes.insert(
+            "/d/y".into(),
+            File {
+                mode: 0o644,
+                data_b64: r.stdin_b64,
+            },
+        );
+        if r.argv[0] == "bad" {
+            response.removes.push("/d/../x".into());
+        }
+        Some(serde_json::to_vec(&response).unwrap())
+    }
+    #[test]
+    fn only_named_files_and_validate_first() {
+        let mut fs = Memory::default();
+        fs.load(&mut Request {
+            cwd: "/d".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        fs.write("/d/x", b"seed", 0o644).unwrap();
+        fs.write("/d/other", b"hidden", 0o644).unwrap();
+        let mut s = Session::new("/d").unwrap();
+        let mut ctx = Context {
+            fs: &mut fs,
+            session: &mut s,
+            left: 10,
+            depth: 0,
+        };
+        assert!(
+            ctx.from_packages(&[fake], &["bad".into(), "x".into()], b"wrong")
+                .is_err()
+        );
+        assert!(ctx.fs.stat("/d/y").unwrap().is_none());
+        ctx.from_packages(&[fake], &["ok".into(), "x".into()], b"payload")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx.fs.read("/d/y").unwrap(), b"payload");
+    }
+}

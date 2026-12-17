@@ -90,7 +90,8 @@ def logical_replies(script, replay_script_sha256, recorded):
     return logical, final_tool_reply
 
 
-def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, replay_script_sha256=None, session_launcher=()):
+def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, replay_script_sha256=None,
+                session_launcher=(), native_tools=False):
     protocol = declaration(pack["task"])
     script = json.loads((blobs / pack["script"]).read_bytes())
     rounds = script["rounds"]
@@ -128,6 +129,24 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
             op = deepcopy(original_op)
             if op["tool"] == "message":
                 continue
+            if native_tools:
+                # Keep the recorded command and its exit / preview checks. Never
+                # execute the Linux adapters, generated wrappers or offline installers.
+                if recorded_tools:
+                    from .recorded_tools import rejected
+                    result = recorded_tools.results.get(op.get("call_id"))
+                    if rejected(result):
+                        raise ValueError("native-tools: pre-spawn rejection is not executable")
+                    translated = recorded_tools.translate(i, index, op)
+                    if "recorded_session" in translated:
+                        raise ValueError("native-tools: interactive session not supported")
+                    for key in ("terminal_observation", "shell_preview", "recorded_exit"):
+                        if key in translated:
+                            op[key] = translated[key]
+                    if "recorded_exit" in op:
+                        op["recorded_exit"] = dict(op["recorded_exit"], command=op["arguments"]["cmd"])
+                calls.append(op)
+                continue
             if op["tool"] == "exec_command" and pack["provider_source"] == "recorded" and pack["task"] == "log-summary":
                 # The recording guest exposes BusyBox awk at /early/awk. The
                 # CLI replay image has the same applet, without that symlink.
@@ -161,7 +180,7 @@ def participant(pack, blobs, *, job_lifetime_ms=None, terminal_images=False, rep
         if script["script_sha256"] == SCRIPT and pack.get("snapshot_sha256") == SNAPSHOT:
             call = script["rounds"][0]["operations"][0]
             register_listing(pack, script, blobs, adapter_rounds[0][1], recorded_tools.results[call["call_id"]])
-    if pack["provider_source"] == "reference_solution":
+    if pack["provider_source"] == "reference_solution" and not native_tools:
         from .reference_shell import import_variables, shell_turn
         shell_ops = [(i, j) for i, row in enumerate(adapter_rounds) for j, op in enumerate(row)
                      if op["tool"] == "exec_command" and pack.get("native_steps", {}).get(str(i), {}).get("kind") != "compute"]

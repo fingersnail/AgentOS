@@ -25,7 +25,7 @@ impl Ticket {
     }
 }
 
-fn reply(state: &str, code: Option<i64>, begin: usize, total: usize, bytes: &[u8]) -> Json {
+pub(super) fn reply(state: &str, code: Option<i64>, begin: usize, total: usize, bytes: &[u8]) -> Json {
     let end = begin + bytes.len();
     let mut value = json!({
         "activity":null, "state":state, "exit_code":code, "stream":"stdout+stderr",
@@ -212,23 +212,26 @@ impl CommandLine {
         )
     }
 
-    fn run_file(
+    pub(super) fn execute_bound(
         &self,
         caller: &CallContext,
         start: &Start,
-        command: FileCommand,
-        id: Option<ObjectId>,
-    ) -> Result<CallOutcome, CallError> {
+        command: &FileCommand,
+    ) -> Result<FileResult, CallError> {
         let env = &start.environment;
         let files = self.files.get().ok_or(CallError::UnknownInterface)?;
-        let mut result = files.execute(caller, env, &command)?;
+        let mut result = files.execute(caller, env, command)?;
+        let size = match &command.operation {
+            FileOperation::Write(text) => text.len(),
+            FileOperation::WriteBytes(bytes) => bytes.len(),
+            _ => return Ok(result),
+        };
         if let FileResult::Missing { slot, .. } = &result
-            && let FileOperation::Write(text) = &command.operation
             && self.s.workspaces.owns_view(start)?
         {
             // Creating the requested destination is the sole new storage. A
             // writer that loses fill_if_open must use the winning binding.
-            let capacity = text.len().max(iface_object::PAGE_SIZE) as u64;
+            let capacity = size.max(iface_object::PAGE_SIZE) as u64;
             let object = self.object(caller, "env.region.create", vec![Value::U64(capacity)])?;
             let target = Target::Region(Region {
                 object: object.clone(),
@@ -248,8 +251,20 @@ impl CommandLine {
                     }
                 }
             }
-            result = files.execute(caller, env, &command)?;
+            result = files.execute(caller, env, command)?;
         }
+        Ok(result)
+    }
+
+    fn run_file(
+        &self,
+        caller: &CallContext,
+        start: &Start,
+        command: FileCommand,
+        id: Option<ObjectId>,
+    ) -> Result<CallOutcome, CallError> {
+        let env = &start.environment;
+        let result = self.execute_bound(caller, start, &command)?;
         let (mut value, next) = match result {
             FileResult::Completed { code, text } => {
                 let n = text.len().min(OutputPage::PREVIEW.limit);
