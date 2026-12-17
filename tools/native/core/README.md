@@ -127,3 +127,15 @@ to the build package's checked interpreter. ELF files are rejected.
 The [data package](../data/README.md) provides filters, search, edits, jq,
 CSV utilities, base64, gzip, AWK, SQLite and SPARQL.
 Each package owns its commands once. No fallback interpreter is invoked.
+
+For SQLite the optional `Workspace::snapshot` returns a reference-counted
+`Pages` reader of a single authorized file revision. The guest keeps the
+file region pinned for the command, checks cancellation and the logical
+length on each page, and transmits no database bytes through JSON. The
+shell uses this read-only path for `-readonly`, files without owner write
+permission and files over 1 MiB. It resolves nested `.read` scripts within
+the workspace. Smaller writable databases use the data package's in-memory
+adapter. The CLI admits one SQL engine invocation at a time and reports
+busy on contention. This restriction covers the CLI only. Python sqlite3
+currently has a separate in-memory interface. Paging does not impose a
+time or memory bound on work the SQL engine performs between reads.

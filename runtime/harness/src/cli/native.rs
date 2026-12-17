@@ -37,9 +37,48 @@ struct View<'a> {
     caller: &'a CallContext,
     start: &'a Start,
     deadline: u64,
-    interrupted: &'a AtomicBool,
+    interrupted: &'a Arc<AtomicBool>,
     group: &'a Group,
-    signal: Option<&'a core::sync::atomic::AtomicU8>,
+    signal: Option<&'a Arc<core::sync::atomic::AtomicU8>>,
+}
+// A pager must not re-resolve the path on every page. A concurrent
+// replacement publishes a different revision for the next invocation.
+struct Revision {
+    slice: iface_harness::FileSlice,
+    clock: Arc<dyn iface_platform::Clock>,
+    deadline: u64,
+    stop: Arc<AtomicBool>,
+    signal: Option<Arc<core::sync::atomic::AtomicU8>>,
+}
+impl wagent_native_core::Pages for Revision {
+    fn size(&self) -> u64 {
+        self.slice.length as u64
+    }
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> CmdResult<()> {
+        if self.stop.load(Ordering::Acquire)
+            || self
+                .signal
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire) != 0)
+            || self.clock.now_ns() >= self.deadline
+        {
+            return Err("cancelled".into());
+        }
+        if offset
+            .checked_add(dst.len() as u64)
+            .is_none_or(|end| end > self.size())
+        {
+            return Err("read past logical end".into());
+        }
+        let address = self
+            .slice
+            .region
+            .offset
+            .checked_add(offset)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("region overflow")?;
+        self.slice.source.read(address, dst).map_err(reason)
+    }
 }
 fn reason(e: impl core::fmt::Debug) -> String {
     format!("{e:?}")
@@ -148,6 +187,21 @@ impl Workspace for View<'_> {
             .unwrap_or(if dir { 0o777 } else { 0o666 });
         Ok(Some(Stat { dir, mode, len }))
     }
+    fn snapshot(&self, p: &str) -> CmdResult<Option<alloc::rc::Rc<dyn wagent_native_core::Pages>>> {
+        match self.file(p, FileOperation::Read)? {
+            FileResult::Read(slice) if slice.length as u64 <= slice.region.length => {
+                Ok(Some(alloc::rc::Rc::new(Revision {
+                    slice,
+                    clock: self.cli.s.clock.clone(),
+                    deadline: self.deadline,
+                    stop: self.interrupted.clone(),
+                    signal: self.signal.cloned(),
+                })))
+            }
+            FileResult::Completed { text, .. } => Err(text),
+            _ => Err(format!("{p}: invalid revision")),
+        }
+    }
     fn read(&self, p: &str) -> CmdResult<Vec<u8>> {
         match self.file(p, FileOperation::Read)? {
             FileResult::Read(slice)
@@ -254,7 +308,7 @@ impl CommandLine {
         start: &Start,
         command: &mut jobs::Command,
         deadline: u64,
-        interrupted: &AtomicBool,
+        interrupted: &Arc<AtomicBool>,
         group: &Group,
     ) -> Result<jobs::Turn, CallError> {
         use jobs::Turn;

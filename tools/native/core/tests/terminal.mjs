@@ -82,6 +82,17 @@ function* packages() {
   assert.match(fail.text,/ModuleNotFoundError/);
   return 'linked';
 }
+function* database() {
+  completed(yield run(`sqlite3 demo.db 'create table t(x); insert into t values(19),(23);'`),0,'');
+  completed(yield run(`echo 'select sum(x) from t;' > query.sql; echo '.read query.sql' > run.sql; sqlite3 -readonly demo.db '.read run.sql'`),0,'42\n');
+  const denied = yield run(`sqlite3 -readonly demo.db 'delete from t;'`);
+  assert.equal(denied.state,'completed');
+  assert.notEqual(denied.exit_code,0);
+  completed(yield run(`sqlite3 -readonly demo.db 'select count(*) from t;'`),0,'2\n');
+  const locked = yield run(`chmod 000 demo.db && sqlite3 -readonly demo.db 'select x from t;'`);
+  assert.notEqual(locked.exit_code,0);
+  return 'pages';
+}
 function* children() {
   completed(yield run('sleep 8 & p=$!; kill -0 "$p" && kill -INT "$p"; wait "$p"; echo "$?"'),0,'130\n');
   completed(yield run('printf child > child.log & p=$!; wait "$p" && cat child.log'),0,'child');
@@ -104,6 +115,7 @@ const tasks = [
   {title:'packages',recipe:packages(),expected:'linked'},
   {title:'children',recipe:children(),expected:'children'},
   {title:'input',recipe:input(),expected:'stdin'},
+  {title:'database',recipe:database(),expected:'pages'},
 ];
 assert.equal(process.env.AGENT_OS_VM_RESERVED,'1');
 assert(!process.env.AGENT_OS_TOOL_VOLUME);
@@ -111,8 +123,8 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,5,5,7]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,2,2,5,5,7,5]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});
-console.log('native terminal: interrupt, join, resume and packages passed');
+console.log('native workers passed interruption, join, resume, packages, children, terminal input and SQL paging');

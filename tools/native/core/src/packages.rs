@@ -3,7 +3,97 @@
 //! every change. A package error never selects another implementation.
 use super::*;
 use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
+use core::sync::atomic::{AtomicBool, Ordering};
 type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
+
+// The no_std SQL engine keeps one stack marker. Never spin in a worker
+// waiting for a different command to finish, or hold a file lock in SQL.
+static SQL_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct SqlGuard;
+impl Drop for SqlGuard {
+    fn drop(&mut self) {
+        SQL_ACTIVE.store(false, Ordering::Release)
+    }
+}
+struct Database {
+    path: String,
+    mode: u16,
+    pages: Rc<dyn Pages>,
+}
+fn execute_sql(req: Request, db: Option<Database>) -> Result<Response> {
+    use wagent_native_data as data;
+    // Move the sparse side files into the typed request. In particular
+    // there is no wire encoding or second buffer for the database.
+    let req = data::Request {
+        v: req.v,
+        argv: req.argv,
+        cwd: req.cwd,
+        env: req.env,
+        stdin_b64: req.stdin_b64,
+        dirs: req.dirs,
+        files: req
+            .files
+            .into_iter()
+            .map(|(name, f)| {
+                (
+                    name,
+                    data::File {
+                        mode: f.mode,
+                        data_b64: f.data_b64,
+                    },
+                )
+            })
+            .collect(),
+    };
+    SQL_ACTIVE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .map_err(|_| "sqlite3: engine busy")?;
+    let _guard = SqlGuard;
+    let reply = match db {
+        Some(d) => data::sql::execute_snapshot(&req, &d.path, d.mode, d.pages),
+        None => data::execute(&req).ok_or("sqlite3: command unavailable")?,
+    };
+    Ok(Response {
+        v: reply.v,
+        status: reply.status,
+        stdout_b64: reply.stdout_b64,
+        stderr_b64: reply.stderr_b64,
+        mkdirs: reply.mkdirs,
+        removes: reply.removes,
+        writes: reply
+            .writes
+            .into_iter()
+            .map(|(name, f)| {
+                (
+                    name,
+                    File {
+                        mode: f.mode,
+                        data_b64: f.data_b64,
+                    },
+                )
+            })
+            .collect(),
+    })
+}
+
+fn sql_scripts(text: &str, paths: &mut BTreeSet<String>, cwd: &str) -> Result<()> {
+    for line in text.lines() {
+        let Some(rest) = line
+            .trim()
+            .strip_prefix(".read")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let p = rest.trim().trim_matches(['\'', '"']);
+        paths.insert(resolve(cwd, p)?);
+        if paths.len() > MAX_ARGS {
+            return Err("SQL input limit".into());
+        }
+    }
+    Ok(())
+}
 
 // The shell, explicit paths and command -v see exactly the linked packages.
 pub(super) fn package(name: &str) -> Option<Package> {
@@ -18,6 +108,72 @@ pub(super) fn package(name: &str) -> Option<Package> {
 }
 
 impl Context<'_> {
+    // Distinguish the database operand from SQL text. Script files and
+    // database parents are sparse inputs. A snapshot is never serialized.
+    fn sql_inputs(
+        &self,
+        args: &[String],
+        stdin: &[u8],
+        paths: &mut BTreeSet<String>,
+    ) -> Result<Option<Database>> {
+        let mut it = args.iter();
+        let mut readonly = false;
+        let mut db = None;
+        let mut found = false;
+        while let Some(arg) = it.next() {
+            if found {
+                sql_scripts(arg, paths, &self.session.cwd)?;
+                continue;
+            }
+            match arg.as_str() {
+                "-readonly" => readonly = true,
+                "-cmd" => {
+                    if let Some(sql) = it.next() {
+                        sql_scripts(sql, paths, &self.session.cwd)?
+                    }
+                }
+                "-separator" | "-nullvalue" => {
+                    it.next();
+                }
+                flag if flag.starts_with('-') => (),
+                filename => {
+                    found = true;
+                    if matches!(filename, ":memory:" | "") {
+                        continue;
+                    }
+                    let p = self.path(filename)?;
+                    paths.insert(parent(&p).into());
+                    if let Some(st) = self.fs.stat(&p)? {
+                        if st.dir || st.mode & 0o400 == 0 {
+                            return Err(format!("{p}: Permission denied"));
+                        }
+                        if (readonly || st.len > MAX_BYTES || st.mode & 0o200 == 0)
+                            && st.len > 0
+                            && let Some(pages) = self.fs.snapshot(&p)?
+                        {
+                            if pages.size() != st.len as u64 {
+                                return Err("database length changed".into());
+                            }
+                            db = Some(Database {
+                                path: p,
+                                mode: st.mode,
+                                pages,
+                            });
+                        } else {
+                            paths.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(sql) = core::str::from_utf8(stdin) {
+            sql_scripts(sql, paths, &self.session.cwd)?;
+        }
+        if let Some(d) = &db {
+            paths.remove(&d.path);
+        }
+        Ok(db)
+    }
     pub(super) fn external(&mut self, argv: &[String], stdin: &[u8]) -> Result<Option<Output>> {
         let Some(invoke) = package(argv[0].rsplit('/').next().unwrap()) else {
             return Ok(None);
@@ -65,6 +221,12 @@ impl Context<'_> {
         let name = argv[0].rsplit('/').next().unwrap();
         let build = executable.is_none() && wagent_native_build::owns(name);
         let python = executable.is_none() && matches!(name, "python" | "python3");
+        let sql = executable.is_none() && name == "sqlite3";
+        let db = if sql {
+            self.sql_inputs(&argv[1..], stdin, &mut paths)?
+        } else {
+            None
+        };
         if matches!(name, "pip" | "pip3") {
             self.wheel_inputs(&argv[1..], &mut paths)?;
         } else if python && matches!(&argv[1..],[m,p,..] if m=="-m" && p=="pip") {
@@ -90,7 +252,7 @@ impl Context<'_> {
             }
             executable
         };
-        for (i, s) in argv.iter().enumerate().skip(1) {
+        for (i, s) in argv.iter().enumerate().skip(1).take_while(|_| !sql) {
             if python && matches!(argv[i - 1].as_str(), "-c" | "-m") {
                 continue;
             }
@@ -112,6 +274,9 @@ impl Context<'_> {
         let mut passes = 0;
         let bytes = loop {
             for p in core::mem::take(&mut paths) {
+                if db.as_ref().is_some_and(|d| d.path == p) {
+                    continue;
+                }
                 if !visited.insert(p.clone()) {
                     continue;
                 }
@@ -147,7 +312,11 @@ impl Context<'_> {
                         let data_b64 = if script.as_ref().is_some_and(|(file, _)| file == &p) {
                             B64.encode(script.take().unwrap().1)
                         } else {
-                            B64.encode(self.read(&p)?)
+                            let data = self.read(&p)?;
+                            if sql && let Ok(script) = core::str::from_utf8(&data) {
+                                sql_scripts(script, &mut paths, &self.session.cwd)?;
+                            }
+                            B64.encode(data)
                         };
                         req.files.insert(
                             p,
@@ -160,6 +329,20 @@ impl Context<'_> {
                         return Err(format!("{p}: Permission denied"));
                     }
                 }
+            }
+            if sql && !paths.is_empty() {
+                paths.retain(|p| !visited.contains(p));
+                if !paths.is_empty() {
+                    passes += 1;
+                    if passes > 16 {
+                        return Err("SQL script nesting limit".into());
+                    }
+                    continue;
+                }
+            }
+            if sql {
+                let response = execute_sql(req, db)?;
+                return self.apply(response).map(Some);
             }
             let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;
             if bytes.len() > 3 * MAX_BYTES {

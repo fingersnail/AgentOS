@@ -144,7 +144,7 @@ impl Group {
         activity: &Activity,
         caller: &CallContext,
         deadline: u64,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) {
         let task = self.table.with(|t| {
             let (&pid, c) = t.children.iter_mut().find(|(_, c)| c.id == activity.id)?;

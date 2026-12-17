@@ -1,5 +1,91 @@
 use super::*;
 use serde_json::{Value, json};
+
+#[test]
+fn sqlite_crosses_the_wire_limit_without_reading_the_whole_file() {
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+    struct Source {
+        bytes: Vec<u8>,
+        count: Cell<usize>,
+    }
+    impl Pages for Source {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            let at = usize::try_from(offset).unwrap();
+            dst.copy_from_slice(&self.bytes[at..at + dst.len()]);
+            self.count.set(self.count.get() + dst.len());
+            Ok(())
+        }
+    }
+    struct View(Rc<Source>);
+    impl Workspace for View {
+        fn stat(&self, path: &str) -> Result<Option<Stat>> {
+            Ok(match path {
+                "/" | "/work" => Some(Stat {
+                    dir: true,
+                    mode: 0o755,
+                    len: 0,
+                }),
+                "/work/catalog" => Some(Stat {
+                    dir: false,
+                    mode: 0o600,
+                    len: self.0.bytes.len(),
+                }),
+                _ => None,
+            })
+        }
+        fn snapshot(&self, p: &str) -> Result<Option<Rc<dyn Pages>>> {
+            assert_eq!(p, "/work/catalog");
+            Ok(Some(self.0.clone()))
+        }
+        fn read(&self, _: &str) -> Result<Vec<u8>> {
+            panic!("whole file read")
+        }
+        fn list(&self, _: &str) -> Result<Vec<String>> {
+            panic!("unrelated directory scan")
+        }
+        fn write(&mut self, _: &str, _: &[u8], _: u16) -> Result<()> {
+            panic!("snapshot write")
+        }
+        fn mkdir(&mut self, _: &str, _: u16) -> Result<()> {
+            panic!()
+        }
+        fn chmod(&mut self, _: &str, _: u16) -> Result<()> {
+            panic!()
+        }
+        fn remove(&mut self, _: &str) -> Result<()> {
+            panic!()
+        }
+    }
+    let mut db = wagent_native_data::sql::Connection::open_memory().unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, large BLOB); INSERT INTO t VALUES (42,zeroblob(1250000));").unwrap();
+    let mut fs = View(Rc::new(Source {
+        bytes: db.serialize().unwrap(),
+        count: Cell::new(0),
+    }));
+    assert!(fs.0.bytes.len() > MAX_BYTES);
+    let mut session = Session::new("/work").unwrap();
+    let result = session.run(
+        &mut fs,
+        &[
+            "sqlite3".into(),
+            "catalog".into(),
+            "select id from t".into(),
+        ],
+        &[],
+    );
+    assert_eq!(result.stdout, b"42\n", "{result:?}");
+    assert!((1..MAX_BYTES).contains(&fs.0.count.get()));
+    let denied = session.run(
+        &mut fs,
+        &["sqlite3".into(), "catalog".into(), "delete from t".into()],
+        &[],
+    );
+    assert_ne!(denied.status, 0);
+}
 #[test]
 fn typed_paths_from_templates_and_dictionaries_are_sparse() {
     let r = json!({"v":1,"cwd":"/w","argv":["python3","-c",
@@ -9,6 +95,16 @@ fn typed_paths_from_templates_and_dictionaries_are_sparse() {
         "/d/unrelated":{"data_b64":"","mode":0}}});
     let o: Value = serde_json::from_slice(&dispatch(&serde_json::to_vec(&r).unwrap())).unwrap();
     assert_eq!(o["stdout_b64"], B64.encode("X Y\n"), "{o}");
+}
+#[test]
+fn relative_configuration_files_are_scoped_to_cwd() {
+    let req = json!({"v":1,"cwd":"/w","argv":["python3","-c",
+        "paths = ['first.dat', 'rows/second.dat']\nfor f in paths:\n    print(open(f).read())"],
+        "files":{"/w/first.dat":{"data_b64":B64.encode("L"),"mode":420},
+        "/w/rows/second.dat":{"data_b64":B64.encode("R"),"mode":420},
+        "/w/unrelated.dat":{"data_b64":"","mode":0}}});
+    let o: Value = serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap();
+    assert_eq!(o["stdout_b64"], B64.encode("L\nR\n"), "{o}");
 }
 #[test]
 fn stateless_shell_rejects_unavailable_jobs() {

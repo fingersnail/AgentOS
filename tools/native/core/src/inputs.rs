@@ -83,21 +83,30 @@ impl Context<'_> {
             }
             let fields = line.trim_start();
             // Path constants also occur in configuration dictionaries and
-            // f-strings. Only look up absolute constants, or one explicitly
-            // named directory and a constrained filename template. Never
-            // recurse or evaluate a Python expression here.
+            // f-strings. Resolve a literal filename relative to cwd, or one
+            // named directory and a constrained template. Never recurse or
+            // evaluate a Python expression here.
             if !fields.starts_with('#') {
                 for (i, quote) in line.match_indices(['\'', '"']) {
                     if probes >= 256 {
                         break;
                     }
                     let literal = &line[i + 1..];
-                    if !literal.starts_with('/') {
-                        continue;
-                    }
                     let Some((p, _)) = literal.split_once(quote) else {
                         continue;
                     };
+                    if !p.starts_with('/')
+                        && !p.rsplit('/').next().is_some_and(|name| {
+                            name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                                !stem.is_empty()
+                                    && (1..=16).contains(&ext.len())
+                                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                                    && !p.contains([':', '\'', '"'])
+                            })
+                        })
+                    {
+                        continue;
+                    }
                     if p.len() > 4096 || p.contains(['\\', '*', '?']) || p == "/" {
                         continue;
                     }

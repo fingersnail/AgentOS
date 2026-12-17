@@ -19,6 +19,7 @@ mod inputs;
 mod packages;
 mod shell;
 pub use shell::{Script, Step};
+pub use wagent_native_data::sql::Pages;
 pub use wagent_native_language::Timer;
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
@@ -61,6 +62,11 @@ pub trait Workspace {
     }
     fn stat(&self, path: &str) -> Result<Option<Stat>>;
     fn read(&self, path: &str) -> Result<Vec<u8>>;
+    /// A single authorized immutable revision, bounded by logical EOF.
+    /// The no_std pager and all of its handles stay on this activity.
+    fn snapshot(&self, _path: &str) -> Result<Option<alloc::rc::Rc<dyn Pages>>> {
+        Ok(None)
+    }
     fn list(&self, path: &str) -> Result<Vec<String>>;
     fn write(&mut self, path: &str, data: &[u8], mode: u16) -> Result<()>;
     fn mkdir(&mut self, path: &str, mode: u16) -> Result<()>;
