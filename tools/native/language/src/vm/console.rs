@@ -29,13 +29,12 @@ impl Vm<'_> {
     }
 
     pub(super) fn console(&mut self, banner: bool) -> R<i32> {
+        self.echo = Echo::Interactive;
         if banner {
-            push(&mut self.fs.err, b"Python 3 (AgentOS native subset)\n")?;
+            push(&mut self.fs.err, VERSION_TEXT)?;
         }
-        self.console_echo = true;
-        let text = source(&core::mem::take(&mut self.fs.input))?
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let input = core::mem::take(&mut self.fs.input);
+        let text = syntax::lines(source(&input)?);
         self.charge(text.len().saturating_mul(8))?;
         let mut lines = text.split_inclusive('\n');
         let mut cell = String::new();
@@ -69,20 +68,14 @@ impl Vm<'_> {
                 .ok_or("MemoryError: console input limit")?;
             let result = match syntax::interactive(&cell, last.is_none(), &mut suite) {
                 Ok(None) => continue,
-                Ok(Some(body)) => self.run(&body),
+                Ok(Some(body)) => self.run_top(&body),
                 Err(e) => Err(e),
             };
             cell.clear();
             suite = false;
             match result {
-                Ok(Next) => {}
-                Ok(_) => self.console_error("SyntaxError: flow outside block".into())?,
-                Err(e) if e.starts_with("SystemExit: ") => {
-                    return e[12..]
-                        .parse::<i32>()
-                        .map(|n| n & 255)
-                        .map_err(|_| e[12..].into());
-                }
+                Ok(()) => {}
+                Err(e) if e == "SystemExit" || e.starts_with("SystemExit: ") => return Err(e),
                 Err(e) => self.console_error(e)?,
             }
         }

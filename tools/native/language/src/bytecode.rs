@@ -287,80 +287,12 @@ impl Stmt {
     }
 }
 
-fn target(expr: &E, unpack: bool) -> R<()> {
-    match expr {
-        E::Atom(n)
-            if !matches!(n.as_str(), "True" | "False" | "None" | "__debug__")
-                && n.starts_with(|c: char| c == '_' || c.is_alphabetic()) =>
-        {
-            Ok(())
-        }
-        E::Dot(..) | E::Index(..) => Ok(()),
-        E::Collect('(' | '[', parts) if unpack => {
-            for part in parts {
-                target(part, true)?
-            }
-            Ok(())
-        }
-        _ => Err("SyntaxError: invalid assignment target".into()),
-    }
-}
-fn control(body: &Block, function: bool, in_loop: bool) -> R<()> {
-    use Stmt::*;
-    for stmt in body.iter() {
-        match stmt {
-            Set(vars, op, _) => {
-                for expr in vars {
-                    target(expr, op == "=")?
-                }
-            }
-            Scope(s, _) if s == "nonlocal" && !function => {
-                return Err("SyntaxError: nonlocal outside function".into());
-            }
-            Return(_) | Yield(_) if !function => return Err("SyntaxError: outside function".into()),
-            Break | Continue if !in_loop => return Err("SyntaxError: outside loop".into()),
-            Class(_, b) => control(b, false, false)?,
-            Fn(_, args, b, _) => {
-                let mut params = BTreeSet::new();
-                for (name, _) in args {
-                    if !params.insert(name) {
-                        return Err("SyntaxError: duplicate argument".into());
-                    }
-                }
-                control(b, true, false)?
-            }
-            For(_, _, b, e) | While(_, b, e) => {
-                if let For(v, ..) = stmt {
-                    target(v, true)?
-                }
-                control(b, function, true)?;
-                control(e, function, in_loop)?
-            }
-            If(_, b, e) => {
-                control(b, function, in_loop)?;
-                control(e, function, in_loop)?
-            }
-            Try(b, h, e, f) => {
-                control(b, function, in_loop)?;
-                for (_, _, c) in h {
-                    control(c, function, in_loop)?
-                }
-                control(e, function, in_loop)?;
-                control(f, function, in_loop)?;
-            }
-            With(_, b, _) => control(b, function, in_loop)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
 fn compile(s: &str) -> R<Vec<u8>> {
     let block = syntax::parse_file(s)?;
     let mut w = Writer::default();
     w.put(MAGIC)?;
     w.put(&[0; 32])?;
     block.emit(&mut w)?;
-    control(&block, false, false)?;
     let sum = Sha256::digest(&w.bytes[MAGIC.len() + 32..]);
     w.bytes[MAGIC.len()..MAGIC.len() + 32].copy_from_slice(&sum);
     Ok(w.bytes)
@@ -380,7 +312,7 @@ pub(super) fn load(data: &[u8]) -> R<Block> {
     if !r.bytes.is_empty() {
         return Err(BAD.into());
     }
-    control(&code, false, false)?;
+    syntax::control(&code, false, false)?;
     Ok(code)
 }
 fn operands(args: &[String], stdin: &[u8]) -> R<Option<(bool, Vec<String>)>> {
@@ -429,27 +361,30 @@ fn cache_paths(file: &str) -> R<(String, String)> {
 /// cache directory and target so repeated builds see existing metadata.
 /// Paths use the command's cwd. A missing cache is a normal first compile.
 pub fn py_compile_inputs(argv: &[String], stdin: &[u8]) -> Result<Vec<String>, String> {
-    let Some(opts) = python_options(argv) else {
-        return Ok(vec![]);
-    };
-    let [m, name, args @ ..] = &argv[opts.index..] else {
-        return Ok(vec![]);
-    };
-    if opts.literal || m != "-m" || name != "py_compile" {
-        return Ok(vec![]);
+    match command(argv) {
+        Some(Command::Python(opts)) => opts.compile_inputs(stdin),
+        _ => Ok(vec![]),
     }
-    let Some((_, files)) = operands(args, stdin)? else {
-        return Ok(vec![]);
-    };
-    let mut result = BTreeSet::new();
-    let mut bytes = 0;
-    for f in files {
-        let (dir, target) = cache_paths(&f)?;
-        bytes += f.len() + dir.len() + target.len();
-        limited(bytes, MAX)?;
-        result.extend([f, dir, target]);
+}
+
+impl PythonOptions<'_> {
+    pub fn compile_inputs(&self, stdin: &[u8]) -> R<Vec<String>> {
+        if self.input != PythonInput::Compile {
+            return Ok(vec![]);
+        }
+        let Some((_, files)) = operands(self.args, stdin)? else {
+            return Ok(vec![]);
+        };
+        let mut result = BTreeSet::new();
+        let mut bytes = 0;
+        for f in files {
+            let (dir, target) = cache_paths(&f)?;
+            bytes += f.len() + dir.len() + target.len();
+            limited(bytes, MAX)?;
+            result.extend([f, dir, target]);
+        }
+        Ok(result.into_iter().collect())
     }
-    Ok(result.into_iter().collect())
 }
 
 impl Vm<'_> {
@@ -462,9 +397,7 @@ impl Vm<'_> {
             .files
             .get(&path)
             .map_or(0o600, |(m, _)| m & 0o666 | 0o200);
-        let bytes = self.fs.read(&path)?;
-        let source = core::str::from_utf8(bytes).map_err(|_| "SyntaxError: source encoding")?;
-        let compiled = compile(source.trim_start_matches('\u{feff}'))?;
+        let compiled = compile(source(self.fs.read(&path)?)?)?;
         self.tick()?;
         self.charge(compiled.len())?;
         self.fs.make_dirs(&folder, 0o755, false, true)?;

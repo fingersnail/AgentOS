@@ -182,9 +182,8 @@ impl Vm<'_> {
             mark.id(key);
             mark.value(factory);
         }
-        if let Some(search) = self.search {
-            mark.id(search);
-        }
+        mark.value(&self.search);
+        mark.value(&self.argv);
         let mut visited = 0;
         while let Some(i) = mark.todo.pop() {
             visited += 1;

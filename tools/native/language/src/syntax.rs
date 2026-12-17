@@ -102,14 +102,30 @@ struct Tokens {
 fn lex(s: &str, file: bool) -> R<Tokens> {
     scan(s, false, file)?.ok_or_else(|| "SyntaxError: incomplete input".into())
 }
+// Preserve byte offsets into the normalized source. LF-only scripts can
+// be tokenized directly from the supplied workspace bytes.
+pub(super) fn lines(s: &str) -> alloc::borrow::Cow<'_, str> {
+    if !s.contains('\r') {
+        return alloc::borrow::Cow::Borrowed(s);
+    }
+    let mut text = String::with_capacity(s.len());
+    let mut parts = s.split('\r');
+    text.push_str(parts.next().unwrap());
+    for part in parts {
+        text.push('\n');
+        text.push_str(part.strip_prefix('\n').unwrap_or(part));
+    }
+    alloc::borrow::Cow::Owned(text)
+}
 fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
     let mut lines = Vec::new();
     let mut first = 0;
+    let mut has_declarations = false;
     limited(s.len(), MAX / 2)?;
-    let mut s = s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut s = self::lines(s);
     // Source inspection follows the line cache's newline convention.
     if file && !s.ends_with('\n') {
-        s.push('\n');
+        s.to_mut().push('\n');
     }
     let b = s.as_bytes();
     let mut i = 0;
@@ -237,7 +253,9 @@ fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
             }
         }
         new = false;
-        t.push(s[start..i].into());
+        let token = &s[start..i];
+        has_declarations |= token == "def";
+        t.push(token.into());
     }
     if nesting != 0 {
         if partial {
@@ -257,7 +275,8 @@ fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
     Ok(Some(Tokens {
         t,
         lines,
-        source: file.then(|| Rc::from(s)),
+        // Only declarations retain source for inspect.getsource.
+        source: (file && has_declarations).then(|| Rc::from(s.as_ref())),
     }))
 }
 fn unquote(token: &str, raw: bool) -> R<String> {
@@ -347,8 +366,77 @@ pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Bloc
     parse_tokens(tokens).map(Some)
 }
 
+// Validate source before it can produce any side effect. An externally
+// supplied instruction file crosses a separate trust boundary on load.
+fn target(expr: &E, unpack: bool) -> R<()> {
+    match expr {
+        E::Atom(n)
+            if !matches!(n.as_str(), "True" | "False" | "None" | "__debug__")
+                && n.starts_with(|c: char| c == '_' || c.is_alphabetic()) =>
+        {
+            Ok(())
+        }
+        E::Dot(..) | E::Index(..) => Ok(()),
+        E::Collect('(' | '[', parts) if unpack => {
+            for part in parts {
+                target(part, true)?
+            }
+            Ok(())
+        }
+        _ => Err("SyntaxError: invalid assignment target".into()),
+    }
+}
+pub(super) fn control(body: &Block, function: bool, in_loop: bool) -> R<()> {
+    use Stmt::*;
+    for stmt in body.iter() {
+        match stmt {
+            Set(vars, op, _) => {
+                for expr in vars {
+                    target(expr, op == "=")?
+                }
+            }
+            Scope(s, _) if s == "nonlocal" && !function => {
+                return Err("SyntaxError: nonlocal outside function".into());
+            }
+            Return(_) | Yield(_) if !function => return Err("SyntaxError: outside function".into()),
+            Break | Continue if !in_loop => return Err("SyntaxError: outside loop".into()),
+            Class(_, b) => control(b, false, false)?,
+            Fn(_, args, b, _) => {
+                let mut params = BTreeSet::new();
+                for (name, _) in args {
+                    if !params.insert(name) {
+                        return Err("SyntaxError: duplicate argument".into());
+                    }
+                }
+                control(b, true, false)?
+            }
+            For(_, _, b, e) | While(_, b, e) => {
+                if let For(v, ..) = stmt {
+                    target(v, true)?
+                }
+                control(b, function, true)?;
+                control(e, function, in_loop)?
+            }
+            If(_, b, e) => {
+                control(b, function, in_loop)?;
+                control(e, function, in_loop)?
+            }
+            Try(b, h, e, f) => {
+                control(b, function, in_loop)?;
+                for (_, _, c) in h {
+                    control(c, function, in_loop)?
+                }
+                control(e, function, in_loop)?;
+                control(f, function, in_loop)?;
+            }
+            With(_, b, _) => control(b, function, in_loop)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
 fn parse_tokens(Tokens { t, lines, source }: Tokens) -> R<Block> {
-    P {
+    let block = P {
         generator: None,
         deferred: false,
         lines,
@@ -357,7 +445,9 @@ fn parse_tokens(Tokens { t, lines, source }: Tokens) -> R<Block> {
         i: 0,
         depth: 0,
     }
-    .block(false)
+    .block(false)?;
+    control(&block, false, false)?;
+    Ok(block)
 }
 impl P {
     fn at(&self, n: usize) -> &str {

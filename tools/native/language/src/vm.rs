@@ -1,6 +1,8 @@
 use super::*;
 mod classes;
 mod console;
+mod modules;
+const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
 use syntax::{Block, E, Ex, Stmt};
 
@@ -111,12 +113,21 @@ use Object::*;
 #[derive(Default)]
 pub(crate) struct Scope {
     pub vars: BTreeMap<String, V>,
+    package_dir: Option<String>,
     parent: Option<usize>,
     bindings: BTreeMap<String, usize>,
     captured: bool,
     class: bool,
     frame_charge: usize,
 }
+// A retained cell displays its top-level expressions. The command-line
+// interactive compiler also displays expressions inside a compound suite.
+pub(super) enum Echo {
+    Off,
+    TopLevel,
+    Interactive,
+}
+
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
     pub rng: Option<random::Generator>,
@@ -130,18 +141,15 @@ pub(crate) struct Vm<'a> {
     pub modules: BTreeMap<String, usize>,
     pub factories: BTreeMap<usize, V>,
     pub patterns: BTreeMap<String, Rc<fancy_regex::Regex>>,
-    pub argv: Vec<String>,
-    script_dir: Option<String>,
-    no_site: bool,
-    ignore_env: bool,
-    pub search: Option<usize>,
+    pub argv: V,
+    pub search: V,
     pub exc: String,
     pub left: usize,
     pub depth: usize,
     pub budget: usize,
     pub reclaimed: Rc<core::cell::Cell<usize>>,
     pub interrupted: bool,
-    console_echo: bool,
+    pub(super) echo: Echo,
     pub cancelled: &'a dyn Fn() -> bool,
 }
 pub type Kw = BTreeMap<String, V>;
@@ -160,7 +168,7 @@ impl<'a> Vm<'a> {
             rng: None,
             cancelled,
             interrupted: false,
-            console_echo: false,
+            echo: Echo::Off,
             timer: None,
             pid: None,
             tasks: tasks::Scheduler::default(),
@@ -171,11 +179,8 @@ impl<'a> Vm<'a> {
             modules: BTreeMap::new(),
             factories: BTreeMap::new(),
             patterns: BTreeMap::new(),
-            search: None,
-            argv: vec![],
-            script_dir: None,
-            no_site: false,
-            ignore_env: false,
+            search: Nil,
+            argv: Nil,
             exc: String::new(),
             left: 5_000_000,
             depth: 0,
@@ -276,165 +281,135 @@ impl<'a> Vm<'a> {
         }
         None
     }
-    pub fn main(&mut self, argv: &[String]) -> R<i32> {
+    pub(crate) fn start_main(
+        &mut self,
+        opts: &PythonOptions<'_>,
+        name: &str,
+        script_dir: Option<&str>,
+    ) -> R<()> {
+        // sys.argv and sys.path are mutable Python lists shared by the
+        // initializer, __main__ and later cells. Keep one identity per VM.
+        limited(
+            opts.args
+                .iter()
+                .fold(name.len(), |n, s| n.saturating_add(s.len())),
+            MAX,
+        )?;
+        let args = core::iter::once(V::text(name))
+            .chain(opts.args.iter().map(V::text))
+            .collect();
+        self.argv = self.list(args)?;
+        let mut paths = vec![];
+        let mut bytes = 0usize;
+        for path in opts.search_roots(&self.fs.cwd, script_dir, &self.fs.env) {
+            limited(paths.len() + 1, ITEMS)?;
+            bytes = bytes.saturating_add(path.len());
+            limited(bytes, MAX)?;
+            paths.push(V::text(path));
+        }
+        self.search = self.list(paths)?;
+        self.define("__name__", V::text("__main__"));
+        Ok(())
+    }
+
+    pub fn main(&mut self, cmd: Command<'_>) -> R<i32> {
         self.tick()?;
-        let cmd = argv[0].rsplit('/').next().unwrap();
-        let opts = match command(argv).ok_or("expected python")? {
+        let opts = match cmd {
             Command::Pip(args) => return self.pip(args),
-            Command::Python(options) => options,
+            Command::Python(opts) => opts,
         };
-        let i = opts.index;
-        let interactive = opts.interactive;
-        let quiet = opts.quiet;
-        self.no_site = opts.no_site;
-        self.ignore_env = opts.ignore_env;
-        if !opts.literal
-            && let Some(opt) = argv.get(i)
-        {
-            match opt.as_str() {
-                "--version" | "-V" => {
-                    push(&mut self.fs.out, b"Python 3 (AgentOS native subset)\n")?;
-                    return Ok(0);
-                }
-                "-c" | "-m" | "-" => {}
-                x if x.starts_with('-') => {
-                    push(
-                        &mut self.fs.err,
-                        format!("Unknown option: {x}\n").as_bytes(),
-                    )?;
-                    return Ok(2);
-                }
-                _ => {}
+        use PythonInput::*;
+        let code = match opts.input {
+            Version => {
+                push(&mut self.fs.out, VERSION_TEXT)?;
+                return Ok(0);
             }
-        }
-        if interactive && matches!(argv.get(i).map(String::as_str), None | Some("-")) {
-            self.argv.extend(argv[i..].iter().cloned());
-            if self.argv.is_empty() {
-                self.argv.push(String::new());
-            }
-            self.define("__name__", V::text("__main__"));
-            return self.console(!quiet);
-        }
-        let mut args = argv.iter().skip(i);
-        let mut cache = None;
-        let src = match args.next().map(String::as_str) {
-            Some("-c") if !opts.literal => {
-                self.argv.push("-c".into());
-                args.next().ok_or("Argument expected for -c")?.clone()
-            }
-            Some("-m") if !opts.literal => {
-                let m = args.next().ok_or("Argument expected for -m")?;
-                if m == "py_compile" {
-                    return self.py_compile(&argv[i + 2..]);
-                }
-                if let Some((base, _)) = m.rsplit_once('.') {
-                    self.import(base)?;
-                }
-                let mut path = self.module_path(m)?;
-                let package = if path.ends_with("/__init__.py") {
-                    self.import(m)?;
-                    path = self.module_path(&format!("{m}.__main__"))?;
-                    m.as_str()
+            Unknown(flag) | Missing(flag) => {
+                let msg = if matches!(opts.input, Missing(_)) {
+                    format!("Argument expected for the {flag} option\n")
                 } else {
-                    m.rsplit_once('.').map_or("", |(p, _)| p)
+                    format!("Unknown option: {flag}\n")
                 };
-                self.define("__package__", V::text(package));
-                self.argv.push(path.clone());
-                self.define("__file__", V::text(&path));
-                source(self.fs.read(&path)?)?
+                push(&mut self.fs.err, msg.as_bytes())?;
+                return Ok(2);
             }
-            Some("-") | None => {
-                self.argv.push(argv.get(i).cloned().unwrap_or_default());
+            Compile => return self.py_compile(opts.args),
+            Code(text) => {
+                self.start_main(&opts, "-c", None)?;
+                syntax::parse(text)
+            }
+            Stdin(name) => {
+                self.start_main(&opts, name, None)?;
+                if opts.interactive {
+                    return self.console(!opts.quiet);
+                }
                 self.define("__file__", V::text("<stdin>"));
-                source(&core::mem::take(&mut self.fs.input))?
+                syntax::parse(source(&core::mem::take(&mut self.fs.input))?)
             }
-            Some(p) => {
-                let path = self.fs.path(p)?;
-                self.script_dir = Some(parent(&path).into());
-                self.argv.push(p.into());
+            Module(name) => {
+                // A package initializer sees the original argument tail, with
+                // "-m" in place of the file still being located.
+                self.start_main(&opts, "-m", None)?;
+                let (path, package) = self.module_entry(name)?;
+                let Seq(_, argv) = &mut self.arena[self.argv.id()?] else {
+                    return Err("TypeError: sys.argv must be a list".into());
+                };
+                *argv.first_mut().ok_or("IndexError: sys.argv is empty")? = V::text(&path);
+                self.define("__package__", V::text(package));
                 self.define("__file__", V::text(&path));
-                match self.fs.read(&path) {
-                    Ok(b) if path.ends_with(".pyc") => {
-                        cache = Some(bytecode::load(b)?);
-                        String::new()
-                    }
-                    Ok(b) => source(b)?,
+                self.parse_path(&path)
+            }
+            File(name) => {
+                let path = self.fs.path(name)?;
+                self.start_main(&opts, name, Some(parent(&path)))?;
+                self.define("__file__", V::text(&path));
+                let bytes = match self.fs.readable(&path) {
+                    Ok(data) => data.clone(),
                     Err(e) => {
+                        let cmd = opts.executable;
                         push(
                             &mut self.fs.err,
                             format!("{cmd}: can't open file '{path}': {e}\n").as_bytes(),
                         )?;
                         return Ok(2);
                     }
-                }
-            }
-        };
-        self.argv.extend(args.cloned());
-        self.define("__name__", V::text("__main__"));
-        let result = if let Some(block) = cache {
-            Ok(block)
-        } else if matches!(self.lookup("__file__"), Some(S(path)) if path.as_ref() != "<stdin>") {
-            self.charge(src.len())?;
-            syntax::parse_file(&src)
-        } else {
-            syntax::parse(&src)
-        }
-        .and_then(|block| self.run(&block));
-        if interactive {
-            match result {
-                Ok(Next) => {}
-                Ok(_) => self.console_error("SyntaxError: flow outside block".into())?,
-                Err(e) => self.console_error(e)?,
-            }
-            return self.console(false);
-        }
-        match result {
-            Ok(Next) => Ok(0),
-            Ok(_) => Err("SyntaxError: flow outside block".into()),
-            Err(e) => Err(e),
-        }
-    }
-    pub fn import_path(&self) -> Vec<&str> {
-        let mut paths = vec![self.script_dir.as_deref().unwrap_or(&self.fs.cwd)];
-        if !self.ignore_env
-            && let Some(path) = self.fs.env.get("PYTHONPATH")
-        {
-            paths.extend(path.split(':').map(|p| {
-                if p.is_empty() {
-                    self.fs.cwd.as_str()
+                };
+                if path.ends_with(".pyc") {
+                    bytecode::load(&bytes)
                 } else {
-                    p
-                }
-            }));
-        }
-        if !self.no_site {
-            paths.push(wheel::SITE);
-        }
-        paths
-    }
-    fn module_path(&self, m: &str) -> R<String> {
-        if m.contains('/') || m.split('.').any(str::is_empty) {
-            return Err("ModuleNotFoundError: invalid module name".into());
-        }
-        limited(m.split('.').count(), 32)?;
-        let rel = m.replace('.', "/");
-        let paths = if let Some(i) = self.search
-            && let Seq(_, xs) = &self.arena[i]
-        {
-            xs.iter().filter_map(|v| v.string().ok()).collect()
-        } else {
-            self.import_path()
-        };
-        for root in paths {
-            for end in ["/__init__.py", ".py"] {
-                let p = self.fs.path(&format!("{root}/{rel}{end}"))?;
-                if self.fs.files.contains_key(&p) {
-                    return Ok(p);
+                    self.parse_source(&bytes)
                 }
             }
+        };
+        let result = code.and_then(|body| self.run_top(&body));
+        if opts.interactive {
+            if let Err(error) = result {
+                self.console_error(error)?;
+            }
+            self.console(false)
+        } else {
+            result.map(|()| 0)
         }
-        Err(format!("ModuleNotFoundError: No module named '{m}'"))
     }
+
+    pub(super) fn run_top(&mut self, block: &Block) -> R<()> {
+        match self.run(block)? {
+            Next => Ok(()),
+            _ => Err("SyntaxError: flow outside block".into()),
+        }
+    }
+
+    fn parse_source(&mut self, data: &[u8]) -> R<Block> {
+        let text = source(data)?;
+        self.charge(text.len())?;
+        syntax::parse_file(text)
+    }
+
+    fn parse_path(&mut self, path: &str) -> R<Block> {
+        let bytes = self.fs.readable(path)?.clone();
+        self.parse_source(&bytes)
+    }
+
     fn absolute_module(&self, name: &str) -> R<String> {
         let suffix = name.trim_start_matches('.');
         let level = name.len() - suffix.len();
@@ -460,76 +435,6 @@ impl<'a> Vm<'a> {
             format!("{base}.{suffix}")
         })
     }
-    pub fn import(&mut self, m: &str) -> R<V> {
-        if self.modules.contains_key(m) {
-            return Ok(Module(m.into()));
-        }
-        if m == "asyncio" {
-            return self.import_asyncio();
-        }
-        if self.native_module(m) {
-            return Ok(Module(m.into()));
-        }
-        let path = self.module_path(m)?;
-        let outer = m.rsplit_once('.');
-        if let Some((base, _)) = outer {
-            self.import(base)?;
-            // Importing the parent can already have loaded this child.
-            if self.modules.contains_key(m) {
-                return Ok(Module(m.into()));
-            }
-        }
-        let src = source(self.fs.read(&path)?)?;
-        self.charge(src.len())?;
-        let block = syntax::parse_file(&src)?;
-        self.run_module(m, &path, outer, &block)
-    }
-    fn import_asyncio(&mut self) -> R<V> {
-        let src = include_str!("runner.py");
-        self.charge(src.len() * 8)?;
-        let block = syntax::parse_file(src)?;
-        self.run_module("asyncio", "<native>/asyncio.py", None, &block)
-    }
-    fn run_module(
-        &mut self,
-        m: &str,
-        path: &str,
-        outer: Option<(&str, &str)>,
-        block: &Block,
-    ) -> R<V> {
-        let old = self.at;
-        self.at = self.scopes.len();
-        self.scopes.push(Scope::default());
-        self.modules.insert(m.into(), self.at);
-        if m == "asyncio" {
-            for key in
-                "CancelledError Event Semaphore create_task gather get_running_loop sleep _new_loop"
-                    .split_whitespace()
-            {
-                self.define(key, Builtin(format!("asyncio.{key}")));
-            }
-        }
-        self.define("__name__", V::text(m));
-        let package = if path.ends_with("/__init__.py") {
-            m
-        } else {
-            outer.map_or("", |(p, _)| p)
-        };
-        self.define("__package__", V::text(package));
-        self.define("__file__", V::text(path));
-        let res = self.run(block);
-        self.at = old;
-        if res.is_err() {
-            self.modules.remove(m);
-        }
-        res?;
-        if let Some((base, attr)) = outer
-            && let Some(&id) = self.modules.get(base)
-        {
-            self.scopes[id].vars.insert(attr.into(), Module(m.into()));
-        }
-        Ok(Module(m.into()))
-    }
     fn run(&mut self, body: &Block) -> R<Flow> {
         if self.depth >= 44 {
             return Err("RecursionError: maximum nesting".into());
@@ -546,7 +451,13 @@ impl<'a> Vm<'a> {
             let f = match st {
                 T::Eval(e) => {
                     let value = self.eval(e)?;
-                    if self.console_echo && self.at == 0 {
+                    if self.at == 0
+                        && match self.echo {
+                            Echo::Off => false,
+                            Echo::TopLevel => self.depth == 1,
+                            Echo::Interactive => true,
+                        }
+                    {
                         self.display_result(value)?;
                     }
                     Next
@@ -626,33 +537,18 @@ impl<'a> Vm<'a> {
                 }
                 T::Import(from, m, alias) => {
                     let (name, v) = if from.is_empty() {
-                        let v = self.import(m)?;
+                        self.import(m)?;
                         if alias.is_empty() {
                             let base = m.split('.').next().unwrap();
-                            (base, if base == m { v } else { self.import(base)? })
+                            (base, Module(base.into()))
                         } else {
-                            (alias.as_str(), v)
+                            (alias.as_str(), Module(m.clone()))
                         }
                     } else {
                         let from = self.absolute_module(from)?;
-                        let module = self.import(&from)?;
-                        if let Some(&id) = self.modules.get(&from)
-                            && !self.scopes[id].vars.contains_key(m)
-                        {
-                            let child = format!("{from}.{m}");
-                            if self.module_path(&child).is_ok() {
-                                self.import(&child)?;
-                            }
-                        }
                         (
                             if alias.is_empty() { m } else { alias }.as_str(),
-                            self.getattr(module, m).map_err(|e| {
-                                if e.starts_with("AttributeError:") {
-                                    format!("ImportError: cannot import name '{m}' from '{from}'")
-                                } else {
-                                    e
-                                }
-                            })?,
+                            self.import_member(&from, m)?,
                         )
                     };
                     self.define(name, v);
@@ -1111,9 +1007,9 @@ impl<'a> Vm<'a> {
         }
     }
 }
-fn source(b: &[u8]) -> R<String> {
+pub(super) fn source(b: &[u8]) -> R<&str> {
     core::str::from_utf8(b)
-        .map(|s| s.trim_start_matches('\u{feff}').into())
+        .map(|s| s.trim_start_matches('\u{feff}'))
         .map_err(|_| "SyntaxError: source encoding".into())
 }
 use crate::builtins::builtin;

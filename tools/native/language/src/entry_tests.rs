@@ -1,0 +1,374 @@
+//! End-to-end tests through both raw and legacy entry points.
+use super::*;
+
+fn input(args: &[&str], files: &[(&str, &str)]) -> NativeRequest {
+    NativeRequest {
+        v: 1,
+        argv: args.iter().map(|s| s.to_string()).collect(),
+        cwd: "/work".into(),
+        env: BTreeMap::from([("PYTHONPATH".into(), "lib".into())]),
+        files: files
+            .iter()
+            .map(|(path, source)| {
+                (
+                    path.to_string(),
+                    NativeFile {
+                        data: source.as_bytes().to_vec(),
+                        mode: 0o644,
+                    },
+                )
+            })
+            .collect(),
+        ..NativeRequest::default()
+    }
+}
+
+fn run(req: NativeRequest) -> NativeResponse {
+    invoke_native(req, Context::default()).unwrap()
+}
+
+#[test]
+fn package_anchors_children_and_runs_parent_before_lookup() {
+    for name in ["nebula", "alt_project"] {
+        let init = format!("/work/{name}/__init__.py");
+        let outsider = format!("/work/lib/{name}/thing.py");
+        let files = [
+            (init.as_str(), "print('init')\n__file__='lib/fake.py'\n"),
+            (outsider.as_str(), "print('wrong root')"),
+        ];
+        for expr in [
+            format!("import {name}.thing"),
+            format!("from {name} import thing"),
+        ] {
+            let r = run(input(&["/bin/python3", "-Bu", "-c", &expr], &files));
+            assert_eq!(r.status, 1);
+            assert_eq!(r.stdout, b"init\n");
+            assert!(r.stderr.starts_with(if expr.starts_with("from") {
+                b"ImportError:"
+            } else {
+                b"ModuleNotFoundError:"
+            }));
+        }
+    }
+}
+
+#[test]
+fn module_startup_preserves_argv_and_single_initialization() {
+    let req = input(
+        &["python", "-Bu", "-m", "garden", "-c", "--", "17"],
+        &[
+            (
+                "/work/garden/__init__.py",
+                "import sys\nprint(sys.argv)\nfrom . import leaf\n",
+            ),
+            ("/work/garden/leaf.py", "print('leaf')\nvalue=5\n"),
+            (
+                "/work/garden/__main__.py",
+                "from . import leaf\nimport sys\nprint(leaf.value,sys.argv[0],sys.argv[3])\n",
+            ),
+        ],
+    );
+    let r = run(req);
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stdout,
+        b"['-m', '-c', '--', '17']\nleaf\n5 /work/garden/__main__.py 17\n"
+    );
+}
+
+#[test]
+fn from_import_does_not_mask_lookup_or_execution_errors() {
+    let mut req = input(
+        &["python", "-c", "from pkg import bad"],
+        &[
+            ("/work/pkg/__init__.py", ""),
+            (
+                "/work/pkg/bad/__init__.py",
+                "print('executed')\nimport hidden_dependency\n",
+            ),
+        ],
+    );
+    req.dirs.insert("/work/pkg/bad".into(), 0);
+    let denied = run(req.clone());
+    assert!(
+        denied.stderr.starts_with(b"PermissionError:"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(denied.stdout.is_empty());
+    req.dirs.insert("/work/pkg/bad".into(), 0o755);
+    let missing = run(req);
+    assert_eq!(missing.stdout, b"executed\n");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("No module named 'hidden_dependency'")
+    );
+}
+
+#[test]
+fn invalid_option_operand_is_a_cli_error_not_a_python_exception() {
+    for option in ["-c", "-m"] {
+        let mut req = input(&["python3", "-qES", option], &[]);
+        req.stdin = b"print('not executed')".to_vec();
+        let r = run(req);
+        assert_eq!(r.status, 2);
+        assert!(r.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&r.stderr).contains(option));
+    }
+}
+
+#[test]
+fn console_and_retained_cell_share_top_level_semantics() {
+    let mut r = input(&["python3", "-qi"], &[]);
+    r.stdin = b"x=3\r\nx+4\r\n_ + 1\r\n".to_vec();
+    let finite = run(r);
+    let mut vm = Interpreter::new_native(input(&["python"], &[]), Context::default()).unwrap();
+    let cell = vm.execute_native("x=3\r\nx+4\r\n_ + 1\r\n", &[]);
+    assert_eq!(cell.status, 0);
+    assert_eq!(cell.stdout, b"7\n8\n");
+    assert_eq!(finite.stdout, cell.stdout);
+    assert_eq!(vm.execute_native("raise ValueError('stop')", &[]).status, 1);
+    assert_eq!(vm.execute_native("x+_", &[]).stdout, b"11\n");
+    assert_eq!(vm.execute_native("raise SystemExit(7)", &[]).status, 7);
+    assert!(vm.is_closed());
+}
+
+#[test]
+fn changed_paths_and_parent_writes_are_visible_at_import_time() {
+    let r = run(input(
+        &["python", "-c", "import src.child\nprint(src.child.x)"],
+        &[(
+            "/work/src/__init__.py",
+            "open('src/child.py','w').write('x=32')",
+        )],
+    ));
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stdout, b"32\n");
+    let r = run(input(
+        &[
+            "python",
+            "-c",
+            "import sys\nsys.path.append('late')\nimport mod\nprint(mod.key)",
+        ],
+        &[("/work/late/mod.py", "key=18")],
+    ));
+    assert_eq!(r.stdout, b"18\n");
+}
+
+#[test]
+fn argv_and_import_roots_belong_to_the_interpreter() {
+    let r = run(input(
+        &["python", "-m", "package", "left"],
+        &[
+            (
+                "/work/package/__init__.py",
+                "import sys\nsys.argv.append('right')\nsys.path.append('late')",
+            ),
+            (
+                "/work/package/__main__.py",
+                "import sys\nimport ext\nprint(sys.argv,ext.v)",
+            ),
+            ("/work/late/ext.py", "v=37"),
+        ],
+    ));
+    assert_eq!(
+        r.stdout,
+        b"['/work/package/__main__.py', 'left', 'right'] 37\n"
+    );
+    let mut vm = Interpreter::new_native(input(&["python3"], &[]), Context::default()).unwrap();
+    assert_eq!(
+        vm.execute_native("import sys\nsys.argv.append('next')", &[])
+            .status,
+        0
+    );
+    assert_eq!(vm.execute_native("sys.argv", &[]).stdout, b"['', 'next']\n");
+    let other = run(input(&["python", "-c", "import sys; print(sys.argv)"], &[]));
+    assert_eq!(other.stdout, b"['-c']\n");
+}
+
+#[test]
+fn option_values_are_opaque_to_further_option_parsing() {
+    for args in [
+        &[
+            "python3",
+            "-qBuc",
+            "import sys; print(sys.argv)",
+            "--",
+            "-m",
+            "pip",
+        ][..],
+        &[
+            "/usr/local/bin/python",
+            "-cimport sys; print(sys.argv)",
+            "--",
+            "-m",
+            "pip",
+        ],
+        &[
+            "python",
+            "-u",
+            "-c",
+            "import sys; print(sys.argv)",
+            "--",
+            "-m",
+            "pip",
+        ],
+    ] {
+        let r = run(input(args, &[]));
+        assert_eq!(
+            (r.status, r.stdout.as_slice()),
+            (0, b"['-c', '--', '-m', 'pip']\n".as_slice())
+        );
+    }
+    let q = input(
+        &["python3", "-BEmvendor", "-S"],
+        &[("/work/vendor.py", "import sys; print(sys.argv[1])")],
+    );
+    assert_eq!(run(q).stdout, b"-S\n");
+}
+
+#[test]
+fn interrupted_import_never_restarts_or_opens_a_console() {
+    use core::cell::Cell;
+    let ticks = Cell::new(0);
+    let stop = || {
+        ticks.set(ticks.get() + 1);
+        ticks.get() > 18
+    };
+    let req = input(
+        &["python3", "-qi", "-m", "app"],
+        &[
+            (
+                "/work/app/__init__.py",
+                "print('started')\nwhile True:\n    pass\n",
+            ),
+            ("/work/app/__main__.py", "print('unexpected')"),
+        ],
+    );
+    let r = invoke_native(
+        req,
+        Context {
+            cancelled: &stop,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130);
+    assert_eq!(r.stdout, b"started\n");
+    assert_eq!(r.stderr, b"KeyboardInterrupt\n");
+    let mut vm = Interpreter::new_native(
+        input(&["python"], &[]),
+        Context {
+            cancelled: &stop,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stopped = vm.execute_native("print('hidden')", &[]);
+    assert_eq!(stopped.status, 130);
+    assert!(stopped.stdout.is_empty() && vm.is_closed());
+}
+
+#[test]
+fn module_beats_non_directory_with_same_basename() {
+    let r = run(input(
+        &["python3", "-c", "from sample import size; print(size)"],
+        &[("/work/sample", "unrelated"), ("/work/sample.py", "size=7")],
+    ));
+    assert_eq!(r.stdout, b"7\n");
+}
+
+#[test]
+fn foreign_requests_skip_decoding_and_known_failures_do_not_fall_through() {
+    let req = br#"{"v":1,"argv":["unknown"],"cwd":"/","stdin_b64":"!!!"}"#;
+    assert!(invoke(req).is_none());
+    let req = br#"{"v":1,"argv":["python"],"cwd":"/","stdin_b64":"!!!"}"#;
+    let out: serde_json::Value = serde_json::from_slice(&invoke(req).unwrap()).unwrap();
+    assert_eq!(out["status"], 1);
+    assert_eq!(
+        decode(out["stderr_b64"].as_str().unwrap()).unwrap(),
+        b"invalid base64\n"
+    );
+}
+
+#[test]
+fn line_endings_borrow_standard_source_and_normalize_mixed_files() {
+    assert!(matches!(
+        syntax::lines("print(5)\n"),
+        alloc::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(syntax::lines("a\r\nb\rc\n"), "a\nb\nc\n");
+    let r = run(input(
+        &["python", "line.py"],
+        &[("/work/line.py", "\u{feff}a=2\r\nb=10\rprint(a+b)\n")],
+    ));
+    assert_eq!(r.stdout, b"12\n");
+}
+
+#[test]
+fn interactive_compounds_and_retained_cells_use_their_own_display_rules() {
+    let code = "for n in range(2):\n    n\n\n3;4\n";
+    let mut req = input(&["python", "-qi"], &[]);
+    req.stdin = code.as_bytes().to_vec();
+    assert_eq!(run(req).stdout, b"0\n1\n3\n4\n");
+    let mut handle = Interpreter::new_native(input(&["python"], &[]), Context::default()).unwrap();
+    assert_eq!(handle.execute_native(code, &[]).stdout, b"3\n4\n");
+    assert_eq!(handle.execute_native("_+n", &[]).stdout, b"5\n");
+}
+
+#[test]
+fn invalid_control_flow_is_rejected_before_top_level_effects() {
+    for tail in ["return 5", "break", "def f(x, x): pass", "10 = 1"] {
+        let src = format!("open('early','w').write('changed')\n{tail}\n");
+        for args in [
+            &["python3", "-c", &src][..],
+            &["python", "bad.py"],
+            &["python", "-m", "bad"],
+            &["python", "-m", "py_compile", "bad.py"],
+        ] {
+            let result = run(input(args, &[("/work/bad.py", &src)]));
+            assert_eq!(result.status, 1);
+            assert!(result.writes.is_empty(), "{tail} {args:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("SyntaxError"));
+        }
+    }
+}
+
+#[test]
+fn staging_consumes_the_selected_command_and_rechecks_workspace_state() {
+    let mut req = input(
+        &["python3", "-E", "-Bm", "py_compile", "-"],
+        &[("/work/script.py", "print(1)")],
+    );
+    req.stdin = b"script.py\n".to_vec();
+    let argv = core::mem::take(&mut req.argv);
+    let selected = command(&argv).unwrap();
+    let Command::Python(opts) = &selected else {
+        panic!()
+    };
+    assert_eq!(opts.input, PythonInput::Compile);
+    assert_eq!(
+        opts.compile_inputs(&req.stdin).unwrap(),
+        [
+            "__pycache__",
+            "__pycache__/script.wagent-1.pyc",
+            "script.py"
+        ]
+    );
+    let roots = opts
+        .search_roots(&req.cwd, None, &req.env)
+        .collect::<Vec<_>>();
+    assert_eq!(roots, ["/work", wheel::SITE]);
+    req.files.get_mut("/work/script.py").unwrap().mode = 0o200;
+    let denied = selected.invoke(req, Context::default());
+    assert_eq!(denied.status, 1);
+    assert!(
+        denied.writes.is_empty()
+            && String::from_utf8_lossy(&denied.stderr).contains("PermissionError")
+    );
+    let bad = command(&argv).unwrap().invoke(
+        input(&["python", "-c", "print(5)"], &[]),
+        Context::default(),
+    );
+    assert_ne!(bad.status, 0);
+    assert!(bad.stdout.is_empty());
+}

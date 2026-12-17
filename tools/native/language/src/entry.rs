@@ -11,64 +11,167 @@ fn parse(request: &[u8]) -> R<protocol::Request> {
     })
 }
 
-pub fn owns(command: &str) -> bool {
-    matches!(basename(command), "python" | "python3" | "pip" | "pip3")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Program<'a> {
+    Python(&'a str),
+    Pip,
 }
-fn basename(command: &str) -> &str {
-    command.rsplit('/').next().unwrap_or_default()
+fn program(name: &str) -> Option<Program<'_>> {
+    match name.rsplit('/').next()? {
+        name @ ("python" | "python3") => Some(Program::Python(name)),
+        "pip" | "pip3" => Some(Program::Pip),
+        _ => None,
+    }
 }
 
-/// Position of the entry point after interpreter switches. Workspace staging
-/// can use the same policy as the interpreter, including combined switches.
-#[derive(Default)]
-pub struct PythonOptions {
+pub fn owns(name: &str) -> bool {
+    program(name).is_some()
+}
+
+/// The selected input, after processing switches and the option terminator.
+/// The tail in PythonOptions::args is passed through even when it looks like
+/// another interpreter command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PythonInput<'a> {
+    Stdin(&'a str),
+    Code(&'a str),
+    Module(&'a str),
+    Compile,
+    File(&'a str),
+    Version,
+    Missing(&'a str),
+    Unknown(&'a str),
+}
+
+pub struct PythonOptions<'a> {
     pub index: usize,
     pub no_site: bool,
     pub ignore_env: bool,
     pub interactive: bool,
     pub quiet: bool,
     pub literal: bool,
+    pub input: PythonInput<'a>,
+    pub args: &'a [String],
+    pub(crate) executable: &'a str,
 }
-pub fn python_options(argv: &[String]) -> Option<PythonOptions> {
-    if !matches!(basename(argv.first()?), "python" | "python3") {
-        return None;
-    }
+
+fn options<'a>(argv: &'a [String], executable: &'a str) -> PythonOptions<'a> {
+    use PythonInput::*;
     let mut opts = PythonOptions {
         index: 1,
-        ..Default::default()
+        no_site: false,
+        ignore_env: false,
+        interactive: false,
+        quiet: false,
+        literal: false,
+        input: Stdin(""),
+        args: &[],
+        executable,
     };
-    for opt in &argv[1..] {
-        if opt == "--" {
-            opts.index += 1;
+    // -c and -m consume either the rest of their switch group or one
+    // following argument. Never interpret a script's own argv as options.
+    'options: while let [first, rest @ ..] = &argv[opts.index..] {
+        let word = first.as_str();
+        if !opts.literal && word == "--" {
             opts.literal = true;
+            opts.index += 1;
+            continue;
+        }
+        opts.args = rest;
+        if word == "-" {
+            opts.input = Stdin(word);
             break;
         }
-        if !opt.starts_with('-')
-            || opt.len() == 1
-            || !opt[1..].chars().all(|c| "BuSEiq".contains(c))
-        {
+        if opts.literal || !word.starts_with('-') {
+            opts.input = File(word);
             break;
         }
-        opts.no_site |= opt.contains('S');
-        opts.ignore_env |= opt.contains('E');
-        opts.interactive |= opt.contains('i');
-        opts.quiet |= opt.contains('q');
+        if word == "--version" {
+            opts.input = Version;
+            break;
+        }
+        for (i, flag) in word.bytes().enumerate().skip(1) {
+            match flag {
+                b'B' | b'u' => (),
+                b'S' => opts.no_site = true,
+                b'E' => opts.ignore_env = true,
+                b'i' => opts.interactive = true,
+                b'q' => opts.quiet = true,
+                b'c' | b'm' => {
+                    let value = if i + 1 < word.len() {
+                        &word[i + 1..]
+                    } else if let [value, args @ ..] = rest {
+                        opts.args = args;
+                        value.as_str()
+                    } else {
+                        opts.input = Missing(if flag == b'c' { "-c" } else { "-m" });
+                        break 'options;
+                    };
+                    opts.input = match (flag, value) {
+                        (b'c', code) => Code(code),
+                        (_, "py_compile") => Compile,
+                        (_, name) => Module(name),
+                    };
+                    break 'options;
+                }
+                _ => {
+                    opts.input = if flag == b'V' { Version } else { Unknown(word) };
+                    break 'options;
+                }
+            }
+        }
         opts.index += 1;
+        opts.args = &[];
     }
-    Some(opts)
+    opts
+}
+
+impl PythonOptions<'_> {
+    /// Initial import order shared by sparse staging and sys.path. Relative
+    /// entries are interpreted by the workspace at the time of lookup.
+    pub fn search_roots<'a>(
+        &self,
+        cwd: &'a str,
+        script_dir: Option<&'a str>,
+        env: &'a BTreeMap<String, String>,
+    ) -> impl Iterator<Item = &'a str> {
+        let env_path = if self.ignore_env {
+            None
+        } else {
+            env.get("PYTHONPATH")
+        };
+        core::iter::once(script_dir.unwrap_or(cwd))
+            .chain(
+                env_path
+                    .into_iter()
+                    .flat_map(|s| s.split(':'))
+                    .map(move |p| if p.is_empty() { cwd } else { p }),
+            )
+            .chain((!self.no_site).then_some(wheel::SITE))
+    }
+}
+
+pub fn python_options(argv: &[String]) -> Option<PythonOptions<'_>> {
+    match program(argv.first()?)? {
+        Program::Python(name) => Some(options(argv, name)),
+        Program::Pip => None,
+    }
 }
 pub enum Command<'a> {
-    Python(PythonOptions),
+    Python(PythonOptions<'a>),
     Pip(&'a [String]),
 }
 pub fn command(argv: &[String]) -> Option<Command<'_>> {
-    if matches!(basename(argv.first()?), "pip" | "pip3") {
-        return Some(Command::Pip(&argv[1..]));
-    }
-    let opts = python_options(argv)?;
-    Some(match &argv[opts.index..] {
-        [m, p, args @ ..] if !opts.literal && m == "-m" && p == "pip" => Command::Pip(args),
-        _ => Command::Python(opts),
+    Some(match program(argv.first()?)? {
+        Program::Pip => Command::Pip(&argv[1..]),
+        Program::Python(name) => {
+            let opts = options(argv, name);
+            if opts.input == PythonInput::Module("pip") {
+                Command::Pip(opts.args)
+            } else {
+                Command::Python(opts)
+            }
+        }
     })
 }
 pub fn pip_args(argv: &[String]) -> Option<&[String]> {
@@ -138,11 +241,7 @@ fn wire(reply: NativeResponse) -> Vec<u8> {
 }
 
 impl<'a> Vm<'a> {
-    fn start(mut req: NativeRequest, ctx: Context<'a>) -> R<(Self, Vec<String>)> {
-        if req.argv.is_empty() || req.argv.len() > 1024 {
-            return Err("invalid v1 request".into());
-        }
-        let argv = core::mem::take(&mut req.argv);
+    fn start(req: NativeRequest, ctx: Context<'a>) -> R<Self> {
         let mut fs = Fs {
             snapshot: ctx.snapshot,
             ..Default::default()
@@ -151,7 +250,7 @@ impl<'a> Vm<'a> {
         let mut vm = Self::new(fs, ctx.cancelled);
         vm.timer = ctx.timer;
         vm.pid = ctx.pid;
-        Ok((vm, argv))
+        Ok(vm)
     }
     fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
         let (result, keep) = match result {
@@ -159,6 +258,7 @@ impl<'a> Vm<'a> {
                 let _ = push(&mut self.fs.err, b"KeyboardInterrupt\n");
                 (Ok(130), false)
             }
+            Err(e) if e == "SystemExit" => (Ok(0), false),
             Err(e) if e.starts_with("SystemExit: ") => {
                 let value = &e[12..];
                 (
@@ -178,19 +278,50 @@ impl<'a> Vm<'a> {
     }
 }
 
-pub fn invoke_native(req: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
-    if req.argv.first().is_some_and(|name| !owns(name)) {
-        return None;
+// Decide ownership before touching a wire payload. Native children already
+// own their bytes, so their path has no wire round trip.
+fn dispatch(
+    argv: Vec<String>,
+    request: impl FnOnce() -> R<NativeRequest>,
+    ctx: Context<'_>,
+) -> Option<NativeResponse> {
+    if argv.is_empty() {
+        return Some(failure("invalid v1 request".into()));
     }
-    Some(match Vm::start(req, ctx) {
-        Ok((mut vm, argv)) => {
-            let result = vm.main(&argv);
-            vm.complete(result, false).0
-        }
-        Err(e) => Fs::default().finish(Err(e), false),
+    if argv.len() > 1024 {
+        return owns(&argv[0]).then(|| failure("invalid v1 request".into()));
+    }
+    let cmd = command(&argv)?;
+    Some(match request() {
+        Ok(workspace) => cmd.invoke(workspace, ctx),
+        Err(error) => failure(error),
     })
 }
 
+impl Command<'_> {
+    /// Execute the command inspected during staging. The workspace carries
+    /// only data and capabilities. Never substitute another argv after
+    /// discovery or reinterpret a script argument as a new switch.
+    pub fn invoke(self, workspace: NativeRequest, ctx: Context<'_>) -> NativeResponse {
+        if !workspace.argv.is_empty() {
+            return failure("unexpected argv after command selection".into());
+        }
+        let mut vm = match Vm::start(workspace, ctx) {
+            Ok(vm) => vm,
+            Err(error) => return failure(error),
+        };
+        let result = vm.main(self);
+        vm.complete(result, false).0
+    }
+}
+
+fn failure(err: String) -> NativeResponse {
+    Fs::default().finish(Err(err), false)
+}
+
+pub fn invoke_native(mut req: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
+    dispatch(core::mem::take(&mut req.argv), || Ok(req), ctx)
+}
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)
 }
@@ -210,25 +341,21 @@ pub fn invoke_in_process(
     timer: Option<&dyn Timer>,
     pid: Option<core::num::NonZeroU32>,
 ) -> Option<Vec<u8>> {
-    let req = parse(request);
-    if let Ok(r) = &req
-        && r.argv.first().is_some_and(|n| !owns(n))
-    {
-        return None;
-    }
-    match req.and_then(decode_request) {
-        Ok(r) => invoke_native(
-            r,
-            Context {
-                cancelled,
-                timer,
-                pid,
-                snapshot: None,
-            },
-        )
-        .map(wire),
-        Err(e) => Some(wire(Fs::default().finish(Err(e), false))),
-    }
+    let mut req = match parse(request) {
+        Ok(req) => req,
+        Err(e) => return Some(wire(failure(e))),
+    };
+    dispatch(
+        core::mem::take(&mut req.argv),
+        || decode_request(req),
+        Context {
+            cancelled,
+            timer,
+            pid,
+            snapshot: None,
+        },
+    )
+    .map(wire)
 }
 
 /// A fresh handle has no access to earlier sessions. Files are retained
@@ -252,13 +379,14 @@ impl<'a> Interpreter<'a> {
             },
         )
     }
-    pub fn new_native(req: NativeRequest, ctx: Context<'a>) -> R<Self> {
-        if req.argv.len() != 1 || python_options(&req.argv).is_none() {
-            return Err("expected a Python session".into());
-        }
-        let (mut vm, _) = Vm::start(req, ctx)?;
-        vm.argv.push(String::new());
-        vm.define("__name__", V::text("__main__"));
+    pub fn new_native(mut req: NativeRequest, ctx: Context<'a>) -> R<Self> {
+        let argv = core::mem::take(&mut req.argv);
+        let opts = python_options(&argv)
+            .filter(|_| argv.len() == 1)
+            .ok_or("expected a Python session")?;
+        let mut vm = Vm::start(req, ctx)?;
+        vm.start_main(&opts, "", None)?;
+        vm.echo = Echo::TopLevel;
         Ok(Self { vm: Some(vm) })
     }
     pub fn is_closed(&self) -> bool {
@@ -270,22 +398,14 @@ impl<'a> Interpreter<'a> {
     /// Cell instructions and retained allocations share the session budget.
     pub fn execute_native(&mut self, code: &str, stdin: &[u8]) -> NativeResponse {
         let Some(vm) = self.vm.as_mut() else {
-            return Fs::default().finish(Err("RuntimeError: session closed".into()), false);
+            return failure("RuntimeError: session closed".into());
         };
         let result = (|| -> R<i32> {
             limited(vm.fs.input.len().saturating_add(stdin.len()), MAX)?;
             vm.charge(code.len().saturating_mul(8).saturating_add(stdin.len()))?;
             vm.fs.input.extend_from_slice(stdin);
             vm.tick()?;
-            let block = syntax::parse(code)?;
-            for st in block.iter() {
-                if let syntax::Stmt::Eval(e) = st {
-                    let v = vm.eval(e)?;
-                    vm.display_result(v)?;
-                } else if !matches!(vm.block(core::slice::from_ref(st))?, Flow::Next) {
-                    return Err("SyntaxError: unexpected flow".into());
-                }
-            }
+            vm.run_top(&syntax::parse(code)?)?;
             Ok(0)
         })();
         let (reply, keep) = vm.complete(result, true);

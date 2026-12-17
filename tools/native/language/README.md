@@ -2,7 +2,13 @@
 
 Use `owns` and `invoke_native` with the shared protocol. The command and
 wheel_plan helpers expose interpreter options and offline wheel selection
-for workspace discovery. Context supplies the activity cancellation check,
+for workspace discovery. A sparse caller can match on a borrowed
+`Command`, use `PythonOptions::input`, `args`, `search_roots` and
+`compile_inputs`, and then consume that same command with
+`Command::invoke` and an empty workspace argv. The interpreter resolves
+files with the current permissions. Package initialization can change
+which child files exist. The v1 and raw entry points select a command
+before entering the same VM path. Context supplies the activity cancellation check,
 optional Timer, process ID and a fixed database snapshot. Timer is also
 re-exported here. Use `Interpreter::new_native` and `execute_native` to keep
 a session alive between cells. Each reply reports only new changes. Exit
@@ -22,7 +28,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
   source imports support regular packages with __init__.py. Use -S to
   skip the per-workspace install directory and -E to ignore PYTHONPATH.
   The -B switch is accepted. Local source imports look up
-  supplied files in the script directory, working directory and PYTHONPATH.
+  supplied files starting in the script directory (working directory for
+  inline code, stdin and -m), then PYTHONPATH and the workspace site.
+  Regular packages resolve children within their own directory. A module
+  initializer sees the original arguments to -m. Initializers and the
+  running script share mutable sys.argv and sys.path lists. Source and
+  py_compile check control flow before executing or publishing a cache.
 * The interpreter parses logical lines and evaluates expressions, calls,
   lexical functions, comprehensions, conditionals, loops, exception handlers,
   context-managed files and a subset of builtins. Integers are signed 64 bit.

@@ -1065,6 +1065,47 @@ impl Vm<'_> {
             _ => return Err(format!("NotImplementedError: {op}")),
         }))
     }
+    pub(super) fn module_attr(&mut self, m: &str, name: &str) -> R<Option<V>> {
+        if let Some(i) = self.modules.get(m) {
+            return Ok(self.scopes[*i].vars.get(name).cloned());
+        }
+        let n = format!("{m}.{name}");
+        Ok(Some(match n.as_str() {
+            "datetime.UTC" => Builtin("datetime.timezone.utc".into()),
+            "signal.SIGINT" => I(2),
+            "re.MULTILINE" | "re.M" => I(8),
+            "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" => V::text(name),
+            "re.IGNORECASE" | "re.I" => I(2),
+            "re.S" | "re.DOTALL" => I(16),
+            "re.X" | "re.VERBOSE" => I(64),
+            "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
+            "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
+            "duckdb.__version__" => V::text("native-subset-graphitesql"),
+            "jsonschema.__version__"
+            | "rdflib.__version__"
+            | "cvxpy.__version__"
+            | "pandas.__version__"
+            | "pyarrow.__version__"
+            | "numpy.__version__" => V::text("native-subset"),
+            "numpy.inf" => F(f64::INFINITY),
+            "numpy.float64" | "numpy.ndarray" => Builtin(n),
+            "math.pi" => F(core::f64::consts::PI),
+            "math.e" => F(core::f64::consts::E),
+            "math.inf" => F(f64::INFINITY),
+            "math.nan" => F(f64::NAN),
+            "sys.path" => self.search.clone(),
+            "sys.argv" => self.argv.clone(),
+            "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
+            "os.environ" => self.alloc(Map(self
+                .fs
+                .env
+                .iter()
+                .map(|(k, v)| (V::text(k), V::text(v)))
+                .collect()))?,
+            _ if exported(m, name) => Builtin(n),
+            _ => return Ok(None),
+        }))
+    }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
         if let Range(r) = v {
             return Ok(match name {
@@ -1159,57 +1200,9 @@ impl Vm<'_> {
             return Ok(I(a.data.len() as i64));
         }
         if let Module(m) = v {
-            if let Some(i) = self.modules.get(&m) {
-                return self.scopes[*i]
-                    .vars
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| format!("AttributeError: {m}.{name}"));
-            }
-            let n = format!("{m}.{name}");
-            return Ok(match n.as_str() {
-                "datetime.UTC" => Builtin("datetime.timezone.utc".into()),
-                "signal.SIGINT" => I(2),
-                "re.MULTILINE" | "re.M" => I(8),
-                "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" => V::text(name),
-                "re.IGNORECASE" | "re.I" => I(2),
-                "re.S" | "re.DOTALL" => I(16),
-                "re.X" | "re.VERBOSE" => I(64),
-                "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
-                "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
-                "duckdb.__version__" => V::text("native-subset-graphitesql"),
-                "jsonschema.__version__"
-                | "rdflib.__version__"
-                | "cvxpy.__version__"
-                | "pandas.__version__"
-                | "pyarrow.__version__"
-                | "numpy.__version__" => V::text("native-subset"),
-                "numpy.inf" => F(f64::INFINITY),
-                "numpy.float64" | "numpy.ndarray" => Builtin(n),
-                "math.pi" => F(core::f64::consts::PI),
-                "math.e" => F(core::f64::consts::E),
-                "math.inf" => F(f64::INFINITY),
-                "math.nan" => F(f64::NAN),
-                "sys.path" => {
-                    if let Some(i) = self.search {
-                        Obj(i)
-                    } else {
-                        let v = self.list(self.import_path().into_iter().map(V::text).collect())?;
-                        self.search = Some(v.id()?);
-                        v
-                    }
-                }
-                "sys.argv" => self.list(self.argv.iter().map(V::text).collect())?,
-                "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
-                "os.environ" => self.alloc(Map(self
-                    .fs
-                    .env
-                    .iter()
-                    .map(|(k, v)| (V::text(k), V::text(v)))
-                    .collect()))?,
-                _ if exported(&m, name) => Builtin(n),
-                _ => return Err(format!("AttributeError: {n}")),
-            });
+            return self
+                .module_attr(&m, name)?
+                .ok_or_else(|| format!("AttributeError: {m}.{name}"));
         }
         if let Builtin(k) = &v
             && name == "__name__"
@@ -2322,7 +2315,7 @@ impl Vm<'_> {
             }
             xname
                 if xname.ends_with("Error")
-                    || matches!(xname, "Exception" | "KeyboardInterrupt") =>
+                    || matches!(xname, "Exception" | "KeyboardInterrupt" | "SystemExit") =>
             {
                 Exc(if a.is_empty() {
                     n.into()

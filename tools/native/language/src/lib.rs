@@ -13,6 +13,8 @@ use alloc::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 mod entry;
+#[cfg(test)]
+mod entry_tests;
 pub use entry::*;
 pub use wagent_native_protocol::{
     Context, NativeFile, NativeRequest, NativeResponse, Pages, Snapshot, Timer,
@@ -231,6 +233,9 @@ impl Fs {
         mode.ok_or_else(|| format!("PermissionError: [Errno 13] Permission denied: '{p}'"))
     }
     fn read(&self, p: &str) -> R<&[u8]> {
+        Ok(self.readable(p)?)
+    }
+    fn readable(&self, p: &str) -> R<&Rc<Vec<u8>>> {
         self.access(p, true, false, false)?;
         Ok(&self.files[p].1)
     }

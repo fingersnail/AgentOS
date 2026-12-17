@@ -447,7 +447,8 @@ fn reuse_does_not_break_closures_or_retain_dead_call_frames() {
     let mut vm = Vm::new(f, &|| false);
     let p = "def keep(x):\n    return lambda y: x+y\ndef increment(x):\n    return x+1\nsaved=keep(40)\nfor i in range(200):\n    increment(i)\n    [z for z in [i]]\nprint(saved(2))\n";
     assert_eq!(
-        vm.main(&["python".into(), "-c".into(), p.into()]).unwrap(),
+        vm.main(command(&["python".into(), "-c".into(), p.into()]).unwrap())
+            .unwrap(),
         0
     );
     assert_eq!(vm.fs.out, b"42\n");
@@ -678,12 +679,15 @@ print(any(1/x for x in [2,0]),all(x and 1/x for x in [0,2]))
 #[test]
 fn frame_accounting_excludes_popped_frames_but_keeps_captures_and_returned_objects() {
     let mut vm = Vm::new(Fs::default(), &|| false);
-    vm.main(&[
-        "python".into(),
-        "-c".into(),
-        "def step(x): return x*2.0+1\ndef keep(x): return lambda: x\ndef wrap(x): return [x]"
-            .into(),
-    ])
+    vm.main(
+        command(&[
+            "python".into(),
+            "-c".into(),
+            "def step(x): return x*2.0+1\ndef keep(x): return lambda: x\ndef wrap(x): return [x]"
+                .into(),
+        ])
+        .unwrap(),
+    )
     .unwrap();
     let start = vm.budget;
     let step = vm.lookup("step").unwrap();
