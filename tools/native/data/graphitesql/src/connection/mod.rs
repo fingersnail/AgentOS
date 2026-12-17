@@ -661,9 +661,14 @@ impl Connection {
         })
     }
 
-    fn from_read_backend(backend: Box<dyn PageSource>) -> Result<Connection> {
+    fn from_read_backend(
+        backend: Box<dyn PageSource>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Connection> {
         let backend = Backend::Read(backend);
-        let schema = Schema::read(backend.source())?;
+        // Opening the pager reads the header. Do not fetch a second page
+        // if that read was interrupted, even during schema discovery.
+        let schema = Schema::read(&vm_route::CheckedRead(backend.source(), cancelled))?;
         Ok(Connection {
             backend,
             schema,
@@ -756,16 +761,29 @@ impl Connection {
     /// is present, its committed frames are overlaid so WAL-mode databases read
     /// correctly.
     pub fn open_readonly_vfs(vfs: &dyn Vfs, path: &str) -> Result<Connection> {
+        Self::open_readonly_vfs_interruptible(vfs, path, &|| false)
+    }
+
+    /// Check the caller before opening the file and on catalog page reads.
+    pub fn open_readonly_vfs_interruptible(
+        vfs: &dyn Vfs,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Connection> {
+        if cancelled() {
+            return Err(Error::Error("cancelled".into()));
+        }
         let main = vfs.open(path, OpenFlags::READ_ONLY)?;
         let wal_path = wal_path(path);
         if vfs.exists(&wal_path)? {
             let mut wal = vfs.open(&wal_path, OpenFlags::READ_ONLY)?;
             let reader = crate::pager::WalReader::open(main, wal.as_mut())?;
-            let mut c = Connection::from_read_backend(Box::new(reader))?;
+            let mut c = Connection::from_read_backend(Box::new(reader), cancelled)?;
             c.main_file = path.to_string();
             return Ok(c);
         }
-        let mut c = Connection::from_read_backend(Box::new(WritePager::open(main, None)?))?;
+        let mut c =
+            Connection::from_read_backend(Box::new(WritePager::open(main, None)?), cancelled)?;
         c.main_file = path.to_string();
         Ok(c)
     }

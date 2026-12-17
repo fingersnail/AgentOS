@@ -54,7 +54,11 @@ impl Vfs for Snapshot {
 /// For large, checkpointed SQLite databases. No journal or adjacent pathname
 /// is inferred. This API reads only the byte ranges requested by the pager.
 pub fn open_snapshot(p: Rc<dyn Pages>) -> Result<Connection> {
-    let db = Connection::open_readonly_vfs(&Snapshot(p), "main").map_err(|e| e.to_string())?;
+    open_snapshot_with_cancel(p, &|| false)
+}
+pub fn open_snapshot_with_cancel(p: Rc<dyn Pages>, cancelled: Cancel) -> Result<Connection> {
+    let db = Connection::open_readonly_vfs_interruptible(&Snapshot(p), "main", cancelled)
+        .map_err(|e| e.to_string())?;
     limits(&db);
     Ok(db)
 }
@@ -447,9 +451,13 @@ pub(super) fn run(c: &mut Context, a: &[&str], snapshot: Option<protocol::Snapsh
 // Do not leave a connection or its construction temporaries on a carrier
 // for the full duration of parsing, planning and execution.
 #[inline(never)]
-fn connect(snapshot: Option<Rc<dyn Pages>>, original: &[u8]) -> Result<Box<Connection>> {
+fn connect(
+    snapshot: Option<Rc<dyn Pages>>,
+    original: &[u8],
+    cancelled: Cancel,
+) -> Result<Box<Connection>> {
     if let Some(p) = snapshot {
-        return open_snapshot(p).map(Box::new);
+        return open_snapshot_with_cancel(p, cancelled).map(Box::new);
     }
     let db = if original.is_empty() {
         Connection::open_memory()
@@ -495,7 +503,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
             return Err("database path does not match snapshot".into());
         }
         shell.readonly = true;
-        connect(Some(revision), &[])?
+        connect(Some(revision), &[], c.cancel)?
     } else {
         if !in_memory {
             let p = c.path(name)?;
@@ -508,7 +516,7 @@ fn run_db(c: &mut Context, a: &[&str], snapshot: Option<(&str, Rc<dyn Pages>)>) 
                 c.check(parent(&p), 0o300)?
             }
         }
-        connect(None, &original)?
+        connect(None, &original, c.cancel)?
     };
     if !positional {
         commands.push(

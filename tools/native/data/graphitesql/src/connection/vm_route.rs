@@ -29,7 +29,10 @@ use super::QueryResult;
 // A single opcode (e.g. COUNT or an overflow value) may walk many
 // pages. Check before fetching a snapshot page, without storing a borrowed
 // callback in the connection, its cache, or a 'static VFS file.
-struct CheckedRead<'a>(&'a dyn crate::pager::PageSource, &'a dyn Fn() -> bool);
+pub(super) struct CheckedRead<'a>(
+    pub(super) &'a dyn crate::pager::PageSource,
+    pub(super) &'a dyn Fn() -> bool,
+);
 impl crate::pager::PageSource for CheckedRead<'_> {
     fn page(&self, number: u32) -> Result<crate::pager::Page> {
         if (self.1)() {

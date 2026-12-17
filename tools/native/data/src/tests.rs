@@ -745,6 +745,8 @@ fn snapshot_count_stops_inside_single_opcode() {
     assert_eq!(normal.stdout, b"350\n");
     let all = src.1.replace(0);
     assert!(all > 64);
+    assert_eq!(run(&|| src.1.get() >= 1), failure(130, "cancelled"));
+    assert_eq!(src.1.replace(0), 1);
     assert_eq!(run(&|| src.1.get() >= 16), failure(130, "cancelled"));
     assert_eq!(src.1.get(), 16);
 }
