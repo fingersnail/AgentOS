@@ -98,6 +98,36 @@ fn bytes_and_partial_lines() {
 }
 
 #[test]
+fn independent_operands_survive_open_errors() {
+    let files = [
+        ("/work/a", 0o600, &b"m:1\nx:2\n"[..]),
+        ("/work/b", 0o600, &b"u:7\nv:5\n"[..]),
+        ("/work/denied", 0o200, &b"secret\n"[..]),
+    ];
+    for (args, expected) in [
+        (&["head", "-n1"][..], "==> b <==\nu:7\n\n==> a <==\nm:1\n"),
+        (&["tail", "-n1"], "==> b <==\nv:5\n\n==> a <==\nx:2\n"),
+        (&["wc", "-l"], " 2 b\n 2 a\n 4 total\n"),
+        (&["cut", "-d:", "-f2"], "7\n5\n1\n2\n"),
+    ] {
+        let mut argv = args.to_vec();
+        argv.extend(["missing", "b", "denied", "a"]);
+        let r = run(&argv, b"", &files);
+        assert_eq!(r.status, 1);
+        assert_eq!(decode(&r.stdout_b64).unwrap(), expected.as_bytes());
+        let errors = String::from_utf8(decode(&r.stderr_b64).unwrap()).unwrap();
+        let mut messages = errors.lines();
+        assert!(messages.next().unwrap().contains("missing"));
+        assert!(messages.next().unwrap().contains("Permission denied"));
+        assert!(messages.next().is_none());
+        assert!(r.writes.is_empty() && r.removes.is_empty());
+    }
+    let r = run(&["wc", "-l", "missing", "denied"], b"", &files);
+    assert_eq!(r.status, 1);
+    assert_eq!(decode(&r.stdout_b64).unwrap(), b"0 total\n");
+}
+
+#[test]
 fn jq_changes_with_input_and_filter() {
     let input = br#"[{"n":4,"p":"b-q"},{"n":1},{"n":3,"p":"a-z"}]"#;
     assert_eq!(pipe(&["jq","--indent","2",r#"[.[] | select(.n > 1) | {n, first:(.p | split("-")[0])}] | sort_by(.n)"#],input),b"[\n  {\n    \"n\": 3,\n    \"first\": \"a\"\n  },\n  {\n    \"n\": 4,\n    \"first\": \"b\"\n  }\n]\n");

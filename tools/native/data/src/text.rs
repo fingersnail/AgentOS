@@ -45,6 +45,27 @@ fn opts<'a>(a: &[&'a str], takes: &str, flags: &str) -> Result<Options<'a>> {
     }
     Ok((o, f))
 }
+// Independent inputs can still produce useful output after a failed open.
+// Only skip that operand. Cancellation, invalid options and output failures
+// must still stop the command, including before another file is read.
+fn read_operand<'a>(c: &mut Context<'a>, cmd: &str, path: &str) -> Result<Option<Cow<'a, [u8]>>> {
+    match c.input(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) => {
+            check_cancel(c.cancel)?;
+            let message = if matches!(cmd, "head" | "tail") {
+                let reason = error
+                    .rsplit_once(": ")
+                    .map_or(error.as_str(), |(_, why)| why);
+                format!("{cmd}: cannot open '{path}' for reading: {reason}")
+            } else {
+                format!("{cmd}: {error}")
+            };
+            c.error(1, &message);
+            Ok(None)
+        }
+    }
+}
 fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
     let (opts, files) = opts(a, "nc", "#qv")?;
     let mut count = 10;
@@ -63,13 +84,20 @@ fn slice(c: &mut Context, tail: bool, a: &[&str]) -> Result<()> {
             .parse::<usize>()
             .map_err(|_| "invalid count")?;
     }
-    for (i, p) in operands(files).into_iter().enumerate() {
-        let data = c.input(p)?;
+    let cmd = if tail { "tail" } else { "head" };
+    let mut wrote_header = false;
+    for p in operands(files) {
+        let Some(data) = read_operand(c, cmd, p)? else {
+            continue;
+        };
         if headers {
-            if i > 0 {
+            if wrote_header {
                 c.emit(b"\n")?
             }
-            c.emit(format!("==> {} <==\n", if p == "-" { "standard input" } else { p }).as_bytes())?
+            c.emit(
+                format!("==> {} <==\n", if p == "-" { "standard input" } else { p }).as_bytes(),
+            )?;
+            wrote_header = true;
         }
         let from_start = tail && sign == Some(b'+');
         let n = if from_start {
@@ -162,7 +190,9 @@ fn wc(c: &mut Context, a: &[&str]) -> Result<()> {
         .find_map(|k| c.req.env.get(*k).filter(|s| !s.is_empty()))
         .is_some_and(|s| s.to_ascii_lowercase().replace('-', "").contains("utf8"));
     for &p in &files {
-        let b = c.input(p)?;
+        let Some(b) = read_operand(c, "wc", p)? else {
+            continue;
+        };
         size += b.len();
         let mut wc = Counts::default();
         for chunk in b.chunks(16384) {
@@ -487,7 +517,9 @@ fn cut(c: &mut Context, a: &[&str]) -> Result<()> {
         return Err("range limit".into());
     }
     for p in operands(f) {
-        let data = c.input(p)?;
+        let Some(data) = read_operand(c, "cut", p)? else {
+            continue;
+        };
         let mut budget = Budget::new(c.cancel);
         for row in lines(&data).map(body) {
             budget.tick()?;

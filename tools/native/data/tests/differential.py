@@ -70,6 +70,9 @@ def text(guest, tmp):
     reference(guest, tmp, ["grep", "x", "absent"])
     require(os.geteuid() != 0, "need an unprivileged user for access checks")
     reference(guest, tmp, ["grep", "x", "denied"], files={"/work/denied": file(b"x", 0o200)})
+    for args in (["head", "-n1"], ["tail", "-n1"], ["wc", "-l"], ["cut", "-d", " ", "-f2"]):
+        reference(guest, tmp, [*args, "missing", "b", "denied", "a"],
+                  files={**logs, "/work/denied": file(b"secret\n", 0o200)})
     for rows in [b'[{"n":2,"name":"k:a"},{"n":5,"name":"m:b"}]', b'[{"n":0},{"n":7,"name":"t:z"}]']:
         reference(guest, tmp, ["jq", "--indent", "2",
                                '[.[] | select(.n > 1) | {key: (.name | split(":")[0]), n}] | sort_by(.n)'], rows)
