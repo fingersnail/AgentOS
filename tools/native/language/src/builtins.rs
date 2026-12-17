@@ -959,6 +959,18 @@ impl Vm<'_> {
         }
         if op == "+" {
             match (&x, &y) {
+                (Bytes(a), Bytes(b)) => {
+                    let len = a.len().saturating_add(b.len());
+                    limited(len, MAX)?;
+                    if a.is_empty() {
+                        return Ok(y);
+                    }
+                    if b.is_empty() {
+                        return Ok(x);
+                    }
+                    self.charge(len)?;
+                    return Ok(Bytes([&a[..], &b[..]].concat().into()));
+                }
                 (S(a), S(b)) => {
                     limited(a.len() + b.len(), MAX)?;
                     self.charge(a.len() + b.len())?;
@@ -974,11 +986,21 @@ impl Vm<'_> {
             }
         }
         if op == "*" {
-            let (a, b) = if matches!(x, I(_)) {
+            let (a, b) = if matches!(x, I(_) | B(_)) {
                 (&y, &x)
             } else {
                 (&x, &y)
             };
+            if let Bytes(bytes) = a {
+                let count = b.int()?.max(0) as usize;
+                if bytes.is_empty() || count == 1 {
+                    return Ok(a.clone());
+                }
+                let size = bytes.len().saturating_mul(count);
+                limited(size, MAX)?;
+                self.charge(size)?;
+                return Ok(Bytes(bytes.repeat(count).into()));
+            }
             if let S(s) = a {
                 let n = b.int()?.max(0) as usize;
                 limited(n, MAX)?;

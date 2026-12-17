@@ -1044,3 +1044,25 @@ print(sum(range(1,10,2)))
         );
     }
 }
+
+#[test]
+fn binary_blocks_respect_allocation_and_workspace_limits() {
+    let r = ok(run(r#"block=b'ab'
+print(len(3*block+block*True),len(block*(-3)),len(b''*9000000))
+with open('blocks','wb') as f:
+    f.write(block*3+b'cd')
+"#));
+    assert_eq!(r.stdout, b"8 0 0\n");
+    assert_eq!(r.writes["/work/blocks"].data, b"abababcd");
+    let bad = run("print(b'abc' * 9223372036854775807)");
+    assert!(bad.stderr.starts_with(b"MemoryError"));
+    let bad = run("print(b'abc' + 'def')");
+    assert!(bad.stderr.starts_with(b"TypeError"));
+    let full = run(
+        "with open('blocks','wb') as f:\n    for i in range(33):\n        f.write(b'0'*65536)\n",
+    );
+    assert_eq!(full.status, 1);
+    assert!(full.stderr.starts_with(b"MemoryError"));
+    assert_eq!(full.writes["/work/blocks"].data.len(), MAX);
+    assert!(full.writes["/work/blocks"].data.iter().all(|&v| v == b'0'));
+}
