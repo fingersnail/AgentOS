@@ -7,6 +7,39 @@ use sha2::{Digest, Sha256};
 
 const MAX_CALLS: usize = 256;
 
+// The worker's timer and cancellation predicate borrow the workspace
+// throughout make. Buffer just the ordered events until those borrows end.
+#[derive(Default)]
+pub(super) struct Recipes {
+    events: Vec<wagent_native_build::RecipeEvent>,
+    overflow: bool,
+}
+
+impl Recipes {
+    pub fn record(&mut self, event: wagent_native_build::RecipeEvent) {
+        if self.events.len() < 2 * MAX_CALLS {
+            self.events.push(event);
+        } else {
+            self.overflow = true;
+        }
+    }
+    pub fn append(self, log: &mut DispatchLog) {
+        use wagent_native_build::RecipeEvent::*;
+        for event in self.events {
+            match event {
+                Enter(name) => {
+                    log.enter();
+                    log.resolve(name, "build");
+                }
+                Return(status) => log.finish(status),
+            }
+        }
+        if self.overflow {
+            log.incomplete();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Call {
     id: usize,
@@ -109,6 +142,25 @@ mod tests {
             panic!("unexpected suspension")
         };
         fs.log.take().unwrap().close(output.status)
+    }
+
+    #[test]
+    fn scheduled_make_children_preserve_ignored_errors_and_omit_unselected_rules() {
+        let detail = capture(
+            "cat >Makefile <<'EOF'\nall:\n\t-@false\n\t@echo private\nother:\n\t@true\nEOF\nmake all",
+        );
+        let events = detail["events"].as_array().unwrap();
+        let names = events
+            .iter()
+            .filter_map(|e| e["tool"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["bash", "cat", "make", "false", "echo"], "{detail}");
+        assert_eq!(events[4]["parent"], events[3]["id"]);
+        assert_eq!(events[4]["route"], "build");
+        assert_eq!(events[5]["status"], 1);
+        assert_eq!(events[8]["status"], 0);
+        assert_eq!(detail["complete"], true);
+        assert!(!detail.to_string().contains("private"));
     }
 
     #[test]

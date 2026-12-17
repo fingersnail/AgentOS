@@ -314,3 +314,8 @@ An unresolved command has no route. Missing returns and statuses 126 and
 stacks and untracked background work incomplete. The worker publishes its
 result and cancels the alarm before serializing the log. Auditing is opt-in
 and does not extend deadlines or grant filesystem access.
+
+For native make, selected recipe commands are nested under the actual
+make call. A bounded callback collects their tool names and statuses after
+variable expansion and before make handles an ignored error. Dry runs and
+rules outside the requested dependency graph generate no child calls.

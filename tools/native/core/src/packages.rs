@@ -445,6 +445,8 @@ impl Context<'_> {
                 return Err("build dependency limit".into());
             }
         }
+        let mut recipes = (build && name == "make" && self.fs.dispatch_log().is_some())
+            .then(audit::Recipes::default);
         let cancel = || self.fs.cancelled() || self.fs.interrupted();
         if cancel() {
             return Ok(Some(Output::error(130, "cancelled")));
@@ -456,12 +458,24 @@ impl Context<'_> {
             timer: self.fs.timer(),
         };
         let result = match owner {
-            Package::Build => wagent_native_build::invoke_native(req, capabilities),
+            Package::Build => match &mut recipes {
+                Some(log) => {
+                    wagent_native_build::invoke_native_with_audit(req, capabilities, &mut |e| {
+                        log.record(e)
+                    })
+                }
+                None => wagent_native_build::invoke_native(req, capabilities),
+            },
             Package::Data => wagent_native_data::invoke_native(req, capabilities),
             Package::Language => wagent_native_language::invoke_native(req, capabilities),
             #[cfg(test)]
             Package::Test(invoke) => Some(invoke(req)),
         };
+        if let Some(recipes) = recipes
+            && let Some(log) = self.fs.dispatch_log()
+        {
+            recipes.append(log);
+        }
         result.map(|r| self.apply(r)).transpose()
     }
 
