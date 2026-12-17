@@ -493,3 +493,44 @@ fn an_idle_keep_alive_releases_a_full_http_slot_on_its_deadline() {
     assert_eq!(server.count.load(Ordering::Acquire), 0);
     assert_eq!(server.accept().unwrap().unwrap().request.target, "/later");
 }
+
+#[test]
+fn websocket_short_writes_cross_tcp_ring_without_losing_frames() {
+    let wire = wire(b"");
+    wire.lock().unwrap().waiters = Some(Vec::new());
+    let mut socket = ws::Socket::new(Peer {
+        socket: Box::new(Socket(wire.clone())),
+        buffered: vec![],
+        count: Arc::new(AtomicUsize::new(1)),
+        released: Arc::new(|| {}),
+    });
+    // 64 frames including their headers occupy exactly 64 KiB. The wire
+    // alternates Busy with five-byte writes, including mid-frame stalls.
+    let frames: Vec<_> = (0..128u8)
+        .map(|i| SocketMessage::Binary(vec![i; 1020]))
+        .collect();
+    let fired = Arc::new(AtomicUsize::new(0));
+    for (i, msg) in frames.iter().enumerate() {
+        let mut stalls = 0;
+        while let Err(err) = socket.send(msg) {
+            assert_eq!(err, Error::Busy);
+            stalls += 1;
+            assert!(stalls < 512);
+            let flag = fired.clone();
+            assert!(socket.notify_ready(Box::new(move || {
+                flag.fetch_add(1, Ordering::Relaxed);
+            })));
+            let (interest, wake) = wire.lock().unwrap().waiters.as_mut().unwrap().pop().unwrap();
+            assert_eq!(interest, Interest::Write);
+            wake();
+            assert_eq!(fired.swap(0, Ordering::Relaxed), 1);
+        }
+        assert_eq!(wire.lock().unwrap().output.len(), (i + 1) * 1024);
+    }
+    let output = &wire.lock().unwrap().output;
+    for (data, expected) in output.chunks_exact(1024).zip(frames) {
+        let (frame, used) = Frame::decode(data, Sender::Server, 1024).unwrap().unwrap();
+        assert_eq!((frame.opcode, frame.fin, used), (Opcode::Binary, true, 1024));
+        assert_eq!(SocketMessage::Binary(frame.payload), expected);
+    }
+}

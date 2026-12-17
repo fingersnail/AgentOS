@@ -1,6 +1,6 @@
 use super::{Arc, Attribute, Counters, ExchangeObserver, Locked, ModelError, Value, Vec, attr};
 use agent_base::sync::ThreadLock;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use iface_http::{IdleLimits, TransferFailure};
 
 /// Send completion belongs to a single attempt, including when tracing is off.
@@ -11,6 +11,9 @@ pub(super) struct RequestObserver {
     interval: Option<Arc<iface_model::RequestInterval>>,
     sent: AtomicBool,
     received: AtomicBool,
+    encoded: AtomicU64,
+    connection: AtomicU8,
+    read_bytes: AtomicU64,
     transfer: ThreadLock<(Option<u64>, Option<TransferFailure>)>,
 }
 
@@ -26,6 +29,9 @@ impl RequestObserver {
             shared,
             sent: AtomicBool::new(false),
             received: AtomicBool::new(false),
+            encoded: AtomicU64::new(0),
+            connection: AtomicU8::new(0),
+            read_bytes: AtomicU64::new(0),
             transfer: ThreadLock::new((None, None)),
         }
     }
@@ -89,6 +95,23 @@ impl super::Job {
             fields.push(attr("request_bytes_written", n));
         }
         if let Some(observer) = &self.observation {
+            // Local write completion does not imply peer receipt. Distinguish
+            // no read, truncated response and partial upload on this attempt.
+            let encoded = observer.encoded.load(Ordering::Relaxed);
+            if encoded != 0 {
+                fields.push(attr("request_bytes_expected", encoded));
+                fields.push(attr(
+                    "response_bytes_read",
+                    observer.read_bytes.load(Ordering::Relaxed),
+                ));
+            }
+            let connection = observer.connection.load(Ordering::Relaxed);
+            if connection != 0 {
+                fields.push(Attribute {
+                    name: "connection_reused".into(),
+                    value: Value::Bool(connection == 1),
+                });
+            }
             fields.push(Attribute {
                 name: "request_sent".into(),
                 value: Value::Bool(observer.sent.load(Ordering::Acquire)),
@@ -141,6 +164,18 @@ impl ExchangeObserver for RequestObserver {
         self.stage_id.is_some() && !self.received.load(Ordering::Relaxed)
     }
     fn timing(&self, phase: &'static str, a: u64, b: u64) {
+        // These counters are private to a single HTTP attempt. Export them
+        // only on retries and failures, even when timing capture is disabled.
+        match phase {
+            "http.encoded" => self.encoded.store(a, Ordering::Relaxed),
+            "http.connection" => self
+                .connection
+                .store(if a == 0 { 1 } else { 2 }, Ordering::Relaxed),
+            "http.received" => {
+                self.read_bytes.fetch_add(a, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         self.shared.timing(phase, a, b);
         let Some(id) = self.stage_id else { return };
         match phase {

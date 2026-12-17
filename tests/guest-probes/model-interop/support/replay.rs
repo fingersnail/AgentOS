@@ -6,6 +6,7 @@ use iface_tcp::{Connection, Endpoint, Listener, Tcp, TcpError};
 enum Fault {
     Dial,
     Prefix,
+    PartialTimeout,
     RateLimit,
     Rejected,
     LostReply,
@@ -100,6 +101,14 @@ impl Connection for Socket {
             }
             return Err(TcpError::Reset);
         }
+        if matches!(self.fault, Some(Fault::PartialTimeout)) {
+            let count = src.len().min(256468usize.saturating_sub(bytes.len()));
+            if count == 0 {
+                return Err(TcpError::TimedOut);
+            }
+            bytes.extend_from_slice(&src[..count]);
+            return Ok(count);
+        }
         bytes.extend_from_slice(src);
         Ok(src.len())
     }
@@ -166,6 +175,9 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         sched = sched.on_publication(Arc::new(|_| {}));
     }
     let mut req = sys.request(7);
+    if matches!(fault, Fault::PartialTimeout | Fault::LostReply) {
+        req.model = "m".repeat(275_000);
+    }
     let id = match call {
         Call::WithTools => {
             req.tools.push(Tool {
@@ -218,10 +230,28 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
     assert_eq!(complete, 1 + rejected, "{fault:?}: complete POSTs");
     assert_eq!(sched.counters().model_io_requests, complete as u64);
     let retries: Vec<_> = events.iter().filter(|e| e.kind == MODEL_RETRY).collect();
-    let reconnect = matches!(fault, Fault::Dial | Fault::Prefix | Fault::RateLimit);
+    let reconnect = matches!(
+        fault,
+        Fault::Dial | Fault::Prefix | Fault::PartialTimeout | Fault::RateLimit
+    );
     assert_eq!(retries.len(), usize::from(reconnect), "{fault:?}");
     assert_eq!(attempts.len(), 1 + retries.len());
     if reconnect {
+        if matches!(fault, Fault::PartialTimeout) {
+            assert_eq!(text_field(retries[0], "retry_reason"), Some("timeout"));
+            assert_eq!(attempts[0].len(), 256468);
+        }
+        if matches!(fault, Fault::Prefix | Fault::PartialTimeout) {
+            assert_eq!(
+                field(retries[0], "request_bytes_written"),
+                attempts[0].len() as u64
+            );
+            assert_eq!(
+                field(retries[0], "request_bytes_expected"),
+                attempts[1].len() as u64
+            );
+            assert_eq!(field(retries[0], "response_bytes_read"), 0);
+        }
         assert!(attempts[1].starts_with(&attempts[0]));
         assert!(
             retries[0]
@@ -246,6 +276,24 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         } else {
             assert_eq!(result, Err(ModelError::OutcomeUnknown));
         }
+        assert_eq!(
+            field(failed, "request_bytes_expected"),
+            attempts[0].len() as u64
+        );
+        let received = field(failed, "response_bytes_read");
+        assert_eq!(
+            received == 0,
+            matches!(fault, Fault::LostReply | Fault::Deadline)
+        );
+        if matches!(fault, Fault::Header) {
+            assert_eq!(received, 15);
+        }
+        assert!(
+            failed
+                .attributes
+                .iter()
+                .any(|a| a.name == "connection_reused" && a.value == Value::Bool(false))
+        );
         let reason = match fault {
             Fault::Rejected => "request_rejected",
             Fault::LostReply => "timeout",
@@ -282,7 +330,13 @@ fn rejected_requests_report_status_once_without_publishing_a_model_answer() {
 
 #[test]
 fn reconnect_only_for_incomplete_uploads_or_explicit_rejection() {
-    for fault in [Fault::Dial, Fault::Prefix, Fault::RateLimit, Fault::Late] {
+    for fault in [
+        Fault::Dial,
+        Fault::Prefix,
+        Fault::PartialTimeout,
+        Fault::RateLimit,
+        Fault::Late,
+    ] {
         run(fault, false, Call::WithTools);
     }
 }
@@ -307,4 +361,150 @@ fn a_sent_tool_request_is_never_replayed_on_a_broken_response() {
 #[test]
 fn a_text_decision_is_also_an_agent_turn() {
     run(Fault::Text, false, Call::TextDecision);
+}
+
+// Each connection delivers one readable edge. Once the edge has fired all
+// remaining bytes are already available, even if a poll exhausts its budget.
+#[test]
+fn fragmented_responses_drain_without_another_interrupt() {
+    use iface_tcp::{Interest, ReadyWake};
+    #[derive(Default)]
+    struct Gate {
+        wakes: Mutex<Vec<ReadyWake>>,
+        posts: Mutex<Vec<Vec<u8>>>,
+    }
+    struct Network(Arc<Gate>);
+    struct Fragmented {
+        peer: Endpoint,
+        gate: Arc<Gate>,
+        index: usize,
+        response: Vec<u8>,
+        offset: usize,
+        armed: bool,
+    }
+    impl Tcp for Network {
+        fn listen(&self, _: Endpoint, _: usize) -> Result<Box<dyn Listener>, TcpError> {
+            unreachable!()
+        }
+        fn connect(&self, peer: Endpoint) -> Result<Box<dyn Connection>, TcpError> {
+            let mut posts = self.0.posts.lock().unwrap();
+            let index = posts.len();
+            posts.push(Vec::new());
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{index}\"}},\"finish_reason\":\"stop\"}}]}}\n\n{END}"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            Ok(Box::new(Fragmented {
+                peer,
+                gate: self.0.clone(),
+                index,
+                response: response.into_bytes(),
+                offset: 0,
+                armed: false,
+            }))
+        }
+    }
+    impl Connection for Fragmented {
+        fn peer(&self) -> Endpoint {
+            self.peer
+        }
+        fn close(&mut self) -> Result<(), TcpError> {
+            Ok(())
+        }
+        fn write(&mut self, bytes: &[u8]) -> Result<usize, TcpError> {
+            self.gate.posts.lock().unwrap()[self.index].extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn read(&mut self, dst: &mut [u8]) -> Result<usize, TcpError> {
+            if !self.armed {
+                return Err(TcpError::Busy);
+            }
+            let len = (self.response.len() - self.offset)
+                .min(dst.len())
+                .min(if self.offset == 0 { 80 } else { 3 });
+            dst[..len].copy_from_slice(&self.response[self.offset..self.offset + len]);
+            self.offset += len;
+            Ok(len)
+        }
+        fn notify_ready(&mut self, interest: Interest, wake: ReadyWake) -> bool {
+            assert_eq!(interest, Interest::Read);
+            if self.armed {
+                wake();
+            } else {
+                self.armed = true;
+                self.gate.wakes.lock().unwrap().push(wake);
+            }
+            true
+        }
+    }
+    let sys = System::new();
+    let gate = Arc::new(Gate::default());
+    let sched = sys.with_clock(
+        Arc::new(OpenAiProvider {
+            encoded: Default::default(),
+            client: Arc::new(TcpClient::new(
+                Arc::new(Network(gate.clone())),
+                HostLock::<IdleSockets>::default(),
+            )),
+            contexts: sys.contexts.clone(),
+            target: "http://127.0.0.1/model".into(),
+            headers: vec![],
+            utc: None,
+        }),
+        Policy {
+            in_flight: 128,
+            ..Policy::default()
+        },
+        Arc::new(ManualClock::default()),
+    );
+    let requests: Vec<_> = (0..128)
+        .map(|i| {
+            let req = sys.request(1 + i);
+            (
+                req.caller.clone(),
+                sched.submit_turn(req, SubmitOptions::default()).unwrap(),
+            )
+        })
+        .collect();
+    let drain = || {
+        for _ in 0..5000 {
+            if !sched.poll().unwrap() {
+                return;
+            }
+        }
+        panic!("pump kept polling an idle connection");
+    };
+    drain();
+    let wakes = std::mem::take(&mut *gate.wakes.lock().unwrap());
+    assert_eq!(wakes.len(), 128);
+    let mut wakes = wakes.into_iter();
+    for range in [0..64, 64..128] {
+        for wake in wakes.by_ref().take(64) {
+            wake();
+        }
+        drain();
+        if range.start == 0 {
+            for (caller, id) in &requests[64..] {
+                assert!(sched.take_result(caller, id).is_none());
+            }
+        }
+        for i in range {
+            let (caller, id) = &requests[i];
+            let result = sched
+                .take_result(caller, id)
+                .expect("stalled with readable data")
+                .unwrap();
+            assert!(
+                matches!(result.as_slice(),[Chunk::Text(text),Chunk::Finished(_)] if text==&i.to_string())
+            );
+            assert!(sched.take_result(caller, id).is_none());
+        }
+    }
+    let posts = gate.posts.lock().unwrap();
+    assert_eq!(posts.len(), 128);
+    assert!(posts.iter().all(|post| post.starts_with(b"POST ")
+        && post.windows(5).filter(|w| *w == b"POST ").count() == 1));
 }

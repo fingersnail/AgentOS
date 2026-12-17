@@ -248,8 +248,23 @@ impl Delivery {
         trace: Option<&ProjectionWritten>,
     ) -> Result<(), Error> {
         while let Some(frame) = self.outgoing.front() {
+            let first = !self.started;
             self.started = true;
-            socket.send(&frame.data)?;
+            let sent = socket.send(&frame.data);
+            // Local acceptance is distinct from browser receipt. Record only
+            // the first stall, then completion or failure, never frame data.
+            if agent_base::timing::active()
+                && let Kind::Projection { message, reply: true, .. } = &frame.kind
+                && (first || sent != Err(Error::Busy))
+            {
+                let stage = match sent {
+                    Ok(()) => "gateway.reply_written",
+                    Err(Error::Busy) => "gateway.reply_blocked",
+                    Err(_) => "gateway.reply_error",
+                };
+                agent_base::timing::mark(stage, message.random as u64, connection);
+            }
+            sent?;
             self.started = false;
             self.bytes -= frame.bytes;
             agent_base::timing::mark("gateway.network", 0, 0);

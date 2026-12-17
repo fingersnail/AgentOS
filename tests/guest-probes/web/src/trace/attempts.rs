@@ -29,6 +29,9 @@ struct Publication {
     phase: Option<alloc::string::String>,
     request_bytes_written: Option<u64>,
     request_sent: Option<bool>,
+    request_bytes_expected: Option<u64>,
+    response_bytes_read: Option<u64>,
+    connection_reused: Option<bool>,
 }
 
 // Other carriers can publish a whole burst between replay polls. Keep exactly
@@ -65,6 +68,12 @@ impl ModelPublications {
                 _ => None,
             })
         };
+        let flag = |name: &str| {
+            event.attributes.iter().find_map(|a| match a.value {
+                Value::Bool(value) if a.name == name => Some(value),
+                _ => None,
+            })
+        };
         let record = Publication {
             kind,
             source: event.source.clone(),
@@ -77,10 +86,10 @@ impl ModelPublications {
             failure_reason: text("failure_reason"),
             phase: text("phase"),
             request_bytes_written: number("request_bytes_written"),
-            request_sent: event.attributes.iter().find_map(|a| match a.value {
-                Value::Bool(sent) if a.name == "request_sent" => Some(sent),
-                _ => None,
-            }),
+            request_sent: flag("request_sent"),
+            request_bytes_expected: number("request_bytes_expected"),
+            response_bytes_read: number("response_bytes_read"),
+            connection_reused: flag("connection_reused"),
         };
         self.0.with(|pending| pending.push(record));
     }
@@ -200,6 +209,16 @@ impl Attempts {
             "terminal":!retrying,"counts_as_attempt":new_attempt,
             "segment":segment.map(|(instance,turn,id)|
                 json!({"instance":&*instance,"turn_id":&*turn,"segment_id":&*id}))});
+        record["time_ns"] = e.time_ns.into();
+        if let Some(size) = e.request_bytes_expected {
+            record["request_bytes_expected"] = size.into();
+        }
+        if let Some(size) = e.response_bytes_read {
+            record["response_bytes_read"] = size.into();
+        }
+        if let Some(reused) = e.connection_reused {
+            record["connection_reused"] = reused.into();
+        }
         if let Some(phase) = e.phase {
             record["phase"] = phase.into();
         }
@@ -249,6 +268,9 @@ mod tests {
             phase: Some(phase.into()),
             request_bytes_written: written,
             request_sent: written.map(|_| false),
+            request_bytes_expected: written.map(|_| 32),
+            response_bytes_read: written.map(|_| 0),
+            connection_reused: written.map(|_| true),
         };
         for e in [
             outcome(1, MODEL_FAILED, 0, "queued", "deadline", None),
@@ -268,6 +290,13 @@ mod tests {
         );
         assert_eq!(attempts.completed_requests.len(), 2);
         assert_eq!(attempts.failed_requests.len(), 3);
+        let failure = &attempts.failed_requests[2];
+        assert_eq!(failure["time_ns"], 1);
+        assert_eq!(failure["request_bytes_expected"], 32);
+        assert_eq!(failure["request_bytes_written"], 7);
+        assert_eq!(failure["response_bytes_read"], 0);
+        assert_eq!(failure["connection_reused"], true);
+        assert!(attempts.failed_requests[1].get("connection_reused").is_none());
         for (e, phase) in attempts
             .failed_requests
             .iter()

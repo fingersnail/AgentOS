@@ -103,6 +103,7 @@ impl Provider for OpenAiProvider {
             finish_reason: None,
             done: false,
             ended: false,
+            yielded: false,
         }))
     }
 }
@@ -128,6 +129,7 @@ struct Stream {
     finish_reason: Option<FinishReason>,
     done: bool,
     ended: bool,
+    yielded: bool,
 }
 impl Stream {
     fn delta(&mut self, d: Delta) -> Result<(), ModelError> {
@@ -247,9 +249,16 @@ impl ProviderStream for Stream {
             || self.response.has_buffered_parts()
     }
     fn arm_ready(&mut self, wake: Box<dyn FnOnce() + Send>) -> Option<u64> {
+        // Exhausting our decode budget is a cooperative yield. No transport
+        // wait was registered and the last readable edge may already be spent.
+        if self.yielded {
+            wake();
+            return Some(u64::MAX);
+        }
         self.response.arm_ready(wake)
     }
     fn poll(&mut self) -> Result<Option<Chunk>, ModelError> {
+        self.yielded = false;
         if let Some(chunk) = self.chunks.pop_front() {
             return Ok(Some(chunk));
         }
@@ -310,6 +319,7 @@ impl ProviderStream for Stream {
                 return Ok(Some(chunk));
             }
         }
+        self.yielded = true;
         Ok(None)
     }
 }

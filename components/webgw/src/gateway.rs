@@ -206,6 +206,15 @@ impl GatewaySession for Gateway {
                 ))
             }),
         )?;
+        if let Update::Projection {
+            message, output, kind: iface_display::ProjectionKind::Reply, ..
+        } = update {
+            agent_base::timing::mark(
+                "gateway.reply_broadcast",
+                message.random as u64,
+                output.id.random as u64,
+            );
+        }
         self.peers.retain(|&id, entry| {
             let Peer::Connected(peer) = entry else {
                 return true;

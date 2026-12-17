@@ -680,6 +680,11 @@ impl RunningTurn<'_> {
                 let Some(result) = self.services.model.take_result(&input.caller, id) else {
                     return Ok(step(Continuation::Wait(WaitCondition::Model(id.clone()))));
                 };
+                agent_base::timing::mark(
+                    "turn.model_taken",
+                    id.random as u64,
+                    t.source.random as u64,
+                );
                 if matches!(&result, Err(iface_model::ModelError::OutputLimit))
                     || matches!(&result, Ok(chunks) if matches!(chunks.last(),
                         Some(Chunk::Finished(end)) if end.reason == iface_model::FinishReason::Length))

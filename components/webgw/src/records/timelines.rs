@@ -255,6 +255,12 @@ impl Index {
                     });
                 });
                 if p.kind == ProjectionKind::Reply {
+                    // Join the worker input to its message without reading the projection.
+                    agent_base::timing::mark(
+                        "gateway.reply_recorded",
+                        p.handoff.input.random as u64,
+                        p.handoff.message.random as u64,
+                    );
                     chat.replied.insert(p.handoff.input.clone());
                     if let Some((position, link)) = self.inputs.get(&p.handoff.input)
                         && link == &p.handoff

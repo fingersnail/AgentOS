@@ -3,6 +3,7 @@ use iface_display::ConversationOutputs;
 
 #[derive(Default)]
 struct SocketState {
+    blocked: bool,
     receives: usize,
     registrations: usize,
     wake: Option<ReadyWake>,
@@ -21,7 +22,11 @@ impl WebSocket for Socket {
     }
 
     fn send(&mut self, msg: &SocketMessage) -> Result<(), Error> {
-        self.0.lock().unwrap().output.push(msg.clone());
+        let mut state = self.0.lock().unwrap();
+        if state.blocked {
+            return Err(Error::Busy);
+        }
+        state.output.push(msg.clone());
         Ok(())
     }
 
@@ -138,4 +143,75 @@ fn socket_command_reply_and_upgrade_wake_only_their_owner() {
     assert_eq!(upgrade.counts(), (2, 1));
     assert_eq!(gateway.read_waiters().count(), 3);
     assert_eq!(active.counts(), (4, 3));
+}
+
+#[test]
+fn stalled_browser_at_64_does_not_block_live_delivery_or_snapshot_recovery() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use iface_display::{ConversationRecords, Conversations};
+    let (records, chat, pending) = crate::records::pending_replies(128);
+    let server = Arc::new(Server::default());
+    let mut gateway = Gateway::new(server.clone(), records.clone(), chat.clone());
+    let fast = Socket::default();
+    let slow = Socket::default();
+    let recovering = Socket::default();
+    fast.connect(&server);
+    slow.connect(&server);
+    let drain = |gateway: &mut Gateway| {
+        let ready = Arc::new(AtomicBool::new(false));
+        for _ in 0..80 {
+            gateway.poll_commands(&mut |_| unreachable!()).unwrap();
+            let flag = ready.clone();
+            gateway.notify_ready(Arc::new(move || flag.store(true, Ordering::Release)));
+            if !ready.swap(false, Ordering::AcqRel) {
+                return;
+            }
+        }
+        panic!("gateway did not become idle");
+    };
+    drain(&mut gateway);
+    let initial = fast.0.lock().unwrap().output.len();
+    assert_eq!(initial, 130);
+    let mut replies = Vec::new();
+    for (i, p) in pending.into_iter().enumerate() {
+        if i == 64 {
+            slow.0.lock().unwrap().blocked = true;
+            recovering.connect(&server);
+            gateway.poll_commands(&mut |_| unreachable!()).unwrap();
+        }
+        let update = Update::Projection {
+            message: p.handoff.message.clone(),
+            output: p.content.clone(),
+            kind: p.kind.clone(),
+            text: "reply".into(),
+            displays: vec![],
+        };
+        assert!(records.project_version_once(p.clone()).unwrap());
+        assert!(!records.project_version_once(p).unwrap());
+        gateway.broadcast(&update).unwrap();
+        replies.push(update.socket_message().unwrap());
+    }
+    drain(&mut gateway);
+    assert_eq!(records.history(&chat).unwrap().len(), 128);
+    assert_eq!(&fast.0.lock().unwrap().output[initial..], &replies);
+    {
+        let state = recovering.0.lock().unwrap();
+        let recovered: Vec<_> = state
+            .output
+            .iter()
+            .filter(|m| replies.contains(m))
+            .cloned()
+            .collect();
+        assert_eq!(recovered, replies);
+    }
+    let writable = {
+        let mut state = slow.0.lock().unwrap();
+        assert_eq!(&state.output[initial..], &replies[..64]);
+        state.blocked = false;
+        state.wake.take().unwrap()
+    };
+    writable();
+    drain(&mut gateway);
+    assert_eq!(&slow.0.lock().unwrap().output[initial..], &replies);
+    assert_eq!(gateway.peer_errors(), 0);
 }

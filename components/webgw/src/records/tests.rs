@@ -34,6 +34,23 @@ fn setup() -> System {
 pub(crate) fn mounted_records() -> Arc<WebRecords> {
     Arc::new(setup().records)
 }
+pub(crate) fn pending_replies(count: u128) -> (Arc<WebRecords>, ObjectId, Vec<VersionedProjection>) {
+    let sys = setup();
+    let r = &sys.records;
+    let chat = r.create_conversation().unwrap();
+    let mut pending = Vec::new();
+    for owner in 1..=count {
+        let message = r.message(&chat, "request").unwrap();
+        let link = handoff(&sys, &message, owner);
+        r.handoff(link.clone()).unwrap();
+        pending.push(VersionedProjection {
+            handoff: link,
+            kind: ProjectionKind::Reply,
+            content: r.write_output(None, text("reply")).unwrap(),
+        });
+    }
+    (Arc::new(sys.records), chat, pending)
+}
 fn handoff(sys: &System, message: &ObjectId, owner: u128) -> Handoff {
     let input = sys.contexts.create(SegmentKind::Reference).unwrap();
     sys.contexts

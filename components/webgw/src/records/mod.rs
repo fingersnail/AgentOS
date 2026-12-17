@@ -11,7 +11,7 @@ pub(crate) use timelines::{OriginalRows, WirePosition};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::mounted_records;
+pub(crate) use tests::{mounted_records, pending_replies};
 
 use agent_assembly::Registry;
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
