@@ -21,10 +21,12 @@ use wagent_native_protocol::{valid_mode, valid_path as valid};
 mod array;
 mod binary;
 mod random;
+mod rdf;
 mod tasks;
 
 mod builtins;
 mod codec;
+mod convex;
 mod data;
 mod database;
 mod decimal;

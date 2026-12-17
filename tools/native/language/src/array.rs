@@ -4,8 +4,29 @@ use super::*;
 use crate::builtins::arg;
 use V::*;
 pub(super) const CELLS: usize = MAX / 8 - 128;
+// Arrays never hold Python references. They can be released at the last
+// alias, even inside a long-running numeric loop. Return the exact original
+// charge to the owning VM on its next allocation.
+use core::cell::{Cell, Ref, RefCell};
+#[derive(Debug)]
+pub(crate) struct Buffer {
+    pub array: RefCell<Array>,
+    cost: usize,
+    released: Rc<Cell<usize>>,
+}
+impl PartialEq for Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other)
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.released.set(self.released.get() + self.cost)
+    }
+}
+#[derive(Debug)]
 pub(crate) struct Array {
-    cols: Option<usize>,
+    pub(crate) cols: Option<usize>,
     pub data: Vec<f64>,
 }
 fn length(n: i64) -> R<usize> {
@@ -134,40 +155,43 @@ fn solve(a: &Array, b: &Array) -> R<Vec<f64>> {
     Ok(rhs)
 }
 impl Vm<'_> {
-    pub fn array(&self, x: &V) -> Option<&Array> {
-        if let Obj(i) = x
-            && let Object::Array(a) = &self.arena[*i]
-        {
-            Some(a)
+    pub fn array<'v>(&self, x: &'v V) -> Option<Ref<'v, Array>> {
+        if let Numeric(a) = x {
+            Some(a.array.borrow())
         } else {
             None
         }
     }
-    fn dense(&mut self, cols: Option<usize>, v: Vec<f64>) -> R<V> {
+    pub(crate) fn dense(&mut self, cols: Option<usize>, v: Vec<f64>) -> R<V> {
         limited(v.len(), CELLS)?;
-        self.charge(v.len() * 8)?;
-        self.alloc(Object::Array(Array { cols, data: v }))
+        let cost = v.capacity() * 8 + 128 + 2 * core::mem::size_of::<V>();
+        self.charge(cost)?;
+        Ok(Numeric(Rc::new(Buffer {
+            array: RefCell::new(Array { cols, data: v }),
+            cost,
+            released: self.reclaimed.clone(),
+        })))
     }
-    fn arr(&self, x: &V) -> R<&Array> {
+    fn arr<'v>(&self, x: &'v V) -> R<Ref<'v, Array>> {
         self.array(x).ok_or("TypeError: expected ndarray".into())
     }
     pub fn array_bin(&mut self, op: &str, x: &V, y: &V) -> R<V> {
         let a = self.array(x);
         let b = self.array(y);
-        if let (Some(a), Some(b)) = (a, b)
+        if let (Some(a), Some(b)) = (&a, &b)
             && (a.cols != b.cols || a.data.len() != b.data.len())
         {
             return Err("ValueError: shape mismatch".into());
         }
-        let arr = a.or(b).ok_or("TypeError")?;
+        let arr = a.as_ref().or(b.as_ref()).ok_or("TypeError")?;
         let l = if a.is_none() { x.num()? } else { 0. };
         let r = if b.is_none() { y.num()? } else { 0. };
         // An iterator over Result values hides its length from collect.
         // Allocate once for the exact shape, including on bump allocators.
         let mut data = Vec::with_capacity(arr.data.len());
         for j in 0..arr.data.len() {
-            let p = a.map_or(l, |a| a.data[j]);
-            let q = b.map_or(r, |b| b.data[j]);
+            let p = a.as_ref().map_or(l, |a| a.data[j]);
+            let q = b.as_ref().map_or(r, |b| b.data[j]);
             data.push(match op {
                 "+" => p + q,
                 "-" => p - q,
@@ -349,7 +373,7 @@ impl Vm<'_> {
                 }
             }
             "numpy.linalg.solve" if args.len() == 2 => {
-                self.dense(None, solve(self.arr(x)?, self.arr(arg(&args, 1)?)?)?)
+                self.dense(None, solve(&*self.arr(x)?, &*self.arr(arg(&args, 1)?)?)?)
             }
             "numpy.linalg.norm" => {
                 let arr = self.arr(x)?;

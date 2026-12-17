@@ -5,6 +5,7 @@ use syntax::{Block, E, Ex, Stmt};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
+    Numeric(Rc<array::Buffer>),
     Stamp(crate::data::Date),
     Delta(i64),
     Nil,
@@ -70,6 +71,7 @@ pub(crate) struct Func {
 }
 pub(crate) enum Object {
     CsvWriter(V, char),
+    Until(Option<Box<(V, V)>>),
     Iter(Vec<V>, core::cell::Cell<usize>),
     Enumerate(Option<tasks::Values>, Option<i64>),
     Hash(Box<sha2::Sha256>),
@@ -81,13 +83,16 @@ pub(crate) enum Object {
     Grid(crate::grid::Tensor),
     Picture(crate::picture::Picture),
     Data(crate::data::Data),
-    Array(crate::array::Array),
+
     Seq(char, Vec<V>),
     Map(Vec<(V, V)>),
     Function(Func),
     Class(String, usize),
     Instance(usize, Kw),
+    Graph(Box<rdf::Store>),
+    TermValue(Box<rdf::Term>),
     Signature(String),
+    Symbol(Box<convex::Node>),
     Generator(Option<Box<tasks::Task>>, bool),
     Deque(alloc::collections::VecDeque<V>),
     File {
@@ -128,6 +133,7 @@ pub(crate) struct Vm<'a> {
     pub left: usize,
     pub depth: usize,
     pub budget: usize,
+    pub reclaimed: Rc<core::cell::Cell<usize>>,
     pub interrupted: bool,
     console_echo: bool,
     pub cancelled: &'a dyn Fn() -> bool,
@@ -167,6 +173,7 @@ impl<'a> Vm<'a> {
             left: 5_000_000,
             depth: 0,
             budget: 32 * MAX,
+            reclaimed: Default::default(),
         }
     }
     pub(super) fn interrupt(&mut self) -> String {
@@ -185,6 +192,7 @@ impl<'a> Vm<'a> {
         Ok(())
     }
     pub fn charge(&mut self, n: usize) -> R<()> {
+        self.budget += self.reclaimed.replace(0);
         self.budget = self
             .budget
             .checked_sub(n)

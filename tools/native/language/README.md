@@ -37,6 +37,25 @@ is safe Rust with no_std and alloc. No program stream is generated.
   heapq provides heapify, heappush and heappop on lists. enumerate retains
   iterator state and allocates result pairs only when the loop can keep
   them. Tuple dictionary keys use element equality across calls.
+* The cell VM supports set union and lazy iter(callable, sentinel).
+  A binary separator can join byte chunks from these iterators.
+  Numeric vectors share mutations between aliases and release their storage
+  on the last reference. Object identity checks never invoke vector math.
+* The native cvxpy subset minimizes a strictly convex diagonal quadratic
+  with optional linear and nonnegative quartic terms and one squared dot
+  product. It accepts a single real vector (up to 4096 elements), scalar
+  bounds and an optional sum equality. Variable, multiply, sum, power,
+  square, sum_squares, Minimize and Problem build the expression graph.
+  A bounded dual Newton solve checks residuals before returning a result.
+  Other cones, multi-variable models and external solver choices are
+  unsupported. Failure to certify a solution raises an error.
+* rdflib.Graph parses UTF-8 Turtle files from the supplied workspace.
+  SELECT uses the graph's prefixes or explicit PREFIX declarations,
+  basic triple patterns, repeated variables, DISTINCT and
+  FILTER(CONTAINS(STR(?variable), "text")). The subset accepts IRIs and
+  quoted strings with optional language or datatype. Graphs and joins
+  each admit at most 8192 rows. It does not implement remote queries,
+  inference, OPTIONAL, sorting or arbitrary filter expressions.
 * Native math and numpy subsets provide dense one- and two-dimensional f64
   arrays, scalar arithmetic, elementary functions, reductions, vector slice
   fills, Euclidean and vector infinity norms, square systems via pivoted

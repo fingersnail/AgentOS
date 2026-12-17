@@ -10,6 +10,7 @@ fn exported(module: &str, name: &str) -> bool {
         "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
         "collections" => "defaultdict deque",
         "collections.abc" => "Awaitable Callable Iterable Iterator Mapping Sequence",
+        "cvxpy" => "Variable multiply sum sum_squares square power Minimize Problem",
         "csv" => "DictReader reader writer",
         "datetime" => "date datetime timedelta timezone",
         "decimal" => "Decimal",
@@ -34,6 +35,7 @@ fn exported(module: &str, name: &str) -> bool {
         "heapq" => "heapify heappop heappush",
         "pyarrow" => "Table bool_ field float64 int64 schema string",
         "pyarrow.parquet" => "ParquetFile read_table write_table",
+        "rdflib" => "Graph",
         "random" => "choice getrandbits randint random randrange seed",
         "re" => "compile error findall fullmatch match search",
         "shutil" => "rmtree",
@@ -124,7 +126,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Bytes(_) => "bytes",
         Obj(i) => match &vm.arena[*i] {
             CsvWriter(..) => "writer",
-            Iter(..) => "iterator",
+            Iter(..) | Until(..) => "iterator",
             Enumerate(..) => "enumerate",
             Deque(_) => "deque",
             Generator(..) => "generator",
@@ -136,7 +138,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Picture(_) => "Image",
             Async(_) => "awaitable",
             Data(t) => t.name(),
-            Array(_) | Grid(_) => "ndarray",
+            Grid(_) => "ndarray",
             Seq('(', _) => "tuple",
             Seq('s', _) => "set",
             Seq(..) => "list",
@@ -147,10 +149,14 @@ fn typename(vm: &Vm, x: &V) -> String {
                 Class(name, _) => return name.clone(),
                 _ => unreachable!(),
             },
+            Graph(_) => "Graph",
+            TermValue(t) => t.name(),
             Signature(_) => "Signature",
+            Symbol(s) => s.name(),
             File { .. } => "TextIOWrapper",
         },
         Exc(e) => e.split(':').next().unwrap(),
+        Numeric(_) => "ndarray",
         Module(_) => "module",
         Builtin(_) => "type",
         Method(..) | Bound(..) => "method",
@@ -225,7 +231,7 @@ impl Vm<'_> {
     }
     // Tuple keys compare by element value, even when built in different
     // calls. Cloning the entire container on each lookup costs O(n) space.
-    fn equal(&self, x: &V, y: &V, depth: usize) -> R<bool> {
+    pub(crate) fn equal(&self, x: &V, y: &V, depth: usize) -> R<bool> {
         if x == y {
             return Ok(true);
         }
@@ -234,6 +240,7 @@ impl Vm<'_> {
         }
         Ok(match (x, y) {
             (Obj(a), Obj(b)) => match (&self.arena[*a], &self.arena[*b]) {
+                (TermValue(u), TermValue(v)) => u == v,
                 (Map(u), Map(v)) if u.len() == v.len() => {
                     // JSON keys are strings. Index them once so that reversed
                     // insertion order need not turn into a quadratic scan.
@@ -323,6 +330,8 @@ impl Vm<'_> {
                 | "base64"
                 | "csv"
                 | "datetime"
+                | "rdflib"
+                | "cvxpy"
                 | "pandas"
                 | "numpy"
                 | "numpy.linalg"
@@ -362,6 +371,7 @@ impl Vm<'_> {
             return Err("RecursionError: display".into());
         }
         Ok(match v {
+            Numeric(_) => return Err("NotImplementedError: ndarray display".into()),
             Delta(v) => {
                 let days = v.div_euclid(86400);
                 let s = v.rem_euclid(86400);
@@ -421,6 +431,7 @@ impl Vm<'_> {
             }
             Obj(i) => {
                 let (l, r, pairs) = match &self.arena[*i] {
+                    TermValue(t) => return t.show(self, repr),
                     Grid(g) => return g.display(),
                     Data(crate::data::Data::ParquetSchema(layout)) => return layout.render(),
                     Data(crate::data::Data::Schema(fields)) => {
@@ -499,6 +510,9 @@ impl Vm<'_> {
         Err(format!("NotImplementedError: format {fmt}"))
     }
     pub fn items(&self, v: &V) -> R<Vec<V>> {
+        if let Some(a) = self.array(v) {
+            return a.values();
+        }
         match v {
             Obj(i) => match &self.arena[*i] {
                 File {
@@ -530,7 +544,7 @@ impl Vm<'_> {
                 Iter(xs, pos) => return Ok(xs[pos.replace(xs.len())..].to_vec()),
                 Data(t) => return t.values(),
                 Grid(g) => return g.items(),
-                Array(a) => return a.values(),
+
                 Seq(_, a) => return Ok(a.clone()),
                 Deque(a) => return Ok(a.iter().cloned().collect()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
@@ -588,6 +602,9 @@ impl Vm<'_> {
     }
 
     pub fn put(&mut self, v: V, k: V, x: V) -> R<()> {
+        if let Numeric(b) = &v {
+            return b.array.borrow_mut().set(k, x);
+        }
         let i = v.id()?;
         let slot = if let Map(p) = &self.arena[i] {
             let slot = self.key_position(p, &k)?;
@@ -600,7 +617,7 @@ impl Vm<'_> {
         };
         match &mut self.arena[i] {
             Data(_) => return self.set_column(i, k, x),
-            Array(arr) => return arr.set(k, x),
+
             Seq('[', a) => {
                 let j = idx(k.int()?, a.len())?;
                 a[j] = x
@@ -631,9 +648,7 @@ impl Vm<'_> {
         {
             return self.data_get(i, k);
         }
-        if let Obj(i) = v
-            && let Array(a) = &self.arena[i]
-        {
+        if let Some(a) = self.array(&v) {
             return a.at(k);
         }
         if let Obj(i) = v
@@ -768,6 +783,28 @@ impl Vm<'_> {
         Ok(S(s.into()))
     }
     pub fn bin(&mut self, op: &str, x: V, y: V) -> R<V> {
+        // Identity never invokes an operand's element-wise arithmetic.
+        if matches!(op, "is" | "is not") {
+            return Ok(B((x == y) ^ (op == "is not")));
+        }
+        if op == "|"
+            && let (Obj(i), Obj(j)) = (&x, &y)
+            && let (Seq('s', a), Seq('s', b)) = (&self.arena[*i], &self.arena[*j])
+        {
+            let mut out = a.clone();
+            let rhs = b.clone();
+            for v in rhs {
+                self.tick()?;
+                if !self.contains(&out, &v)? {
+                    limited(out.len() + 1, ITEMS)?;
+                    out.push(v);
+                }
+            }
+            return self.alloc(Seq('s', out));
+        }
+        if self.symbolic(&x) || self.symbolic(&y) {
+            return self.convex_bin(op, &x, &y);
+        }
         if matches!(op, "<" | ">" | "==" | "!=") {
             let (left, right, method) = match op {
                 "<" => (&x, &y, "__lt__"),
@@ -844,18 +881,15 @@ impl Vm<'_> {
                 return self.bin(op, F(x.num()?), F(y.num()?));
             }
         }
-        if matches!(op, "==" | "!=" | "is" | "is not") {
-            let same = if op.starts_with("is") {
-                x == y
-            } else {
-                self.equal(&x, &y, 0)?
-            };
-            return Ok(B(same ^ matches!(op, "!=" | "is not")));
+        if matches!(op, "==" | "!=") {
+            return Ok(B(self.equal(&x, &y, 0)? ^ (op == "!=")));
         }
         if matches!(op, "in" | "not in") {
             let yes = if let Obj(id) = y
-                && matches!(self.arena[id], Generator(..) | Iter(..) | Enumerate(..))
-            {
+                && matches!(
+                    self.arena[id],
+                    Generator(..) | Iter(..) | Until(_) | Enumerate(..)
+                ) {
                 let mut values = self.iter_values(&y)?;
                 let mut found = false;
                 while let Some(v) = values.advance(self)? {
@@ -978,6 +1012,16 @@ impl Vm<'_> {
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
         if let Obj(i) = v
+            && let Symbol(s) = &self.arena[i]
+        {
+            return match (&**s, name) {
+                (convex::Node::Variable(_, x), "value") => Ok(x.clone().unwrap_or(Nil)),
+                (convex::Node::Problem { value, .. }, "value") => Ok(value.map_or(Nil, F)),
+                (convex::Node::Problem { .. }, "solve") => Ok(Method(Box::new(v), name.into())),
+                _ => Err(format!("AttributeError: {name}")),
+            };
+        }
+        if let Obj(i) = v
             && matches!(self.arena[i], Class(..) | Instance(..))
         {
             return self.class_attr(i, name);
@@ -1065,9 +1109,11 @@ impl Vm<'_> {
                     return Err("NotImplementedError: native SQLite engine version".into());
                 }
                 "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
-                "pandas.__version__" | "pyarrow.__version__" | "numpy.__version__" => {
-                    V::text("native-subset")
-                }
+                "rdflib.__version__"
+                | "cvxpy.__version__"
+                | "pandas.__version__"
+                | "pyarrow.__version__"
+                | "numpy.__version__" => V::text("native-subset"),
                 "numpy.inf" => F(f64::INFINITY),
                 "numpy.float64" | "numpy.ndarray" => Builtin(n),
                 "math.pi" => F(core::f64::consts::PI),
@@ -1204,6 +1250,11 @@ impl Vm<'_> {
         })
     }
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        if matches!(v, Numeric(_)) {
+            let mut args = a;
+            args.insert(0, v);
+            return self.numpy(&format!("numpy.{n}"), args, kw);
+        }
         if let Path(s) = &v {
             return self.path_method(s, n, a, kw);
         }
@@ -1305,8 +1356,12 @@ impl Vm<'_> {
                 Picture(_) => return self.pic_method(*i, n, a, kw),
                 Async(_) if kw.is_empty() => return self.async_method(*i, n, a),
                 Async(_) => return Err("TypeError: unexpected keyword argument".into()),
+                Symbol(_) if n == "solve" && a.is_empty() && kw.is_empty() => {
+                    return self.optimize(*i);
+                }
+                Graph(_) => return self.graph_method(*i, n, a, kw),
                 Data(_) => return self.data_method(*i, n, a, kw),
-                Array(_) | Grid(_) => {
+                Grid(_) => {
                     return self.numpy(
                         &format!("numpy.{n}"),
                         [&[v.clone()][..], &a[..]].concat(),
@@ -1606,6 +1661,24 @@ impl Vm<'_> {
             Bytes(b) if n == "find" && (1..=3).contains(&a.len()) && kw.is_empty() => {
                 return binary::find(b, &a);
             }
+            Bytes(b) if n == "join" && a.len() == 1 && kw.is_empty() => {
+                let mut source = self.iter_values(x()?)?;
+                let mut out = Vec::new();
+                let mut first = true;
+                while let Some(part) = source.advance(self)? {
+                    self.tick()?;
+                    let Bytes(bytes) = part else {
+                        return Err("TypeError: expected bytes".into());
+                    };
+                    if !first {
+                        push(&mut out, b)?
+                    }
+                    first = false;
+                    push(&mut out, &bytes)?;
+                }
+                self.charge(out.len())?;
+                return Ok(Bytes(out.into()));
+            }
             Bytes(b) if n == "hex" && a.is_empty() => return Ok(V::text(crate::hashing::hex(b)?)),
             Bytes(b) if n == "decode" => return Ok(V::text(source_text(b)?)),
             _ => {}
@@ -1630,6 +1703,8 @@ impl Vm<'_> {
             "struct" | "binascii" if kw.is_empty() => return self.binary_struct(n, &a),
             "re" => return self.re_call(n, a, kw),
             "hashlib" => return self.hash_call(n, a, kw),
+            "rdflib" => return self.graph_call(n, a, kw),
+            "cvxpy" => return self.convex_call(n, a, kw),
             "sqlite3" => return self.connect(n, a, kw),
             "PIL" => return self.picture(n, a, kw),
             "os" if matches!(n, "os.getpid" | "os.kill") => return self.async_call(n, a, kw),
@@ -1680,9 +1755,20 @@ impl Vm<'_> {
                 Decimal(decimal::Number::parse(a.first().unwrap_or(&I(0)))?)
             }
             "fractions.Fraction" => return numbers::construct(&a),
+            "iter" if a.len() == 2 => {
+                if !matches!(&a[0], Builtin(_) | Method(..) | Bound(..))
+                    && !matches!(a[0],Obj(i) if matches!(self.arena[i],Function(_)|Class(..)))
+                {
+                    return Err("TypeError: iter(v, w) requires a callable".into());
+                }
+                self.alloc(Until(Some(Box::new((a[0].clone(), a[1].clone())))))?
+            }
             "iter" if a.len() == 1 => {
                 if let Obj(i) = x()?
-                    && matches!(self.arena[*i], Iter(..) | Generator(..) | Enumerate(..))
+                    && matches!(
+                        self.arena[*i],
+                        Until(_) | Iter(..) | Generator(..) | Enumerate(..)
+                    )
                 {
                     return Ok(x()?.clone());
                 }
@@ -1696,6 +1782,12 @@ impl Vm<'_> {
                         .advance(self)?
                         .or_else(|| a.get(1).cloned())
                         .ok_or_else(|| "StopIteration".into());
+                }
+                if matches!(self.arena[id], Until(_)) {
+                    return self
+                        .until_next(id)?
+                        .or_else(|| a.get(1).cloned())
+                        .ok_or("StopIteration".into());
                 }
                 let Iter(values, pos) = &self.arena[id] else {
                     return Err("TypeError: expected iterator".into());
@@ -1761,12 +1853,13 @@ impl Vm<'_> {
             }
             "len" => I(match x()? {
                 S(s) => s.chars().count(),
+                Numeric(b) => b.array.borrow().len(),
                 Bytes(b) => b.len(),
                 Obj(i) => match &self.arena[*i] {
                     Seq(_, v) => v.len(),
                     Map(v) => v.len(),
                     Deque(v) => v.len(),
-                    Array(a) => a.len(),
+
                     File { .. } | Iter(..) => return Err("TypeError: object has no len()".into()),
                     _ => self.items(&Obj(*i))?.len(),
                 },

@@ -776,6 +776,7 @@ impl Vm<'_> {
 pub(super) enum Values {
     Snapshot(alloc::vec::IntoIter<V>),
     Sequence(usize, usize),
+    Until(usize),
     Suspended(usize),
     Enumerate(usize),
     Iter(usize),
@@ -823,6 +824,7 @@ impl Values {
                 }
                 Ok(x)
             }
+            Self::Until(id) => vm.until_next(*id),
             Self::Suspended(id) => vm.resume_generator(*id, false),
             Self::Enumerate(id) => vm
                 .next_enumerated(*id)?
@@ -855,7 +857,26 @@ impl Vm<'_> {
         Ok(Some((n, x)))
     }
 
+    pub(super) fn until_next(&mut self, id: usize) -> R<Option<V>> {
+        let Object::Until(Some(pair)) = &self.arena[id] else {
+            return Ok(None);
+        };
+        let (f, sentinel) = pair.as_ref().clone();
+        self.tick()?;
+        match self.call(f, vec![], Kw::new()) {
+            Ok(v) if !self.equal(&sentinel, &v, 0)? => return Ok(Some(v)),
+            Err(e) if e.split(':').next() != Some("StopIteration") => return Err(e),
+            _ => {}
+        }
+        self.arena[id] = Object::Until(None);
+        Ok(None)
+    }
     pub(super) fn iter_values(&mut self, v: &V) -> R<Values> {
+        if let Obj(id) = v
+            && matches!(self.arena[*id], Object::Until(_))
+        {
+            return Ok(Values::Until(*id));
+        }
         if let Obj(id) = v
             && matches!(self.arena[*id], Object::Enumerate(..))
         {
@@ -884,7 +905,7 @@ impl Vm<'_> {
         if let Obj(id) = v
             && matches!(
                 self.arena[*id],
-                Object::Generator(..) | Object::Enumerate(..)
+                Object::Generator(..) | Object::Until(..) | Object::Enumerate(..)
             )
         {
             let mut iter = self.iter_values(v)?;

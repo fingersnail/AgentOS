@@ -496,3 +496,106 @@ asyncio.run(main())"#;
     assert_eq!(r.writes["/work/released-2"].data, b"2");
     assert_eq!(r.writes["/work/released-3"].data, b"3");
 }
+
+#[test]
+fn convex_vector_kkt_and_independent_minima() {
+    let r = ok(run(r#"import cvxpy as cp
+import numpy as np
+x=cp.Variable(3)
+p=np.array([2.,3.,4.])
+q=np.array([1.,-2.,1.])
+f=cp.sum(cp.power(x,4))+cp.sum(cp.multiply(p,x)**2)+cp.square(cp.sum(cp.multiply(q,x)))+0.5*cp.sum_squares(x)
+prob=cp.Problem(cp.Minimize(f),[cp.sum(x)==9,x>=0,x<=5])
+assert x.value is None
+v=prob.solve()
+y=x.value.copy()
+grad=4*y**3+2*p**2*y+2*np.dot(q,y)*q+y
+assert abs(np.sum(y)-9)<1e-7
+assert np.max(grad)-np.min(grad)<1e-7
+assert abs(v-(np.sum(y**4)+np.sum((p*y)**2)+np.dot(q,y)**2+0.5*np.sum(y**2)))<1e-7
+z=cp.Variable(2)
+cp.Problem(cp.Minimize(cp.sum_squares(z)),[z>=1.25]).solve()
+print(z.value.tolist())
+u=cp.Variable(2)
+cp.Problem(cp.Minimize(cp.sum_squares(cp.multiply(np.array([1.,2.]),u))),[cp.sum(u)==5,u<=3]).solve()
+assert abs(u.value[0]-3)<1e-9 and abs(u.value[1]-2)<1e-9
+assert x.value[0]==y[0]
+"#));
+    assert_eq!(r.stdout, b"[1.25, 1.25]\n");
+}
+
+#[test]
+fn convex_rejects_infeasible_mixed_and_nonconvex_programs() {
+    for body in [
+        "cp.Problem(cp.Minimize(cp.sum_squares(x)), [x>=2,cp.sum(x)==1]).solve()",
+        "cp.Problem(cp.Minimize(-1*cp.sum_squares(x)),[]).solve()",
+        "cp.Problem(cp.Minimize(cp.sum_squares(x)+cp.sum_squares(y)),[]).solve()",
+        "cp.Problem(cp.Minimize(cp.sum_squares(x)),[y>=1]).solve()",
+        "cp.Problem(cp.Minimize(cp.sum_squares(x)),[]).solve(solver='unavailable')",
+        "cp.Variable(-1)",
+    ] {
+        let r = run(&format!(
+            "import cvxpy as cp\nx=cp.Variable(2)\ny=cp.Variable(2)\n{body}\n"
+        ));
+        assert_eq!(r.status, 1, "{body}");
+        assert!(r.writes.is_empty());
+    }
+}
+
+#[test]
+fn reference_counted_numeric_aliases_and_identity() {
+    let response = ok(run(r#"import numpy as np
+arr=np.ones(2000)
+alias=arr
+other=arr.copy()
+alias[0]=5
+assert arr is alias and alias is not other and arr is not None
+assert other[0]==1 and arr[0]==5
+v=arr
+for i in range(1300):
+    v=(v+1)*0.5+1
+print(v[0],alias[0])"#));
+    assert_eq!(response.stdout, b"3.0 5.0\n");
+}
+#[test]
+fn callable_file_iterators_are_lazy_and_stop_on_sentinel() {
+    let response = ok(run(r#"with open('bin','wb') as f:
+    f.write(b'1234567')
+with open('bin','rb') as f:
+    xs=iter(lambda: f.read(3), b'')
+    assert iter(xs) is xs
+    print(next(xs))
+    print(b':'.join(xs))
+    print(next(xs,None))
+a={(1,2),(3,4)}
+b=a|{(3,4),(4,5)}
+print(len(a),len(b),(4,5) in b)
+"#));
+    assert_eq!(response.stdout, b"b'123'\nb'456:7'\nNone\n2 3 True\n")
+}
+#[test]
+fn turtle_query_joins_filters_and_rdf_term_identity() {
+    let response = ok(run(r#"import rdflib
+g=rdflib.Graph()
+open('g.ttl','w').write('@prefix t: <urn:test:> . t:p a t:A ; t:key t:x, t:y ; t:name "First" . t:x t:tag "one" . t:y t:tag "two" . t:x t:tag "one" . t:y t:same t:y . t:z t:same t:x .')
+g.parse('g.ttl',format='turtle')
+matches=g.query('PREFIX k: <urn:test:> SELECT ?name ?tag WHERE { ?value k:tag ?tag . ?s a k:A ; k:key ?value ; k:name ?name . FILTER(CONTAINS(STR(?tag), "w")) }')
+for row in matches:
+    print(row)
+assert len(g.query('SELECT DISTINCT ?s WHERE { ?s t:key ?v }'))==1
+assert len(g.query('SELECT ?x WHERE { ?x t:same ?x . }'))==1
+assert len(g.query('SELECT ?s WHERE { ?s t:missing ?x . }'))==0
+"#));
+    assert_eq!(
+        response.stdout,
+        b"(rdflib.term.Literal('First'), rdflib.term.Literal('two'))\n"
+    );
+    for script in [
+        "g.query('SELECT ?v WHERE { ?v bad:attr ?value . }')",
+        "g.query('SELECT ?v WHERE { ?v t:x ?value . } ORDER BY ?v')",
+        "g.parse('g', format='json-ld')",
+    ] {
+        let r = run(&format!("import rdflib\ng=rdflib.Graph()\n{script}"));
+        assert_eq!(r.status, 1);
+    }
+}
