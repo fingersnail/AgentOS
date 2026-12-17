@@ -21,7 +21,7 @@ fn independent_sql_workers_have_private_connections_and_stack_budgets() {
     });
 }
 #[test]
-fn sqlite_crosses_the_wire_limit_without_reading_the_whole_file() {
+fn pinned_revisions_for_sql_and_streaming_filters() {
     use alloc::rc::Rc;
     use core::cell::Cell;
     struct Source {
@@ -104,6 +104,64 @@ fn sqlite_crosses_the_wire_limit_without_reading_the_whole_file() {
         &[],
     );
     assert_ne!(denied.status, 0);
+    let source = Rc::get_mut(&mut fs.0).unwrap();
+    source.bytes.fill(b'x');
+    // A split line and a split match across a chunk boundary.
+    source.bytes[..6].copy_from_slice(b"first\n");
+    source.bytes[32766..32773].copy_from_slice(b"needle\n");
+    let size = source.bytes.len();
+    source.count.set(0);
+    let run = |s: &mut Session, f: &mut View, text: &str| {
+        s.run(
+            f,
+            &text
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            &[],
+        )
+    };
+    let size_out = run(&mut session, &mut fs, "wc -c catalog");
+    assert_eq!(size_out.stdout, format!("{size} catalog\n").as_bytes());
+    assert_eq!(fs.0.count.get(), 0);
+    let first = run(&mut session, &mut fs, "grep -q first catalog");
+    assert_eq!(first.status, 0, "{first:?}");
+    assert_eq!(fs.0.count.replace(0), 32768);
+    let split = run(&mut session, &mut fs, "grep -nom1 needle catalog");
+    assert_eq!(split.stdout, b"2:needle\n", "{split:?}");
+    assert_eq!(fs.0.count.replace(0), 65536);
+    assert_eq!(
+        run(&mut session, &mut fs, "wc -l catalog").stdout,
+        b"2 catalog\n"
+    );
+    assert_eq!(fs.0.count.get(), size);
+}
+
+#[test]
+fn programs_and_patterns_do_not_open_unrelated_files() {
+    let out = sh(r#"touch needle 2 key A Z; chmod 000 needle 2 key A Z
+printf 'needle\nsecond\n' | grep -m 2 needle
+printf A | tr A Z
+echo 's/old/new/' > script
+echo old | sed -fscript
+echo '{}' | jq -r --arg key needle '$key'"#);
+    assert_eq!(
+        out["stdout_b64"],
+        B64.encode("needle\nZnew\nneedle\n"),
+        "{out}"
+    );
+    assert_eq!(out["status"], 0, "{out}");
+    assert_ne!(
+        sh("touch secret; chmod 000 secret; grep x secret")["status"],
+        0
+    );
+}
+
+#[test]
+fn interactive_interpreter_keeps_state_on_its_input_pipe() {
+    let out = sh(r#"printf 'x=12\nx+1\n_*2\n' | python3 -iq 2>prompts"#);
+    assert_eq!(out["stdout_b64"], B64.encode("13\n26\n"), "{out}");
+    assert_eq!(out["status"], 0, "{out}");
 }
 #[test]
 fn typed_paths_from_templates_and_dictionaries_are_sparse() {

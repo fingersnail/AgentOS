@@ -4,6 +4,8 @@
 use super::*;
 use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
+mod operands;
+mod pages;
 type Package = fn(&[u8], &dyn Fn() -> bool) -> Option<Vec<u8>>;
 
 struct Database {
@@ -11,7 +13,7 @@ struct Database {
     mode: u16,
     pages: Rc<dyn Pages>,
 }
-fn execute_sql(req: Request, db: Option<Database>) -> Result<Response> {
+fn execute_data(req: Request, db: Option<Database>) -> Result<Response> {
     use wagent_native_data as data;
     // Move the sparse side files into the typed request. In particular
     // there is no wire encoding or second buffer for the database.
@@ -40,7 +42,7 @@ fn execute_sql(req: Request, db: Option<Database>) -> Result<Response> {
     // generator. Independent workers do not contend on a global engine lock.
     let reply = match db {
         Some(d) => data::sql::execute_snapshot(&req, &d.path, d.mode, d.pages),
-        None => data::execute(&req).ok_or("sqlite3: command unavailable")?,
+        None => data::execute(&req).ok_or("data command unavailable")?,
     };
     Ok(Response {
         v: reply.v,
@@ -195,6 +197,17 @@ impl Context<'_> {
         if packages.is_empty() {
             return Ok(None);
         }
+        let name = argv[0].rsplit('/').next().unwrap();
+        let data = executable.is_none() && wagent_native_data::owns(name);
+        let operands = if data {
+            let files = operands::inputs(name, &argv[1..]);
+            if let Some(output) = self.filter_revision(name, &argv[1..], &files)? {
+                return Ok(Some(output));
+            }
+            files
+        } else {
+            argv.iter().map(String::as_str).skip(1).collect()
+        };
         let mut req = Request {
             v: 1,
             argv: argv.to_vec(),
@@ -206,7 +219,6 @@ impl Context<'_> {
         let mut size = stdin.len();
         let mut paths = BTreeSet::new();
         paths.insert(req.cwd.clone());
-        let name = argv[0].rsplit('/').next().unwrap();
         let build = executable.is_none() && wagent_native_build::owns(name);
         let python = executable.is_none() && matches!(name, "python" | "python3");
         let sql = executable.is_none() && name == "sqlite3";
@@ -240,11 +252,11 @@ impl Context<'_> {
             }
             executable.into_iter().collect()
         };
-        for (i, s) in argv.iter().enumerate().skip(1).take_while(|_| !sql) {
-            if python && matches!(argv[i - 1].as_str(), "-c" | "-m") {
+        for (i, s) in operands.into_iter().enumerate() {
+            if python && matches!(argv[i].as_str(), "-c" | "-m") {
                 continue;
             }
-            if s == "-" || s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
+            if s == "-" || !data && s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
             }
             if let Ok(p) = self.path(s) {
@@ -328,8 +340,8 @@ impl Context<'_> {
                     continue;
                 }
             }
-            if sql {
-                let response = execute_sql(req, db)?;
+            if data {
+                let response = execute_data(req, db)?;
                 return self.apply(response).map(Some);
             }
             let bytes = serde_json::to_vec(&req).map_err(|_| "invalid package input")?;

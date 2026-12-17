@@ -47,6 +47,10 @@ fn bash_bytes_exit_mode_and_cwd() {
         "echo 'exit 23' >child; echo start >dest; . ./child; echo bad >>dest",
         "echo 'exit 9' >child; bash child; echo $? >dest; echo alive",
         "for x in one two; do for y in a b; do echo \"$x$y\" >>dest; exit 0; done; done; echo bad",
+        "touch needle 2; chmod 000 needle 2; printf 'needle\\n' | grep -m 2 needle >dest; cat dest",
+        "echo 's/cat/dog/g' >prog; echo cat | sed -fprog >dest; cat dest",
+        "echo good > ./-file; grep -n -- good -file >dest; cat dest",
+        "printf 'hi there\\nmore\\n' >rows; wc -l rows >dest; cat dest",
     ]
     .iter()
     .enumerate()

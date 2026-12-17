@@ -176,6 +176,16 @@ to the build package's checked interpreter. ELF files are rejected.
 The [data package](../data/README.md) provides filters, search, edits, jq,
 CSV utilities, base64, gzip, AWK, SQLite and SPARQL.
 Each package owns its commands once. No fallback interpreter is invoked.
+The dispatcher moves sparse fields into the data package's typed API.
+It distinguishes expressions, values and option arguments from paths, including
+attached pattern or script files. A literal pattern never authorizes a file read.
+
+When a revision reader is available, single-file `wc -c` uses the authorized
+logical size. `wc -l`, `-w`, `-L` and simple single-file grep searches read
+32 KiB chunks from that revision. Early matches for grep with `-m` or `-q`
+stop further reads. The output and individual record limits remain 1 MiB.
+File labels, pattern files, multiple inputs and other counting flags use
+the bounded sparse adapter.
 
 For SQLite the optional `Workspace::snapshot` returns a reference-counted
 `Pages` reader of a single authorized file revision. The guest keeps the
