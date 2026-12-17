@@ -67,6 +67,12 @@ pub trait Workspace {
     fn reap(&self, _pid: Option<u32>) -> Result<Output> {
         Err("not a child process".into())
     }
+    /// If reaping would block the worker, return the remaining lifetime
+    /// in ns. Wake the suspended script when the selected children finish.
+    /// The default synchronous adapter keeps its existing reap semantics.
+    fn defer_reap(&self, _pid: Option<u32>) -> Option<u64> {
+        None
+    }
     fn processes(&self) -> Result<Vec<(u32, String, bool)>> {
         Err("process table unavailable".into())
     }
@@ -353,6 +359,8 @@ impl Context<'_> {
 struct Memory<'a> {
     #[cfg(test)]
     log: Option<DispatchLog>,
+    #[cfg(test)]
+    child: Option<(u32, bool)>,
     caps: protocol::Context<'a>,
     files: BTreeMap<String, NativeFile>,
     // Updated when a file is replaced, extended, removed or displaced.
@@ -363,6 +371,19 @@ struct Memory<'a> {
     removed_dirs: alloc::collections::BTreeSet<String>,
 }
 impl Workspace for Memory<'_> {
+    #[cfg(test)]
+    fn defer_reap(&self, pid: Option<u32>) -> Option<u64> {
+        let (child, ready) = self.child?;
+        (!ready && pid.is_none_or(|p| p == child)).then_some(500)
+    }
+    #[cfg(test)]
+    fn reap(&self, pid: Option<u32>) -> Result<Output> {
+        if matches!(self.child, Some((child, true)) if pid.is_none_or(|p| p == child)) {
+            Ok(Output::bytes(b"child".to_vec()))
+        } else {
+            Err("not a child process".into())
+        }
+    }
     #[cfg(test)]
     fn dispatch_log(&mut self) -> Option<&mut DispatchLog> {
         self.log.as_mut()

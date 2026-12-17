@@ -217,6 +217,14 @@ except KeyboardInterrupt:
     print("handled")'`),0,'handled\n');
   completed(yield run('sleep 8 & p=$!; kill -0 "$p" && kill -INT "$p"; wait "$p"; echo "$?"'),0,'130\n');
   completed(yield run('printf child > child.log & p=$!; wait "$p" && cat child.log'),0,'child');
+  completed(yield run('sleep .01 & a=$!; sleep .06 && printf ok >done.flag & b=$!; wait "$b" && cat done.flag && wait "$a"'),0,'ok');
+  completed(yield run('sleep .01 && printf left >left & sleep .03 && printf right >right & wait && cat left right'),0,'leftright');
+  const pending = yield run('sleep 8 && touch leaked & wait "$!"','open:107', 30);
+  assert.equal(pending.state,'running');
+  const stopped = yield run('\x03','interrupt:107');
+  assert.equal(stopped.state,'cancelled');
+  assert.equal(stopped.exit_code,130);
+  completed(yield run('test ! -e leaked'),0,'');
   completed(yield run('mkdir subdir; cd subdir && printf hello | tr a-z A-Z >log & p=$!; wait "$p" && cat subdir/log'),0,'HELLO');
   completed(yield run('false && touch skipped || printf fallback & p=$!; wait "$p" && test ! -e skipped'),0,'fallback');
   completed(yield run('true && sleep .08 && echo ended & p=$!; kill -INT "$p"; wait "$p"'),0,'ended\n');
@@ -249,7 +257,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,29,17,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,12,29,22,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

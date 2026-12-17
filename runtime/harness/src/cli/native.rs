@@ -209,6 +209,10 @@ impl Workspace for View<'_> {
     fn reap(&self, pid: Option<u32>) -> CmdResult<wagent_native_core::Output> {
         self.wait_child(pid)
     }
+    fn defer_reap(&self, pid: Option<u32>) -> Option<u64> {
+        (self.signal.is_none() && self.group.pending(pid))
+            .then(|| self.deadline.saturating_sub(self.cli.s.clock.now_ns()))
+    }
     fn processes(&self) -> CmdResult<Vec<(u32, String, bool)>> {
         Ok(self.group.list())
     }

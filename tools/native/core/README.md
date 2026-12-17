@@ -194,6 +194,14 @@ stop the child. Direct single-command handles retain their signal API,
 including explicit INT, which differs from non-interactive Bash. Nested
 background work is rejected. The parent collects child output on wait.
 
+An ordinary top-level `wait` can release the executor stack. The shell
+saves the expanded arguments and opened redirects in the cursor. Child
+completion wakes the matching PID waiter, or the waiter for all children
+after the last one finishes. The worker rechecks readiness after arming
+the original deadline to catch a simultaneous completion. Interruption
+also wakes the waiter. A nested, negated or piped wait still uses the
+synchronous path.
+
 With native tools enabled the v1 file I/O
 descriptor of `work.run_file` accepts an optional `shell` array of pairs
 `[variable, absolute_output_path]`. Each name and path must be unique,

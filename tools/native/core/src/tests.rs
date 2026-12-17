@@ -728,6 +728,39 @@ fn nested_timer_handles_early_wake_interrupt_and_overflow() {
     assert!(shell::sleep_until(&clock, u64::MAX, || false).is_err());
 }
 #[test]
+fn waiting_for_a_child_keeps_expansions_and_redirects_across_suspension() {
+    let mut fs = Memory::default();
+    fs.load(&mut NativeRequest {
+        cwd: "/w".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    fs.child = Some((42, false));
+    let script = Script::new(
+        Session::new("/w").unwrap(),
+        "echo prefix; if true; then wait $(echo once >>log; echo 42) >out && cat out; fi; cat log",
+    )
+    .unwrap();
+    let Step::Sleep {
+        mut script,
+        nanoseconds,
+    } = script.advance(&mut fs)
+    else {
+        panic!()
+    };
+    assert_eq!(nanoseconds, 500);
+    assert_eq!(script.waiting_for_child(), Some(Some(42)));
+    assert_eq!(script.take_output().stdout, b"prefix\n");
+    assert!(fs.read("/w/out").unwrap().is_empty());
+    fs.child = Some((42, true));
+    let Step::Done(_, out) = script.advance(&mut fs) else {
+        panic!()
+    };
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stdout, b"childonce\n");
+}
+
+#[test]
 fn scheduler_parks_before_side_effects_and_resumes_once() {
     let mut fs = Memory::default();
     fs.load(&mut NativeRequest {

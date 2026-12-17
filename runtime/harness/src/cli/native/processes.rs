@@ -131,6 +131,12 @@ impl Group {
                 .collect()
         })
     }
+    pub(super) fn pending(&self, pid: Option<u32>) -> bool {
+        self.table.with(|t| match pid {
+            Some(p) => t.children.get(&p).is_some_and(|c| c.completed.is_none()),
+            None => t.children.values().any(|c| c.completed.is_none()),
+        })
+    }
     pub(super) fn signal(&self, pid: u32, sig: u8) -> CmdResult<()> {
         self.table.with(|t| {
             let c = t

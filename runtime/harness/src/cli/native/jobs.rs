@@ -453,6 +453,18 @@ impl CommandLine {
             });
             if let Some((c, deadline, stop, group)) = parent {
                 group.execute(self, activity, &c, deadline, &stop);
+                // Reap on the shell worker. Never wake an independent sleep
+                // or a wait whose other selected children are still live.
+                let waiter = self.native_jobs.with(|all| {
+                    let job = all.get(id)?;
+                    let pid = job.command.as_ref()?.saved.as_ref()?.waiting_for_child()?;
+                    Some((job.worker.clone(), job.sleeping?, pid))
+                });
+                if let Some((worker, deadline_ns, pid)) = waiter
+                    && !group.pending(pid)
+                {
+                    a.interrupt_wait(&worker, &WaitCondition::Timer { deadline_ns });
+                }
             }
             return a
                 .finish(&activity.id, EndState::Completed(None))
@@ -533,12 +545,14 @@ impl CommandLine {
         let result = match turn {
             Turn::Ready(o) => o,
             Turn::Sleep(ns) => {
-                let deadline_ns = self.s.clock.now_ns().saturating_add(ns).min(deadline);
-                let part = command
-                    .saved
-                    .as_mut()
-                    .ok_or(CallError::InvalidArguments)?
-                    .take_output();
+                let saved = command.saved.as_mut().ok_or(CallError::InvalidArguments)?;
+                let target = saved.waiting_for_child();
+                let deadline_ns = if target.is_some() {
+                    deadline
+                } else {
+                    self.s.clock.now_ns().saturating_add(ns).min(deadline)
+                };
+                let part = saved.take_output();
                 let armed = self.native_jobs.with(|all| {
                     let Some(j) = all.get_mut(id) else {
                         return false;
@@ -556,8 +570,10 @@ impl CommandLine {
                 let on = WaitCondition::Timer { deadline_ns };
                 a.wait(&activity.id, activity.resume.clone(), on.clone())
                     .map_err(error)?;
-                // The interrupt may have arrived after setting sleeping, before wait.
-                if interrupted.load(Ordering::Acquire) {
+                // A completion or interrupt may race timer registration.
+                if interrupted.load(Ordering::Acquire)
+                    || target.is_some_and(|pid| !group.pending(pid))
+                {
                     a.interrupt_wait(&activity.id, &on);
                 }
                 return Ok(());

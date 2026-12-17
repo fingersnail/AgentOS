@@ -1,4 +1,5 @@
 use super::*;
+use alloc::boxed::Box;
 mod expand;
 mod redirects;
 use redirects::Redirects;
@@ -33,6 +34,16 @@ struct Cursor {
     branches: Vec<Branch>,
     active: bool,
     index: usize,
+    waiting: Option<Box<PendingWait>>,
+}
+
+// A wait can run substitutions and open files before it actually blocks.
+// Preserve the expanded command and its already-opened destinations.
+struct PendingWait {
+    pid: Option<u32>,
+    args: Vec<String>,
+    io: Redirects,
+    expansion: Expansion,
 }
 
 #[derive(PartialEq)]
@@ -200,6 +211,7 @@ impl Default for Cursor {
             branches: vec![],
             active: true,
             index: 0,
+            waiting: None,
         }
     }
 }
@@ -232,6 +244,11 @@ impl Script {
     /// SIGINT. Direct child handles retain their existing signal API.
     pub fn is_async_list(&self) -> bool {
         self.async_list
+    }
+    /// None denotes an ordinary sleep. A child wait names one PID or all
+    /// outstanding children, as for the argument of Workspace::reap.
+    pub fn waiting_for_child(&self) -> Option<Option<u32>> {
+        self.cursor.waiting.as_ref().map(|w| w.pid)
     }
     /// The guest delivers a single byte stream. Join at shell command
     /// boundaries so earlier diagnostics precede later commands' output.
@@ -539,7 +556,14 @@ impl Context<'_> {
         stdin: &mut Input<'_>,
         piped: bool,
         stream: Option<&mut usize>,
+        mut waiting: Option<&mut Option<Box<PendingWait>>>,
     ) -> Result<Output> {
+        if let Some(saved) = waiting.as_deref_mut().and_then(Option::take) {
+            // The owner checked the selected children before waking us.
+            // wait consumes no stdin and does not read the environment.
+            let output = self.run(&saved.args, stdin, saved.io.destination());
+            return saved.io.finish(self, output, saved.expansion, piped);
+        }
         let resumable = stream.is_some();
         let mut args = vec![];
         let mut expansion = Expansion::default();
@@ -633,6 +657,29 @@ impl Context<'_> {
                 stderr: expansion.diagnostics,
                 ..Output::default()
             });
+        }
+        if args[0] == "wait"
+            && self.left > 0
+            && let Some(slot) = waiting
+        {
+            let target = match &args[1..] {
+                [] => Some(None),
+                [p] => p.parse::<u32>().ok().map(Some),
+                _ => None,
+            };
+            if let Some(pid) = target
+                && let Some(ns) = self.fs.defer_reap(pid)
+            {
+                self.session.restore_env(saved);
+                *slot = Some(Box::new(PendingWait {
+                    pid,
+                    args,
+                    io,
+                    expansion,
+                }));
+                self.delay = Some(ns.max(1));
+                return Ok(Output::default());
+            }
         }
         if resumable {
             self.delay = Some(0);
@@ -841,6 +888,7 @@ impl Context<'_> {
             mut branches,
             mut active,
             index: mut i,
+            mut waiting,
         } = resume
             .as_deref_mut()
             .map(core::mem::take)
@@ -1042,6 +1090,8 @@ impl Context<'_> {
                             input,
                             next == "|",
                             (resume.is_some() && isolated.is_none()).then_some(&mut published),
+                            (resume.is_some() && isolated.is_none() && !negate)
+                                .then_some(&mut waiting),
                         )
                         .unwrap_or_else(|e| Output::error(1, e)))
                 };
@@ -1049,6 +1099,20 @@ impl Context<'_> {
                     *self.session = old
                 }
                 let mut r = result?;
+                if waiting.is_some()
+                    && let Some(owner) = resume.as_deref_mut()
+                {
+                    *owner = Cursor {
+                        out,
+                        published,
+                        flow,
+                        branches,
+                        active,
+                        index: start,
+                        waiting,
+                    };
+                    return Ok(Output::default());
+                }
                 let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);
                 if next == "|" && r.status != 0 {
                     pipe_error = r.status;
@@ -1092,6 +1156,7 @@ impl Context<'_> {
                         branches,
                         active,
                         index: i + 1,
+                        waiting: None,
                     };
                     self.delay = Some(ns);
                     return Ok(Output::default());
