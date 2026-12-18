@@ -410,6 +410,64 @@ fn staging_leaves_the_shared_cursor_for_non_readers_and_failures() {
 }
 
 #[test]
+fn build_dependencies_come_from_the_invoked_tool() {
+    for editor in ["vim", "nvim"] {
+        for flags in ["-Nu NONE -es", "-u NONE -i NONE -n -Es"] {
+            let r = sh(&format!(
+                "touch NONE 'q!' 'w' 'unused'; chmod 000 NONE 'q!' 'w' 'unused'
+                 {editor} {flags} -c 'q!' && echo ok"
+            ));
+            assert_eq!(r["status"], 0, "{r}");
+            assert_eq!(r["stdout_b64"], B64.encode("ok\n"));
+        }
+        let r = sh(&format!(
+            "mkdir renamed; echo old >renamed/src; echo before >audit; echo 'q!' >'batch run'
+             touch w unused; chmod 000 w unused
+             {editor} -Nu NONE -i NONE -es -V1unused -V2audit renamed/src -c w -S 'batch run'"
+        ));
+        assert_eq!(r["status"], 0, "{r}");
+        assert_eq!(
+            r["writes"]["/w/renamed/src"]["data_b64"],
+            B64.encode("old\n")
+        );
+        assert_eq!(
+            r["writes"]["/w/audit"]["data_b64"],
+            B64.encode("before\nsourcing batch run\n")
+        );
+        let literal = sh(&format!(
+            "echo q! >'rc?'; touch rc1; chmod 000 rc1; {editor} -es -S 'rc?'"
+        ));
+        assert_eq!(literal["status"], 0, "{literal}");
+        for operand in [
+            "locked -c q!",
+            "-S locked",
+            "-V2locked -S rc",
+            "-c 'source locked'",
+        ] {
+            let r = sh(&format!(
+                "echo q! >rc; echo q! >locked; chmod 000 locked; {editor} -es {operand}"
+            ));
+            assert_eq!(r["status"], 1, "{editor} {operand}: {r}");
+            assert_eq!(r["writes"]["/w/locked"]["mode"], 0);
+            assert!(
+                String::from_utf8_lossy(&decode(r["stderr_b64"].as_str().unwrap()).unwrap())
+                    .contains("Permission denied"),
+                "{r}"
+            );
+        }
+    }
+    let r = sh(
+        "echo 'Goal 8 = 8. Proof. reflexivity. Qed.' >changed.v; echo saved >changed.vo; chmod 400 changed.vo; coqc changed.v",
+    );
+    assert_eq!(r["status"], 1, "{r}");
+    assert_eq!(r["writes"]["/w/changed.vo"]["mode"], 0o400);
+    assert_eq!(
+        r["writes"]["/w/changed.vo"]["data_b64"],
+        B64.encode("saved\n")
+    );
+}
+
+#[test]
 fn staging_does_not_open_build_arguments_as_files() {
     let r = sh(r#"touch 'N=7'; chmod 000 'N=7'
 echo 'all:' > Makefile

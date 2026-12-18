@@ -231,7 +231,19 @@ impl Context<'_> {
                     staged.insert(p, bytes);
                     (Program::Build { make }, true, Dependencies::None)
                 } else {
-                    self.build_operands(name, &argv[1..], &mut paths)?;
+                    // Only directory capabilities come from the environment.
+                    // The build package owns all file operands, including
+                    // editor commands, scripts, logs and proof outputs.
+                    if matches!(name, "vim" | "nvim") {
+                        for key in ["HOME", "TMPDIR"] {
+                            if let Some(dir) = req.env.get(key)
+                                && let Ok(p) = self.path(dir)
+                                && self.fs.stat(&p)?.is_some_and(|s| s.dir)
+                            {
+                                paths.insert(p);
+                            }
+                        }
+                    }
                     // Make recipes can invoke an executable that reads fd 0.
                     (Program::Build { make }, make, Dependencies::Build)
                 }
@@ -356,18 +368,31 @@ impl Context<'_> {
                         if visited.contains(&hint) {
                             continue;
                         }
-                        for path in self.glob(&hint)? {
-                            if let Ok(p) = self.path(&path)
-                                && !visited.contains(&p)
-                            {
-                                paths.insert(p);
-                                if paths.len() > MAX_ARGS {
-                                    return Err("package file limit".into());
+                        // Only make recipes can request pattern expansion.
+                        // A literal Vim or Coq filename may contain '?' or '*'.
+                        let matches;
+                        let candidates = if matches!(program, Program::Build { make: true })
+                            && hint.contains(['*', '?'])
+                        {
+                            matches = self.glob(&hint)?;
+                            visited.insert(hint);
+                            matches.as_slice()
+                        } else {
+                            core::slice::from_ref(&hint)
+                        };
+                        for path in candidates {
+                            match self.checked_path(path) {
+                                Ok(p) if !visited.contains(&p) => {
+                                    paths.insert(p);
+                                    if paths.len() > MAX_ARGS {
+                                        return Err("package file limit".into());
+                                    }
+                                }
+                                Ok(_) | Err(PathError::Missing(_)) => {}
+                                Err(PathError::Denied(e) | PathError::Workspace(e)) => {
+                                    return Err(e);
                                 }
                             }
-                        }
-                        if hint.contains(['*', '?']) {
-                            visited.insert(hint);
                         }
                     }
                 }

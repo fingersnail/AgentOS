@@ -347,6 +347,27 @@ mod tests {
     }
 
     #[test]
+    fn inspection_records_the_actual_search_and_short_circuit() {
+        let detail = capture(
+            "touch start; PATH=/usr/bin:/bin; file start && echo skipped; PATH=/native/bin:/bin; file start",
+        );
+        let events = detail["events"].as_array().unwrap();
+        let files = events
+            .iter()
+            .filter(|e| e["tool"] == "file")
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 2, "{detail}");
+        assert!(!events.iter().any(|e| e["tool"] == "echo"));
+        assert_eq!(files[0]["argv_sha256"], files[1]["argv_sha256"]);
+        assert_eq!(files[0]["implemented"], false);
+        assert_eq!(files[0]["resolution"], "not-found");
+        assert_eq!(files[1]["route"], "core");
+        assert_eq!(files[1]["implemented"], true);
+        assert_eq!(events[4]["status"], 127);
+        assert_eq!(events[6]["status"], 0);
+    }
+
+    #[test]
     fn actual_calls_are_nested_and_skipped_commands_and_private_args_are_absent() {
         let detail = capture("false && uname; bash -c 'echo private-value | tr a-z A-Z'; true");
         assert_eq!(detail["complete"], true);

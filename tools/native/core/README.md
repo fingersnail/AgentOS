@@ -307,12 +307,13 @@ support for this operation in the interpreter's delta.
 
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.
-For make and gfortran the shell asks the build parser for named prerequisites
-until the input set stops growing, limited to 16 dependency rounds and
-1024 paths. A variable assignment or a compiler option does not authorize a
-file read. The build discovery interface omits proof operands and Vim's
-initial buffer. These two families still use file hints from arguments,
-which can mistake non-file operands for files.
+The shell asks the build package for dependencies of make, gfortran,
+Coq and Vim until the input set stops growing, limited to 16 dependency
+rounds and 1024 paths. Only the package interprets the arguments. For
+example, an editor's startup option value is not an input file. The initial
+buffer, startup scripts, selected verbose log and existing proof output
+are subject to workspace permissions. Editor paths are literal, including
+wildcard characters. HOME and TMPDIR supply directory metadata only.
 Build commands use the protocol's owned byte request and response. The parser
 borrows the same sparse request on each pass. Execution consumes it once and
 receives a cancellation callback scoped to the current activity. The public

@@ -152,6 +152,11 @@ function* packages() {
   completed(yield run("echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAC0lEQVR4nGNggAAAAAgAAbdYc5UAAAAASUVORK5CYII=' | base64 -d > picture; /native/bin/file picture"),0,'picture: PNG image data, 1 x 2, 8-bit/color RGB, non-interlaced\n');
   completed(yield run("printf '#!/bin/bash\\necho ok\\n' > demo.sh && /native/bin/file demo.sh && head -50 demo.sh"),0,'demo.sh: Bourne-Again shell script, ASCII text executable\n#!/bin/bash\necho ok\n');
   completed(yield run('name=demo.sh; cat "$name"'),0,'#!/bin/bash\necho ok\n');
+  const absentFile = yield run("file demo.sh && echo skipped");
+  assert.equal(absentFile.exit_code,127);
+  assert.match(absentFile.text,/file: command not found\n$/);
+  completed(yield run('PATH=/native/bin:/bin; command -v file; file demo.sh picture'),0,
+    '/native/bin/file\ndemo.sh: Bourne-Again shell script, ASCII text executable\npicture: PNG image data, 1 x 2, 8-bit/color RGB, non-interlaced\n');
   const listing = yield run("chmod 750 demo.sh; chmod 640 picture; ls -la picture demo.sh");
   assert.equal(listing.exit_code,0);
   assert.match(listing.text,/^-rwxr-x--- .* demo\.sh\n-rw-r----- .* picture\n$/);
@@ -241,6 +246,31 @@ test "$?" = 0 && test ! -e sample && test -f d/in`),0,'hi\n');
   completed(yield run(`bash -euo pipefail -c 'echo "$1"; false | cat; echo bad' label word; echo "$?"`),0,'word\n1\n');
   return 'linked';
 }
+function* buildInputs() {
+  completed(yield run("touch NONE 'q!' w unused; chmod 000 NONE 'q!' w unused; vim -Nu NONE -es -c 'q!' && nvim -u NONE -i NONE -n -Es -c 'q!'"),0,'');
+  completed(yield run("echo orig >renamed; echo previous >audit; echo q! >'batch run'; nvim -Nu NONE -es -V1unused -V2audit renamed -c w -S 'batch run' && cat renamed audit"),0,'orig\nprevious\nsourcing batch run\n');
+  completed(yield run("echo q! >'rc?'; touch rc1; chmod 000 rc1; vim -es -S 'rc?'"),0,'');
+  for (const operation of ['vim -es locked -c q!', 'nvim -es -S locked', "vim -es -V2locked -S 'batch run'"]) {
+    const denied = yield run("touch locked; chmod 000 locked; "+operation);
+    assert.equal(denied.exit_code,1);
+    assert.match(denied.text,/Permission denied/);
+  }
+  completed(yield run("echo 'Goal 9 = 9. Proof. reflexivity. Qed.' >new.v; coqc new.v && coqchk new.vo"),0,'');
+  completed(yield run("echo saved >new.vo; chmod 400 new.vo; coqc new.v 2>/dev/null; echo $?; cat new.vo"),0,'1\nsaved\n');
+  completed(yield run(`cat >Makefile <<'EOF'
+app: unit.f90
+\tgfortran -o $@ $<
+EOF
+cat >unit.f90 <<'EOF'
+program app
+integer n
+read(*,*) n
+print '(I0)',n*3
+end program
+EOF
+touch N=5; chmod 000 N=5; make N=5 >/dev/null && echo 7 | ./app`),0,'21\n');
+  return 'dependencies';
+}
 function* database() {
   completed(yield run(`sqlite3 demo.db 'create table t(x); insert into t values(19),(23);'`),0,'');
   completed(yield run(`echo 'select sum(x) from t;' > query.sql; echo '.read query.sql' > run.sql; sqlite3 -readonly demo.db '.read run.sql'`),0,'42\n');
@@ -311,6 +341,7 @@ const tasks = [
   {title:'join',recipe:join(),expected:'joined'},
   {title:'pages',recipe:pages(),expected:'resumed'},
   {title:'packages',recipe:packages(),expected:'linked'},
+  {title:'build inputs',recipe:buildInputs(),expected:'dependencies'},
   {title:'children',recipe:children(),expected:'children'},
   {title:'input',recipe:input(),expected:'stdin'},
   {title:'database',recipe:database(),expected:'pages'},
@@ -322,7 +353,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,41,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,43,9,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

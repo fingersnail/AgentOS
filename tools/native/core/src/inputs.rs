@@ -123,34 +123,7 @@ impl Imports {
 }
 
 impl Context<'_> {
-    // The build package declares the full make and Fortran dependency
-    // graph. Never probe their raw arguments (variables, flags or goals).
-    // Its current discovery API omits proof files and Vim's initial buffer.
-    pub(super) fn build_operands(
-        &self,
-        name: &str,
-        args: &[String],
-        paths: &mut BTreeSet<String>,
-    ) -> Result<()> {
-        match name {
-            "vim" | "nvim" => {
-                for key in ["HOME", "TMPDIR"] {
-                    if let Some(d) = self.session.env.get(key)
-                        && let Ok(p) = self.path(d)
-                        && self.fs.stat(&p)?.is_some_and(|s| s.dir)
-                    {
-                        paths.insert(p);
-                    }
-                }
-            }
-            "coqc" | "coqchk" => {}
-            _ => return Ok(()),
-        }
-        self.argument_paths(args, paths);
-        Ok(())
-    }
-
-    fn argument_paths(&self, args: &[String], paths: &mut BTreeSet<String>) {
+    fn python_argument_paths(&self, args: &[String], paths: &mut BTreeSet<String>) {
         for s in args {
             if s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
                 continue;
@@ -202,7 +175,7 @@ impl Context<'_> {
         };
         // Only script arguments are candidate file operands.
         if matches!(opts.input, File(_) | Code(_) | Module(_) | Stdin(_)) {
-            self.argument_paths(opts.args, paths);
+            self.python_argument_paths(opts.args, paths);
         }
         for dir in opts.search_roots(cwd, script_dir.as_deref(), &self.session.env) {
             if imports.roots.len() == 18 {
