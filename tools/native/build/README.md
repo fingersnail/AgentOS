@@ -38,7 +38,10 @@ bad arguments, invalid input and missing operations as errors.
 ## Proofs
 
 `coqc F.v` compiles the universal natural-number equality fragment to an
-AgentOS proof object `F.vo`. `coqchk F.vo` decodes the object and checks every
+AgentOS proof object `F.vo`. For both direct and make invocations, discovery
+includes the source and the object so an existing object's mode governs
+replacement. `coqchk` needs only its object operand.
+`coqchk F.vo` decodes the object and checks every
 inference again without the source. The binary starts with `AgentOS.NatEq.vo`
 and a version byte, then SHA-256 of the serialized theorem and rule records
 and the records themselves. The hash detects damage. The kernel establishes
@@ -108,8 +111,12 @@ approximate equal splits. Normal mode only accepts a line and column motion.
 Regex editing, interactive UI, plugins requiring runtime files, arbitrary
 options, general redirection, script-local namespace isolation across sourced
 files, full error recovery and all option interactions are outside this subset.
-The inputs helper discovers literal source paths. Dynamically computed input
-paths must already be present in the supplied view.
+Discovery and execution use the same batch options. The initial buffer,
+the last verbose log, -S scripts and reachable literal sources are workspace
+paths. An -S operand is a filename, including blanks and command separators.
+Literal edit, write, redirection and writefile targets can also require
+existing contents or permissions. Computed paths must already be present
+in the supplied view.
 
 ## Verification
 

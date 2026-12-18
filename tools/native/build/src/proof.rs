@@ -516,17 +516,39 @@ fn load(b: &[u8]) -> R<()> {
     let lib: Library = unpack(VO, b)?;
     kernel(&lib)
 }
-pub(super) fn run(fs: &mut Fs, cmd: &str, a: &[String]) -> R<()> {
-    let [file] = a else {
+fn operands<'a>(cmd: &str, args: &'a [String]) -> R<(&'a str, Option<String>)> {
+    let [file] = args else {
         return Err("expected one source or object".into());
     };
     if cmd == "coqchk" {
-        return load(fs.read(file)?);
+        return Ok((file, None));
     }
     let stem = file.strip_suffix(".v").ok_or("expected a .v file")?;
+    Ok((file, Some(format!("{stem}.vo"))))
+}
+
+pub(super) fn inputs(fs: &NativeRequest, cmd: &str, args: &[String], paths: &mut Set<String>) {
+    if let Ok((file, output)) = operands(cmd, args)
+        && let Ok(p) = fs.path(file)
+    {
+        paths.insert(p);
+        // An existing object controls the mode and permission of the write.
+        if let Some(dest) = output
+            && let Ok(p) = fs.path(&dest)
+        {
+            paths.insert(p);
+        }
+    }
+}
+
+pub(super) fn run(fs: &mut Fs, cmd: &str, args: &[String]) -> R<()> {
+    let (file, output) = operands(cmd, args)?;
+    let Some(dest) = output else {
+        return load(fs.read(file)?);
+    };
     let bytes = compile(fs.text(file)?)?;
     load(&bytes)?;
-    fs.write(&format!("{stem}.vo"), bytes, 0o644)
+    fs.write(&dest, bytes, 0o644)
 }
 #[cfg(test)]
 mod tests {

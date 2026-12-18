@@ -307,3 +307,129 @@ fn compiler_rejects_invalid_options_before_reading_operands() {
     let i = request("make -f old -f final", &[]);
     assert_eq!(inputs_native(&i), ["/w/final"]);
 }
+
+#[test]
+fn sparse_proof_operands_include_existing_output_permissions() {
+    let mut i = request("coqc ./num.v", &[]);
+    assert_eq!(inputs_native(&i), ["/w/num.v", "/w/num.vo"]);
+    let proof = "Goal 7 = 7. reflexivity. Qed.";
+    i.files.extend(request("", &[("num.v", proof)]).files);
+    assert_eq!(inputs_native(&i), ["/w/num.vo"]);
+    let mut check = request("coqchk num.vo", &[]);
+    assert_eq!(inputs_native(&check), ["/w/num.vo"]);
+    let result = run(i.clone());
+    assert_eq!(result.status, 0);
+    check.files = result.writes;
+    assert!(inputs_native(&check).is_empty());
+    assert_eq!(run(check).status, 0);
+
+    let recipe = "all:\n\t@coqc num.v";
+    for (mut cmd, expected) in [
+        (i, 1),
+        (
+            request("make", &[("Makefile", recipe), ("num.v", proof)]),
+            2,
+        ),
+    ] {
+        assert!(inputs_native(&cmd).contains(&"/w/num.vo".into()));
+        cmd.files.insert(
+            "/w/num.vo".into(),
+            NativeFile {
+                mode: 0o444,
+                data: vec![],
+            },
+        );
+        let result = run(cmd);
+        assert_eq!(result.status, expected);
+        assert!(result.writes.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Permission denied"));
+    }
+}
+
+#[test]
+fn sparse_editor_stages_initial_buffer_and_selected_log() {
+    for name in ["vim", "nvim"] {
+        let mut i = request(
+            &format!("{name} -Nu NONE -i NONE -es -V1unused -V2log ./existing -c w -S setup"),
+            &[],
+        );
+        assert_eq!(inputs_native(&i), ["/w/existing", "/w/log", "/w/setup"]);
+        i.files.extend(
+            request(
+                "",
+                &[("existing", "old\n"), ("log", "before\n"), ("setup", "q!")],
+            )
+            .files,
+        );
+        assert!(inputs_native(&i).is_empty());
+        let result = run(i);
+        assert_eq!(result.status, 0, "{:?}", result.stderr);
+        assert_eq!(result.writes["/w/existing"].data, b"old\n");
+        assert_eq!(result.writes["/w/log"].data, b"before\nsourcing setup\n");
+        assert_eq!(result.writes.len(), 2);
+    }
+}
+
+#[test]
+fn sparse_invalid_invocations_do_not_request_files() {
+    for args in [
+        "coqc bad.txt",
+        "coqchk one.vo two.vo",
+        "coqc one.v two.v",
+        "vim -S init -u custom",
+        "vim -S init -V2",
+        "vim -S init -c",
+        "nvim -S init first second",
+        "vim -S init -Vbad",
+        "nvim file",
+        "vim -S first -c a -c b -c c -c d -c e -c f -c g -c h -c i -S last",
+    ] {
+        let i = request(args, &[]);
+        assert!(inputs_native(&i).is_empty(), "{args}");
+        assert_eq!(run(i).status, 1, "{args}");
+    }
+}
+
+#[test]
+fn sparse_source_name_is_not_a_compatibility_flag() {
+    let script = "let words=[\n\\ 'one',\n\\ ]\ncall writefile(words,'items')";
+    let mut i = request("vim -es -S -u", &[]);
+    assert_eq!(inputs_native(&i), ["/w/-u"]);
+    i.files.extend(request("", &[("-u", script)]).files);
+    assert_eq!(inputs_native(&i), ["/w/items"]);
+    let r = run(i);
+    assert_eq!(r.status, 0, "{:?}", r.stderr);
+    assert_eq!(r.writes["/w/items"].data, b"one\n");
+}
+
+#[test]
+fn sparse_editor_discovers_write_targets_without_treating_flags_as_paths() {
+    let mut i = request("nvim -es initial -c", &[]);
+    i.argv
+        .push("w copy | call writefile(['one', 'two,three'], 'log,1', 'a')".into());
+    assert_eq!(inputs_native(&i), ["/w/copy", "/w/initial", "/w/log,1"]);
+    i.files
+        .extend(request("", &[("initial", "hello"), ("log,1", "old\n")]).files);
+    let r = run(i);
+    assert_eq!(r.status, 0, "{:?}", r.stderr);
+    assert_eq!(r.writes["/w/copy"].data, b"hello");
+    assert_eq!(r.writes["/w/log,1"].data, b"old\none\ntwo,three\n");
+}
+
+#[test]
+fn sparse_editor_preserves_literal_source_operands() {
+    let mut i = request("vim -es -S", &[]);
+    i.argv.push("setup | start ".into());
+    assert_eq!(inputs_native(&i), ["/w/setup | start "]);
+    i.files.extend(
+        request(
+            "",
+            &[("setup | start ", "redir! > seen\nhelp winlayout\nredir END")],
+        )
+        .files,
+    );
+    assert_eq!(inputs_native(&i), ["/w/seen"]);
+    let r = run(i);
+    assert_eq!(r.status, 0, "{:?}", r.stderr);
+    assert!(r.writes["/w/seen"].data.starts_with(b"winlayout("));
+}

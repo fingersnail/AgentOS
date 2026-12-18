@@ -475,6 +475,7 @@ fn discover(fs: &NativeRequest) -> Vec<String> {
     };
     let mut paths = Set::new();
     match base(cmd) {
+        name @ ("coqc" | "coqchk") => proof::inputs(fs, name, a, &mut paths),
         "vim" | "nvim" => vim::inputs(fs, a, &mut paths),
         "make" => {
             let _ = make::inputs(fs, a, &mut paths);

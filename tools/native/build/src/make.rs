@@ -362,15 +362,18 @@ pub(super) fn inputs(fs: &NativeRequest, args: &[String], out: &mut Set<String>)
                 let cmd = expand(line.trim_start_matches(['@', '-']), &g.vars, 0, &mut budget)?;
                 let args = words(&cmd)?;
                 if let Some((name, rest)) = args.split_first() {
-                    if name == "gfortran" {
-                        fortran::inputs(fs, rest, out)
-                    } else if matches!(name.as_str(), "rm" | "coqc") {
-                        for p in rest.iter().filter(|s| !s.starts_with('-')) {
-                            out.insert(fs.path(p)?);
+                    match name.as_str() {
+                        "gfortran" => fortran::inputs(fs, rest, out),
+                        "coqc" => proof::inputs(fs, name, rest, out),
+                        "rm" => {
+                            for p in rest.iter().filter(|s| !s.starts_with('-')) {
+                                out.insert(fs.path(p)?);
+                            }
                         }
-                    }
-                    if name.starts_with("./") {
-                        out.insert(fs.path(name)?);
+                        s if s.starts_with("./") => {
+                            out.insert(fs.path(s)?);
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -694,24 +694,7 @@ impl Editor<'_, '_> {
                         out.extend(b"winlayout([tabnr])\nReturns ['leaf', id], ['row', children] or ['col', children] for a tab.\n");
                     }
                 }
-                "source" | "so" => {
-                    let path = unescape(arg)?;
-                    let src = self.fs.text(&path)?.to_string();
-                    if let Some(Str(log)) = self.get("&verbosefile")
-                        && self
-                            .get("&verbose")
-                            .is_some_and(|n| n.int().is_ok_and(|k| k > 0))
-                    {
-                        let mut b = if self.fs.files.contains_key(&self.fs.path(&log)?) {
-                            self.fs.read(&log)?.to_vec()
-                        } else {
-                            vec![]
-                        };
-                        b.extend(format!("sourcing {path}\n").bytes());
-                        self.fs.write(&log, b, 0o644)?;
-                    }
-                    self.script(&src)?;
-                }
+                "source" | "so" => self.source(&unescape(arg)?)?,
                 "cd" => {
                     let dest = self.fs.path(&unescape(arg)?)?;
                     self.fs.dir(&dest, 0o100)?;
@@ -885,6 +868,23 @@ impl Editor<'_, '_> {
         }
         Ok(None)
     }
+    fn source(&mut self, path: &str) -> R<()> {
+        let src = self.fs.text(path)?.to_string();
+        if let Some(Str(log)) = self.get("&verbosefile")
+            && self
+                .get("&verbose")
+                .is_some_and(|n| n.int().is_ok_and(|k| k > 0))
+        {
+            let mut b = if self.fs.files.contains_key(&self.fs.path(&log)?) {
+                self.fs.read(&log)?.to_vec()
+            } else {
+                vec![]
+            };
+            b.extend(format!("sourcing {path}\n").bytes());
+            self.fs.write(&log, b, 0o644)?;
+        }
+        self.script(&src)
+    }
     fn script(&mut self, s: &str) -> R<()> {
         check(s.len() <= 65536, "script length")?;
         self.heap.charge(s.len())?;
@@ -943,6 +943,66 @@ fn split(s: &str) -> (&str, &str) {
     s.split_once(char::is_whitespace)
         .map_or((s, ""), |(a, b)| (a, b.trim_start()))
 }
+enum Startup<'a> {
+    Source(&'a str),
+    Ex(&'a str),
+}
+struct Batch<'a> {
+    file: Option<&'a str>,
+    log: Option<(&'a str, i64)>,
+    compatible: bool,
+    commands: Vec<Startup<'a>>,
+}
+
+fn batch(args: &[String]) -> R<Batch<'_>> {
+    let mut log = None;
+    let mut vimrc_none = false;
+    let mut nocompatible = false;
+    let mut file = None;
+    let mut commands = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-Nu" | "-u" | "-i" => {
+                check(
+                    it.next().map(String::as_str) == Some("NONE"),
+                    "expected NONE",
+                )?;
+                vimrc_none |= arg == "-u";
+                nocompatible |= arg == "-Nu";
+            }
+            "-N" => nocompatible = true,
+            "-n" | "-es" | "-Es" | "-e" | "-s" => {}
+            s if s.starts_with("-V") => {
+                let value = &s[2..];
+                let path = value.trim_start_matches(|c: char| c.is_ascii_digit());
+                let level = value[..value.len() - path.len()]
+                    .parse::<i64>()
+                    .map_err(|_| "verbosity")?;
+                check(!path.is_empty(), "missing verbose log path")?;
+                log = Some((path, level));
+            }
+            "-S" => commands.push(Startup::Source(it.next().ok_or("missing script")?)),
+            "-c" => commands.push(Startup::Ex(it.next().ok_or("missing command")?)),
+            _ => {
+                check(
+                    !arg.starts_with('-') && file.is_none(),
+                    "unsupported option or second file",
+                )?;
+                file = Some(arg.as_str())
+            }
+        }
+    }
+    check(!commands.is_empty(), "expected batch commands")?;
+    check(commands.len() <= 10, "too many +command or -c arguments")?;
+    Ok(Batch {
+        file,
+        log,
+        compatible: vimrc_none && !nocompatible,
+        commands,
+    })
+}
+
 pub(super) fn run(fs: &mut Fs, name: &str, args: &[String]) -> R<()> {
     if args == ["--version"] {
         return fs.emit(
@@ -953,41 +1013,7 @@ pub(super) fn run(fs: &mut Fs, name: &str, args: &[String]) -> R<()> {
             .as_bytes(),
         );
     }
-    let mut log = None;
-    let mut file = None;
-    let mut commands = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-Nu" | "-u" | "-i" => check(
-                it.next().map(String::as_str) == Some("NONE"),
-                "expected NONE",
-            )?,
-            "-n" | "-es" | "-Es" | "-e" | "-s" | "-N" => {}
-            s if s.starts_with("-V") => {
-                let value = &s[2..];
-                let path = value.trim_start_matches(|c: char| c.is_ascii_digit());
-                let level = value[..value.len() - path.len()]
-                    .parse::<i64>()
-                    .map_err(|_| "verbosity")?;
-                check(!path.is_empty(), "missing verbose log path")?;
-                log = Some((path, level));
-            }
-            "-S" => commands.push(format!(
-                "source {}",
-                escape(it.next().ok_or("missing script")?)
-            )),
-            "-c" => commands.push(it.next().ok_or("missing command")?.clone()),
-            _ => {
-                check(
-                    !arg.starts_with('-') && file.is_none(),
-                    "unsupported option or second file",
-                )?;
-                file = Some(arg)
-            }
-        }
-    }
-    check(!commands.is_empty(), "expected batch commands")?;
+    let batch = batch(args)?;
     let mut e = Editor {
         fs,
         windows: Windows::new(),
@@ -1005,26 +1031,33 @@ pub(super) fn run(fs: &mut Fs, name: &str, args: &[String]) -> R<()> {
     };
     // -u NONE without -N starts in Vi compatibility mode. There the
     // C flag in cpoptions disables backslash continuation in sourced files.
-    let compatible = name == "vim"
-        && args.iter().any(|s| s == "-u")
-        && !args.iter().any(|s| s == "-N" || s == "-Nu");
+    let compatible = name == "vim" && batch.compatible;
     e.put("&compatible", Num(i64::from(compatible)))?;
     for k in ["&splitright", "&splitbelow"] {
         e.put(k, Num(0))?
     }
-    check(commands.len() <= 10, "too many +command or -c arguments")?;
-    if let Some((path, level)) = log {
+    if let Some((path, level)) = batch.log {
         e.put("&verbosefile", Str(path.into()))?;
         e.put("&verbose", Num(level))?;
     }
-    if let Some(path) = file {
+    if let Some(path) = batch.file {
         e.windows.edit(e.fs, path)?
     }
-    for line in commands {
+    for command in batch.commands {
         if e.quit {
             break;
         }
-        e.script(&line)?
+        match command {
+            Startup::Source(path) => {
+                // -S occupies the same top-level Ex frame as :source, but its
+                // operand is already a filename, including any trailing blanks.
+                e.fs.step()?;
+                e.depth = 1;
+                e.source(path)?;
+                e.depth = 0;
+            }
+            Startup::Ex(line) => e.script(line)?,
+        }
     }
     if let Some(error) = e.failure {
         return Err(error);
@@ -1032,7 +1065,61 @@ pub(super) fn run(fs: &mut Fs, name: &str, args: &[String]) -> R<()> {
     Ok(())
 }
 
+// Discovery cannot evaluate Vimscript. Only take a complete string literal
+// in writefile's second argument. Commas in lists, calls and quoted names are
+// data, and the optional third argument is a set of flags.
+fn writefile_target(line: &str) -> Option<String> {
+    if !line.contains("writefile") {
+        return None;
+    }
+    let mut c = Cursor(line);
+    loop {
+        if c.0.starts_with(['\'', '"']) {
+            c.literal().ok()?;
+        } else if c
+            .0
+            .starts_with(|x: char| x.is_ascii_alphanumeric() || "_:&".contains(x))
+        {
+            if c.name().ok()? == "writefile" && c.eat("(") {
+                break;
+            }
+        } else {
+            c.ch().ok()?;
+        }
+    }
+    let mut depth = 0usize;
+    loop {
+        if c.0.starts_with(['\'', '"']) {
+            c.literal().ok()?;
+            continue;
+        }
+        match c.ch().ok()? {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    c.trim();
+    if !c.0.starts_with(['\'', '"']) {
+        return None;
+    }
+    let path = c.literal().ok()?;
+    (c.eat(",") || c.eat(")")).then_some(path)
+}
+
 pub(super) fn inputs<'a>(fs: &'a NativeRequest, a: &'a [String], paths: &mut Set<String>) {
+    let Ok(batch) = batch(a) else {
+        return;
+    };
+    for name in [batch.file, batch.log.map(|(path, _)| path)]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(p) = fs.path(name) {
+            paths.insert(p);
+        }
+    }
     // Follow only source edges reachable from -S/-c. Script names may have
     // arbitrary extensions. Key by the request's canonical paths to handle
     // cycles and diamonds without copying the script or reading it twice.
@@ -1052,25 +1139,14 @@ pub(super) fn inputs<'a>(fs: &'a NativeRequest, a: &'a [String], paths: &mut Set
             paths.insert(p);
         }
     };
-    let mut args = a.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-S" => {
-                if let Some(name) = args.next()
-                    && let Ok(p) = fs.path(name)
-                {
+    for command in batch.commands {
+        match command {
+            Startup::Source(name) => {
+                if let Ok(p) = fs.path(name) {
                     enqueue(p, paths, &mut scripts)
                 }
             }
-            "-c" => {
-                if let Some(cmd) = args.next() {
-                    scripts.push(cmd)
-                }
-            }
-            "-Nu" | "-u" | "-i" => {
-                args.next();
-            }
-            _ => {}
+            Startup::Ex(line) => scripts.push(line),
         }
     }
     while let Some(script) = scripts.pop() {
@@ -1091,17 +1167,15 @@ pub(super) fn inputs<'a>(fs: &'a NativeRequest, a: &'a [String], paths: &mut Set
                         paths.insert(p);
                     }
                 }
-                // A literal writefile target can be an existing file in append mode.
-                if let Some(suffix) = line.split_once("writefile(").map(|x| x.1) {
-                    for field in suffix.rsplit(',').take(2) {
-                        let mut c = Cursor(field.trim());
-                        if c.0.starts_with(['\'', '"'])
-                            && let Ok(p) = c.literal()
-                            && let Ok(k) = fs.path(&p)
-                        {
-                            paths.insert(k);
-                        }
+                let target = match op {
+                    "w" | "write" | "wq" if !rest.is_empty() => fs.path(rest).ok(),
+                    "redir" | "redir!" => {
+                        rest.strip_prefix('>').and_then(|p| fs.path(p.trim()).ok())
                     }
+                    _ => writefile_target(line).and_then(|p| fs.path(&p).ok()),
+                };
+                if let Some(p) = target {
+                    paths.insert(p);
                 }
             });
         }
