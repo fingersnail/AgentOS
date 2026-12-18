@@ -9,6 +9,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -66,7 +67,7 @@ struct Fs {
     snapshot: Option<Snapshot>,
     cwd: String,
     env: BTreeMap<String, String>,
-    files: BTreeMap<String, (u16, Rc<Vec<u8>>)>,
+    files: BTreeMap<String, (u16, Arc<Vec<u8>>)>,
     dirs: BTreeMap<String, u16>,
     dirty: BTreeSet<String>,
     created: BTreeSet<String>,
@@ -120,7 +121,7 @@ impl Fs {
             let b = f.data;
             total += b.len();
             limited(total, MAX)?;
-            self.files.insert(p, (f.mode, Rc::new(b)));
+            self.files.insert(p, (f.mode, Arc::new(b)));
         }
         if self.dirs.iter().any(|(p, m)| !valid(p) || !valid_mode(*m)) {
             return Err("invalid directory".into());
@@ -236,7 +237,7 @@ impl Fs {
     fn read(&self, p: &str) -> R<&[u8]> {
         Ok(self.readable(p)?)
     }
-    fn readable(&self, p: &str) -> R<&Rc<Vec<u8>>> {
+    fn readable(&self, p: &str) -> R<&Arc<Vec<u8>>> {
         self.access(p, true, false, false)?;
         Ok(&self.files[p].1)
     }
@@ -265,12 +266,12 @@ impl Fs {
         let dest = &mut self
             .files
             .entry(p.into())
-            .or_insert_with(|| (m, Rc::default()))
+            .or_insert_with(|| (m, Arc::default()))
             .1;
-        if truncate && Rc::strong_count(dest) > 1 {
-            *dest = Rc::default();
+        if truncate && Arc::strong_count(dest) > 1 {
+            *dest = Arc::default();
         }
-        let dst = Rc::make_mut(dest);
+        let dst = Arc::make_mut(dest);
         if truncate {
             dst.clear()
         }
@@ -307,7 +308,7 @@ impl Fs {
                     p,
                     NativeFile {
                         mode,
-                        data: Rc::unwrap_or_clone(data),
+                        data: Arc::unwrap_or_clone(data),
                     },
                 ))
             })
@@ -328,3 +329,6 @@ impl Fs {
 }
 #[cfg(test)]
 mod runtime_tests;
+
+#[cfg(test)]
+mod pool_tests;

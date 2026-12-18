@@ -4,6 +4,7 @@
 //! lengths and opcodes, even when the digest matches.
 use super::*;
 use sha2::{Digest, Sha256};
+pub(crate) mod pool;
 use syntax::{Block, Clause, Declaration, E, Operand, Stmt};
 
 const MAGIC: &[u8] = b"WAPY\x01\r\n\x1a";

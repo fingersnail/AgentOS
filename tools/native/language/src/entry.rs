@@ -246,16 +246,19 @@ fn wire(reply: NativeResponse) -> Vec<u8> {
 }
 
 impl<'a> Vm<'a> {
-    fn start(req: NativeRequest, ctx: Context<'a>) -> R<Self> {
+    fn start(req: NativeRequest, mut ctx: Context<'a>) -> R<Self> {
         let mut fs = Fs {
-            snapshot: ctx.snapshot,
+            snapshot: ctx.snapshot.take(),
             ..Default::default()
         };
         fs.init(req)?;
+        Ok(Self::in_context(fs, &ctx))
+    }
+    pub(crate) fn in_context(fs: Fs, ctx: &Context<'a>) -> Self {
         let mut vm = Self::new(fs, ctx.cancelled);
         vm.timer = ctx.timer;
         vm.pid = ctx.pid;
-        Ok(vm)
+        vm
     }
     fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
         let (result, keep) = match result {
@@ -277,6 +280,7 @@ impl<'a> Vm<'a> {
             other => (other, interactive),
         };
         if !keep {
+            self.finish_workers();
             self.arena.clear();
         }
         (self.fs.finish(result, keep), keep)

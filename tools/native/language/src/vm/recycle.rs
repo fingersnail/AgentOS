@@ -76,7 +76,7 @@ impl Mark {
             }
             Numeric(_) | Stamp(_) | Delta(_) | Range(_) | Nil | B(_) | I(_) | Fraction(..)
             | Decimal(_) | F(_) | S(_) | Path(_) | Bytes(_) | Module(_) | Builtin(_) | Exc(_)
-            | Slice(..) => {}
+            | Slice(..) | Isolated => {}
             Method(..) => unreachable!(),
         }
     }
@@ -91,6 +91,7 @@ impl Mark {
             Seq(_, items) | Groups(items) | Iter(items, _) => self.values(items),
             Deque(items) => self.values(items),
             Set(items) => self.values(items),
+            Future(Some(Ok(value))) => self.value(value),
             Map(items) => {
                 for (k, v) in items {
                     self.value(k);
@@ -148,6 +149,8 @@ impl Vm<'_> {
                 Seq(..)
                     | Map(_)
                     | Set(_)
+                    | Future(_)
+                    | Executor { closed: true, .. }
                     | Instance(..)
                     | Function(_)
                     | Class(..)

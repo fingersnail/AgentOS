@@ -1,7 +1,7 @@
 //! SQLite statement classification, transaction policy and result storage.
 //! No interpreter objects or workspace paths are retained by this adapter.
 use super::storage::Main;
-use crate::{BTreeSet, Box, ITEMS, MAX, R, Rc, String, Vec, limited};
+use crate::{Arc, BTreeSet, Box, ITEMS, MAX, R, String, Vec, limited};
 use alloc::borrow::Cow;
 use core::{cell::Cell, mem::size_of};
 pub(super) use graphitesql::Value as Scalar;
@@ -70,7 +70,7 @@ impl Store {
             writable,
         })
     }
-    pub(super) fn revision(&self) -> R<Rc<Vec<u8>>> {
+    pub(super) fn revision(&self) -> R<Arc<Vec<u8>>> {
         self.main
             .revision(&self.conn)
             .map_err(|e| problem(e).into())
@@ -232,7 +232,7 @@ pub(super) struct FrameImage {
 impl FrameImage {
     pub(super) fn new() -> R<Self> {
         const PAGE: usize = 4096;
-        let file = Main::image(Rc::default());
+        let file = Main::image(Arc::default());
         let pager =
             WritePager::create(Box::new(file.clone()), None, PAGE as u32).map_err(problem)?;
         pager.set_max_page_count((MAX / PAGE) as u32);

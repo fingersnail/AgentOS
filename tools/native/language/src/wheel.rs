@@ -251,7 +251,7 @@ impl Fs {
             self.new_dirs.insert(d, 0o755);
         }
         for (path, bytes) in writes {
-            self.files.insert(path.clone(), (0o644, Rc::new(bytes)));
+            self.files.insert(path.clone(), (0o644, Arc::new(bytes)));
             self.dirty.insert(path);
         }
         Ok(())

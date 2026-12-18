@@ -14,7 +14,7 @@ use storage::Main;
 pub struct Db {
     store: Store,
     path: Option<String>,
-    revision: Option<alloc::rc::Weak<Vec<u8>>>,
+    revision: Option<alloc::sync::Weak<Vec<u8>>>,
 }
 pub struct Rows {
     db: usize,
@@ -60,7 +60,7 @@ impl Vm<'_> {
         limited(MAX, self.budget)?;
         let name = a[0].string()?;
         let (path, main, writable, revision) = if name == ":memory:" {
-            (None, Main::image(Rc::default()), true, None)
+            (None, Main::image(Arc::default()), true, None)
         } else {
             let path = self.fs.path(name)?;
             if let Some(s) = &self.fs.snapshot
@@ -87,7 +87,7 @@ impl Vm<'_> {
                     Some(path),
                     Main::image(data.clone()),
                     mode & 0o200 != 0,
-                    Some(Rc::downgrade(data)),
+                    Some(Arc::downgrade(data)),
                 )
             }
         };
@@ -140,13 +140,13 @@ impl Vm<'_> {
             if !db
                 .revision
                 .as_ref()
-                .is_some_and(|old| old.ptr_eq(&Rc::downgrade(current)))
+                .is_some_and(|old| old.ptr_eq(&Arc::downgrade(current)))
             {
                 return Err("OperationalError: SQLite revision changed".into());
             }
             let data = db.store.revision()?;
             limited(data.len(), self.fs.space_for(path))?;
-            db.revision = Some(Rc::downgrade(&data));
+            db.revision = Some(Arc::downgrade(&data));
             self.fs.files.get_mut(path).unwrap().1 = data;
             self.fs.dirty.insert(path.clone());
             Ok(())

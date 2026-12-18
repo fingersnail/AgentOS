@@ -9,6 +9,7 @@ fn exported(module: &str, name: &str) -> bool {
         "base64" => "b64encode b64decode",
         "binascii" => "Error a2b_hex b2a_hex hexlify unhexlify",
         "collections" => "defaultdict deque",
+        "concurrent.futures" => "ProcessPoolExecutor",
         "collections.abc" => "Awaitable Callable Iterable Iterator Mapping Sequence",
         "cvxpy" => "Variable multiply sum sum_squares square power Minimize Problem",
         "csv" => "DictReader reader writer",
@@ -120,6 +121,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Range(_) => "range",
         Stamp(d) if d.is_day() => "date",
         Stamp(_) => "datetime",
+        Isolated => "isolated",
         Nil => "NoneType",
         B(_) => "bool",
         F(_) => "float",
@@ -159,6 +161,8 @@ fn typename(vm: &Vm, x: &V) -> String {
             TermValue(t) => t.name(),
             Signature(_) => "Signature",
             Symbol(s) => s.name(),
+            Executor { .. } => "ProcessPoolExecutor",
+            Future(_) => "Future",
             File { .. } => "TextIOWrapper",
         },
         Exc(e) => e.kind(),
@@ -338,6 +342,8 @@ impl Vm<'_> {
                 | "time"
                 | "collections"
                 | "collections.abc"
+                | "concurrent"
+                | "concurrent.futures"
                 | "pyarrow"
                 | "pyarrow.parquet"
                 | "json"
@@ -1105,7 +1111,8 @@ impl Vm<'_> {
             "re.S" | "re.DOTALL" => I(16),
             "re.X" | "re.VERBOSE" => I(64),
             "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
-            "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc" => Module(n),
+            "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc"
+            | "concurrent.futures" => Module(n),
             "duckdb.__version__" => V::text("native-subset-graphitesql"),
             "jsonschema.__version__"
             | "rdflib.__version__"
@@ -1134,6 +1141,16 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if name == "code"
+            && let Exc(Exception::SystemExit(code)) = &v
+        {
+            return Ok(match code {
+                Exit::None => Nil,
+                Exit::Integer(i) => I(*i),
+                Exit::Boolean(b) => B(*b),
+                Exit::Message(s) => V::text(s),
+            });
+        }
         if let Range(r) = v {
             return Ok(match name {
                 "start" => I(r.start),
@@ -1242,7 +1259,10 @@ impl Vm<'_> {
         if matches!(self.arena[v.id()?], Database(None)) {
             return Err("ProgrammingError: closed SQLite handle".into());
         }
-        if matches!(self.arena[v.id()?], File { .. } | Database(Some(_))) {
+        if matches!(
+            self.arena[v.id()?],
+            File { .. } | Database(Some(_)) | Executor { closed: false, .. }
+        ) {
             return Ok((v.clone(), None));
         }
         // Look up both methods before acquisition, including the exit
@@ -1261,6 +1281,12 @@ impl Vm<'_> {
                 && matches!(self.arena[id], Database(_))
             {
                 self.exit_transaction(id, flow.is_ok())?;
+                return flow;
+            }
+            if let Obj(id) = manager
+                && matches!(self.arena[id], Executor { .. })
+            {
+                self.shutdown_pool(id);
                 return flow;
             }
             self.close(manager)?;
@@ -1403,6 +1429,7 @@ impl Vm<'_> {
         }
         match &v {
             Obj(i) => match &self.arena[*i] {
+                Executor { .. } | Future(_) => return self.pool_method(*i, n, a, kw),
                 Generator(..) if n == "close" && a.is_empty() && kw.is_empty() => {
                     self.resume_generator(*i, true)?;
                     return Ok(Nil);
@@ -1814,6 +1841,9 @@ impl Vm<'_> {
             {
                 return self.path_call(n, a, kw);
             }
+            "concurrent" if n == "concurrent.futures.ProcessPoolExecutor" => {
+                return self.pool(a, kw);
+            }
             "heapq" if kw.is_empty() => return self.heap(n, &a),
             "random" if kw.is_empty() => return self.random(n, &a),
             "inspect" => return self.inspect(n, &a, &kw),
@@ -2083,10 +2113,26 @@ impl Vm<'_> {
                 )?
             }
             "dict" => {
-                let d = if a.is_empty() {
-                    self.map(vec![])?
-                } else {
-                    self.map(self.pairs(x()?)?)?
+                if a.len() > 1 {
+                    return Err("TypeError: dict expected at most one argument".into());
+                }
+                let d = match a.first() {
+                    None => self.map(vec![])?,
+                    Some(Obj(id)) if matches!(self.arena[*id], Map(_)) => {
+                        self.map(self.pairs(&a[0])?)?
+                    }
+                    Some(seq) => {
+                        let d = self.map(vec![])?;
+                        let mut it = self.iter_values(seq)?;
+                        while let Some(pair) = it.advance(self)? {
+                            let [key, value]: [V; 2] = self
+                                .consume(&pair)?
+                                .try_into()
+                                .map_err(|_| "ValueError: expected a pair")?;
+                            self.put(d.clone(), key, value)?;
+                        }
+                        d
+                    }
                 };
                 for (k, v) in kw {
                     self.put(d.clone(), V::text(k), v)?

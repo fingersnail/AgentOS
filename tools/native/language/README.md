@@ -185,6 +185,26 @@ is safe Rust with no_std and alloc. No program stream is generated.
   The plain v1 and invoke_timed entries do not supply a PID, so process
   lookup fails explicitly. No cross-process signalling, general signal
   handlers, socket event loops or asynchronous iterators are provided.
+* concurrent.futures.ProcessPoolExecutor uses the scoped child activities
+  supplied by the guest scheduler. Without that capability, construction
+  raises NotImplementedError. A submission starts an independent activity
+  with its own identity, cancellation check and interpreter. At capacity,
+  submit waits for a slot by collecting an older result. Repeated result()
+  calls share the completed value or exception. Shutdown and context exit
+  collect outstanding children. Parent interruption stops the whole group.
+  This subset uses one activity per call, up to max_workers in flight.
+  There is no persistent worker state, timeout argument or Future.cancel().
+  A pool freezes one module's bindings at first function submission. Code
+  and arguments are transferred as native instructions and values. Only
+  top-level synchronous functions and builtins are accepted. Workspace
+  files supplied to the command are shared as immutable byte buffers, with
+  local copy-on-write. A child file delta is rejected at result retrieval.
+  A sparse page source, closures, cross-module pools and direct transfer
+  of handles are unsupported.
+* Dictionaries and sets keep insertion order and index larger collections
+  of strings and tuples of strings by entry offsets. Other keys retain
+  element-wise equality. Indexing a string returns one Unicode scalar
+  without materializing a list of its characters.
 * pip, pip3 and python -m pip install offline distributions. This runtime
   ships its own pandas and numpy subsets (0.1.0+wagent.1) as Python sources
   in src/wheel over the native table and f64 array operators. With no

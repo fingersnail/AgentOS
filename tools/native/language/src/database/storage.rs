@@ -11,7 +11,7 @@ use graphitesql::{
 #[derive(Clone)]
 pub(super) enum Main {
     Snapshot(Rc<dyn Pages>),
-    Image(Rc<RefCell<Rc<Vec<u8>>>>),
+    Image(Rc<RefCell<Arc<Vec<u8>>>>),
 }
 fn io() -> sql::Error {
     sql::Error::Io("invalid SQLite file access".into())
@@ -46,7 +46,7 @@ impl File for Main {
             .filter(|&n| n <= MAX as u64)
             .ok_or_else(io)? as usize;
         let mut data = data.borrow_mut();
-        let bytes = Rc::make_mut(&mut data);
+        let bytes = Arc::make_mut(&mut data);
         if end > bytes.len() {
             bytes.resize(end, 0);
         }
@@ -60,7 +60,7 @@ impl File for Main {
         if n > MAX as u64 {
             return Err(io());
         }
-        Rc::make_mut(&mut data.borrow_mut()).resize(n as usize, 0);
+        Arc::make_mut(&mut data.borrow_mut()).resize(n as usize, 0);
         Ok(())
     }
     fn sync(&mut self) -> sql::Result<()> {
@@ -94,7 +94,7 @@ impl Vfs for Files<'_> {
     }
 }
 impl Main {
-    pub(super) fn image(data: Rc<Vec<u8>>) -> Self {
+    pub(super) fn image(data: Arc<Vec<u8>>) -> Self {
         Self::Image(Rc::new(RefCell::new(data)))
     }
     pub(super) fn open(
@@ -112,7 +112,7 @@ impl Main {
             _ => sql::Connection::open_vfs(&vfs, "main"),
         }
     }
-    pub(super) fn revision(&self, conn: &sql::Connection) -> sql::Result<Rc<Vec<u8>>> {
+    pub(super) fn revision(&self, conn: &sql::Connection) -> sql::Result<Arc<Vec<u8>>> {
         let Self::Image(data) = self else {
             return Err(io());
         };
@@ -120,7 +120,7 @@ impl Main {
         // WAL frames may not have reached main. Export a standalone image
         // through the pager in that case only.
         if bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2) {
-            conn.serialize().map(Rc::new)
+            conn.serialize().map(Arc::new)
         } else {
             Ok(bytes.clone())
         }

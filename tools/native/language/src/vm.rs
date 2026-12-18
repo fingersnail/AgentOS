@@ -10,6 +10,7 @@ pub(crate) use table::{Slot, Table};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
+    Isolated,
     Numeric(Rc<array::Buffer>),
     Stamp(crate::data::Date),
     Delta(i64),
@@ -85,6 +86,12 @@ pub(crate) enum Object {
     Hash(Box<sha2::Sha256>),
     Pattern(Rc<fancy_regex::Regex>),
     Groups(Vec<V>),
+    Executor {
+        limit: usize,
+        closed: bool,
+        image: Option<Arc<bytecode::pool::Image>>,
+    },
+    Future(Option<R<V>>),
     Database(Option<Box<database::Db>>),
     Cursor(database::Rows),
     FrameQuery(Option<Box<database::frames::Connection>>),
@@ -137,6 +144,7 @@ pub(crate) struct Vm<'a> {
     pub timer: Option<&'a dyn Timer>,
     pub pid: Option<core::num::NonZeroU32>,
     pub tasks: tasks::Scheduler,
+    pub workers: BTreeMap<usize, (usize, wagent_native_protocol::Child<'a>)>,
     pub arena: Vec<Object>,
     recycler: recycle::Recycler,
     pub scopes: Vec<Scope>,
@@ -175,6 +183,7 @@ impl<'a> Vm<'a> {
             timer: None,
             pid: None,
             tasks: tasks::Scheduler::default(),
+            workers: BTreeMap::new(),
             arena: vec![],
             recycler: Default::default(),
             scopes: vec![Scope::default()],
@@ -711,9 +720,14 @@ impl<'a> Vm<'a> {
         res
     }
     fn load_name(&self, n: &str) -> R<V> {
-        self.lookup(n)
-            .or_else(|| builtin(n).then(|| Builtin(n.into())))
-            .ok_or_else(|| format!("NameError: name '{n}' is not defined").into())
+        match self.lookup(n) {
+            Some(Isolated) => {
+                return Err(format!("TypeError: {n} is private to the parent process").into());
+            }
+            value => value,
+        }
+        .or_else(|| builtin(n).then(|| Builtin(n.into())))
+        .ok_or_else(|| format!("NameError: name '{n}' is not defined").into())
     }
     fn operand(&mut self, operand: &syntax::Operand) -> R<V> {
         use syntax::Operand::*;
