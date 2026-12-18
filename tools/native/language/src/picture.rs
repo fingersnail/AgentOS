@@ -4,6 +4,15 @@ use crate::builtins::arg;
 use V::*;
 use zune_core::{bytestream::ZCursor, options::DecoderOptions};
 
+mod jpeg;
+mod tables;
+#[cfg(test)]
+mod tests;
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((19595 * r as u32 + 38470 * g as u32 + 7471 * b as u32 + 32768) >> 16) as u8
+}
+
 #[derive(Clone)]
 pub(crate) struct Picture {
     pub width: usize,
@@ -103,11 +112,14 @@ impl Picture {
             source: Some(fmt),
         })
     }
-    fn convert(&self, mode: &'static str) -> R<Self> {
+    fn convert(&self, mode: &'static str, mut check: impl FnMut() -> R<()>) -> R<Self> {
         let n = self.width * self.height * mode.len();
         limited(n, MAX)?;
         let mut out = Vec::with_capacity(n);
-        for p in self.data.chunks_exact(self.mode.len()) {
+        for (i, p) in self.data.chunks_exact(self.mode.len()).enumerate() {
+            if i % 1024 == 0 {
+                check()?;
+            }
             let (r, g, b) = if p.len() < 3 {
                 (p[0], p[0], p[0])
             } else {
@@ -119,9 +131,7 @@ impl Picture {
                 255
             };
             if mode.starts_with('L') {
-                out.push(
-                    ((19595 * r as u32 + 38470 * g as u32 + 7471 * b as u32 + 32768) >> 16) as u8,
-                )
+                out.push(luma(r, g, b))
             } else {
                 out.extend_from_slice(&[r, g, b])
             }
@@ -166,24 +176,6 @@ impl Picture {
         chunk(&mut out, b"IEND", &[])?;
         Ok(out)
     }
-    fn jpeg(&self, quality: i64) -> R<Vec<u8>> {
-        use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-        let kind = match self.mode {
-            "L" => ColorType::Luma,
-            "RGB" => ColorType::Rgb,
-            _ => return Err("OSError: cannot write alpha to JPEG".into()),
-        };
-        let mut out = Vec::new();
-        let mut enc = Encoder::new(&mut out, quality.clamp(1, 100) as u8);
-        if self.mode == "RGB" {
-            enc.set_chroma_subsampling_method(jpeg_encoder::ChromaSubsamplingMethod::Average);
-            enc.set_sampling_factor(SamplingFactor::F_2_2)
-        }
-        enc.encode(&self.data, self.width as u16, self.height as u16, kind)
-            .map_err(|_| BAD)?;
-        limited(out.len(), MAX)?;
-        Ok(out)
-    }
 }
 impl Vm<'_> {
     pub fn picture(&mut self, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
@@ -222,7 +214,8 @@ impl Vm<'_> {
             "convert" if a.len() == 1 && kw.is_empty() => {
                 let mode = colors(a[0].string()?)?;
                 self.charge(img.width * img.height * mode.len())?;
-                self.alloc(Object::Picture(img.convert(mode)?))
+                let converted = img.convert(mode, || self.tick())?;
+                self.alloc(Object::Picture(converted))
             }
             "tobytes" if a.is_empty() && kw.is_empty() => Ok(Bytes(img.data)),
             "getpixel" if a.len() == 1 && kw.is_empty() => {
@@ -253,7 +246,9 @@ impl Vm<'_> {
                 let bytes = match ext.as_str() {
                     "png" if kw.is_empty() => img.png()?,
                     "jpg" | "jpeg" if kw.keys().all(|k| k == "quality") => {
-                        img.jpeg(kw.remove("quality").unwrap_or(I(75)).int()?)?
+                        jpeg::encode(&img, kw.remove("quality").unwrap_or(I(75)).int()?, || {
+                            self.tick()
+                        })?
                     }
                     _ => return Err("NotImplementedError: image format or save options".into()),
                 };

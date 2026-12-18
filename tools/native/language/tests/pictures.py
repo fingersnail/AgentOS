@@ -48,6 +48,7 @@ rgb.save('lossy.jpg',quality=82)
             candidate=read('lossy.jpg')
             buf=BytesIO()
             rgb.save(buf,'JPEG',quality=82)
+            assert base64.b64decode(output["writes"]["/images/lossy.jpg"]["data_b64"]) == buf.getvalue()
             ref=Image.open(buf)
             assert candidate.quantization==ref.quantization
             deviation=ImageStat.Stat(ImageChops.difference(candidate,ref)).mean

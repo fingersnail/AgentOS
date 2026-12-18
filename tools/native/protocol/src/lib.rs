@@ -7,6 +7,9 @@ use alloc::{collections::BTreeMap, rc::Rc, string::String, vec::Vec};
 use core::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
+mod children;
+pub use children::{Child, ChildActivities, ChildError, ChildTask};
+
 pub const VERSION: u8 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
@@ -72,6 +75,12 @@ pub trait Timer {
         None
     }
     fn wait_until_ns(&self, deadline: u64);
+    /// The existing scheduler view may also provide a scoped child
+    /// table. This optional hook keeps Context literals and clocks
+    /// source-compatible. A clock alone cannot start work.
+    fn child_activities(&self) -> Option<&dyn ChildActivities> {
+        None
+    }
 }
 #[derive(Clone)]
 pub struct Snapshot {
