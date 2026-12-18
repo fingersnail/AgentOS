@@ -524,23 +524,20 @@ impl CommandLine {
             pid: core::num::NonZeroU32::MIN,
             signal: None,
         };
-        let script = if let Some(saved) = command.saved.take() {
-            saved
-        } else {
-            match self.prepare_native(&mut view, mode, cwd, &mut command.src)? {
+        let script = match command.saved.take() {
+            Some(Turn::Sleep(script, _)) => script,
+            Some(done @ Turn::Ready(_)) => return Ok(done),
+            None => match self.prepare_native(&mut view, mode, cwd, &mut command.src)? {
                 core::ops::ControlFlow::Continue(program) => program,
                 core::ops::ControlFlow::Break(out) => return Ok(Turn::Ready(out)),
-            }
+            },
         };
         let (shell, result) = match script.advance_boxed(&mut view) {
             Step::Done(shell, o) => (shell, o),
             Step::Sleep {
                 script,
                 nanoseconds,
-            } => {
-                command.saved = Some(script);
-                return Ok(Turn::Sleep(nanoseconds));
-            }
+            } => return Ok(Turn::Sleep(script, nanoseconds)),
         };
         let cancelled = view.cancelled();
         if mode != "once" {

@@ -320,6 +320,14 @@ except KeyboardInterrupt:
   assert.equal(stopped.state,'cancelled');
   assert.equal(stopped.exit_code,130);
   completed(yield run('test ! -e leaked'),0,'');
+  const siblings = yield run('echo started; sleep 9 && touch late1 & sleep 9 && touch late2 & sleep 9; echo resumed','open:108', 100);
+  assert.equal(siblings.state,'running');
+  const cancelled = yield run('\x03','interrupt:108');
+  assert.equal(cancelled.activity,siblings.activity);
+  assert.equal(cancelled.state,'cancelled');
+  assert.equal(cancelled.exit_code,130);
+  assert.equal(siblings.text+cancelled.text,'started\n');
+  completed(yield run('test ! -e late1 && test ! -e late2'),0,'');
   completed(yield run('mkdir subdir; cd subdir && printf hello | tr a-z A-Z >log & p=$!; wait "$p" && cat subdir/log'),0,'HELLO');
   completed(yield run('false && touch skipped || printf fallback & p=$!; wait "$p" && test ! -e skipped'),0,'fallback');
   completed(yield run('true && sleep .08 && echo ended & p=$!; kill -INT "$p"; wait "$p"'),0,'ended\n');
@@ -353,7 +361,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,43,9,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,43,9,30,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

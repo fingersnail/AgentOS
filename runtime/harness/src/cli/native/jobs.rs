@@ -11,11 +11,21 @@ pub(super) struct Command {
     pub(super) src: String,
     pub(super) cwd: String,
     pub(super) mode: String,
-    pub(super) saved: Option<Box<wagent_native_core::Script>>,
+    pub(super) saved: Option<Turn>,
 }
 pub(super) enum Turn {
-    Sleep(u64),
+    Sleep(Box<wagent_native_core::Script>, u64),
     Ready(Output),
+}
+impl Turn {
+    // A finished script can only be parked for cancellation cleanup.
+    // Its output belongs to the parent and must not be replayed or lost.
+    fn waiting_for_child(&self) -> Option<Option<u32>> {
+        match self {
+            Self::Sleep(script, _) => script.waiting_for_child(),
+            Self::Ready(_) => Some(None),
+        }
+    }
 }
 struct Reader {
     request: ObjectId,
@@ -612,21 +622,35 @@ impl CommandLine {
             _ => Turn::Ready(Output::error(130, "owner ended")),
         };
         let result = match turn {
-            Turn::Ready(o) => o,
-            Turn::Sleep(ns) => {
-                let saved = command.saved.as_mut().ok_or(CallError::InvalidArguments)?;
-                let target = saved.waiting_for_child();
-                let deadline_ns = if target.is_some() {
-                    deadline
-                } else {
-                    self.s.clock.now_ns().saturating_add(ns).min(deadline)
+            Turn::Ready(o)
+                if !interrupted.load(Ordering::Acquire)
+                    || self.s.clock.now_ns() >= deadline
+                    || !group.reap_interrupted(a.as_ref()) =>
+            {
+                o
+            }
+            mut parked => {
+                let target = parked.waiting_for_child();
+                let draining = matches!(parked, Turn::Ready(_));
+                let (deadline_ns, part) = match &mut parked {
+                    Turn::Sleep(script, ns) => {
+                        let until = if target.is_some() {
+                            deadline
+                        } else {
+                            self.s.clock.now_ns().saturating_add(*ns).min(deadline)
+                        };
+                        (until, Some(script.take_output()))
+                    }
+                    Turn::Ready(_) => (deadline, None),
                 };
-                let part = saved.take_output();
+                command.saved = Some(parked);
                 let armed = self.native_jobs.with(|all| {
                     let Some(j) = all.get_mut(id) else {
                         return false;
                     };
-                    j.publish(part, "running", None);
+                    if let Some(part) = part {
+                        j.publish(part, "running", None);
+                    }
                     j.command = Some(command);
                     j.sleeping = Some(deadline_ns);
                     true
@@ -639,8 +663,10 @@ impl CommandLine {
                 let on = WaitCondition::Timer { deadline_ns };
                 a.wait(&activity.id, activity.resume.clone(), on.clone())
                     .map_err(error)?;
-                // A completion or interrupt may race timer registration.
-                if interrupted.load(Ordering::Acquire)
+                // Completion, closure and interruption can race registration.
+                // A cleanup wait has already handled the interrupt. Waking it
+                // for the same bit again would spin until the last child exits.
+                if (!draining && interrupted.load(Ordering::Acquire))
                     || target.is_some_and(|pid| !group.pending(pid))
                 {
                     a.interrupt_wait(&activity.id, &on);

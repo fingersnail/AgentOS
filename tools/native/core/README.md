@@ -245,9 +245,14 @@ An ordinary top-level `wait` can release the executor stack. The shell
 saves the expanded arguments and opened redirects in the cursor. Child
 completion wakes the matching PID waiter, or the waiter for all children
 after the last one finishes. The worker rechecks readiness after arming
-the original deadline to catch a simultaneous completion. Interruption
-also wakes the waiter. A nested, negated or piped wait still uses the
-synchronous path.
+the original deadline to catch a simultaneous completion. A nested,
+negated or piped wait still uses the synchronous path.
+
+An interrupt wakes the waiter and sleeping children. When the interrupted
+shell returns, the parent keeps its result and parks until each child has
+returned and reported its status, subject to the original job deadline.
+Resuming this cleanup never re-enters the shell or republishes its output.
+Once a child has returned, a later signal cannot change its exit status.
 
 With native tools enabled the v1 file I/O
 descriptor of `work.run_file` accepts an optional `shell` array of pairs
@@ -400,8 +405,8 @@ cancellation. Expansion, opening redirects and charging the command budget
 happen once, before suspension. The log marks overflow and unfinished
 stacks incomplete. Each of the first 16 spawned children has its own
 stack bound by job ticket and child PID. Starting a child leaves tracing
-of later foreground commands active. If the child returns after the
-owner has closed the group, its own return is marked `detached` and
+of later foreground commands active. If the deadline expires or the
+owner closes the group before a child returns, that return is marked `detached` and
 incomplete. Closing a suspended child may leave no return to record.
 The worker publishes its
 result and cancels the alarm before serializing the log. Auditing is opt-in

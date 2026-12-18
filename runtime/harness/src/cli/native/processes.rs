@@ -39,9 +39,37 @@ struct Child {
     ignore_int: bool,
     id: ObjectId,
     signal: Arc<AtomicU8>,
-    pending: Option<Script>,
-    sleep: Option<Sleep>,
-    completed: Option<Output>,
+    state: ChildState,
+}
+
+enum ChildState {
+    Queued(Script, Option<Sleep>),
+    Running,
+    // Once returned, signals can no longer change the exit status. Waiters
+    // can consume it only after the worker finishes publishing its trace.
+    Returned { result: Output, ready: bool },
+}
+impl Child {
+    fn ready(&self) -> bool {
+        matches!(self.state, ChildState::Returned { ready: true, .. })
+    }
+    fn timer(&self) -> Option<(ObjectId, u64)> {
+        match &self.state {
+            ChildState::Queued(_, Some(s)) => Some((self.id.clone(), s.until)),
+            _ => None,
+        }
+    }
+    fn claim(&mut self) -> Option<(Script, Option<Sleep>)> {
+        if !matches!(self.state, ChildState::Queued(..)) {
+            return None;
+        }
+        let ChildState::Queued(script, sleep) =
+            core::mem::replace(&mut self.state, ChildState::Running)
+        else {
+            unreachable!()
+        };
+        Some((script, sleep))
+    }
 }
 struct Table {
     next: u32,
@@ -117,6 +145,25 @@ impl Group {
         self.changed.signal();
         Ok(())
     }
+    /// Called only after the job stop token is set. Reap actual returns and
+    /// wake stopped children without removing their tickets. The parent parks
+    /// on its original deadline while any worker still owns a continuation.
+    pub(super) fn reap_interrupted(&self, activities: &dyn Activities) -> bool {
+        let (pending, timers) = self.table.with(|t| {
+            t.children.retain(|_, c| !c.ready());
+            (
+                !t.children.is_empty(),
+                t.children
+                    .values()
+                    .filter_map(Child::timer)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for (id, deadline_ns) in timers {
+            activities.interrupt_wait(&id, &WaitCondition::Timer { deadline_ns });
+        }
+        pending
+    }
     pub(super) fn close(&self, activities: &dyn Activities) {
         self.closed.store(true, Ordering::Release);
         let children = self.table.with(|t| core::mem::take(&mut t.children));
@@ -126,13 +173,8 @@ impl Group {
             let _ = child
                 .signal
                 .compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
-            if let Some(sleep) = &child.sleep {
-                activities.interrupt_wait(
-                    &child.id,
-                    &WaitCondition::Timer {
-                        deadline_ns: sleep.until,
-                    },
-                );
+            if let Some((id, deadline_ns)) = child.timer() {
+                activities.interrupt_wait(&id, &WaitCondition::Timer { deadline_ns });
             }
         }
         self.changed.signal();
@@ -141,14 +183,14 @@ impl Group {
         self.table.with(|t| {
             t.children
                 .iter()
-                .map(|(&pid, c)| (pid, c.name.clone(), c.completed.is_some()))
+                .map(|(&pid, c)| (pid, c.name.clone(), c.ready()))
                 .collect()
         })
     }
     pub(super) fn pending(&self, pid: Option<u32>) -> bool {
         self.table.with(|t| match pid {
-            Some(p) => t.children.get(&p).is_some_and(|c| c.completed.is_none()),
-            None => t.children.values().any(|c| c.completed.is_none()),
+            Some(p) => t.children.get(&p).is_some_and(|c| !c.ready()),
+            None => t.children.values().any(|c| !c.ready()),
         })
     }
     pub(super) fn signal(&self, pid: u32, sig: u8, activities: &dyn Activities) -> CmdResult<()> {
@@ -156,11 +198,11 @@ impl Group {
             let c = t
                 .children
                 .get(&pid)
-                .filter(|c| c.completed.is_none())
+                .filter(|c| !matches!(c.state, ChildState::Returned { .. }))
                 .ok_or("kill: no such process")?;
             if sig != 0 && !(sig == 2 && c.ignore_int) {
                 c.signal.store(sig, Ordering::Release);
-                return Ok(c.sleep.as_ref().map(|s| (c.id.clone(), s.until)));
+                return Ok(c.timer());
             }
             Ok::<_, String>(None)
         })?;
@@ -182,7 +224,8 @@ impl Group {
     ) -> bool {
         let task = self.table.with(|t| {
             let (&pid, c) = t.children.iter_mut().find(|(_, c)| c.id == activity.id)?;
-            Some((pid, c.pending.take()?, c.signal.clone(), c.sleep.take()))
+            let (script, sleep) = c.claim()?;
+            Some((pid, script, c.signal.clone(), sleep))
         });
         let Some((pid, script, signal, sleep)) = task else {
             return false;
@@ -195,7 +238,11 @@ impl Group {
         }) else {
             // The child has been claimed. Its parent must see a terminal
             // result on every path, including failure to recover the owner.
-            self.complete(pid, Output::error(125, "child assignment unavailable"));
+            self.complete(
+                pid,
+                Output::error(125, "child assignment unavailable"),
+                |_| {},
+            );
             return false;
         };
         let observer = cli.dispatch_observer.with(|slot| slot.clone());
@@ -235,11 +282,13 @@ impl Group {
                     // cancellation sources so a signal cannot miss the timer.
                     let saved = self.table.with(|t| {
                         let child = t.children.get_mut(&pid)?;
-                        child.pending = Some(script);
-                        child.sleep = Some(Sleep {
-                            until,
-                            log: log.take(),
-                        });
+                        child.state = ChildState::Queued(
+                            script,
+                            Some(Sleep {
+                                until,
+                                log: log.take(),
+                            }),
+                        );
                         Some(())
                     });
                     if saved.is_none() {
@@ -260,29 +309,29 @@ impl Group {
                     }
                     log = self.table.with(|t| {
                         let child = t.children.get_mut(&pid)?;
-                        child.pending.take();
-                        child.sleep.take()?.log
+                        child.claim()?.1?.log
                     });
                     Output::error(125, "child timer unavailable")
                 }
             }
         };
         let exit = result.status;
-        let published = self.complete(pid, result);
-        if let (Some(log), Some(observer)) = (log, observer) {
-            let mut record = log.close(published.unwrap_or(exit));
-            if published.is_none() {
-                // This is the worker's own return, never a reaped exit code.
-                record["detached"] = true.into();
-                record["complete"] = false.into();
+        self.complete(pid, result, |published| {
+            if let (Some(log), Some(observer)) = (log, observer) {
+                let mut record = log.close(published.unwrap_or(exit));
+                if published.is_none() {
+                    // This is the worker's own return, never a reaped exit code.
+                    record["detached"] = true.into();
+                    record["complete"] = false.into();
+                }
+                record["activity"] = json!(self.job.to_string());
+                record["child_pid"] = json!(pid);
+                observer(record);
             }
-            record["activity"] = json!(self.job.to_string());
-            record["child_pid"] = json!(pid);
-            observer(record);
-        }
+        });
         false
     }
-    fn complete(&self, pid: u32, mut result: Output) -> Option<i32> {
+    fn complete(&self, pid: u32, mut result: Output, report: impl FnOnce(Option<i32>)) {
         let status = self.table.with(|t| {
             let child = t.children.get_mut(&pid)?;
             let sig = child.signal.load(Ordering::Acquire);
@@ -290,11 +339,27 @@ impl Group {
                 result.status = 128 + i32::from(sig);
             }
             let code = result.status;
-            child.completed = Some(result);
+            child.state = ChildState::Returned {
+                result,
+                ready: false,
+            };
             Some(code)
         });
+        // The observer may allocate or call back into the runtime. Keep it
+        // outside the lock, but do not let a racing wait overtake it.
+        report(status);
+        if status.is_some() {
+            self.table.with(|t| {
+                if let Some(Child {
+                    state: ChildState::Returned { ready, .. },
+                    ..
+                }) = t.children.get_mut(&pid)
+                {
+                    *ready = true;
+                }
+            });
+        }
         self.changed.signal();
-        status
     }
 }
 
@@ -347,9 +412,10 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
                     id: id.clone(),
                     signal: Arc::new(AtomicU8::new(0)),
                     ignore_int,
-                    pending: Some(Script::new(Session::new("/").unwrap(), "echo awake").unwrap()),
-                    sleep: Some(Sleep { until, log: None }),
-                    completed: None,
+                    state: ChildState::Queued(
+                        Script::new(Session::new("/").unwrap(), "echo awake").unwrap(),
+                        Some(Sleep { until, log: None }),
+                    ),
                 },
             );
         });
@@ -362,12 +428,31 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
     assert!(a.next_shared(0).is_none());
     group.signal(2, 2, a).unwrap();
     assert_eq!(a.next_shared(0).unwrap().id, first);
-    assert_eq!(group.complete(2, Output::default()), Some(130));
+    group.complete(2, Output::default(), |status| assert_eq!(status, Some(130)));
     assert!(group.signal(2, 15, a).is_err());
     assert!(a.next_shared(0).is_none());
-    group.close(a);
+    // Cancellation wakes a parked child, but the parent cannot reclaim
+    // its ticket before the real worker has returned and reported.
+    assert!(group.reap_interrupted(a));
     assert_eq!(a.next_shared(0).unwrap().id, second);
-    assert_eq!(group.complete(3, Output::default()), None);
+    assert!(group.pending(Some(3)));
+    group
+        .table
+        .with(|t| assert!(t.children.get_mut(&3).unwrap().claim().is_some()));
+    group.complete(3, Output::error(130, "stopped"), |status| {
+        assert_eq!(status, Some(130));
+        assert!(group.reap_interrupted(a));
+        assert!(group.pending(None));
+        assert!(group.signal(3, 15, a).is_err());
+    });
+    assert!(!group.reap_interrupted(a));
+    assert!(group.list().is_empty());
+
+    // Forced owner teardown still detaches an outstanding worker.
+    let last = child(4, false);
+    group.close(a);
+    assert_eq!(a.next_shared(0).unwrap().id, last);
+    group.complete(4, Output::default(), |status| assert_eq!(status, None));
     assert!(!group.pending(None));
     assert!(a.signal(&timer).is_empty());
 }
@@ -410,9 +495,7 @@ impl View<'_> {
                     name: name.into(),
                     ignore_int: script.is_async_list(),
                     id: id.clone(),
-                    pending: Some(script),
-                    sleep: None,
-                    completed: None,
+                    state: ChildState::Queued(script, None),
                     signal: Arc::new(AtomicU8::new(0)),
                 },
             );
@@ -442,12 +525,19 @@ impl View<'_> {
                 let Some(p) = pid.or_else(|| t.children.keys().next().copied()) else {
                     return Ok(None);
                 };
-                let c = t.children.get_mut(&p).ok_or("wait: not a child process")?;
-                let ready = c.completed.take();
-                if ready.is_some() {
-                    t.children.remove(&p);
+                if !t
+                    .children
+                    .get(&p)
+                    .ok_or("wait: not a child process")?
+                    .ready()
+                {
+                    return Ok(Some(None));
                 }
-                Ok::<_, String>(Some(ready))
+                let ChildState::Returned { result, .. } = t.children.remove(&p).unwrap().state
+                else {
+                    unreachable!()
+                };
+                Ok::<_, String>(Some(Some(result)))
             })?;
             match child {
                 None => return Ok(result),
