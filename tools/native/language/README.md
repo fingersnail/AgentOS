@@ -185,14 +185,26 @@ is safe Rust with no_std and alloc. No program stream is generated.
   The plain v1 and invoke_timed entries do not supply a PID, so process
   lookup fails explicitly. No cross-process signalling, general signal
   handlers, socket event loops or asynchronous iterators are provided.
-* pip, pip3 and python -m pip can install a single offline pure Python wheel.
+* pip, pip3 and python -m pip install offline distributions. This runtime
+  ships its own pandas and numpy subsets (0.1.0+wagent.1) as Python sources
+  in src/wheel over the native table and f64 array operators. With no
+  explicit archive location, an unpinned or matching request selects the
+  local release when there is no matching wheel. pandas requires the exact
+  numpy release. Both install in one workspace delta with METADATA, WHEEL
+  and SHA-256 RECORD entries. --no-deps skips the dependency and leaves
+  the check to import. A malformed selected wheel fails installation.
+  Explicit --find-links restricts the search to that directory.
+  Imported source takes precedence over the standalone operators. Check
+  __file__ and __version__ for installed packages. The standalone operators
+  report native-subset. A failed initializer propagates its error.
+* For an external archive, supply one offline pure Python wheel.
   Name matching ignores case and treats each run of dots, underscores or
   hyphens as one separator. Supply a .whl path or a name with optional
   exact version, --find-links and --target. The default target is
   .native/site-packages. The workspace must supply the selected archive and later expose
   the installed modules. ZIP storage and deflate, checksums and SHA-256
   RECORD entries are checked before writing. No index, executable extension,
-  dependency solver, entry point installation or native package upgrade is
+  external dependency solver, entry point installation or native package upgrade is
   provided. A binary wheel cannot enable new interpreter modules.
 * PIL.Image opens bounded JPEG and non-animated 8-bit grayscale and truecolor
   PNG. The native operators convert modes, access pixels and encode PNG or

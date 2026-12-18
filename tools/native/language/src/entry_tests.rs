@@ -652,3 +652,136 @@ fn compiler_cancellation_before_publish_retains_only_completed_files() {
         );
     }
 }
+
+#[test]
+fn offline_science_installs_real_packages_and_records_the_dependency() {
+    let result = run(input(&["pip", "install", "pandas"], &[]));
+    assert_eq!(
+        result.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let site = "/work/.native/site-packages";
+    for name in ["numpy", "pandas"] {
+        let info = format!("{site}/{name}-0.1.0+wagent.1.dist-info");
+        let manifest = format!("{info}/RECORD");
+        let record = core::str::from_utf8(&result.writes[&manifest].data).unwrap();
+        for line in record.lines() {
+            let mut fields = line.split(',');
+            let path = format!("{site}/{}", fields.next().unwrap());
+            let bytes = &result.writes[&path].data;
+            if path != manifest {
+                use sha2::{Digest, Sha256};
+                let hash =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(bytes));
+                assert_eq!(fields.next().unwrap(), format!("sha256={hash}"));
+                assert_eq!(fields.next().unwrap(), bytes.len().to_string());
+            }
+        }
+        assert!(record.contains(&format!("{name}/__init__.py,")));
+        assert_eq!(
+            result.writes.contains_key(&format!("{info}/REQUESTED")),
+            name == "pandas"
+        );
+        let metadata = &result.writes[&format!("{info}/METADATA")].data;
+        assert_eq!(
+            String::from_utf8_lossy(metadata).contains("Requires-Dist: numpy==0.1.0+wagent.1"),
+            name == "pandas"
+        );
+    }
+    let mut req = input(
+        &[
+            "python3",
+            "-c",
+            r#"import pandas as p, numpy as n
+print(p.__file__,n.__file__)
+print(p.__version__,n.__version__)
+print(n.arange(3,11,2).sum(),p.DataFrame({'x':[7,15]})['x'].mean())"#,
+        ],
+        &[],
+    );
+    req.files = result.writes;
+    req.dirs = result.mkdirs;
+    let ok = run(req.clone());
+    assert_eq!(ok.status, 0, "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        format!(
+            "{site}/pandas/__init__.py {site}/numpy/__init__.py\n0.1.0+wagent.1 0.1.0+wagent.1\n24.0 11.0\n"
+        )
+    );
+    let dep = format!("{site}/numpy/__init__.py");
+    req.files.get_mut(&dep).unwrap().data = b"__version__ = '0'".to_vec();
+    let bad = run(req.clone());
+    assert_eq!(bad.status, 1);
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("ImportError"));
+    req.files.get_mut(&dep).unwrap().mode = 0;
+    let denied = run(req);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("PermissionError"));
+}
+
+#[test]
+fn offline_science_honours_requested_source_pin_limits_and_cancellation() {
+    for argv in [
+        &["pip", "install", "pandas==99"][..],
+        &["pip3", "install", "-f", "empty", "numpy"],
+        &["python3", "-mpip", "install", "pandas-2-py3-none-any.whl"],
+    ] {
+        let r = run(input(argv, &[]));
+        assert_ne!(r.status, 0);
+        assert!(r.writes.is_empty() && r.mkdirs.is_empty());
+    }
+    let req = input(
+        &[
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--no-index",
+            "--quiet",
+            "--target",
+            "lib",
+            "pandas",
+        ],
+        &[],
+    );
+    let r = run(req.clone());
+    assert_eq!(r.status, 0);
+    assert!(r.stdout.is_empty());
+    assert!(r.writes.contains_key("/work/lib/numpy/__init__.py"));
+    let mut occupied = req.clone();
+    occupied.files.insert(
+        "/work/lib/pandas/__init__.py".into(),
+        NativeFile {
+            mode: 0o644,
+            data: b"raise RuntimeError".to_vec(),
+        },
+    );
+    let r = run(occupied);
+    assert_eq!(r.status, 1);
+    assert!(r.writes.is_empty() && r.mkdirs.is_empty());
+    let polls = core::cell::Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 4
+    };
+    let r = invoke_native(
+        req,
+        Context {
+            cancelled: &cancel,
+            ..Context::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 130);
+    assert!(r.writes.is_empty() && r.mkdirs.is_empty());
+    let solo = run(input(&["pip3", "install", "--no-deps", "pandas"], &[]));
+    assert_eq!(solo.status, 0);
+    assert!(!solo.writes.keys().any(|k| k.contains("/numpy")));
+    let mut check = input(&["python", "-c", "import pandas"], &[]);
+    check.files = solo.writes;
+    let bad = run(check);
+    assert_eq!(bad.status, 1);
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("ImportError"));
+}

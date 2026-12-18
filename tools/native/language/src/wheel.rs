@@ -4,6 +4,8 @@ use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+mod native;
+const NO_MATCH: &str = "ERROR: No matching offline pure Python distribution";
 const BAD: &str = "ValueError: invalid wheel";
 const UNSUPPORTED: &str = "NotImplementedError: requires a pure py3-none-any wheel";
 pub(super) const SITE: &str = ".native/site-packages";
@@ -196,10 +198,18 @@ fn prepare(
     if seen.len() != files.len() {
         return Err("ValueError: incomplete wheel RECORD".into());
     }
-    files.insert(member("INSTALLER"), b"pip\n".to_vec());
-    files.insert(member("REQUESTED"), vec![]);
+    record(&mut files, &info, true)?;
+    Ok(files)
+}
+
+fn record(files: &mut BTreeMap<String, Vec<u8>>, info: &str, requested: bool) -> R<()> {
+    let manifest = format!("{info}/RECORD");
+    files.insert(format!("{info}/INSTALLER"), b"pip\n".to_vec());
+    if requested {
+        files.insert(format!("{info}/REQUESTED"), vec![]);
+    }
     let mut record = String::new();
-    for (path, bytes) in &files {
+    for (path, bytes) in files.iter() {
         if path != &manifest {
             record += &format!("{path},{},{}\n", digest(bytes), bytes.len());
             limited(record.len(), MAX)?
@@ -207,7 +217,7 @@ fn prepare(
     }
     record += &format!("{manifest},,\n");
     files.insert(manifest, record.into_bytes());
-    Ok(files)
+    Ok(())
 }
 impl Fs {
     pub(crate) fn install(&mut self, root: &str, files: BTreeMap<String, Vec<u8>>) -> R<()> {
@@ -255,6 +265,7 @@ pub struct WheelPlan<'a> {
     pub spec: &'a str,
     pub no_deps: bool,
     pub quiet: bool,
+    local: bool,
 }
 impl WheelPlan<'_> {
     pub fn matches(&self, filename: &str) -> bool {
@@ -283,7 +294,7 @@ pub fn wheel_plan<'a>(
         return Err("NotImplementedError: expected pip install".into());
     }
     let mut dest = env.get("PIP_TARGET").map(String::as_str).unwrap_or(SITE);
-    let mut links = env.get("PIP_FIND_LINKS").map(String::as_str).unwrap_or(".");
+    let mut links = env.get("PIP_FIND_LINKS").map(String::as_str);
     let mut quiet = false;
     let mut no_deps = false;
     let mut spec = None;
@@ -294,10 +305,10 @@ pub fn wheel_plan<'a>(
             "--no-deps" => no_deps = true,
             "--target" | "-t" => dest = args.next().ok_or("ValueError: missing target")?,
             "--find-links" | "-f" => {
-                links = args.next().ok_or("ValueError: missing wheel directory")?
+                links = Some(args.next().ok_or("ValueError: missing wheel directory")?)
             }
             _ if x.starts_with("--target=") => dest = &x[9..],
-            _ if x.starts_with("--find-links=") => links = &x[13..],
+            _ if x.starts_with("--find-links=") => links = Some(&x[13..]),
             _ if x.starts_with('-') || spec.is_some() => {
                 return Err("NotImplementedError: pip arguments".into());
             }
@@ -307,59 +318,65 @@ pub fn wheel_plan<'a>(
     let spec = spec.ok_or("ValueError: no requirement")?;
     Ok(WheelPlan {
         dest,
-        links,
+        links: links.unwrap_or("."),
+        local: links.is_none(),
         spec,
         no_deps,
         quiet,
     })
 }
-impl Vm<'_> {
-    pub fn pip(&mut self, args: &[String]) -> R<i32> {
-        self.tick()?;
-        let plan = wheel_plan(args, &self.fs.env)?;
-        let WheelPlan {
-            dest,
-            links,
-            spec,
-            no_deps,
-            quiet,
-        } = plan;
-        let dest = self.fs.path(dest)?;
-        let (path, package, version) = if spec.ends_with(".whl") {
-            let path = self.fs.path(spec)?;
-            let (name, version) = wheel_info(filename(spec))?;
+impl WheelPlan<'_> {
+    // An explicit location is authoritative. A bad archive, ambiguous
+    // selection or failed validation must never select a different source.
+    fn resolve(
+        &self,
+        fs: &Fs,
+        cancelled: &dyn Fn() -> bool,
+    ) -> R<(BTreeMap<String, Vec<u8>>, String)> {
+        let (path, package, version) = if self.spec.ends_with(".whl") {
+            let path = fs.path(self.spec)?;
+            let (name, version) = wheel_info(filename(self.spec))?;
             (path, name, version)
         } else {
-            let base = self.fs.path(links)?;
-            let mut names = self
-                .fs
+            let base = fs.path(self.links)?;
+            let mut names = fs
                 .files
                 .keys()
                 .filter(|p| parent(p) == base)
                 .filter_map(|p| {
-                    let (name, version) = plan.candidate(filename(p))?;
+                    let (name, version) = self.candidate(filename(p))?;
                     Some((p, name, version))
                 });
-            let (found, name, version) = names
-                .next()
-                .ok_or("ERROR: No matching offline pure Python distribution")?;
+            let Some((found, name, version)) = names.next() else {
+                if self.local {
+                    return native::resolve(self.spec, self.no_deps, cancelled);
+                }
+                return Err(NO_MATCH.into());
+            };
             if names.next().is_some() {
                 return Err("ValueError: pin an exact version".into());
             }
-            (self.fs.path(found)?, name, version)
+            (fs.path(found)?, name, version)
         };
-        let files = prepare(
-            self.fs.read(&path)?,
-            package,
-            version,
-            no_deps,
-            self.cancelled,
-        )?;
-        let message = (!quiet).then(|| format!("Successfully installed {package}-{version}\n"));
+        let files = prepare(fs.read(&path)?, package, version, self.no_deps, cancelled)?;
+        Ok((files, format!("{package}-{version}")))
+    }
+}
+
+impl Vm<'_> {
+    pub fn pip(&mut self, args: &[String]) -> R<i32> {
+        self.tick()?;
+        let plan = wheel_plan(args, &self.fs.env)?;
+        let dest = self.fs.path(plan.dest)?;
+        let (files, installed) = plan.resolve(&self.fs, self.cancelled)?;
+        let quiet = plan.quiet;
         self.tick()?;
         self.fs.install(&dest, files)?;
-        if let Some(msg) = message {
-            push(&mut self.fs.out, msg.as_bytes())?;
+        if !quiet {
+            push(
+                &mut self.fs.out,
+                format!("Successfully installed {installed}\n").as_bytes(),
+            )?;
         }
         Ok(0)
     }

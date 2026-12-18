@@ -340,8 +340,8 @@ impl Vm<'_> {
                 | "datetime"
                 | "rdflib"
                 | "cvxpy"
-                | "pandas"
-                | "numpy"
+                | "_wagent_numpy"
+                | "_wagent_pandas"
                 | "numpy.linalg"
                 | "os"
                 | "os.path"
@@ -1069,6 +1069,13 @@ impl Vm<'_> {
         if let Some(i) = self.modules.get(m) {
             return Ok(self.scopes[*i].vars.get(name).cloned());
         }
+        // Private operator modules address native functions. The public
+        // package globals above contain the code actually loaded from disk.
+        let m = match m {
+            "_wagent_numpy" => "numpy",
+            "_wagent_pandas" => "pandas",
+            _ => m,
+        };
         let n = format!("{m}.{name}");
         Ok(Some(match n.as_str() {
             "datetime.UTC" => Builtin("datetime.timezone.utc".into()),

@@ -170,10 +170,14 @@ impl Vm<'_> {
                 &syntax::parse_file(src)?,
             )?;
         } else if !self.native_module(m) {
-            let Some(src) = self.find(m)? else {
-                return Ok(false);
-            };
-            self.load(m, src)?;
+            // Standalone scripts retain the system operators if no package
+            // exists. An installed module always owns its initialization,
+            // including a failed import or an unsatisfied dependency.
+            if let Some(src) = self.find(m)? {
+                self.load(m, src)?;
+            } else {
+                return Ok(matches!(m, "numpy" | "pandas"));
+            }
         }
         Ok(true)
     }
