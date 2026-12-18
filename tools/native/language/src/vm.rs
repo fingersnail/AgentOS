@@ -4,7 +4,9 @@ mod console;
 mod modules;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
+mod table;
 use syntax::{Block, E, Ex, Stmt};
+pub(crate) use table::{Slot, Table};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
@@ -92,7 +94,8 @@ pub(crate) enum Object {
     Data(crate::data::Data),
 
     Seq(char, Vec<V>),
-    Map(Vec<(V, V)>),
+    Map(Table<(V, V)>),
+    Set(Table<V>),
     Function(Func),
     Class(String, usize),
     Instance(usize, Kw),
@@ -211,7 +214,7 @@ impl<'a> Vm<'a> {
             .ok_or("MemoryError: allocation budget")?;
         Ok(())
     }
-    pub fn alloc(&mut self, o: Object) -> R<V> {
+    pub fn alloc(&mut self, mut o: Object) -> R<V> {
         // Arrow tables and schemas are retained by the arena. Charge the
         // owned frame and labels even when the input was compressed, or a
         // caller keeps reading the same file. Schema views share the layout.
@@ -232,10 +235,22 @@ impl<'a> Vm<'a> {
         let size = match &o {
             Seq(_, v) | Iter(v, _) => v.len(),
             Map(v) => v.len() * 2,
+            Set(v) => v.len(),
             _ => 2,
         };
         limited(size, ITEMS * 2)?;
-        let charge = 128 + size * core::mem::size_of::<V>();
+        let extra = match &mut o {
+            Map(v) => {
+                v.order = v.initial_order(self);
+                v.order.len()
+            }
+            Set(v) => {
+                v.order = v.initial_order(self);
+                v.order.len()
+            }
+            _ => 0,
+        };
+        let charge = 128 + size * core::mem::size_of::<V>() + extra * 4;
         self.charge(charge)?;
         if let Function(f) = &o {
             self.scopes[f.parent].captured = true;
@@ -963,7 +978,7 @@ impl<'a> Vm<'a> {
                             .into_iter()
                             .map(|(n, v)| (V::text(n), v))
                             .collect();
-                        scope.vars.insert(n.into(), self.alloc(Map(pairs))?);
+                        scope.vars.insert(n.into(), self.map(pairs)?);
                         continue;
                     }
                     if let Some(n) = k.strip_prefix('*') {

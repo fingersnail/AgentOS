@@ -1086,3 +1086,71 @@ except FileNotFoundError:
     print(loop.is_closed())"#;
     assert_eq!(success(code), "signal 2\nhandled\nTrue\n");
 }
+
+#[test]
+fn ordered_keys_and_text_indices_survive_promotion_and_reuse() {
+    let result = success(
+        r#"
+d={}
+s=set()
+for i in range(100):
+    k=('x'+str((i*73)%100),'é')
+    d[k]=i
+    s.add(k)
+for i in range(100):
+    k=('x'+str((i*73)%100),'é')
+    assert d.setdefault(k, -1)==i
+    d[k]+=100
+    assert k in s
+    s.add(k)
+print(len(d),len(s),list(d)[1],d[('x73','é')])
+s.update(['extra','extra'])
+print(len(s | {'extra','new'}), 'extra' in s, ('x0','é') in s)
+d[True]=3
+d[1.0]+=1
+print(d[1],d.get('not-there'),d.get(('x0','é')))
+print('ascii'[1],'að🍎'[-1],'ação'[1])
+try:
+    print('é'[1])
+except IndexError:
+    print('index')
+try:
+    print(d[('x101','é')])
+except KeyError:
+    print('key')
+"#,
+    );
+    assert_eq!(
+        result,
+        "100 100 ('x73', 'é') 101\n102 True True\n4 None 100\ns 🍎 ç\nindex\nkey\n"
+    );
+}
+
+#[test]
+fn search_growth_observes_cancellation_before_publication() {
+    let req = request(&[
+        "python3",
+        "-c",
+        r#"
+d={}
+s=set()
+print('start')
+for i in range(5000):
+    key=str(i)
+    d[key]=i
+    s.add((key,'x'))
+open('complete','w').write(str(len(s)))
+"#,
+    ]);
+    let ticks = core::cell::Cell::new(0);
+    let response = invoke_with_cancel(&serde_json::to_vec(&req).unwrap(), &|| {
+        ticks.set(ticks.get() + 1);
+        ticks.get() >= 10000
+    })
+    .unwrap();
+    let value: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(value["status"], 130);
+    assert_eq!(stream(&value, "stdout_b64"), "start\n");
+    assert_eq!(stream(&value, "stderr_b64"), "KeyboardInterrupt\n");
+    assert!(value["writes"].as_object().unwrap().is_empty());
+}

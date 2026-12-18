@@ -146,7 +146,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Data(t) => t.name(),
             Grid(_) => "ndarray",
             Seq('(', _) => "tuple",
-            Seq('s', _) => "set",
+            Set(_) => "set",
             Seq(..) => "list",
             Map(_) => "dict",
             Function(_) => "function",
@@ -247,6 +247,14 @@ impl Vm<'_> {
         Ok(match (x, y) {
             (Obj(a), Obj(b)) => match (&self.arena[*a], &self.arena[*b]) {
                 (TermValue(u), TermValue(v)) => u == v,
+                (Set(u), Set(v)) if u.len() == v.len() => {
+                    for item in u {
+                        if v.search(self, item, depth + 1)?.found().is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
                 (Map(u), Map(v)) if u.len() == v.len() => {
                     // JSON keys are strings. Index them once so that reversed
                     // insertion order need not turn into a quadratic scan.
@@ -366,6 +374,7 @@ impl Vm<'_> {
             Obj(i) => match &self.arena[*i] {
                 Seq(_, v) => !v.is_empty(),
                 Deque(v) => !v.is_empty(),
+                Set(v) => !v.is_empty(),
                 Map(v) => !v.is_empty(),
                 _ => true,
             },
@@ -459,11 +468,11 @@ impl Vm<'_> {
                             s.clone()
                         });
                     }
+                    Set(v) if v.is_empty() => return Ok("set()".into()),
+                    Set(v) => ("{", "}", v.iter().map(|x| (x, None)).collect::<Vec<_>>()),
                     Seq(k, v) => {
                         let lr = match k {
                             '(' => ("(", if v.len() == 1 { ",)" } else { ")" }),
-                            's' if v.is_empty() => ("set(", ")"),
-                            's' => ("{", "}"),
                             _ => ("[", "]"),
                         };
                         (lr.0, lr.1, v.iter().map(|x| (x, None)).collect::<Vec<_>>())
@@ -568,6 +577,7 @@ impl Vm<'_> {
                 Grid(g) => return g.items(),
 
                 Seq(_, a) => return Ok(a.clone()),
+                Set(v) => return Ok(v.entries.clone()),
                 Deque(a) => return Ok(a.iter().cloned().collect()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
                 _ => {}
@@ -588,71 +598,63 @@ impl Vm<'_> {
         if let Obj(i) = v
             && let Map(p) = &self.arena[*i]
         {
-            return Ok(p.clone());
+            return Ok(p.entries.clone());
         }
         Err("TypeError: expected mapping".into())
     }
-    pub fn collect(&mut self, k: char, mut v: Vec<V>) -> R<V> {
+    pub fn collect(&mut self, k: char, v: Vec<V>) -> R<V> {
         if k == '{' {
-            let d = self.alloc(Map(vec![]))?;
+            let d = self.map(vec![])?;
             for pair in v.chunks_exact(2) {
                 self.put(d.clone(), pair[0].clone(), pair[1].clone())?
             }
             Ok(d)
-        } else {
-            if k == 's' {
-                let mut seen = vec![];
-                for x in v {
-                    if !self.contains(&seen, &x)? {
-                        seen.push(x)
-                    }
-                }
-                v = seen
+        } else if k == 's' {
+            let set = self.alloc(Set(Table::new(vec![])))?;
+            let id = set.id()?;
+            for value in v {
+                self.add_to_set(id, value)?;
             }
+            Ok(set)
+        } else {
             self.alloc(Seq(k, v))
         }
     }
-    // Dict membership, lookup, update and setdefault must agree even if a
-    // tuple key came from a different loop iteration or function call.
-    fn key_position(&self, pairs: &[(V, V)], key: &V) -> R<Option<usize>> {
-        for (i, (stored, _)) in pairs.iter().enumerate() {
-            if self.equal(stored, key, 0)? {
-                return Ok(Some(i));
-            }
-        }
-        Ok(None)
-    }
-
     pub fn put(&mut self, v: V, k: V, x: V) -> R<()> {
         if let Numeric(b) = &v {
             return b.array.borrow_mut().set(k, x);
         }
         let i = v.id()?;
-        let slot = if let Map(p) = &self.arena[i] {
-            let slot = self.key_position(p, &k)?;
-            if slot.is_none() {
-                self.charge(128)?;
-            }
-            slot
-        } else {
-            None
-        };
-        match &mut self.arena[i] {
-            Data(_) => return self.set_column(i, k, x),
-
+        match &self.arena[i] {
+            Data(_) => self.set_column(i, k, x),
             Seq('[', a) => {
                 let j = idx(k.int()?, a.len())?;
-                a[j] = x
-            }
-            Map(p) => {
-                if let Some(j) = slot {
-                    p[j].1 = x
-                } else {
-                    limited(p.len() + 1, ITEMS)?;
-                    p.push((k, x))
+                if let Seq(_, a) = &mut self.arena[i] {
+                    a[j] = x;
                 }
+                Ok(())
             }
-            _ => return Err("TypeError: unsupported item assignment".into()),
+            Map(p) => self.put_at(i, p.locate(self, &k)?, k, x),
+            _ => Err("TypeError: unsupported item assignment".into()),
+        }
+    }
+    fn put_at(&mut self, i: usize, slot: Slot, k: V, x: V) -> R<()> {
+        match slot {
+            Slot::Vacant(pos) => {
+                self.charge(128)?;
+                let Map(p) = &mut self.arena[i] else {
+                    unreachable!()
+                };
+                limited(p.len() + 1, ITEMS)?;
+                p.append(pos, (k, x));
+                self.promote_table(i);
+            }
+            Slot::Found(j) => {
+                let Map(p) = &mut self.arena[i] else {
+                    unreachable!()
+                };
+                p.entries[j].1 = x;
+            }
         }
         Ok(())
     }
@@ -684,7 +686,7 @@ impl Vm<'_> {
         if let Obj(i) = v
             && let Map(p) = &self.arena[i]
         {
-            if let Some(j) = self.key_position(p, &k)? {
+            if let Some(j) = p.locate(self, &k)?.found() {
                 return Ok(p[j].1.clone());
             }
             if let Some(factory) = self.factories.get(&i).cloned() {
@@ -747,6 +749,22 @@ impl Vm<'_> {
             };
         }
         let i = k.int()?;
+        if let S(s) = &v {
+            limited(s.len(), ITEMS)?;
+            if s.is_ascii() {
+                let j = idx(i, s.len())?;
+                return Ok(V::text(&s[j..j + 1]));
+            }
+            let mut chars = s.chars();
+            let c = if i >= 0 {
+                chars.nth(i as usize)
+            } else {
+                chars.nth_back((i.unsigned_abs() - 1) as usize)
+            };
+            return c
+                .map(|ch| V::text(ch.encode_utf8(&mut [0; 4])))
+                .ok_or_else(|| "IndexError: index out of range".into());
+        }
         if let Bytes(buf) = &v {
             return Ok(I(buf[idx(i, buf.len())?] as i64));
         }
@@ -819,18 +837,15 @@ impl Vm<'_> {
         }
         if op == "|"
             && let (Obj(i), Obj(j)) = (&x, &y)
-            && let (Seq('s', a), Seq('s', b)) = (&self.arena[*i], &self.arena[*j])
+            && let (Set(a), Set(b)) = (&self.arena[*i], &self.arena[*j])
         {
-            let mut out = a.clone();
-            let rhs = b.clone();
-            for v in rhs {
+            let (a, b) = (a.entries.clone(), b.entries.clone());
+            let out = self.alloc(Set(Table::new(a)))?;
+            for v in b {
                 self.tick()?;
-                if !self.contains(&out, &v)? {
-                    limited(out.len() + 1, ITEMS)?;
-                    out.push(v);
-                }
+                self.add_to_set(out.id()?, v)?;
             }
-            return self.alloc(Seq('s', out));
+            return Ok(out);
         }
         if self.symbolic(&x) || self.symbolic(&y) {
             return self.convex_bin(op, &x, &y);
@@ -935,7 +950,11 @@ impl Vm<'_> {
             } else if let Obj(id) = &y
                 && let Map(p) = &self.arena[*id]
             {
-                self.key_position(p, &x)?.is_some()
+                p.locate(self, &x)?.found().is_some()
+            } else if let Obj(id) = &y
+                && let Set(s) = &self.arena[*id]
+            {
+                s.locate(self, &x)?.found().is_some()
             } else if let S(s) = y {
                 s.contains(x.string()?)
             } else {
@@ -1103,12 +1122,13 @@ impl Vm<'_> {
             "sys.path" => self.search.clone(),
             "sys.argv" => self.argv.clone(),
             "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
-            "os.environ" => self.alloc(Map(self
-                .fs
-                .env
-                .iter()
-                .map(|(k, v)| (V::text(k), V::text(v)))
-                .collect()))?,
+            "os.environ" => self.map(
+                self.fs
+                    .env
+                    .iter()
+                    .map(|(k, v)| (V::text(k), V::text(v)))
+                    .collect(),
+            )?,
             _ if exported(m, name) => Builtin(n),
             _ => return Ok(None),
         }))
@@ -1525,6 +1545,30 @@ impl Vm<'_> {
                     }
                     return Ok(ret);
                 }
+                Set(s) => match n {
+                    "add" if a.len() == 1 && kw.is_empty() => {
+                        self.add_to_set(*i, a[0].clone())?;
+                        return Ok(Nil);
+                    }
+                    "copy" if a.is_empty() && kw.is_empty() => {
+                        return self.alloc(Set(Table::new(s.entries.clone())));
+                    }
+                    "update" | "union" if kw.is_empty() => {
+                        let out = if n == "union" {
+                            self.alloc(Set(Table::new(s.entries.clone())))?
+                        } else {
+                            v.clone()
+                        };
+                        let id = out.id()?;
+                        for q in &a {
+                            for item in self.items(q)? {
+                                self.add_to_set(id, item)?;
+                            }
+                        }
+                        return Ok(if n == "union" { out } else { Nil });
+                    }
+                    _ => {}
+                },
                 Seq(kind, s) => match n {
                     "copy" if *kind != '(' && a.is_empty() => {
                         return self.alloc(Seq(*kind, s.clone()));
@@ -1550,29 +1594,7 @@ impl Vm<'_> {
                         }
                         return Ok(Nil);
                     }
-                    "update" | "union" if *kind == 's' => {
-                        let mut vals = s.clone();
-                        for q in &a {
-                            for item in self.items(q)? {
-                                if !self.contains(&vals, &item)? {
-                                    limited(vals.len() + 1, ITEMS)?;
-                                    vals.push(item)
-                                }
-                            }
-                        }
-                        if n == "union" {
-                            return self.alloc(Seq('s', vals));
-                        }
-                        self.charge((vals.len() - s.len()) * 64)?;
-                        if let Seq(_, b) = &mut self.arena[*i] {
-                            *b = vals
-                        }
-                        return Ok(Nil);
-                    }
-                    "append" | "extend" | "add" => {
-                        if n == "add" && *kind == 's' && self.contains(s, x()?)? {
-                            return Ok(Nil);
-                        }
+                    "append" | "extend" => {
                         let vals = if n == "extend" {
                             self.items(x()?)?
                         } else {
@@ -1583,7 +1605,6 @@ impl Vm<'_> {
                         if let Seq(k, b) = &mut self.arena[*i] {
                             match (*k, n) {
                                 ('[', "append" | "extend") => b.extend(vals),
-                                ('s', "add") => b.extend(vals),
                                 _ => return Err("AttributeError: immutable sequence".into()),
                             }
                         }
@@ -1618,12 +1639,13 @@ impl Vm<'_> {
                 Map(p) => match n {
                     "get" | "setdefault" => {
                         let k = x()?;
-                        if let Some(j) = self.key_position(p, k)? {
+                        let slot = p.locate(self, k)?;
+                        if let Slot::Found(j) = slot {
                             return Ok(p[j].1.clone());
                         }
                         let d = a.get(1).cloned().unwrap_or(Nil);
                         if n == "setdefault" {
-                            self.put(v, k.clone(), d.clone())?
+                            self.put_at(*i, slot, k.clone(), d.clone())?
                         }
                         return Ok(d);
                     }
@@ -1636,7 +1658,7 @@ impl Vm<'_> {
                     }
                     "items" => {
                         let mut out = vec![];
-                        for (k, x) in p.clone() {
+                        for (k, x) in p.entries.clone() {
                             out.push(self.alloc(Seq('(', vec![k, x]))?)
                         }
                         return self.list(out);
@@ -1835,7 +1857,7 @@ impl Vm<'_> {
                 self.alloc(Deque(q))?
             }
             "collections.defaultdict" if a.len() <= 1 => {
-                let map = self.alloc(Map(vec![]))?;
+                let map = self.map(vec![])?;
                 if let Some(factory) = a.first()
                     && *factory != Nil
                 {
@@ -1990,6 +2012,7 @@ impl Vm<'_> {
                     Data(crate::data::Data::Series(v) | crate::data::Data::Groups(_, v)) => v.len(),
                     Data(crate::data::Data::Indexed(v)) => v.len(),
                     Map(v) => v.len(),
+                    Set(v) => v.len(),
                     Deque(v) => v.len(),
 
                     File { .. } | Iter(..) | RangeIter(..) => {
@@ -2061,9 +2084,9 @@ impl Vm<'_> {
             }
             "dict" => {
                 let d = if a.is_empty() {
-                    self.alloc(Map(vec![]))?
+                    self.map(vec![])?
                 } else {
-                    self.alloc(Map(self.pairs(x()?)?))?
+                    self.map(self.pairs(x()?)?)?
                 };
                 for (k, v) in kw {
                     self.put(d.clone(), V::text(k), v)?

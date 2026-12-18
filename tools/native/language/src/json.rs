@@ -67,7 +67,7 @@ impl<'de> Visitor<'de> for Seed<'_, '_> {
                 values.push((S(key), v))
             }
         }
-        self.0.alloc(Object::Map(values)).map_err(A::Error::custom)
+        self.0.map(values).map_err(A::Error::custom)
     }
 }
 pub(super) fn loads(vm: &mut Vm<'_>, b: &[u8]) -> R<V> {

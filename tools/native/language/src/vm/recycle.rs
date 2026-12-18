@@ -90,6 +90,7 @@ impl Mark {
         match object {
             Seq(_, items) | Groups(items) | Iter(items, _) => self.values(items),
             Deque(items) => self.values(items),
+            Set(items) => self.values(items),
             Map(items) => {
                 for (k, v) in items {
                     self.value(k);
@@ -146,6 +147,7 @@ impl Vm<'_> {
                 o,
                 Seq(..)
                     | Map(_)
+                    | Set(_)
                     | Instance(..)
                     | Function(_)
                     | Class(..)

@@ -311,11 +311,12 @@ impl Vm<'_> {
                             return Err("ValueError: CSV columns".into());
                         }
                         values.push(
-                            self.alloc(Map(head
-                                .iter()
-                                .zip(row)
-                                .map(|(k, v)| (V::text(k), V::text(v)))
-                                .collect()))?,
+                            self.map(
+                                head.iter()
+                                    .zip(row)
+                                    .map(|(k, v)| (V::text(k), V::text(v)))
+                                    .collect(),
+                            )?,
                         )
                     } else {
                         values.push(self.list(row.iter().map(V::text).collect())?)

@@ -680,12 +680,13 @@ impl Vm<'_> {
             D(Data::Iloc(j)) => {
                 let f = self.frame(&Obj(*j))?;
                 let row = f.rows.get(key.int()? as usize).ok_or("IndexError")?;
-                self.alloc(Map(f
-                    .cols
-                    .iter()
-                    .map(V::text)
-                    .zip(row.iter().cloned())
-                    .collect()))
+                self.map(
+                    f.cols
+                        .iter()
+                        .map(V::text)
+                        .zip(row.iter().cloned())
+                        .collect(),
+                )
             }
             D(Data::Series(v)) => v
                 .get(key.int()? as usize)
@@ -974,7 +975,7 @@ impl Vm<'_> {
                     let col = self.list(f.rows.iter().map(|r| r[j].clone()).collect())?;
                     items.push((V::text(key), col))
                 }
-                return self.alloc(Map(items));
+                return self.map(items);
             }
             return Err(format!("NotImplementedError: Arrow.{n}").into());
         }
@@ -994,7 +995,7 @@ impl Vm<'_> {
         }
         if let D(Data::Indexed(entries)) = &self.arena[i] {
             if n == "to_dict" && a.is_empty() && kw.is_empty() {
-                return self.alloc(Map(entries.clone()));
+                return self.map(entries.clone());
             }
             return Err(format!("NotImplementedError: indexed Series.{n}").into());
         }
