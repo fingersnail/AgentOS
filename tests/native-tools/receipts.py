@@ -49,6 +49,36 @@ def retry_free(data):
         "retry, simulation, fallback or incomplete observation")
 
 
+def registered_exit(plan, key):
+    preview = plan.get("shell_previews", {}).get(key, {})
+    code = plan.get("shell_exit_codes", {}).get(key, preview.get("exit_code", 0))
+    require(type(code) is int and 0 <= code <= 255, "invalid registered exit code")
+    return code
+
+
+def check_completion(end, plan, key):
+    """Tool transport success and the observed process exit are independent."""
+    state, code, error = end.get("state"), end.get("exit_code"), end.get("error_class")
+    require(end["success"] is True, "failed tool completion")
+    if end["tool"] not in ("native_run", "shell_run", "shell_output"):
+        require(error is None and state not in ("failed", "timed_out"), "failed tool completion")
+        return
+    if code in (126, 127):
+        raise CommandUnavailable("command unavailable or not executable")
+    step = plan.get("recorded_sessions", {}).get(key)
+    if state == "running":
+        require("exit_code" in end and code is None and error is None, "invalid running observation")
+    elif state == "cancelled":
+        require(step and step["action"] == "interrupt" and end["tool"] == "native_run"
+                and error == "cancelled" and type(code) is int, "unexpected cancellation")
+    else:
+        require(state == "completed" and type(code) is int and 0 <= code <= 255
+                and error == ("process_exit" if code else None), "invalid serial process outcome")
+        # Session observations have their own state machine in session_page().
+        if not step:
+            require(code == registered_exit(plan, key), f"unexpected foreground exit at {key}")
+
+
 def audit(row, plan, calls, native, wanted):
     """Bind serial pairs and gateway IDs together in the registered order."""
     log = row["mechanisms"]["tool_audit"]
@@ -79,8 +109,7 @@ def audit(row, plan, calls, native, wanted):
         require(start["kind"] == "tool-call" and end["kind"] == "tool"
                 and start["tool"] == end["tool"] == tool and start.get("tool_id") == end.get("tool_id"),
                 "serial order or route mismatch")
-        require(end["success"] is True and not end.get("error_class")
-                and end.get("state") not in ("failed", "timed_out"), "failed tool completion")
+        check_completion(end, plan, f"{i}/{j}")
         require(name not in wanted, "reused gateway call ID")
         wanted[name] = row["id"], i, j, page, end
     return names
@@ -103,51 +132,198 @@ def identity(job, native):
         require(job["activity"][len(prefix):] == job["output"][len(out):], "native output identity")
 
 
+def call_tree(events, *, child=False):
+    """Validate one stack. Event IDs are local to this worker."""
+    stack, opened = [], set()
+    waited = False
+    for e in events:
+        retry_free(e)
+        ident = e.get("id")
+        require(e.get("kind") in ("enter", "return") and type(ident) is int and ident >= 0,
+                "missing native execution stage")
+        if e["kind"] == "enter":
+            require((stack or not opened) and ident not in opened
+                    and (e["parent"] is None if not stack else
+                         type(e["parent"]) is int and e["parent"] == stack[-1]["id"]),
+                    "orphan or repeated dispatch")
+            require(e["route"] in ("core", "data", "language", "build", "program", "workspace")
+                    and e["tool"] and not e["tool"].startswith(("linux.", "shell_", "host."))
+                    and "attempt" in e and e["implemented"] is True
+                    and e["interface"] in ("bytes", "program", "workspace"),
+                    "old interface, fallback or missing tool")
+            if child and not stack:
+                require(e["tool"] == "child" and e["route"] == "workspace", "invalid child root")
+            stack.append(e)
+            opened.add(ident)
+        else:
+            status = e.get("status")
+            require(stack and stack[-1]["id"] == ident and type(status) is int and 0 <= status <= 255,
+                    "unmatched dispatch return")
+            if status in (126, 127):
+                raise CommandUnavailable("unsupported command in dispatch")
+            start = stack.pop()
+            require(all(e[k] == start[k] for k in ("tool", "interface", "route") if k in e)
+                    and e.get("implemented", True) is True, "dispatch changed before return")
+            if stack and start["tool"] == "wait" and start["route"] == "core":
+                waited = True
+    require(not stack and len(opened) >= (2 if child else 1), "missing dispatch or child completion")
+    return len(opened), events[-1]["status"], waited
+
+
+def child_calls(parent, group, coord, waited):
+    retry_free(group)
+    root = parent["events"][0]
+    require("control_number" not in parent and root["tool"] == "bash" and root["route"] == "core",
+            f"wrong child parent at {coord}")
+    pids = group.get("pids")
+    require(isinstance(pids, list) and pids and all(type(pid) is int and pid > 0 for pid in pids),
+            f"invalid child PID list at {coord}")
+    require(parent.get("child_pids", pids) == pids, f"child PID mismatch at {coord}")
+    declared = set(pids)
+    require(len(declared) == len(pids), f"duplicate child PID at {coord}")
+    seen = set()
+    count = 0
+    for child in group["children"]:
+        retry_free(child)
+        pid = child.get("pid")
+        require(type(pid) is int and pid in declared and child.get("activity", group["activity"]) == group["activity"],
+                f"unbound child at {coord} PID {pid}")
+        require(pid not in seen, f"duplicate child at {coord} PID {pid}")
+        seen.add(pid)
+        require(child.get("detached", False) is False, f"detached child at {coord} PID {pid}")
+        require(child.get("complete") is True, f"unfinished child at {coord} PID {pid}")
+        count += call_tree(child["events"], child=True)[0]
+    if seen != declared:
+        raise ValueError(f"missing child receipt at {coord} PID {min(declared - seen)}")
+    require(group.get("complete") is True, f"incomplete child group at {coord}")
+    require(waited, f"no completed wait at {coord}")
+    return count
+
+
+def raw_workers(records):
+    """Diagnose saved native-dispatch records before guest.mjs folds duplicates.
+
+    A diagnostic has no registered source or delivery binding. Never promote
+    these counts to execution coverage or substitute them for missing groups.
+    """
+    parents, workers = {}, defaultdict(list)
+    for record in records:
+        ticket = record["activity"]
+        require(record["kind"] == "native-dispatch" and ticket, "invalid worker record")
+        if "child_pid" in record:
+            require("control_number" not in record, "control attributed to child")
+            workers[ticket].append(dict(record, pid=record["child_pid"]))
+        elif "control_number" not in record:
+            retry_free(record)
+            require(ticket not in parents, "duplicate parent ticket")
+            parents[ticket] = record
+    require(workers.keys() <= parents.keys(), "unbound child ticket")
+    results = {}
+    for ticket, parent in parents.items():
+        if "child_pids" not in parent:
+            require(ticket not in workers, "unbound child ticket")
+            continue
+        count, status, waited = call_tree(parent["events"])
+        group = dict(activity=ticket, complete=parent["complete"], pids=parent["child_pids"],
+                     children=workers[ticket])
+        count += child_calls(parent, group, ticket, waited)
+        results[ticket] = dict(events=count, pids=group["pids"], exit_code=status)
+    require(results, "no child tickets in diagnostic")
+    return results
+
+
+def coordinate(record):
+    pair = record.get("coordinate")
+    require(isinstance(pair, list) and len(pair) == 2 and all(type(n) is int and n >= 0 for n in pair),
+            "invalid dispatch coordinate")
+    return tuple(pair)
+
+
 def dispatch(row, plan, jobs):
-    """An outer job may include many child commands. Never expand it from the static AST."""
+    """Bind ordered foreground tickets and independent (ticket, PID) stacks."""
     calls = [(i, j, args) for i, group in enumerate(plan["guest"]) for j, (tool, args) in enumerate(group)
              if tool == "native_run" and f"{i}/{j}" not in plan.get("pre_spawn_rejections", {})]
-    detail = row["mechanisms"]["tool_audit"].get("native_dispatch")
+    audit_log = row["mechanisms"]["tool_audit"]
+    detail = audit_log.get("native_dispatch")
+    groups = audit_log.get("native_children", [])
+    require(isinstance(groups, list), "invalid child groups")
     if not calls:
-        require(detail is None or detail == {"complete": True, "jobs": []}, "unscheduled dispatch")
+        require(not groups and (detail is None or detail == {"complete": True, "jobs": []}),
+                "unscheduled dispatch")
         return dict(state="no-command", events=0)
     if detail is None:
+        require(not groups, "missing parent dispatch")
         return dict(state="unverified", events=0)
     retry_free(detail)
-    require(detail["complete"] is True and len(detail["jobs"]) == len(calls), "incomplete dispatch evidence")
+    # guest.mjs deliberately clears the linear flag for concurrent workers.
+    # Only complete per-parent groups can account for that case.
+    require(audit_log.get("serial_complete", not groups) is True and detail.get("complete") is (not groups),
+            "incomplete dispatch evidence")
+    require(len(detail["jobs"]) == len(calls), "duplicate or extra parent dispatch"
+            if len(detail["jobs"]) > len(calls) else "missing parent dispatch")
+    by_parent = {}
+    for group in groups:
+        coord = coordinate(group)
+        require(coord not in by_parent, f"duplicate child group at {coord}")
+        require(coord in jobs and group.get("activity") == jobs[coord], f"wrong child parent at {coord}")
+        by_parent[coord] = group
     count = 0
+    tickets = {}
     for (i, j, args), trace in zip(calls, detail["jobs"], strict=True):
         retry_free(trace)
-        require(trace["coordinate"] == [i, j] and trace["activity"] == jobs[i, j]
+        coord = i, j
+        ticket = trace["activity"]
+        require(coordinate(trace) == coord and ticket and ticket == jobs.get(coord)
                 and trace["command_sha256"] == sha256(args[0].encode()).hexdigest(),
                 "wrong dispatch activity, command or coordinate")
-        stack = []
-        opened = set()
-        for e in trace["events"]:
-            retry_free(e)
-            require(e["kind"] in ("enter", "return") and type(e["id"]) is int,
-                    "missing native execution stage")
-            if e["kind"] == "enter":
-                require((stack or not opened) and e["id"] not in opened
-                        and e["parent"] == (stack[-1]["id"] if stack else None),
-                        "orphan or repeated dispatch")
-                require(e["route"] in ("core", "data", "language", "build", "program", "workspace")
-                        and e["tool"] and not e["tool"].startswith(("linux.", "shell_", "host."))
-                        and "attempt" in e and e["implemented"] is True
-                        and e["interface"] in ("bytes", "program", "workspace"),
-                        "old interface, fallback or missing tool")
-                stack.append(e)
-                opened.add(e["id"])
-                count += 1
-            else:
-                require(stack and stack[-1]["id"] == e["id"] and type(e["status"]) is int
-                        and 0 <= e["status"] <= 255 and e["status"] not in (126, 127),
-                        "unmatched or unsupported child result")
-                start = stack.pop()
-                require(all(e[k] == start[k] for k in ("tool", "interface", "route") if k in e)
-                        and e.get("implemented", True) is True, "dispatch changed before return")
-        require(not stack and opened, "missing dispatch or child completion")
+        require(trace.get("complete", True) is True and trace.get("detached", False) is False,
+                f"incomplete parent dispatch at {coord}")
+        key = f"{i}/{j}"
+        step = plan.get("recorded_sessions", {}).get(key)
+        control = step and step["action"] != "open"
+        events = trace["events"]
+        entered, status, waited = call_tree(events)
+        count += entered
+        if control:
+            # A successful control returns zero even when the worker exited nonzero.
+            require(ticket in tickets, "unbound terminal control")
+            session, number, root_exit = tickets[ticket]
+            op, _, label = args[2].partition(":")
+            require(session == step["session"] and label == str(session)
+                    and type(trace.get("control_number")) is int and trace["control_number"] == number + 1
+                    and type(trace.get("control_pending")) is bool and entered == 1 and status == 0
+                    and events[0]["tool"] == "terminal." + op and events[0]["route"] == "workspace",
+                    f"wrong control dispatch at {coord}")
+            state, code = trace["process_state"], trace["process_exit"]
+            check_session_outcome(step, state, code)
+            require(code is None or code == root_exit, f"wrong terminal process exit at {coord}")
+            tickets[ticket] = session, number + 1, root_exit
+        else:
+            require("control_number" not in trace and ticket not in tickets, "duplicate or invalid parent ticket")
+            tickets[ticket] = step["session"] if step else None, 0, status
+            if not step:
+                require(status == registered_exit(plan, key), f"wrong root exit at {key}")
+        group = by_parent.pop(coord, None)
+        if group is not None:
+            count += child_calls(trace, group, coord, waited)
+        else:
+            require("child_pids" not in trace and not (groups and waited), f"missing child group at {coord}")
+    require(not by_parent, "orphan child parent")
     return dict(state="observed", events=count)
+
+
+def check_session_outcome(step, state, code, *, native=True, interrupted=False):
+    expected = step["expected"]
+    ended = "completed" if native else "exited"
+    if step["action"] == "interrupt":
+        require(state == "cancelled" if native else interrupted is True, "Ctrl-C lost")
+    elif expected == "running":
+        require(state == "running" or (step["readonly_tail"] and state == ended), "terminal ended early")
+    else:
+        require(state == ended, "terminal not complete")
+    require(code is None if state == "running" else type(code) is int, "invalid session exit")
+    if expected not in (None, "running"):
+        require(code == int(expected), "incorrect terminal exit")
 
 
 def session_page(step, job, data, previous, native):
@@ -170,16 +346,8 @@ def session_page(step, job, data, previous, native):
         require(job["activity"] == last["activity"] and job["version"] >= last["version"],
                 "session replaced")
     previous[key] = job
-    expected = step["expected"]
-    if step["action"] == "interrupt":
-        require(job["state"] == "cancelled" if native else job["interrupted"] is True, "Ctrl-C lost")
-    elif expected == "running":
-        require(job["state"] == "running" or (step["readonly_tail"] and
-                job["state"] in ("completed", "exited")), "terminal ended early")
-    else:
-        require(job["state"] == ("completed" if native else "exited"), "terminal not complete")
-    if expected not in (None, "running"):
-        require(job["exit_code"] == int(expected), "incorrect terminal exit")
+    check_session_outcome(step, job["state"], job["exit_code"], native=native,
+                          interrupted=job.get("interrupted"))
     return job["exit_code"], data
 
 
@@ -224,7 +392,8 @@ def pages(root, rows, plan, native, records):
                 retry_free(job)
                 if job.get("exit_code") in (126, 127):
                     raise CommandUnavailable("command unavailable or not executable")
-                require(all(completion[k] == job[k] for k in ("state", "exit_code", "truncated")
+                require(all(type(completion[k]) is type(job[k]) and completion[k] == job[k]
+                            for k in ("state", "exit_code", "truncated")
                             if k in completion), "serial and gateway results disagree")
                 if tool == "file_write":
                     require(job["state"] == "completed" and job["exit_code"] == 0, "workspace write failed")
@@ -261,9 +430,7 @@ def pages(root, rows, plan, native, records):
         if step:
             code, data = session_page(step, job, bytes(data), terminals[lane], native)
         else:
-            expected = plan.get("shell_exit_codes", {}).get(key, plan.get("shell_previews", {}).get(key, {}).get("exit_code", 0))
-            require(job["state"] == "completed" and type(code) is int and code == expected,
-                    "unexpected exit or incomplete job")
+            require(job["state"] == "completed", "incomplete foreground job")
         if key in plan.get("pre_spawn_rejections", {}):
             require(data.startswith(b"Q594 ") and json.loads(data[5:]) ==
                     dict(state="rejected_before_spawn", ordinal=i,

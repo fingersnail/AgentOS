@@ -136,9 +136,9 @@ the first verdict.
 ### Inner execution evidence
 
 The outer serial `native_run` pair alone leaves inner dispatch unverified.
-For each command-bearing lane the checker reads an optional
-`mechanisms.tool_audit.native_dispatch` from both immutable stage records.
-It must have `complete=true` and ordered `jobs` tied to each non-denial
+For each command-bearing lane the checker compares the audit in the two
+immutable stages, then checks `mechanisms.tool_audit.native_dispatch`.
+Its ordered `jobs` must match each non-denial
 `native_run` by `coordinate=[round,call]`, `activity` and `command_sha256`
 of the exact UTF-8 source. A job has a nonempty stack-balanced `events` list.
 Each `enter` needs a fresh integer id, parent id (null at root), tool, route
@@ -151,6 +151,47 @@ command. An incomplete output poll alone leaves the route unidentified.
 A missing child return, internal v1 call, retry, host
 result, simulated event, fallback or status 126/127 fails. Synthetic records
 exercise the checker only. Never reconstruct this evidence from static edges.
+
+For foreground processes the serial tool must succeed. A `process_exit`
+classification requires a completed process and the exact registered nonzero
+exit. Check `shell_exit_codes` first, then the registered preview, defaulting
+to zero. Cross-check the gateway state and typed exit, the final contiguous
+page and the worker's root return. An intermediate running observation is
+insufficient. A terminal control reuses the opener's ticket with the next
+control number. Its handler must return zero. Check the process state and
+exit separately, including a registered interrupt. A missing delivery or
+failed original checker still fails the comparison.
+
+For a linear trace require `complete=true`. The current guest clears this flag
+when it emits `native_children`. In this case require a complete serial log,
+every registered foreground job, a returned `wait` in each participating
+shell and a complete group for each parent. Bind groups by coordinate and
+activity, then consume exactly one complete, attached worker tree per
+declared PID. Each child starts at the workspace `child` event and must
+contain an actual command. PID and event IDs may repeat on different
+tickets. A parent interrupt cannot replace a missing or detached child.
+Count calls only after every stack and group closes.
+
+To diagnose a saved, unprojected native dispatch log, run the following from
+`tests/native-tools` with `LOG` pointing at a private JSON object containing
+the original `dispatch` array. This checks all its background groups without
+launching a guest.
+
+```sh
+python3 -B - "$LOG" <<'PY'
+import sys
+from pathlib import Path
+from evidence import read
+from receipts import raw_workers
+print(list(raw_workers(read(Path(sys.argv[1]))["dispatch"]).values()))
+PY
+```
+
+Raw records distinguish absent, wrong-ticket, wrong-PID, duplicate and
+detached returns. The guest projection can discard a duplicate or foreign
+record before emitting a group. A missing slot in that group fails as
+missing evidence. Never infer its cause without the original records or
+use a diagnostic to fill in the registered audit.
 
 Inspect `comparison.json` for attempted, matched and missing points, route
 counts, raw metrics and unverified lanes. A complete delivery comparison with

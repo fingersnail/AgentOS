@@ -13,7 +13,7 @@ from unittest.mock import patch
 from coverage_report import matrix
 from evidence import CheckerRejected, digest, failure_route, read, review, validate_plan
 from full_matrix import batches, checklist, summarize, reopen
-from receipts import dispatch, session_page
+from receipts import CommandUnavailable, dispatch, pages, session_page
 from registration import check_command, command_index, formal, triggers
 from test_harness import fixture, plan, script, store
 
@@ -90,7 +90,7 @@ class Stages(unittest.TestCase):
         for stage in ("capture.json", "trial.json"):
             data = read(self.root/stage)
             events = data["rows"][0]["mechanisms"]["tool_audit"]["inputs"][0]
-            events[3].update(exit_code=2)
+            events[3].update(truncated=True)
             store(self.root/stage, data)
         with self.assertRaisesRegex(ValueError, "serial and gateway"):
             self.verify()
@@ -227,6 +227,182 @@ class Stages(unittest.TestCase):
         store(path, p)
         with self.assertRaises(ValueError):
             self.verify()
+
+
+class Tickets(unittest.TestCase):
+    """The same worker may return a nonzero exit, or fork independent stacks."""
+
+    def setUp(self):
+        self.command = "false"
+        self.activity = "native-job_" + "a"*32
+        self.plan = dict(guest=[[["native_run", [self.command]]]], rounds=[{}],
+                         shell_exit_codes={"0/0": 1})
+        self.end = dict(kind="tool", tool="native_run", success=True, state="completed",
+                        exit_code=1, error_class="process_exit", truncated=False)
+        self.reply = dict(activity=self.activity, output="native-output_" + "a"*32,
+                          state="completed", exit_code=1, text="", stream="stdout+stderr",
+                          offset=0, next_offset=0, total_bytes=0, version=1, truncated=False)
+        self.parent = dict(coordinate=[0, 0], activity=self.activity,
+                           command_sha256=sha256(self.command.encode()).hexdigest(),
+                           events=self.events("bash", "false", 1))
+        self.log = dict(serial_complete=True, inputs=[[dict(kind="tool-call", tool="native_run"), self.end]],
+                        native_dispatch=dict(complete=True, jobs=[self.parent]))
+        self.row = dict(id=0, message="message_unit", mechanisms=dict(tool_audit=self.log))
+
+    @staticmethod
+    def events(root, tool, status):
+        start = dict(kind="enter", id=0, parent=None, tool=root, attempt=1, implemented=True,
+                     route="workspace" if root == "child" else "core", interface="workspace")
+        return [start, dict(start, id=1, parent=0, tool=tool, route="core"),
+                dict(kind="return", id=1, status=status), dict(kind="return", id=0, status=status)]
+
+    def read_pages(self):
+        def records(path):
+            if path.name == "delay.jsonl":
+                yield dict(message=self.row["message"], start_ns=0, logical_round=0)
+            else:
+                body = json.dumps(self.reply)
+                yield dict(call="file_unit_0_0", request=1, result=body, result_bytes=len(body),
+                           result_sha256=sha256(body.encode()).hexdigest())
+        return pages(Path("."), [self.row], self.plan, True, records)
+
+    def test_registered_exit_requires_serial_page_and_root(self):
+        self.assertEqual(self.read_pages()[0][0, 0, 0][0], 1)
+        self.plan["shell_previews"] = {"0/0": {"exit_code": 1}}
+        del self.plan["shell_exit_codes"]
+        self.assertEqual(self.read_pages()[3], [dict(state="observed", events=2)])
+        self.plan["shell_exit_codes"] = {"0/0": 0}
+        with self.assertRaises(ValueError):
+            self.read_pages()
+        self.plan.pop("shell_exit_codes")
+        self.plan.pop("shell_previews")
+        with self.assertRaises(ValueError):
+            self.read_pages()
+
+    def test_process_exit_cannot_mask_failure_or_tampering(self):
+        for target, changes in [
+                (self.end, dict(success=False)), (self.end, dict(error_class="job_failed")),
+                (self.end, dict(state="running")), (self.end, dict(state="timed_out")),
+                (self.end, dict(exit_code=True)), (self.reply, dict(exit_code=True)),
+                (self.reply, dict(exit_code=0)), (self.reply, dict(state="failed")),
+                (self.reply, dict(state="timed_out")), (self.reply, dict(total_bytes=1, truncated=True)),
+                (self.parent["events"][-1], dict(status=0)), (self.parent["events"][-1], dict(status=127))]:
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                self.read_pages()
+        for code in (0, 126, 127):
+            with self.subTest(code=code), patch.dict(self.plan["shell_exit_codes"], {"0/0": code}), \
+                    patch.dict(self.end, exit_code=code), patch.dict(self.reply, exit_code=code), \
+                    patch.dict(self.parent["events"][-1], status=code), \
+                    self.assertRaises(CommandUnavailable if code else ValueError):
+                self.read_pages()
+
+    def parallel(self):
+        self.command = 'true & false & wait "$!"'
+        self.plan["guest"][0][0][1][0] = self.command
+        self.parent.update(command_sha256=sha256(self.command.encode()).hexdigest(),
+                           events=self.events("bash", "wait", 1))
+        self.log["native_dispatch"]["complete"] = False
+        group = dict(coordinate=[0, 0], activity=self.activity, complete=True, pids=[2, 3],
+                     children=[dict(pid=3, complete=True, events=self.events("child", "false", 1)),
+                               dict(pid=2, complete=True, events=self.events("child", "true", 0))])
+        self.log["native_children"] = [group]
+        return group
+
+    def test_wait_counts_each_stack_once(self):
+        group = self.parallel()
+        self.assertEqual(self.read_pages()[3], [dict(state="observed", events=6)])
+        # Different jobs can allocate the same PID and call IDs. Do not share a stack.
+        second = "native-job_" + "b"*32
+        self.plan["guest"] *= 2
+        self.plan["shell_exit_codes"]["1/0"] = 1
+        self.log["native_dispatch"]["jobs"].append(dict(self.parent, activity=second, coordinate=[1, 0]))
+        self.log["native_children"].insert(0, dict(group, activity=second, coordinate=[1, 0]))
+        tickets = {(0, 0): self.activity, (1, 0): second}
+        self.assertEqual(dispatch(self.row, self.plan, tickets)["events"], 12)
+        self.log["native_children"].pop()
+        with self.assertRaisesRegex(ValueError, "missing child group"):
+            dispatch(self.row, self.plan, tickets)
+
+    def test_raw_tickets_retain_causes_before_projection(self):
+        from receipts import raw_workers
+        group = self.parallel()
+        parent = dict(self.parent, kind="native-dispatch", complete=True, child_pids=group["pids"])
+        left, right = [dict(kind="native-dispatch", activity=self.activity, child_pid=c["pid"],
+                            complete=True, events=c["events"]) for c in group["children"]]
+        result = raw_workers([left, parent, right])
+        self.assertEqual(result, raw_workers([parent, right, left]))
+        self.assertEqual(result[self.activity]["events"], 6)
+        for extra, reason in [([], "missing child"), ([left, left], "duplicate child"),
+                              ([left, parent], "duplicate parent"), ([dict(left, child_pid=9)], "unbound child"),
+                              ([dict(left, activity="foreign")], "unbound child ticket"),
+                              ([dict(left, detached=True)], "detached"), ([dict(left, complete=False)], "unfinished")]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                raw_workers([right, parent, *extra])
+
+    def test_wait_requires_exact_parent_and_children(self):
+        group = self.parallel()
+        child, other = group["children"]
+        for target, changes, reason in [
+                (child, dict(detached=True, complete=False), "detached"),
+                (child, dict(detached=True), "detached"), (child, dict(complete=False), "unfinished"),
+                (group, dict(complete=False), "incomplete child"), (group, dict(children=[other]), "missing child"),
+                (group, dict(coordinate=[1, 0]), "parent"), (group, dict(activity="foreign"), "parent"),
+                (group, dict(pids=[2, 2]), "duplicate"), (child, dict(pid=4), "unbound child"),
+                (child, dict(activity="foreign"), "unbound child"),
+                (group, dict(children=[child, child]), "duplicate child"),
+                (self.log, dict(native_children=[group, group]), "duplicate"),
+                (self.log["native_dispatch"], dict(jobs=[self.parent, self.parent]), "duplicate"),
+                (self.log, dict(native_children=[]), "incomplete dispatch")]:
+            with self.subTest(reason=reason), patch.dict(target, changes), self.assertRaisesRegex(ValueError, reason):
+                dispatch(self.row, self.plan, {(0, 0): self.activity})
+
+    def test_interrupt_does_not_close_a_missing_child(self):
+        group = self.parallel()
+        self.plan.update(recorded_sessions={"0/0": dict(session=5, action="open", expected="running"),
+                                            "1/0": dict(session=5, action="interrupt", expected="130")})
+        self.plan.pop("shell_exit_codes")
+        self.plan["guest"][0][0][1].extend(["/", "open:5"])
+        self.plan["guest"].append([["native_run", ["\x03", "/", "interrupt:5"]]])
+        self.parent["events"][-1]["status"] = 130
+        start = dict(self.parent["events"][0], tool="terminal.interrupt", route="workspace")
+        control = dict(activity=self.activity, coordinate=[1, 0], control_number=1, control_pending=True,
+                       command_sha256=sha256(b"\x03").hexdigest(), process_state="cancelled", process_exit=130,
+                       events=[start, dict(kind="return", id=0, status=0)])
+        self.log["native_dispatch"]["jobs"].append(control)
+        def verify():
+            return dispatch(self.row, self.plan, {(0, 0): self.activity, (1, 0): self.activity})
+        with patch.dict(group, children=[]), self.assertRaisesRegex(ValueError, "missing child"):
+            verify()
+        with patch.dict(group["children"][0], detached=True), self.assertRaisesRegex(ValueError, "detached"):
+            verify()
+        self.assertEqual(verify()["events"], 7)
+        for target, changes in [(control, dict(control_number=2)), (control, dict(process_exit=0)),
+                                (control, dict(process_state="completed")),
+                                (control["events"][-1], dict(status=130)), (start, dict(tool="terminal.poll")),
+                                (group, dict(coordinate=[1, 0]))]:
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                verify()
+
+    def test_parallel_cannot_hide_unsupported_child_or_incomplete_parent(self):
+        group = self.parallel()
+        child = group["children"][0]
+        events = child["events"]
+        for target, changes in [
+                (group, dict(retry=True)), (child, dict(simulated=True)), (child, dict(pid=True)),
+                (child, dict(events=events[:-1])), (child, dict(events=[events[0], events[-1]])),
+                (events[0], dict(tool="bash")), (events[1], dict(parent=2)), (events[1], dict(interface="v1")),
+                (events[2], dict(status=127)), (events[2], dict(host_fallback=True)),
+                (events[3], dict(status=126)), (events[3], dict(id=False)),
+                (self.parent["events"][1], dict(tool="printf")), (self.parent, dict(complete=False)),
+                (self.parent, dict(child_pids=[2])), (self.parent["events"][0], dict(tool="child")),
+                (self.parent, dict(events=self.parent["events"][:-1])), (self.parent, dict(control_number=1)),
+                (self.parent, dict(command_sha256="wrong")), (self.log, dict(serial_complete=False))]:
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                dispatch(self.row, self.plan, {(0, 0): self.activity})
+        with TemporaryDirectory() as root:
+            events[-1]["host_fallback"] = True
+            store(Path(root)/"capture.json", dict(rows=[self.row]))
+            self.assertEqual(failure_route(Path(root)), "fallback")
 
 
 class Index(unittest.TestCase):

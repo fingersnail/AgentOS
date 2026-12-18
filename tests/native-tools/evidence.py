@@ -57,6 +57,11 @@ def execution_records(data):
         for job in detail.get("jobs", []):
             yield job
             yield from job.get("events", [])
+        for group in audit.get("native_children", []):
+            yield group
+            for child in group.get("children", []):
+                yield child
+                yield from child.get("events", [])
 
 
 def failure_route(directory):

@@ -191,8 +191,10 @@ input digest. The terminal handler's status describes acceptance of the
 request. A pending control does not imply a successful process exit.
 Inspect the reply's process state and exit code separately. Independent
 background stacks are retained in `native_children` under the ticket
-and PID. Missing or repeated children invalidate the group. Concurrent
-execution never earns credit from the linear stack check. Denial
+and PID. The checker verifies the parent wait and each child separately.
+Missing, detached, mismatched or repeated children invalidate the group.
+See [the receipt checks](FINAL.md#inner-execution-evidence) for registered
+nonzero exits, terminal controls and raw worker diagnostics. Denial
 adapters are retained separately and contribute no command coverage.
 These events cover the shell's direct dispatches and executed native make
 recipes. Imports and other calls inside a package require separate evidence.

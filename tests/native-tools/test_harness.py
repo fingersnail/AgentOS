@@ -118,7 +118,8 @@ def fixture(root, native, config):
     root.mkdir()
     (root / "process").mkdir()
     method = "native_run" if native else "shell_run"
-    events = [dict(kind="tool-call", tool=method), dict(kind="tool", tool=method, success=True)] * 2
+    events = [dict(kind="tool-call", tool=method), dict(kind="tool", tool=method, success=True,
+              state="completed", exit_code=0, truncated=False)] * 2
     events[:0] = [dict(kind="tool-call", tool="work.declare_delivery"),
                   dict(kind="tool", tool="work.declare_delivery", success=True)]
     folder = root/"answers"/"0000-participant"
