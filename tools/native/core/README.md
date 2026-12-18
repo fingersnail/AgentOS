@@ -229,7 +229,20 @@ signals remaining children. Python timer waits use the same guest clock
 and observe cancellation. The worker supplies `Workspace::process_id`
 to Python for `os.getpid()` and self-directed signals. The foreground
 interpreter runs on the shell leader (PID 1). A background interpreter
-sees its own child ID, the same number reported by `$!`. Wire requests
+sees its own child ID, the same number reported by `$!`.
+
+Foreground packages can submit an owned, sendable task through
+`Context::submit_child`. The guest creates a separate monitor activity
+in the same bounded process group. The task receives a new PID, a clock
+and a stop predicate tied to the job deadline. It cannot submit another
+task. A package claim cannot collect or cancel shell jobs. A completed
+task publishes its private response before the waiter releases the slot.
+Dropping a claim cancels and reaps it. The package remains responsible for
+merging any returned effects into its own authorized response. The observer
+records a task entry only on callback invocation and a wait on actual reap.
+A context without a scheduler returns `Unavailable`.
+
+Wire requests
 cannot supply a PID. A Python process can probe or interrupt itself but
 cannot access another process by guessing an ID.
 
@@ -335,7 +348,10 @@ including a final cancellation check after all destination lookups.
 It distinguishes expressions, values and option arguments from paths, including
 attached pattern or script files. A literal pattern never authorizes a file read.
 
-When a revision reader is available, single-file `wc -c` uses the authorized
+The data package selects a page filter or direct inflation from the same
+`Prepared` used for ordinary invocation. Core checks the granted operand,
+open destination and quota. A failed page read aborts the result. When a
+revision reader is available, single-file `wc -c` uses the authorized
 logical size. `wc -l`, `-w`, `-L` and simple single-file grep searches read
 32 KiB chunks from that revision. Early matches for grep with `-m` or `-q`
 stop further reads. The output and individual record limits remain 1 MiB.

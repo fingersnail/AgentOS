@@ -73,12 +73,22 @@ impl DispatchLog {
             .contains(&pid)
             .then(|| Self::root(None, "child", "workspace"))
     }
-    pub(crate) fn spawned(&mut self, pid: u32) {
+    pub fn spawned(&mut self, pid: u32) {
         if self.children.len() < 16 {
             self.children.push(pid);
         } else {
             self.incomplete();
         }
+    }
+    /// These operations run inside an already selected package. There
+    /// is no shell argv to hash, and no new command lookup.
+    pub fn begin_task(&mut self) {
+        self.enter();
+        self.resolve("native.task", "workspace");
+    }
+    pub fn begin_wait(&mut self) {
+        self.enter();
+        self.resolve("wait", "core");
     }
     /// Control requests act on a live worker ticket. They have their own
     /// input digest and do not execute another shell.
@@ -153,7 +163,7 @@ impl DispatchLog {
             self.calls[id].route = route;
         }
     }
-    pub(crate) fn finish(&mut self, status: i32) {
+    pub fn finish(&mut self, status: i32) {
         if self.complete {
             if let Some(id) = self.stack.pop() {
                 let call = &mut self.calls[id];

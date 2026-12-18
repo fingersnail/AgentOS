@@ -82,6 +82,11 @@ fn direct_inflate_publishes_only_verified_members_to_an_opened_file() {
     view.limit += 1;
     assert_eq!(run(&mut view, "zcat in.gz >out", &[]).status, 0);
     assert_eq!(view.fs.files["/out"].mode, 0o600);
+    let long = run(&mut view, "gzip --decompress --stdout in.gz >out", &[]);
+    assert_eq!(long.status, 0);
+    assert_eq!(view.fs.files["/out"].data.len(), view.limit);
+    assert_ne!(run(&mut view, "gzip -dct in.gz >out", &[]).status, 0);
+    assert!(view.fs.files["/out"].data.is_empty());
     view.polls.set(20);
     assert_ne!(run(&mut view, "gzip -d >out", &compressed).status, 0);
     assert!(view.fs.files["/out"].data.is_empty());
@@ -366,6 +371,7 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
     source.bytes.fill(b'x');
     // A split line and a split match across a chunk boundary.
     source.bytes[..6].copy_from_slice(b"first\n");
+    source.bytes[6..8].copy_from_slice(b"-H");
     source.bytes[32766..32773].copy_from_slice(b"needle\n");
     let size = source.bytes.len();
     source.count.set(0);
@@ -384,6 +390,20 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
     assert_eq!(fs.0.count.get(), 0);
     let first = run(&mut session, &mut fs, "grep -q first catalog");
     assert_eq!(first.status, 0, "{first:?}");
+    assert_eq!(fs.0.count.replace(0), 32768);
+    // An option-looking pattern is not a file-label switch. The ordinary
+    // buffered path cannot accommodate this revision.
+    let literal = run(&mut session, &mut fs, "fgrep -q -e -H catalog");
+    assert_eq!(literal.status, 0, "{literal:?}");
+    // Its record ends after the split match in the second block.
+    assert_eq!(fs.0.count.replace(0), 65536);
+    // The last unterminated line itself exceeds the command buffer.
+    let limit = run(&mut session, &mut fs, "grep -q absent catalog");
+    assert_eq!(limit.status, 2, "{limit:?}");
+    assert!(limit.stdout.is_empty());
+    assert!((MAX_BYTES..size).contains(&fs.0.count.replace(0)));
+    let flag_after = run(&mut session, &mut fs, "grep first catalog -q");
+    assert_eq!(flag_after.status, 0, "{flag_after:?}");
     assert_eq!(fs.0.count.replace(0), 32768);
     let split = run(&mut session, &mut fs, "grep -nom1 needle catalog");
     assert_eq!(split.stdout, b"2:needle\n", "{split:?}");
@@ -1170,6 +1190,53 @@ except ModuleNotFoundError:
     let result = sh("python3 -Bc");
     assert_ne!(result["status"], 0, "{result}");
     assert_ne!(result["stderr_b64"], "");
+}
+
+#[test]
+fn prefetch_preserves_interpreter_startup_errors_and_opaque_arguments() {
+    for cmd in [
+        "python3 missing.py ignored",
+        "python3 ignored",
+        "python3 folder ignored",
+    ] {
+        let out = sh(&format!(
+            "mkdir folder; echo 'print(99)' >ignored; chmod 000 ignored; {cmd}"
+        ));
+        let err = decode(out["stderr_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(out["status"], 2, "{cmd}: {out}");
+        assert!(err.starts_with(b"python3: can't open file"), "{cmd}");
+        assert_eq!(out["stdout_b64"], "");
+    }
+    let out = sh("touch arg; chmod 000 arg; python3 -c 'import sys; print(sys.argv[1])' arg");
+    assert_eq!(out["status"], 0, "{out}");
+    assert_eq!(out["stdout_b64"], B64.encode("arg\n"));
+    let denied = sh(
+        "echo secret >arg; chmod 000 arg; python3 -c 'import sys; print(open(sys.argv[1]).read())' arg",
+    );
+    assert_ne!(denied["status"], 0);
+    assert_eq!(denied["stdout_b64"], "");
+    let err = decode(denied["stderr_b64"].as_str().unwrap()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&err).contains("PermissionError"),
+        "{denied}"
+    );
+}
+
+#[test]
+fn prefetch_preserves_filter_error_status_and_input_cursor() {
+    for input in [
+        "no_dir/a",
+        "deny",
+        "no_dir/../start",
+        "sealed/x",
+        "sealed/../start",
+    ] {
+        let out = sh(&format!(
+            "mkdir sealed; touch deny; chmod 000 deny sealed; printf kept | sh -c 'grep x {input}; echo $?; cat'"
+        ));
+        assert_eq!(out["stdout_b64"], B64.encode("2\nkept"), "{input}: {out}");
+        assert_ne!(out["stderr_b64"], "");
+    }
 }
 
 #[test]

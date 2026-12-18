@@ -103,7 +103,7 @@ fn saved_shell_job_reports_the_binding_its_activity_is_waiting_for() {
     assert_eq!(cli.state(&job).unwrap(), ("missing", None, Some(path.into())));
 }
 
-fn shell_services(r: &agent_assembly::Registry) -> ShellServices {
+pub(super) fn shell_services(r: &agent_assembly::Registry) -> ShellServices {
     struct Workspace;
     impl iface_harness::PrivateWorkspaces for Workspace {
         fn owns_view(&self, _: &iface_activity::Start) -> Result<bool, CallError> {

@@ -23,7 +23,10 @@ mod packages;
 mod shell;
 mod variables;
 pub use commands::owns;
-pub use protocol::{NativeFile, NativeRequest, NativeResponse, Pages, Timer};
+pub use protocol::{
+    ChildActivities, ChildError, ChildTask, Context as NativeContext, NativeFile, NativeRequest,
+    NativeResponse, Pages, Timer,
+};
 use shell::input::Input;
 pub use shell::{Script, Step};
 pub const MAX_BYTES: usize = 1024 * 1024;
@@ -315,7 +318,8 @@ impl From<&'static str> for PathError {
 impl Context<'_> {
     fn path(&self, s: &str) -> Result<String> {
         self.checked_path(s).map_err(|e| match e {
-            PathError::Missing(m) | PathError::Denied(m) | PathError::Workspace(m) => m,
+            PathError::Missing(m) | PathError::Workspace(m) => m,
+            PathError::Denied(dir) => format!("{dir}: not searchable"),
         })
     }
     fn checked_path(&self, s: &str) -> core::result::Result<String, PathError> {
@@ -331,7 +335,7 @@ impl Context<'_> {
                 return Err(PathError::Missing(format!("{dir}: Not a directory")));
             }
             if parent.mode & 0o100 == 0 {
-                return Err(PathError::Denied(format!("{dir}: not searchable")));
+                return Err(PathError::Denied(dir.into()));
             }
             Ok(())
         })?;

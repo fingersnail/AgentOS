@@ -333,16 +333,9 @@ impl Context<'_> {
         }
         match target {
             Target::Core => self.core_command(name, cmd, a, stdin, redirect),
-            Target::Linked(owner) => {
-                if let Some(path) = redirect
-                    && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
-                {
-                    return Ok(output);
-                }
-                Ok(self
-                    .from_package(owner, argv, stdin, None)?
-                    .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))))
-            }
+            Target::Linked(owner) => Ok(self
+                .from_package(owner, argv, stdin, None, redirect)?
+                .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found")))),
             Target::Workspace(FileTarget::Missing) if !cmd.contains('/') => {
                 Ok(self.launch_error(127, cmd, "command not found"))
             }

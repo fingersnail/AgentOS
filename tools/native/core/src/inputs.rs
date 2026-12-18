@@ -142,7 +142,7 @@ impl Context<'_> {
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
         databases: &mut BTreeSet<String>,
-    ) -> Result<BTreeMap<String, Vec<u8>>> {
+    ) -> Result<Option<BTreeMap<String, Vec<u8>>>> {
         // The interpreter owns option parsing, including grouped flags,
         // the end of options marker and the script/console distinction.
         use wagent_native_language::PythonInput::*;
@@ -153,20 +153,34 @@ impl Context<'_> {
                     paths.insert(path);
                 }
             }
-            return Ok(BTreeMap::new());
+            return Ok(Some(BTreeMap::new()));
         }
         let mut imports = Imports::default();
         let mut staged = BTreeMap::new();
         let cwd = &self.session.cwd;
+        // Resolve the entry point before probing *any* argument. A failed
+        // open cannot read fd 0, load modules or run the console. Return
+        // only the failing leaf's metadata for the VM's own diagnostic.
         let script_dir = if let File(file) = opts.input {
             let p = match self.checked_path(file) {
                 Ok(p) => p,
                 // Leave the interpreter in charge of a missing script. No
                 // argument, import or console hint can supply a normalized
                 // alias of a path whose intermediate directory is absent.
-                Err(PathError::Missing(_)) => return Ok(staged),
-                Err(PathError::Workspace(e) | PathError::Denied(e)) => return Err(e),
+                Err(PathError::Missing(_)) => return Ok(None),
+                Err(PathError::Denied(dir)) => {
+                    paths.insert(dir);
+                    return Ok(None);
+                }
+                Err(PathError::Workspace(e)) => return Err(e),
             };
+            let Some(info) = self.fs.stat(&p)? else {
+                return Ok(None);
+            };
+            if info.dir || info.mode & 0o400 == 0 {
+                paths.insert(p);
+                return Ok(None);
+            }
             let dir = parent(&p).to_string();
             imports.pending.insert(p, String::new());
             Some(dir)
@@ -216,6 +230,10 @@ impl Context<'_> {
             let Some(info) = self.fs.stat(&p)?.filter(|s| !s.dir) else {
                 continue;
             };
+            if info.mode & 0o400 == 0 {
+                paths.insert(p);
+                continue;
+            }
             let bytes = self.read_known(&p, info)?;
             total += bytes.len();
             if total > 2 * MAX_BYTES {
@@ -240,7 +258,7 @@ impl Context<'_> {
             }
         }
         *databases = imports.databases;
-        Ok(staged)
+        Ok(Some(staged))
     }
 
     fn python_hints(

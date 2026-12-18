@@ -231,6 +231,17 @@ test "$?" = 0 && test ! -e sample && test -f d/in`),0,'hi\n');
   const absent = yield run("python3 __pycache__/late.wagent-1.pyc");
   assert.equal(absent.exit_code, 2);
   assert.match(absent.text, /python3: can't open file .*late[.]wagent-1[.]pyc/);
+  const missing = yield run("echo 'print(98)' >opaque; chmod 000 opaque; python3 renamed.py opaque");
+  assert.equal(missing.exit_code,2);
+  assert.match(missing.text,/python3: can't open file .*renamed[.]py/);
+  const locked = yield run("python3 opaque");
+  assert.equal(locked.exit_code,2);
+  assert.match(locked.text,/PermissionError/);
+  completed(yield run("python3 -c 'import sys; print(sys.argv[1])' opaque"),0,'opaque\n');
+  completed(yield run("printf kept | sh -c 'python3 unknown.py opaque 2>/dev/null; echo $?; cat'"),0,'2\nkept');
+  completed(yield run("mkdir inaccessible; chmod 000 inaccessible; grep x inaccessible/../rows 2>/dev/null; echo $?; grep x opaque 2>/dev/null; echo $?; chmod 700 inaccessible && rm -r inaccessible"),0,'2\n2\n');
+  completed(yield run("printf 'alpha\\n-H\\n' >flags; fgrep -ne -H flags && grep alpha flags -q && wc -l flags"),0,'2:-H\n2 flags\n');
+  completed(yield run("python3 -c \"print('r'*540000)\" | gzip -c >single.gz && cat single.gz single.gz >many.gz && gzip --decompress --stdout many.gz >expanded && wc -c expanded && grep -q r expanded"),0,'1080002 expanded\n');
   completed(yield run("echo 'print(31)' > src.py && printf 'src.py\\n' | python3 -m py_compile - && echo 'print(99)' > src.py && python3 -m py_compile src.py && rm src.py && python3 __pycache__/src.wagent-1.pyc"),0,'99\n');
   completed(yield run("umask 027; python3 -c \"print('u'*131071)\" > original && cp original copy && printf '\\000\\377' >> copy && gzip -c copy > data.gz && gunzip -c data.gz > unpacked && wc -c original && wc -c unpacked && tail -c 2 unpacked | base64"),0,'131072 original\n131074 unpacked\nAP8=\n');
   completed(yield run("find . -name unpacked -perm 0640 -print"),0,'./unpacked\n');
@@ -361,7 +372,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,43,9,30,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,50,9,30,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

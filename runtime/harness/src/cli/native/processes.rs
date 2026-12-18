@@ -2,6 +2,8 @@
 //! other assignments. Each child is a real bounded monitor activity sharing the
 //! parent's file view and deadline. No table lock spans execution or a wait.
 use super::*;
+#[cfg(test)]
+mod tests;
 #[cfg(target_os = "none")]
 use agent_base::carriers::Event;
 // Host harness tests use a synthetic clock, without APIC carrier stacks.
@@ -25,9 +27,66 @@ impl Event {
         }
     }
 }
+use core::num::NonZeroU32;
 use core::sync::atomic::AtomicU8;
 use iface_activity::{Activity, ReleaseWhen, ResumeState};
-use wagent_native_core::{DispatchLog, Output, Script, Step, Timer};
+use wagent_native_core::{
+    ChildActivities, ChildError, ChildTask, DispatchLog, NativeContext, NativeResponse, Output,
+    Script, Step, Timer,
+};
+
+enum Work {
+    Shell(Script),
+    Task(ChildTask),
+}
+
+// The owner survives the transition from queued to running. A package
+// claim must never cancel or consume a background job (or vice versa).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Shell,
+    Package,
+}
+
+type Reply = Result<NativeResponse, ChildError>;
+
+fn status(reply: &Reply) -> i32 {
+    match reply {
+        Ok(response) => response.status,
+        Err(ChildError::Cancelled) => 130,
+        Err(_) => 125,
+    }
+}
+
+fn shell_reply(out: Output) -> Reply {
+    Ok(NativeResponse {
+        v: 1,
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        ..Default::default()
+    })
+}
+
+fn task_reply(r: NativeResponse) -> Reply {
+    if r.v != 1 || !(0..=255).contains(&r.status) {
+        return Err(ChildError::Failed);
+    }
+    // Only the package that made the claim receives the private delta.
+    // Its final workspace publication still has to pass core authorization.
+    let mut space = MAX_BYTES;
+    if r.writes.len() + r.removes.len() + r.mkdirs.len() > 1024 {
+        return Err(ChildError::Limit);
+    }
+    for n in [r.stdout.len(), r.stderr.len()]
+        .into_iter()
+        .chain(r.writes.iter().map(|(p, f)| p.len() + f.data.len()))
+        .chain(r.removes.iter().chain(r.mkdirs.keys()).map(String::len))
+    {
+        space = space.checked_sub(n).ok_or(ChildError::Limit)?;
+    }
+    Ok(r)
+}
 
 struct Sleep {
     until: u64,
@@ -36,6 +95,7 @@ struct Sleep {
 
 struct Child {
     name: String,
+    owner: Owner,
     ignore_int: bool,
     id: ObjectId,
     signal: Arc<AtomicU8>,
@@ -43,11 +103,11 @@ struct Child {
 }
 
 enum ChildState {
-    Queued(Script, Option<Sleep>),
+    Queued(Work, Option<Sleep>),
     Running,
     // Once returned, signals can no longer change the exit status. Waiters
     // can consume it only after the worker finishes publishing its trace.
-    Returned { result: Output, ready: bool },
+    Returned { result: Reply, ready: bool },
 }
 impl Child {
     fn ready(&self) -> bool {
@@ -59,16 +119,16 @@ impl Child {
             _ => None,
         }
     }
-    fn claim(&mut self) -> Option<(Script, Option<Sleep>)> {
+    fn claim(&mut self) -> Option<(Work, Option<Sleep>)> {
         if !matches!(self.state, ChildState::Queued(..)) {
             return None;
         }
-        let ChildState::Queued(script, sleep) =
+        let ChildState::Queued(work, sleep) =
             core::mem::replace(&mut self.state, ChildState::Running)
         else {
             unreachable!()
         };
-        Some((script, sleep))
+        Some((work, sleep))
     }
 }
 struct Table {
@@ -224,10 +284,10 @@ impl Group {
     ) -> bool {
         let task = self.table.with(|t| {
             let (&pid, c) = t.children.iter_mut().find(|(_, c)| c.id == activity.id)?;
-            let (script, sleep) = c.claim()?;
-            Some((pid, script, c.signal.clone(), sleep))
+            let (work, sleep) = c.claim()?;
+            Some((pid, work, c.signal.clone(), sleep))
         });
-        let Some((pid, script, signal, sleep)) = task else {
+        let Some((pid, work, signal, sleep)) = task else {
             return false;
         };
         // The monitor's input identifies the job. Only the original private
@@ -238,11 +298,7 @@ impl Group {
         }) else {
             // The child has been claimed. Its parent must see a terminal
             // result on every path, including failure to recover the owner.
-            self.complete(
-                pid,
-                Output::error(125, "child assignment unavailable"),
-                |_| {},
-            );
+            self.complete(pid, Err(ChildError::Unavailable), |_| {});
             return false;
         };
         let observer = cli.dispatch_observer.with(|slot| slot.clone());
@@ -254,7 +310,7 @@ impl Group {
                 .map(Box::new),
         };
         let mut view = View {
-            audit: log.as_deref_mut(),
+            audit: RefCell::new(log.as_deref_mut()),
             cli,
             caller,
             start: &owner.start,
@@ -264,14 +320,35 @@ impl Group {
             pid: core::num::NonZeroU32::new(pid).expect("child ids start at two"),
             signal: Some(&signal),
         };
-        let result = if view.cancelled() || view.interrupted() {
-            Output {
-                status: 130,
-                ..Output::default()
+        let result = match work {
+            Work::Task(task) => {
+                let stop = || view.cancelled() || view.interrupted();
+                if stop() {
+                    Err(ChildError::Cancelled)
+                } else {
+                    if let Some(log) = view.audit.borrow_mut().as_deref_mut() {
+                        log.begin_task();
+                    }
+                    let reply = task(NativeContext {
+                        pid: Some(view.pid),
+                        timer: Some(&view),
+                        cancelled: &stop,
+                        snapshot: None,
+                    });
+                    let result = if stop() {
+                        Err(ChildError::Cancelled)
+                    } else {
+                        task_reply(reply)
+                    };
+                    if let Some(log) = view.audit.borrow_mut().as_deref_mut() {
+                        log.finish(status(&result));
+                    }
+                    result
+                }
             }
-        } else {
-            match script.advance(&mut view) {
-                Step::Done(_, out) => out,
+            Work::Shell(_) if view.cancelled() || view.interrupted() => Err(ChildError::Cancelled),
+            Work::Shell(script) => match script.advance(&mut view) {
+                Step::Done(_, out) => shell_reply(out),
                 Step::Sleep {
                     script,
                     nanoseconds,
@@ -283,7 +360,7 @@ impl Group {
                     let saved = self.table.with(|t| {
                         let child = t.children.get_mut(&pid)?;
                         child.state = ChildState::Queued(
-                            script,
+                            Work::Shell(script),
                             Some(Sleep {
                                 until,
                                 log: log.take(),
@@ -311,11 +388,11 @@ impl Group {
                         let child = t.children.get_mut(&pid)?;
                         child.claim()?.1?.log
                     });
-                    Output::error(125, "child timer unavailable")
+                    shell_reply(Output::error(125, "child timer unavailable"))
                 }
-            }
+            },
         };
-        let exit = result.status;
+        let exit = status(&result);
         self.complete(pid, result, |published| {
             if let (Some(log), Some(observer)) = (log, observer) {
                 let mut record = log.close(published.unwrap_or(exit));
@@ -331,14 +408,23 @@ impl Group {
         });
         false
     }
-    fn complete(&self, pid: u32, mut result: Output, report: impl FnOnce(Option<i32>)) {
+    fn complete(&self, pid: u32, mut result: Reply, report: impl FnOnce(Option<i32>)) {
         let status = self.table.with(|t| {
             let child = t.children.get_mut(&pid)?;
             let sig = child.signal.load(Ordering::Acquire);
             if sig != 0 {
-                result.status = 128 + i32::from(sig);
+                match (&mut result, child.owner) {
+                    (_, Owner::Package) => result = Err(ChildError::Cancelled),
+                    (Ok(out), Owner::Shell) => out.status = 128 + i32::from(sig),
+                    (Err(_), Owner::Shell) => {
+                        result = shell_reply(Output {
+                            status: 128 + i32::from(sig),
+                            ..Default::default()
+                        })
+                    }
+                }
             }
-            let code = result.status;
+            let code = status(&result);
             child.state = ChildState::Returned {
                 result,
                 ready: false,
@@ -411,9 +497,10 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
                     name: "sleep".into(),
                     id: id.clone(),
                     signal: Arc::new(AtomicU8::new(0)),
+                    owner: Owner::Shell,
                     ignore_int,
                     state: ChildState::Queued(
-                        Script::new(Session::new("/").unwrap(), "echo awake").unwrap(),
+                        Work::Shell(Script::new(Session::new("/").unwrap(), "echo awake").unwrap()),
                         Some(Sleep { until, log: None }),
                     ),
                 },
@@ -428,7 +515,9 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
     assert!(a.next_shared(0).is_none());
     group.signal(2, 2, a).unwrap();
     assert_eq!(a.next_shared(0).unwrap().id, first);
-    group.complete(2, Output::default(), |status| assert_eq!(status, Some(130)));
+    group.complete(2, shell_reply(Output::default()), |status| {
+        assert_eq!(status, Some(130))
+    });
     assert!(group.signal(2, 15, a).is_err());
     assert!(a.next_shared(0).is_none());
     // Cancellation wakes a parked child, but the parent cannot reclaim
@@ -439,7 +528,7 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
     group
         .table
         .with(|t| assert!(t.children.get_mut(&3).unwrap().claim().is_some()));
-    group.complete(3, Output::error(130, "stopped"), |status| {
+    group.complete(3, shell_reply(Output::error(130, "stopped")), |status| {
         assert_eq!(status, Some(130));
         assert!(group.reap_interrupted(a));
         assert!(group.pending(None));
@@ -452,7 +541,9 @@ fn interrupt_one_sleeping_child_and_close_the_rest() {
     let last = child(4, false);
     group.close(a);
     assert_eq!(a.next_shared(0).unwrap().id, last);
-    group.complete(4, Output::default(), |status| assert_eq!(status, None));
+    group.complete(4, shell_reply(Output::default()), |status| {
+        assert_eq!(status, None)
+    });
     assert!(!group.pending(None));
     assert!(a.signal(&timer).is_empty());
 }
@@ -462,10 +553,34 @@ impl View<'_> {
         if self.signal.is_some() || name.len() > 256 {
             return Err("invalid background command".into());
         }
+        self.launch(name, Work::Shell(script))
+            .map(NonZeroU32::get)
+            .map_err(|e| {
+                match e {
+                    ChildError::Limit => "background process limit",
+                    ChildError::Cancelled => "cancelled",
+                    ChildError::Unavailable => "job ended",
+                    ChildError::Failed => "child activity failed",
+                }
+                .into()
+            })
+    }
+
+    fn launch(&self, name: &str, work: Work) -> Result<NonZeroU32, ChildError> {
+        if self.signal.is_some() {
+            return Err(ChildError::Unavailable);
+        }
+        if self.cancelled() {
+            return Err(ChildError::Cancelled);
+        }
+        let (owner, ignore_int) = match &work {
+            Work::Shell(script) => (Owner::Shell, script.is_async_list()),
+            Work::Task(_) => (Owner::Package, false),
+        };
         let a = &self.cli.s.activities;
         let pid = self.group.table.with(|t| {
             if t.children.len() >= 16 || t.next >= 1026 {
-                return Err("background process limit");
+                return Err(ChildError::Limit);
             }
             let pid = t.next;
             t.next += 1;
@@ -484,7 +599,7 @@ impl View<'_> {
                     saved: vec![],
                 },
             })
-            .map_err(reason)?;
+            .map_err(|_| ChildError::Failed)?;
         let attached = self.group.table.with(|t| {
             if self.group.closed.load(Ordering::Acquire) {
                 return false;
@@ -493,9 +608,10 @@ impl View<'_> {
                 pid,
                 Child {
                     name: name.into(),
-                    ignore_int: script.is_async_list(),
+                    owner,
+                    ignore_int,
                     id: id.clone(),
-                    state: ChildState::Queued(script, None),
+                    state: ChildState::Queued(work, None),
                     signal: Arc::new(AtomicU8::new(0)),
                 },
             );
@@ -503,65 +619,129 @@ impl View<'_> {
         });
         if !attached {
             let _ = a.cancel(&id);
-            return Err("job ended".into());
+            return Err(ChildError::Unavailable);
         }
-        if let Err(e) = a.release(&id, ReleaseWhen::Now) {
+        if a.release(&id, ReleaseWhen::Now).is_err() {
             self.group.table.with(|t| t.children.remove(&pid));
             let _ = a.cancel(&id);
-            return Err(reason(e));
+            return Err(ChildError::Failed);
         }
         a.delegate_to_executor(&id);
-        Ok(pid)
+        Ok(NonZeroU32::new(pid).expect("child ids start at two"))
     }
+    // Both APIs wait for publication, including the observer's return.
+    // Check the generation before the predicate so a racing wake is not
+    // lost. A package claim is single-use even if its owner is interrupted.
+    fn wait_one(&self, pid: u32, owner: Owner) -> Reply {
+        if self.signal.is_some() {
+            return Err(ChildError::Unavailable);
+        }
+        loop {
+            let seen = self.group.changed.generation();
+            if owner == Owner::Shell && self.cancelled() {
+                return Err(ChildError::Cancelled);
+            }
+            let expired = self.now_ns() >= self.deadline;
+            let result = self.group.table.with(|t| {
+                let Some(c) = t.children.get(&pid).filter(|c| c.owner == owner) else {
+                    return Err(ChildError::Unavailable);
+                };
+                if !c.ready() {
+                    if !expired {
+                        return Ok(None);
+                    }
+                    let _ = c
+                        .signal
+                        .compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+                }
+                Ok(t.children.remove(&pid))
+            })?;
+            if let Some(c) = result {
+                return match c.state {
+                    ChildState::Returned {
+                        result,
+                        ready: true,
+                    } => result,
+                    _ => Err(ChildError::Cancelled),
+                };
+            }
+            self.group.changed.wait_until_ns(seen, self.deadline);
+        }
+    }
+
     pub(super) fn wait_child(&self, pid: Option<u32>) -> CmdResult<Output> {
         if self.signal.is_some() {
             return Err("wait: not a child process".into());
         }
         let mut result = Output::default();
         loop {
-            let seen = self.group.changed.generation();
             self.check()?;
-            let child = self.group.table.with(|t| {
-                let Some(p) = pid.or_else(|| t.children.keys().next().copied()) else {
-                    return Ok(None);
-                };
-                if !t
-                    .children
-                    .get(&p)
-                    .ok_or("wait: not a child process")?
-                    .ready()
-                {
-                    return Ok(Some(None));
-                }
-                let ChildState::Returned { result, .. } = t.children.remove(&p).unwrap().state
-                else {
-                    unreachable!()
-                };
-                Ok::<_, String>(Some(Some(result)))
-            })?;
-            match child {
-                None => return Ok(result),
-                Some(Some(mut out)) => {
-                    if pid.is_some() {
-                        return Ok(out);
-                    }
-                    if result.stdout.len()
-                        + result.stderr.len()
-                        + out.stdout.len()
-                        + out.stderr.len()
-                        > MAX_BYTES
-                    {
-                        return Err("wait: output limit".into());
-                    }
-                    result.stdout.append(&mut out.stdout);
-                    result.stderr.append(&mut out.stderr);
-                }
-                Some(None) => {
-                    // Completion, cancellation and closure all signal this
-                    // event. Read its generation before testing the predicates.
-                    self.group.changed.wait_until_ns(seen, self.deadline);
-                }
+            let Some(p) = pid.or_else(|| {
+                self.group.table.with(|t| {
+                    t.children
+                        .iter()
+                        .find_map(|(&p, c)| (c.owner == Owner::Shell).then_some(p))
+                })
+            }) else {
+                return Ok(result);
+            };
+            let mut out = match self.wait_one(p, Owner::Shell) {
+                Ok(out) => out,
+                Err(ChildError::Unavailable) => return Err("wait: not a child process".into()),
+                Err(e) => return Ok(Output::error(status(&Err(e)), "child activity stopped")),
+            };
+            if pid.is_some() {
+                return Ok(Output {
+                    status: out.status,
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                });
             }
+            if result.stdout.len() + result.stderr.len() + out.stdout.len() + out.stderr.len()
+                > MAX_BYTES
+            {
+                return Err("wait: output limit".into());
+            }
+            result.stdout.append(&mut out.stdout);
+            result.stderr.append(&mut out.stderr);
         }
+    }
+}
+
+impl ChildActivities for View<'_> {
+    fn submit(&self, task: ChildTask) -> Result<NonZeroU32, ChildError> {
+        let pid = self.launch("native.task", Work::Task(task))?;
+        if let Some(log) = self.audit.borrow_mut().as_deref_mut() {
+            log.spawned(pid.get());
+        }
+        Ok(pid)
+    }
+
+    fn cancel(&self, pid: NonZeroU32) {
+        if self.signal.is_some() {
+            return;
+        }
+        self.group.table.with(|t| {
+            if let Some(c) = t.children.get(&pid.get())
+                && c.owner == Owner::Package
+                && !matches!(c.state, ChildState::Returned { .. })
+            {
+                let _ = c
+                    .signal
+                    .compare_exchange(0, 15, Ordering::AcqRel, Ordering::Acquire);
+            }
+        });
+        self.group.changed.signal();
+    }
+
+    fn reap(&self, pid: NonZeroU32) -> Reply {
+        if let Some(log) = self.audit.borrow_mut().as_deref_mut() {
+            log.begin_wait();
+        }
+        let result = self.wait_one(pid.get(), Owner::Package);
+        if let Some(log) = self.audit.borrow_mut().as_deref_mut() {
+            log.finish(status(&result));
+        }
+        result
     }
 }

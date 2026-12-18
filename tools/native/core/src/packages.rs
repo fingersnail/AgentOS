@@ -5,8 +5,8 @@ use super::*;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
-mod pages;
 use protocol::Snapshot;
+use wagent_native_data::Stream;
 use wagent_native_language::Command as Language;
 
 pub(super) enum Package {
@@ -56,49 +56,21 @@ pub(super) fn package(name: &str) -> Option<Package> {
 }
 
 impl Context<'_> {
-    // PATH lookup and descriptor opening have already run. Only handle a
-    // single compressed input whose decoded bytes would all go to stdout.
-    // In particular, a named input without -c may replace the .gz file.
-    pub(super) fn inflate_to_file(
+    // The data plan has selected a single compressed input whose output
+    // goes to stdout. The shell has already opened the destination.
+    fn inflate_to_file(
         &mut self,
-        name: &str,
-        args: &[String],
+        input: &str,
         stdin: &mut Input<'_>,
         path: &str,
     ) -> Result<Option<Output>> {
-        if !matches!(name, "gzip" | "gunzip" | "zcat") {
-            return Ok(None);
-        }
-        let mut decompress = name != "gzip";
-        let mut stdout = name == "zcat";
-        let mut input = None;
-        for arg in args {
-            match arg.as_str() {
-                "--decompress" => decompress = true,
-                "--stdout" => stdout = true,
-                s if s != "-" && s.starts_with('-') => {
-                    for flag in s[1..].bytes() {
-                        match flag {
-                            b'd' => decompress = true,
-                            b'c' => stdout = true,
-                            _ => return Ok(None),
-                        }
-                    }
-                }
-                s => {
-                    if input.replace(s).is_some() {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-        let input = input.unwrap_or("-");
-        if !decompress || (input != "-" && !stdout) {
-            return Ok(None);
-        }
         let limit = self.fs.redirect_limit(path)?.min(8 * MAX_BYTES);
         if limit <= MAX_BYTES {
             return Ok(None);
+        }
+        let cancelled = || self.fs.cancelled() || self.fs.interrupted();
+        if cancelled() {
+            return Ok(Some(Output::error(130, "cancelled")));
         }
         let bytes = if input == "-" {
             stdin.take()
@@ -108,7 +80,6 @@ impl Context<'_> {
         // Neither ISIZE nor a partial member is trusted. Grow only for
         // emitted chunks and hand off the buffer after the final CRC.
         let mut decoded = Vec::new();
-        let cancelled = || self.fs.cancelled() || self.fs.interrupted();
         let result = wagent_native_data::codec::gunzip_into(&bytes, limit, &cancelled, |chunk| {
             decoded
                 .try_reserve(chunk.len())
@@ -137,7 +108,7 @@ impl Context<'_> {
     ) -> Result<Output> {
         let mut argv = vec![path.clone()];
         argv.extend_from_slice(args);
-        self.from_package(Package::Build, &argv, stdin, Some((path, data)))?
+        self.from_package(Package::Build, &argv, stdin, Some((path, data)), None)?
             .ok_or_else(|| "invalid native executable".into())
     }
     // File discovery can hold a large plan, dependency sets and staged
@@ -149,6 +120,7 @@ impl Context<'_> {
         argv: &'a [String],
         stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
+        redirect: Option<&str>,
     ) -> Result<ControlFlow<Output, Box<Invocation<'a>>>> {
         let name = argv[0].rsplit('/').next().unwrap();
         let mut paths = BTreeSet::from([self.session.cwd.clone()]);
@@ -163,42 +135,73 @@ impl Context<'_> {
         let mut databases = BTreeSet::new();
         let mut staged = BTreeMap::new();
 
-        let input = stdin.remaining();
         enum Dependencies {
             None,
+            Filter,
             Sql,
             Build,
         }
         let (program, reads_stdin, dependencies) = match owner {
             Package::Data => {
                 let plan = wagent_native_data::prepare(argv).ok_or("unknown data command")?;
-                let inputs = plan.inputs(input)?;
-                let reads = inputs.reads_stdin;
-                if !inputs.reads_stdin
-                    && let Some(output) = self.filter_revision(name, &argv[1..], &inputs.files)?
-                {
-                    return Ok(ControlFlow::Break(output));
-                }
-                let sql = name == "sqlite3";
-                if let Some((filename, readonly)) = inputs.database {
-                    let p = self.path(filename)?;
-                    paths.insert(p.clone());
-                    database = Some((p, readonly));
-                }
-                for arg in inputs.files {
-                    if arg != "-" || sql {
-                        paths.insert(self.path(arg)?);
+                let (reads, deps) = match plan.stream() {
+                    Some(Stream::Pages(filter)) => {
+                        // Exactly one named operand. Never stage a normalized
+                        // alias if lookup failed before reaching the leaf.
+                        match self.checked_path(filter.path()) {
+                            Ok(p) => {
+                                if let Some(st) = self.fs.stat(&p)? {
+                                    if !st.dir
+                                        && st.mode & 0o400 != 0
+                                        && let Some(pages) = self.fs.snapshot(&p)?
+                                    {
+                                        if pages.size() != st.len as u64 {
+                                            return Err("file length changed".into());
+                                        }
+                                        let stop = || self.fs.cancelled() || self.fs.interrupted();
+                                        let response = filter.run(pages.as_ref(), &stop)?;
+                                        return self.apply(response).map(ControlFlow::Break);
+                                    }
+                                    paths.insert(p);
+                                }
+                            }
+                            Err(PathError::Missing(_)) => {}
+                            Err(PathError::Denied(dir)) => {
+                                paths.insert(dir);
+                            }
+                            Err(PathError::Workspace(e)) => return Err(e),
+                        }
+                        (false, Dependencies::Filter)
                     }
-                }
-                (
-                    Program::Data(Box::new(plan)),
-                    reads,
-                    if sql {
-                        Dependencies::Sql
-                    } else {
-                        Dependencies::None
-                    },
-                )
+                    stream => {
+                        if let (Some(Stream::Gunzip { input }), Some(path)) = (stream, redirect)
+                            && let Some(out) = self.inflate_to_file(input, stdin, path)?
+                        {
+                            return Ok(ControlFlow::Break(out));
+                        }
+                        let inputs = plan.inputs(stdin.remaining())?;
+                        let sql = name == "sqlite3";
+                        if let Some((filename, readonly)) = inputs.database {
+                            let p = self.path(filename)?;
+                            paths.insert(p.clone());
+                            database = Some((p, readonly));
+                        }
+                        for arg in inputs.files {
+                            if arg != "-" || sql {
+                                paths.insert(self.path(arg)?);
+                            }
+                        }
+                        (
+                            inputs.reads_stdin,
+                            if sql {
+                                Dependencies::Sql
+                            } else {
+                                Dependencies::None
+                            },
+                        )
+                    }
+                };
+                (Program::Data(Box::new(plan)), reads, deps)
             }
             Package::Language => {
                 let command =
@@ -206,11 +209,19 @@ impl Context<'_> {
                 let reads = match &command {
                     Language::Python(opts) => {
                         use wagent_native_language::PythonInput::*;
-                        let reads = !matches!(opts.input, Version | Unknown(_) | Missing(_));
-                        if reads {
-                            staged = self.python_inputs(opts, input, &mut paths, &mut databases)?;
+                        if !matches!(opts.input, Version | Unknown(_) | Missing(_))
+                            && let Some(files) = self.python_inputs(
+                                opts,
+                                stdin.remaining(),
+                                &mut paths,
+                                &mut databases,
+                            )?
+                        {
+                            staged = files;
+                            true
+                        } else {
+                            false
                         }
-                        reads
                     }
                     Language::Pip(args) => {
                         self.wheel_inputs(args, &mut paths)?;
@@ -260,7 +271,11 @@ impl Context<'_> {
         } else {
             MAX_BYTES
         };
-        let mut size = if reads_stdin { input.len() } else { 0 };
+        let mut size = if reads_stdin {
+            stdin.remaining().len()
+        } else {
+            0
+        };
         // Ask the build parser for its actual prerequisites. A negative
         // lookup is also final for this invocation. Avoid copying already
         // staged source files or walking unrelated parts of the workspace.
@@ -352,13 +367,27 @@ impl Context<'_> {
                                 data: bytes,
                             },
                         );
+                    } else if matches!(dependencies, Dependencies::Filter)
+                        || (matches!(&program, Program::Language(cmd) if matches!(cmd.as_ref(), Language::Python(_)))
+                            && (!reads_stdin || st.mode & 0o200 == 0 || st.len == 0))
+                    {
+                        // An argv or literal hint may never be opened. Preserve
+                        // denial without reading bytes. A nonempty write-only
+                        // file cannot be staged empty for a possible append.
+                        req.files.insert(
+                            p,
+                            NativeFile {
+                                mode: st.mode,
+                                data: Vec::new(),
+                            },
+                        );
                     } else {
                         return Err(format!("{p}: Permission denied"));
                     }
                 }
             }
             match dependencies {
-                Dependencies::None => break,
+                Dependencies::None | Dependencies::Filter => break,
                 Dependencies::Sql => paths.retain(|p| !visited.contains(p)),
                 Dependencies::Build => {
                     if self.fs.cancelled() || self.fs.interrupted() {
@@ -389,9 +418,10 @@ impl Context<'_> {
                                     }
                                 }
                                 Ok(_) | Err(PathError::Missing(_)) => {}
-                                Err(PathError::Denied(e) | PathError::Workspace(e)) => {
-                                    return Err(e);
+                                Err(PathError::Denied(dir)) => {
+                                    return Err(format!("{dir}: not searchable"));
                                 }
+                                Err(PathError::Workspace(e)) => return Err(e),
                             }
                         }
                     }
@@ -424,8 +454,9 @@ impl Context<'_> {
         argv: &[String],
         stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
+        redirect: Option<&str>,
     ) -> Result<Option<Output>> {
-        let mut call = match self.stage_package(owner, argv, stdin, executable)? {
+        let mut call = match self.stage_package(owner, argv, stdin, executable, redirect)? {
             ControlFlow::Break(result) => return Ok(Some(result)),
             ControlFlow::Continue(call) => call,
         };
@@ -607,7 +638,8 @@ mod tests {
                 Package::Test(fake),
                 &["bad".into(), "x".into()],
                 &mut Input::new(Cow::Borrowed(b"wrong")),
-                None
+                None,
+                None,
             )
             .is_err()
         );
@@ -619,10 +651,34 @@ mod tests {
             &["ok".into(), "x".into()],
             &mut Input::new(Cow::Owned(payload)),
             None,
+            None,
         )
         .unwrap()
         .unwrap();
         assert_eq!(ctx.fs.read("/d/y").unwrap(), b"payload");
         assert_eq!(fs.files["/d/y"].data.as_ptr(), ptr);
     }
+}
+
+#[test]
+fn partial_filter_input_fault_is_not_eof() {
+    struct Fault;
+    impl Pages for Fault {
+        fn size(&self) -> u64 {
+            33000
+        }
+        fn read_exact_at(&self, pos: u64, data: &mut [u8]) -> Result<()> {
+            if pos > 0 {
+                return Err("cancelled".into());
+            }
+            data.fill(b'a');
+            Ok(())
+        }
+    }
+    let argv = ["grep", "-q", "a", "file"].map(String::from);
+    let plan = wagent_native_data::prepare(&argv).unwrap();
+    let Some(Stream::Pages(filter)) = plan.stream() else {
+        panic!("missing page plan")
+    };
+    assert_eq!(filter.run(&Fault, &|| false).unwrap_err(), "cancelled");
 }
