@@ -47,6 +47,8 @@ struct Call {
     route: &'static str,
     tool: String,
     status: Option<i32>,
+    argv: Option<(usize, String)>,
+    rejection: Option<&'static str>,
 }
 
 pub struct DispatchLog {
@@ -57,6 +59,7 @@ pub struct DispatchLog {
     // Keep actual return positions, including sibling calls in pipelines.
     events: Vec<(usize, bool)>,
     complete: bool,
+    suspended: bool,
 }
 
 impl DispatchLog {
@@ -98,6 +101,7 @@ impl DispatchLog {
             stack: Vec::new(),
             events: Vec::new(),
             complete: true,
+            suspended: false,
         };
         log.enter();
         log.resolve(name, route);
@@ -120,6 +124,27 @@ impl DispatchLog {
         self.stack.push(id);
         self.events.push((id, true));
     }
+    pub(crate) fn command(&mut self, argv: &[String]) {
+        self.enter();
+        if self.complete {
+            // Bind the post-expansion words before an input buffer is consumed.
+            // Length framing distinguishes empty words and argument boundaries.
+            let mut h = Sha256::new();
+            h.update(b"native-argv-v1\0");
+            for arg in argv {
+                h.update((arg.len() as u64).to_le_bytes());
+                h.update(arg.as_bytes());
+            }
+            self.calls.last_mut().unwrap().argv = Some((argv.len(), format!("{:x}", h.finalize())));
+        }
+    }
+    pub(crate) fn rejected(&mut self, reason: &'static str) {
+        if self.complete
+            && let Some(&id) = self.stack.last()
+        {
+            self.calls[id].rejection = Some(reason);
+        }
+    }
     pub(crate) fn resolve(&mut self, tool: &str, route: &'static str) {
         if self.complete
             && let Some(&id) = self.stack.last()
@@ -139,7 +164,18 @@ impl DispatchLog {
             }
         }
     }
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = true;
+    }
+    pub(crate) fn wake(&mut self, status: i32) {
+        if core::mem::take(&mut self.suspended) {
+            self.finish(status);
+        }
+    }
     pub fn close(mut self, status: i32) -> Value {
+        // A cancelled child may never resume its script. Only the suspended
+        // builtin inherits that terminal status, never an arbitrary open call.
+        self.wake(status);
         self.finish(status);
         let mut events = Vec::new();
         for (id, enter) in self.events {
@@ -148,11 +184,19 @@ impl DispatchLog {
                 events.push(json!({"kind":"return","id":id,"status":call.status}));
                 continue;
             }
-            events.push(json!({
+            let mut event = json!({
                 "kind":"enter", "id":call.id, "parent":call.parent, "attempt":1,
                 "route":call.route, "tool":call.tool, "interface":"workspace",
                 "implemented":!call.route.is_empty() && !matches!(call.status, Some(126 | 127) | None),
-            }));
+            });
+            if let Some((argc, digest)) = &call.argv {
+                event["argc"] = json!(argc);
+                event["argv_sha256"] = json!(digest);
+            }
+            if let Some(reason) = call.rejection {
+                event["resolution"] = reason.into();
+            }
+            events.push(event);
         }
         let mut result =
             json!({"events":events, "complete":self.complete && self.stack.is_empty()});
@@ -204,6 +248,51 @@ mod tests {
     }
 
     #[test]
+    fn suspended_commands_return_once_on_completion_or_cancellation() {
+        use core::cell::Cell;
+        for cmd in ["wait 42", "sleep 1"] {
+            for cancel in [false, true] {
+                let stopped = Cell::new(false);
+                let cancelled = || stopped.get();
+                let mut fs = Memory {
+                    log: Some(DispatchLog::new(cmd)),
+                    child: Some((42, false)),
+                    caps: protocol::Context {
+                        cancelled: &cancelled,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                fs.dirs.insert("/".into(), 0o755);
+                let script = Script::bash_group(Session::new("/").unwrap(), cmd).unwrap();
+                let Step::Sleep { script, .. } = script.advance(&mut fs) else {
+                    panic!()
+                };
+                let log = fs.log.as_ref().unwrap();
+                assert_eq!(log.calls.len(), 2, "{cmd} must be visible while waiting");
+                assert!(log.calls[1].status.is_none(), "{cmd} ended before wakeup");
+                fs.child = Some((42, true));
+                stopped.set(cancel);
+                let Step::Done(_, result) = script.advance(&mut fs) else {
+                    panic!()
+                };
+                if cancel {
+                    assert_eq!(result.status, 130);
+                }
+                let trace = fs.log.take().unwrap().close(result.status);
+                let events = trace["events"].as_array().unwrap();
+                assert_eq!(trace["complete"], true);
+                assert_eq!(events.len(), 4);
+                assert_eq!(events[1]["tool"], cmd.split_once(' ').unwrap().0);
+                assert_eq!(
+                    events[2],
+                    json!({"kind":"return","id":1,"status":result.status})
+                );
+            }
+        }
+    }
+
+    #[test]
     fn terminal_controls_bind_their_own_input_without_relaunching_bash() {
         assert!(DispatchLog::terminal("", "open").is_none());
         let sent = DispatchLog::terminal("secret", "send").unwrap().close(0);
@@ -231,6 +320,30 @@ mod tests {
         assert_eq!(events[8]["status"], 0);
         assert_eq!(detail["complete"], true);
         assert!(!detail.to_string().contains("private"));
+    }
+
+    #[test]
+    fn expanded_argv_is_bound_without_recording_the_words_or_workspace_paths() {
+        let detail = capture(
+            "v=secret; echo $v; echo 'secret'; echo sec ret; ./secret; PATH=/bin; file secret",
+        );
+        let calls = detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "enter")
+            .collect::<Vec<_>>();
+        assert_eq!(calls[1]["argc"], 2);
+        assert_eq!(calls[1]["argv_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(calls[1]["argv_sha256"], calls[2]["argv_sha256"]);
+        assert_ne!(calls[1]["argv_sha256"], calls[3]["argv_sha256"]);
+        assert_eq!(calls[4]["tool"], "lookup");
+        assert_eq!(calls[5]["tool"], "file");
+        for e in &calls[4..] {
+            assert_eq!(e["resolution"], "not-found");
+            assert_eq!(e["implemented"], false);
+        }
+        assert!(!detail.to_string().contains("secret"));
     }
 
     #[test]

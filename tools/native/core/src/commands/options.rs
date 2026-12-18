@@ -105,7 +105,13 @@ impl Context<'_> {
         if !opts.input
             && let Some((file, rest)) = args.split_first()
         {
-            return self.script_file(file, rest, stdin, Some(opts));
+            return self.script_file(
+                file,
+                self.file_target(file, Open::Read)?,
+                rest,
+                stdin,
+                Some(opts),
+            );
         }
         let bytes = stdin.take();
         if bytes.contains(&0) {

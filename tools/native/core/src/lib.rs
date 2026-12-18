@@ -221,13 +221,29 @@ impl Session {
         out
     }
 }
+// Only the outer command can hand its continuation to the activity owner.
+// A pipeline or a nested shell still needs its caller's frame.
+#[derive(Clone, Copy)]
+enum Delay {
+    Armed { allow_wait: bool },
+    Sleep(u64),
+    Child(Option<u32>, u64),
+}
+impl Delay {
+    fn nanos(self) -> Option<u64> {
+        match self {
+            Self::Armed { .. } => None,
+            Self::Sleep(ns) | Self::Child(_, ns) => Some(ns),
+        }
+    }
+}
 struct Context<'a> {
     fs: &'a mut dyn Workspace,
     session: &'a mut Session,
     left: usize,
     depth: u8,
     combined: bool,
-    delay: Option<u64>,
+    delay: Option<Delay>,
 }
 fn check_path(path: &str) -> Result<()> {
     if !protocol::valid_path(path) {
@@ -248,11 +264,11 @@ fn resolve(cwd: &str, path: &str) -> Result<String> {
 // Visit the directory for each lookup *before* consuming the next component.
 // In particular, "dir/../x" still looks up ".." in dir. Only an ordinary
 // component of the operand can be created by mkdir -p, never a missing cwd.
-fn walk_path(
+fn walk_path<E: From<&'static str>>(
     cwd: &str,
     path: &str,
-    mut visit: impl FnMut(&str, bool) -> Result<()>,
-) -> Result<String> {
+    mut visit: impl FnMut(&str, bool) -> core::result::Result<(), E>,
+) -> core::result::Result<String, E> {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return Err("invalid path".into());
     }
@@ -284,17 +300,43 @@ fn walk_path(
     }
     Ok(p)
 }
+// Search misses can advance PATH. A failed workspace operation must not
+// quietly select a different program.
+enum PathError {
+    Missing(String),
+    Denied(String),
+    Workspace(String),
+}
+impl From<&'static str> for PathError {
+    fn from(error: &'static str) -> Self {
+        Self::Missing(error.into())
+    }
+}
 impl Context<'_> {
     fn path(&self, s: &str) -> Result<String> {
+        self.checked_path(s).map_err(|e| match e {
+            PathError::Missing(m) | PathError::Denied(m) | PathError::Workspace(m) => m,
+        })
+    }
+    fn checked_path(&self, s: &str) -> core::result::Result<String, PathError> {
+        let info = |dir: &str| {
+            self.fs
+                .stat(dir)
+                .map_err(PathError::Workspace)?
+                .ok_or_else(|| PathError::Missing(format!("{dir}: No such file or directory")))
+        };
         let p = walk_path(&self.session.cwd, s, |dir, _| {
-            let info = self.info(dir)?;
-            if !info.dir || info.mode & 0o100 == 0 {
-                return Err(format!("{dir}: not searchable"));
+            let parent = info(dir)?;
+            if !parent.dir {
+                return Err(PathError::Missing(format!("{dir}: Not a directory")));
+            }
+            if parent.mode & 0o100 == 0 {
+                return Err(PathError::Denied(format!("{dir}: not searchable")));
             }
             Ok(())
         })?;
-        if s.ends_with('/') && !self.info(&p)?.dir {
-            return Err(format!("{p}: Not a directory"));
+        if s.ends_with('/') && !info(&p)?.dir {
+            return Err(PathError::Missing(format!("{p}: Not a directory")));
         }
         Ok(p)
     }
@@ -304,7 +346,9 @@ impl Context<'_> {
             .ok_or_else(|| format!("{p}: No such file or directory"))
     }
     fn read(&self, p: &str) -> Result<Vec<u8>> {
-        let s = self.info(p)?;
+        self.read_known(p, self.info(p)?)
+    }
+    fn read_known(&self, p: &str, s: Stat) -> Result<Vec<u8>> {
         if s.dir || s.mode & 0o400 == 0 {
             return Err(format!("{p}: Permission denied"));
         }
@@ -354,21 +398,33 @@ impl Context<'_> {
         self.left -= 1;
         self.depth += 1;
         if let Some(log) = self.fs.dispatch_log() {
-            log.enter();
+            log.command(argv);
         }
         let result = self
             .command(argv, stdin, redirect)
             .unwrap_or_else(|e| Output::error(1, e));
         self.depth -= 1;
-        let result = if result.stdout.len() + result.stderr.len() > MAX_BYTES {
-            Output::error(125, "output limit")
-        } else {
-            result
-        };
+        let result = result.bounded();
         if let Some(log) = self.fs.dispatch_log() {
-            log.finish(result.status);
+            if self.depth == 1 && self.delay.and_then(Delay::nanos).is_some() {
+                log.suspend();
+            } else {
+                log.finish(result.status);
+            }
         }
         result
+    }
+    fn reap_child(&self, pid: Option<u32>) -> Output {
+        self.fs.reap(pid).unwrap_or_else(|e| Output::error(127, e))
+    }
+}
+impl Output {
+    fn bounded(self) -> Self {
+        if self.stdout.len() + self.stderr.len() > MAX_BYTES {
+            Output::error(125, "output limit")
+        } else {
+            self
+        }
     }
 }
 #[derive(Default)]

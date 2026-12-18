@@ -123,12 +123,13 @@ impl Imports {
 }
 
 impl Context<'_> {
-    pub(super) fn python_inputs(
+    pub(super) fn python_inputs<'a>(
         &mut self,
-        opts: &wagent_native_language::PythonOptions,
+        opts: &wagent_native_language::PythonOptions<'a>,
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
         databases: &mut BTreeSet<String>,
+        operands: &mut Vec<&'a str>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         // The interpreter owns option parsing, including grouped flags,
         // the end of options marker and the script/console distinction.
@@ -137,13 +138,24 @@ impl Context<'_> {
         let mut staged = BTreeMap::new();
         let cwd = &self.session.cwd;
         let script_dir = if let File(file) = opts.input {
-            let p = self.path(file)?;
+            let p = match self.checked_path(file) {
+                Ok(p) => p,
+                // Leave the interpreter in charge of a missing script. No
+                // argument, import or console hint can supply a normalized
+                // alias of a path whose intermediate directory is absent.
+                Err(PathError::Missing(_)) => return Ok(staged),
+                Err(PathError::Workspace(e) | PathError::Denied(e)) => return Err(e),
+            };
             let dir = parent(&p).to_string();
             imports.pending.insert(p, String::new());
             Some(dir)
         } else {
             None
         };
+        // Only script arguments are candidate file operands.
+        if matches!(opts.input, File(_) | Code(_) | Module(_) | Stdin(_)) {
+            operands.extend(opts.args.iter().map(String::as_str));
+        }
         for dir in opts.search_roots(cwd, script_dir.as_deref(), &self.session.env) {
             if imports.roots.len() == 18 {
                 return Err("Python search path limit".into());
@@ -180,10 +192,10 @@ impl Context<'_> {
             if self.fs.cancelled() {
                 return Err("cancelled".into());
             }
-            if !self.fs.stat(&p)?.is_some_and(|s| !s.dir) {
+            let Some(info) = self.fs.stat(&p)?.filter(|s| !s.dir) else {
                 continue;
-            }
-            let bytes = self.read(&p)?;
+            };
+            let bytes = self.read_known(&p, info)?;
             total += bytes.len();
             if total > 2 * MAX_BYTES {
                 return Err("package input limit".into());

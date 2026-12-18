@@ -1,94 +1,49 @@
 use super::*;
+use packages::Package;
 const DEFAULT_PATH: &str = "/usr/bin:/bin:/native/bin";
-fn builtin(s: &str) -> bool {
-    matches!(
-        s,
-        "echo"
-            | "printf"
-            | "test"
-            | "true"
-            | "false"
-            | "pwd"
-            | "["
-            | "umask"
-            | "cd"
-            | "export"
-            | "set"
-            | "unset"
-            | "exit"
-            | "."
-            | "source"
-            | "command"
-            | "wait"
-            | "shift"
-            | "read"
-            | "kill"
-            | "jobs"
-            | ":"
-    )
+// Builtins can shadow workspace files. Dual entries also have an
+// absolute installation path.
+#[derive(Clone, Copy)]
+enum Location {
+    Builtin,
+    Dual,
+    System,
+    Native,
 }
-// Keep the minimal system tools and the optional native inspection and
-// transfer tools in separate installation directories. PATH, explicit paths,
-// command -v and which all consult one catalog.
-fn installed(dir: &str, name: &str) -> bool {
-    if name.contains('/') || (!owns(name) && packages::package(name).is_none()) {
-        return false;
-    }
-    match name {
-        "file" | "write_file" | "view_image" => dir == "/native/bin",
+fn location(name: &str) -> Option<Location> {
+    Some(match name {
         "cd" | "umask" | "export" | "set" | "unset" | "exit" | "." | "source" | "command"
-        | "wait" | "shift" | "read" | "jobs" | ":" => false,
-        _ => matches!(dir, "/usr/bin" | "/bin"),
-    }
+        | "wait" | "shift" | "read" | "jobs" | ":" => Location::Builtin,
+        "echo" | "printf" | "test" | "true" | "false" | "pwd" | "[" | "kill" => Location::Dual,
+        "sh" | "bash" | "date" | "sleep" | "ps" | "cat" | "chmod" | "stat" | "busybox" | "ls"
+        | "mkdir" | "rm" | "rmdir" | "touch" | "mv" | "cp" | "find" | "tree" | "which" => {
+            Location::System
+        }
+        "file" | "write_file" | "view_image" => Location::Native,
+        _ => return None,
+    })
 }
 pub fn owns(cmd: &str) -> bool {
-    matches!(
-        cmd.rsplit('/').next().unwrap(),
-        "sh" | "bash"
-            | "echo"
-            | "printf"
-            | "pwd"
-            | "date"
-            | "sleep"
-            | "wait"
-            | "shift"
-            | "read"
-            | "kill"
-            | "jobs"
-            | "ps"
-            | "cd"
-            | "true"
-            | "false"
-            | ":"
-            | "exit"
-            | "cat"
-            | "chmod"
-            | "stat"
-            | "busybox"
-            | "ls"
-            | "mkdir"
-            | "set"
-            | "rm"
-            | "rmdir"
-            | "touch"
-            | "mv"
-            | "cp"
-            | "find"
-            | "tree"
-            | "source"
-            | "."
-            | "which"
-            | "command"
-            | "umask"
-            | "view_image"
-            | "test"
-            | "["
-            | "write_file"
-            | "file"
-            | "export"
-            | "unset"
-    )
+    location(cmd.rsplit('/').next().unwrap()).is_some()
 }
+
+enum Target {
+    Core,
+    Linked(Package),
+    Workspace(FileTarget),
+}
+enum Open {
+    Read,
+    Execute,
+    Search,
+}
+enum FileTarget {
+    Script(String, Stat),
+    Directory,
+    Denied,
+    Missing,
+}
+
 fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
     if let Ok(n) = u16::from_str_radix(arg, 8) {
         return (n <= 0o7777)
@@ -193,28 +148,46 @@ impl Context<'_> {
         let shell = &self.session.positional[0];
         Output::error(status, format!("{shell}: line {line}: {name}: {reason}"))
     }
+    fn file_target(&self, name: &str, mode: Open) -> Result<FileTarget> {
+        let path = match self.checked_path(name) {
+            Ok(path) => path,
+            Err(PathError::Workspace(error)) => return Err(error),
+            Err(PathError::Denied(_)) if !matches!(mode, Open::Search) => {
+                return Ok(FileTarget::Denied);
+            }
+            Err(_) => return Ok(FileTarget::Missing),
+        };
+        Ok(match self.fs.stat(&path)? {
+            None => FileTarget::Missing,
+            Some(info) if info.dir => FileTarget::Directory,
+            Some(info) if !matches!(mode, Open::Read) && info.mode & 0o100 == 0 => {
+                FileTarget::Denied
+            }
+            Some(info) => FileTarget::Script(path, info),
+        })
+    }
+
     fn script_file(
         &mut self,
         name: &str,
+        target: FileTarget,
         args: &[String],
         stdin: &mut Input<'_>,
         options: Option<Options>,
     ) -> Result<Output> {
-        let exec = options.is_none();
-        if exec && let Some(log) = self.fs.dispatch_log() {
-            log.resolve("script", "core");
-        }
-        let path = self.path(name)?;
-        let Some(info) = self.fs.stat(&path)? else {
-            return Ok(self.launch_error(127, name, "No such file or directory"));
+        let (path, info) = match target {
+            FileTarget::Script(path, info) => (path, info),
+            FileTarget::Denied => return Ok(self.launch_error(126, name, "Permission denied")),
+            FileTarget::Directory => return Ok(self.launch_error(126, name, "Is a directory")),
+            FileTarget::Missing => {
+                return Ok(self.launch_error(127, name, "No such file or directory"));
+            }
         };
-        if info.dir {
-            return Ok(self.launch_error(126, name, "Is a directory"));
-        }
-        if exec && info.mode & 0o100 == 0 {
+        if info.mode & 0o400 == 0 {
             return Ok(self.launch_error(126, name, "Permission denied"));
         }
-        let bytes = self.read(&path)?;
+        let exec = options.is_none();
+        let bytes = self.read_known(&path, info)?;
         if exec && wagent_native_build::is_executable(&bytes) {
             if let Some(log) = self.fs.dispatch_log() {
                 log.resolve("executable", "build");
@@ -222,6 +195,9 @@ impl Context<'_> {
             return self.native_executable(path, bytes, args, stdin.take());
         }
         if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
+            if let Some(log) = self.fs.dispatch_log() {
+                log.rejected("binary");
+            }
             return Ok(Output::error(126, "binary execution prohibited"));
         }
         let source = core::str::from_utf8(&bytes).map_err(|_| "not a text script")?;
@@ -232,6 +208,9 @@ impl Context<'_> {
                 "/bin/sh" | "/bin/bash" | "/usr/bin/env bash" | "/usr/bin/env sh"
             )
         {
+            if let Some(log) = self.fs.dispatch_log() {
+                log.rejected("interpreter");
+            }
             return Ok(Output::error(126, "unsupported interpreter"));
         }
         self.subshell(name, args, source, stdin, options.unwrap_or_default())
@@ -262,6 +241,61 @@ impl Context<'_> {
         *self.session = old;
         o
     }
+    // Keep PATH's spelling for $0, diagnostics and command -v. Retain the
+    // first non-executable only until a later executable is found.
+    fn lookup<'a>(&self, cmd: &'a str, builtins: bool) -> Result<(Cow<'a, str>, Target)> {
+        let explicit = cmd.rsplit_once('/');
+        let name = explicit.map_or(cmd, |(_, base)| base);
+        let kind = location(name);
+        if builtins
+            && explicit.is_none()
+            && matches!(kind, Some(Location::Builtin | Location::Dual))
+        {
+            return Ok((Cow::Borrowed(cmd), Target::Core));
+        }
+        let handler = if kind.is_some() {
+            Some(Target::Core)
+        } else {
+            packages::package(name).map(Target::Linked)
+        };
+        let installed = |dir: &str| match kind {
+            Some(Location::Builtin) => false,
+            Some(Location::Native) => dir == "/native/bin",
+            _ => matches!(dir, "/usr/bin" | "/bin"),
+        };
+        if let Some((dir, _)) = explicit {
+            let target = match handler {
+                Some(handler) if installed(dir) => handler,
+                _ => Target::Workspace(self.file_target(cmd, Open::Execute)?),
+            };
+            return Ok((Cow::Borrowed(cmd), target));
+        }
+        let path = self
+            .session
+            .value("PATH")
+            .map_or(DEFAULT_PATH, String::as_str);
+        let mut denied = None;
+        for dir in path.split(':') {
+            let dir = if dir.is_empty() { "." } else { dir };
+            let candidate = Cow::Owned(format!("{dir}/{cmd}"));
+            if installed(dir)
+                && let Some(target) = handler
+            {
+                return Ok((candidate, target));
+            }
+            match self.file_target(&candidate, Open::Search)? {
+                target @ FileTarget::Script(..) => {
+                    return Ok((candidate, Target::Workspace(target)));
+                }
+                FileTarget::Denied if denied.is_none() => {
+                    denied = Some((candidate, Target::Workspace(FileTarget::Denied)));
+                }
+                _ => {}
+            }
+        }
+        Ok(denied.unwrap_or((Cow::Borrowed(cmd), Target::Workspace(FileTarget::Missing))))
+    }
+
     pub(super) fn command(
         &mut self,
         argv: &[String],
@@ -270,65 +304,50 @@ impl Context<'_> {
     ) -> Result<Output> {
         let cmd = &argv[0];
         let a = &argv[1..];
-        let name = match cmd.rsplit_once('/') {
-            Some((dir, base)) if installed(dir, base) => base,
-            Some(_) => return self.script_file(cmd, a, stdin, None),
-            None if !builtin(cmd) => {
-                let path = self
-                    .session
-                    .value("PATH")
-                    .map_or(DEFAULT_PATH, String::as_str);
-                let mut present = false;
-                for dir in path.split(':') {
-                    if installed(dir, cmd) {
-                        present = true;
-                        break;
-                    }
-                    let candidate = format!("{}/{cmd}", if dir.is_empty() { "." } else { dir });
-                    if let Ok(p) = self.path(&candidate)
-                        && self
-                            .fs
-                            .stat(&p)?
-                            .is_some_and(|s| !s.dir && s.mode & 0o100 != 0)
-                    {
-                        return self.script_file(&p, a, stdin, None);
-                    }
-                }
-                if !present {
-                    return Ok(self.launch_error(127, cmd, "command not found"));
-                }
-                cmd.as_str()
-            }
-            None => cmd.as_str(),
-        };
+        let name = cmd.rsplit('/').next().unwrap();
+        let (path, target) = self.lookup(cmd, true)?;
         if let Some(log) = self.fs.dispatch_log() {
-            if owns(name) {
-                log.resolve(name, "core");
-            } else if let Some(owner) = packages::package(name) {
-                use packages::Package;
-                log.resolve(
+            match &target {
+                Target::Core => log.resolve(name, "core"),
+                Target::Linked(package) => log.resolve(
                     name,
-                    match owner {
+                    match package {
                         Package::Data => "data",
                         Package::Language => "language",
                         Package::Build => "build",
                         #[cfg(test)]
                         Package::Test(_) => "test",
                     },
-                );
+                ),
+                Target::Workspace(FileTarget::Script(..)) => log.resolve("script", "core"),
+                Target::Workspace(file) => {
+                    // Unknown words and private workspace names stay out of receipts.
+                    log.resolve(if owns(name) { name } else { "lookup" }, "core");
+                    log.rejected(if matches!(file, FileTarget::Missing) {
+                        "not-found"
+                    } else {
+                        "not-executable"
+                    });
+                }
             }
         }
-        if !owns(name) {
-            if let Some(path) = redirect
-                && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
-            {
-                return Ok(output);
+        match target {
+            Target::Core => self.core_command(name, cmd, a, stdin, redirect),
+            Target::Linked(owner) => {
+                if let Some(path) = redirect
+                    && let Some(output) = self.inflate_to_file(name, a, stdin, path)?
+                {
+                    return Ok(output);
+                }
+                Ok(self
+                    .from_package(owner, argv, stdin, None)?
+                    .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))))
             }
-            return Ok(self
-                .external(argv, stdin)?
-                .unwrap_or_else(|| Output::error(127, format!("{cmd}: command not found"))));
+            Target::Workspace(FileTarget::Missing) if !cmd.contains('/') => {
+                Ok(self.launch_error(127, cmd, "command not found"))
+            }
+            Target::Workspace(file) => self.script_file(&path, file, a, stdin, None),
         }
-        self.core_command(name, cmd, a, stdin, redirect)
     }
 
     // File utilities and job control have substantial local state. Keep
@@ -352,7 +371,14 @@ impl Context<'_> {
                     [p] => Some(p.parse().map_err(|_| "wait: invalid pid")?),
                     _ => return Err("wait: expected one pid or none".into()),
                 };
-                return Ok(self.fs.reap(pid).unwrap_or_else(|e| Output::error(127, e)));
+                if self.depth == 2
+                    && matches!(self.delay, Some(Delay::Armed { allow_wait: true }))
+                    && let Some(ns) = self.fs.defer_reap(pid)
+                {
+                    self.delay = Some(Delay::Child(pid, ns.max(1)));
+                    return Ok(Output::default());
+                }
+                return Ok(self.reap_child(pid));
             }
             "kill" => {
                 let (sig, ids) = match a {
@@ -401,7 +427,7 @@ impl Context<'_> {
             "sleep" => {
                 let ns = shell::duration(a)?;
                 if ns != 0 && self.depth == 2 && self.delay.is_some() {
-                    self.delay = Some(ns);
+                    self.delay = Some(Delay::Sleep(ns));
                 } else if ns != 0 {
                     // A loop, nested script or pipeline still owns its stack.
                     // Park its current activity on the guest timer, without
@@ -479,63 +505,46 @@ impl Context<'_> {
                 _ => return Err("invalid mask".into()),
             },
             "which" | "command" => {
-                let names = if name == "which" {
-                    a
-                } else if let [option, rest @ ..] = a
-                    && option == "-v"
-                {
-                    rest
-                } else if !a.is_empty() {
-                    return Ok(self.run(a, stdin, redirect));
+                let which = name == "which";
+                let describe = !which && a.first().is_some_and(|s| s == "-v");
+                let names = &a[usize::from(describe)..];
+                let names = if names.first().is_some_and(|s| s == "--") {
+                    &names[1..]
                 } else {
-                    return Err("missing command".into());
+                    names
                 };
-                let mut status = 0;
+                if !which && !describe {
+                    return Ok(if names.is_empty() {
+                        Output::default()
+                    } else {
+                        self.run(names, stdin, redirect)
+                    });
+                }
+                let mut found = 0;
                 for tool in names {
-                    if name == "command" && builtin(tool) {
-                        out.extend(format!("{tool}\n").bytes());
-                        continue;
-                    }
-                    let dirs = self
-                        .session
-                        .value("PATH")
-                        .map_or(DEFAULT_PATH, String::as_str);
-                    let mut found = false;
-                    for dir in dirs.split(':') {
-                        let candidate = if tool.contains('/') {
-                            tool.clone()
-                        } else {
-                            format!("{}/{tool}", if dir.is_empty() { "." } else { dir })
-                        };
-                        if let Some((dir, name)) = candidate.rsplit_once('/')
-                            && installed(dir, name)
-                        {
-                            out.extend(format!("{candidate}\n").bytes());
-                            found = true;
-                            break;
+                    let (path, target) = self.lookup(tool, !which)?;
+                    match target {
+                        Target::Workspace(FileTarget::Missing | FileTarget::Directory) => continue,
+                        Target::Workspace(FileTarget::Denied) if which || tool.contains('/') => {
+                            continue;
                         }
-                        if let Ok(p) = self.path(&candidate)
-                            && self
-                                .fs
-                                .stat(&p)?
-                                .is_some_and(|st| !st.dir && st.mode & 0o100 != 0)
-                        {
-                            out.extend(format!("{p}\n").bytes());
-                            found = true;
-                            break;
-                        }
+                        _ => {}
                     }
-                    if !found {
-                        status = 1
-                    }
+                    out.extend_from_slice(path.as_bytes());
+                    out.push(b'\n');
+                    found += 1;
                     if out.len() > MAX_BYTES {
                         return Err("output limit".into());
                     }
                 }
                 return Ok(Output {
-                    status,
+                    status: i32::from(if which {
+                        names.is_empty() || found != names.len()
+                    } else {
+                        !names.is_empty() && found == 0
+                    }),
                     stdout: out,
-                    ..Default::default()
+                    ..Output::default()
                 });
             }
             "date" => {

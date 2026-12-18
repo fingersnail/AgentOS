@@ -152,16 +152,6 @@ impl Context<'_> {
         paths.insert(path.into());
         Ok(None)
     }
-    pub(super) fn external(
-        &mut self,
-        argv: &[String],
-        stdin: &mut Input<'_>,
-    ) -> Result<Option<Output>> {
-        let Some(owner) = package(argv[0].rsplit('/').next().unwrap()) else {
-            return Ok(None);
-        };
-        self.from_package(owner, argv, stdin, None)
-    }
     pub(super) fn native_executable(
         &mut self,
         path: String,
@@ -275,13 +265,7 @@ impl Context<'_> {
                             paths.insert(path);
                         }
                     }
-                    // Only script arguments are candidate file operands. A
-                    // switch value, module name or code string is not a path.
-                    use wagent_native_language::PythonInput::*;
-                    if matches!(opts.input, File(_) | Code(_) | Module(_) | Stdin(_)) {
-                        operands.extend(opts.args.iter().map(String::as_str));
-                    }
-                    self.python_inputs(opts, stdin, &mut paths, &mut databases)?
+                    self.python_inputs(opts, stdin, &mut paths, &mut databases, &mut operands)?
                 }
                 Language::Pip(args) => {
                     self.wheel_inputs(args, &mut paths)?;
@@ -456,7 +440,7 @@ impl Context<'_> {
         })))
     }
 
-    fn from_package(
+    pub(super) fn from_package(
         &mut self,
         owner: Package,
         argv: &[String],

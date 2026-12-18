@@ -143,6 +143,9 @@ function* pages() {
   return 'resumed';
 }
 function* packages() {
+  completed(yield run("echo 'echo ready' >probe; PATH=.:/bin; command -v probe; which probe; echo $?; probe"),126,'./probe\n1\n/bin/bash: line 2: ./probe: Permission denied\n');
+  completed(yield run("mkdir alt; cp probe alt/probe; chmod 750 alt/probe; PATH=.:alt:/bin; command -v probe missing; which probe; probe"),0,'alt/probe\nalt/probe\nready\n');
+  completed(yield run("printf '\\177ELF' >blocked; chmod 700 blocked; ./blocked"),126,'binary execution prohibited\n');
   completed(yield run("echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAIAAAAW4yFwAAAAC0lEQVR4nGNggAAAAAgAAbdYc5UAAAAASUVORK5CYII=' | base64 -d > picture; /native/bin/file picture"),0,'picture: PNG image data, 1 x 2, 8-bit/color RGB, non-interlaced\n');
   completed(yield run("printf '#!/bin/bash\\necho ok\\n' > demo.sh && /native/bin/file demo.sh && head -50 demo.sh"),0,'demo.sh: Bourne-Again shell script, ASCII text executable\n#!/bin/bash\necho ok\n');
   completed(yield run('name=demo.sh; cat "$name"'),0,'#!/bin/bash\necho ok\n');
@@ -217,6 +220,9 @@ test "$?" = 0 && test ! -e sample && test -f d/in`),0,'hi\n');
   completed(yield run("printf 'x=12\\nx+1\\n_*2\\n' | python3 -iq 2>prompts"),0,'13\n26\n');
   completed(yield run("printf 54 > seed; echo 'n=9' > extra.py; printf 'import extra\\nprint(x-extra.n)\\n' | python3 -Biuq -c 'x=int(open(\"seed\").read())' 2>prompts"),0,'45\n');
   completed(yield run("echo 'print(77)' > ./-V; python3 -- -V"),0,'77\n');
+  const absent = yield run("python3 __pycache__/late.wagent-1.pyc");
+  assert.equal(absent.exit_code, 2);
+  assert.match(absent.text, /python3: can't open file .*late[.]wagent-1[.]pyc/);
   completed(yield run("echo 'print(31)' > src.py && printf 'src.py\\n' | python3 -m py_compile - && echo 'print(99)' > src.py && python3 -m py_compile src.py && rm src.py && python3 __pycache__/src.wagent-1.pyc"),0,'99\n');
   completed(yield run("umask 027; python3 -c \"print('u'*131071)\" > original && cp original copy && printf '\\000\\377' >> copy && gzip -c copy > data.gz && gunzip -c data.gz > unpacked && wc -c original && wc -c unpacked && tail -c 2 unpacked | base64"),0,'131072 original\n131074 unpacked\nAP8=\n');
   completed(yield run("find . -name unpacked -perm 0640 -print"),0,'./unpacked\n');
@@ -313,7 +319,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,37,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,41,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

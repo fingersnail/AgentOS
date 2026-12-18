@@ -32,6 +32,8 @@ fn bash_bytes_exit_mode_and_cwd() {
     ));
     fs::create_dir(&dir).unwrap();
     for (i, src) in [
+        r#"mkdir d; echo 'echo "$0 $1"' >probe; cp probe d/probe; chmod 750 d/probe; PATH=.:d:/bin; command -v probe absent; which probe; probe "two words" >dest; cat dest"#,
+        r#"echo 'echo hello' >probe; PATH=.:/bin; command -v probe; which probe; echo $? >dest; command -v ./probe; echo $? >>dest; cat dest"#,
         "echo 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAFCAYAAABirU3bAAAADElEQVR4nGNgoAEAAABVAAHMDny0AAAAAElFTkSuQmCC' | base64 -d >blob; file blob >dest; cat dest",
         r#"printf '#!/bin/bash\necho ok\n' >example.sh; file example.sh; head -50 example.sh >dest; name=dest; cat "$name""#,
         "mkdir -p one/sub/../../two/ && test -d one/sub && test -d two/ && echo done >dest; test ! -e dest/ && test ! -e missing/../dest && cat ./one/../dest",

@@ -42,7 +42,6 @@ struct Cursor {
 // Preserve the expanded command and its already-opened destinations.
 struct PendingWait {
     pid: Option<u32>,
-    args: Vec<String>,
     io: Redirects,
     expansion: Expansion,
 }
@@ -288,6 +287,22 @@ impl Script {
     }
 
     fn poll(&mut self, fs: &mut dyn Workspace) -> core::ops::ControlFlow<Output, u64> {
+        // A final sleep can be interrupted even when no tokens remain.
+        // Child waits finish after reap; their redirected output is still live.
+        if self.cursor.index != 0 || self.cursor.waiting.is_some() {
+            if fs.cancelled() || fs.interrupted() {
+                if let Some(log) = fs.dispatch_log() {
+                    log.wake(130);
+                }
+                self.cursor.out.status = 130;
+                return core::ops::ControlFlow::Break(core::mem::take(&mut self.cursor.out));
+            }
+            if self.cursor.waiting.is_none()
+                && let Some(log) = fs.dispatch_log()
+            {
+                log.wake(0);
+            }
+        }
         let mut ctx = Context {
             fs,
             session: &mut self.session,
@@ -300,7 +315,7 @@ impl Script {
         input.terminal = ctx.fs.terminal().is_some();
         let out = ctx.resume_block(&self.tokens, &mut input, Some(&mut self.cursor), false);
         self.fuel = ctx.left;
-        if let Some(nanoseconds) = ctx.delay.filter(|n| *n > 0) {
+        if let Some(nanoseconds) = ctx.delay.and_then(Delay::nanos) {
             return core::ops::ControlFlow::Continue(nanoseconds);
         }
         let out = out.unwrap_or_else(|e| Output::error(1, e));
@@ -581,7 +596,10 @@ impl Context<'_> {
         if let Some(saved) = waiting.as_deref_mut().and_then(Option::take) {
             // The owner checked the selected children before waking us.
             // wait consumes no stdin and does not read the environment.
-            let output = self.run(&saved.args, stdin, saved.io.destination());
+            let output = self.reap_child(saved.pid).bounded();
+            if let Some(log) = self.fs.dispatch_log() {
+                log.wake(output.status);
+            }
             return saved.io.finish(self, output, saved.expansion, piped);
         }
         let resumable = stream.is_some();
@@ -678,31 +696,10 @@ impl Context<'_> {
                 ..Output::default()
             });
         }
-        if args[0] == "wait"
-            && self.left > 0
-            && let Some(slot) = waiting
-        {
-            let target = match &args[1..] {
-                [] => Some(None),
-                [p] => p.parse::<u32>().ok().map(Some),
-                _ => None,
-            };
-            if let Some(pid) = target
-                && let Some(ns) = self.fs.defer_reap(pid)
-            {
-                self.session.restore_env(saved);
-                *slot = Some(Box::new(PendingWait {
-                    pid,
-                    args,
-                    io,
-                    expansion,
-                }));
-                self.delay = Some(ns.max(1));
-                return Ok(Output::default());
-            }
-        }
         if resumable {
-            self.delay = Some(0);
+            self.delay = Some(Delay::Armed {
+                allow_wait: waiting.is_some(),
+            });
         }
         // A nested shell only merges channels when both descriptors refer
         // to the same destination. In particular, a pipe takes stdout alone.
@@ -718,6 +715,12 @@ impl Context<'_> {
         self.session.line = old_line;
         self.combined = combined;
         self.session.restore_env(saved);
+        if let Some(Delay::Child(pid, _)) = self.delay
+            && let Some(slot) = waiting
+        {
+            *slot = Some(Box::new(PendingWait { pid, io, expansion }));
+            return Ok(Output::default());
+        }
         io.finish(self, output, expansion, piped)
     }
     pub(super) fn script(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
@@ -1132,7 +1135,11 @@ impl Context<'_> {
                     };
                     return Ok(Output::default());
                 }
-                let delay = self.delay.take().filter(|n| *n > 0 && r.status == 0);
+                let delay = self
+                    .delay
+                    .take()
+                    .and_then(Delay::nanos)
+                    .filter(|_| r.status == 0);
                 if next == "|" && r.status != 0 {
                     pipe_error = r.status;
                 }
@@ -1177,7 +1184,7 @@ impl Context<'_> {
                         index: i + 1,
                         waiting: None,
                     };
-                    self.delay = Some(ns);
+                    self.delay = Some(Delay::Sleep(ns));
                     return Ok(Output::default());
                 }
             }

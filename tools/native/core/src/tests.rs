@@ -1093,6 +1093,27 @@ except ModuleNotFoundError:
 }
 
 #[test]
+fn missing_script_parents_reach_the_interpreter_without_staging_an_alias() {
+    for src in [
+        "python3 __pycache__/late.wagent-1.pyc",
+        "python3 -B absent/deep/source.py",
+        "echo 'print(99)' >alias; python3 absent/../alias alias",
+        "echo 'print(98)' >alias; python3 alias/../alias alias",
+    ] {
+        let out = sh(src);
+        assert_eq!(out["status"], 2, "{src}");
+        assert_eq!(out["stdout_b64"], "");
+        let stderr = decode(out["stderr_b64"].as_str().unwrap()).unwrap();
+        assert!(stderr.starts_with(b"python3: can't open file"), "{src}");
+        assert_eq!(out["mkdirs"], json!({}));
+    }
+    let denied = sh(
+        "mkdir private; echo 'print(97)' >private/a.py; chmod 000 private; python3 private/a.py",
+    );
+    assert_ne!(denied["status"], 0);
+    assert_eq!(denied["stdout_b64"], "");
+}
+#[test]
 fn python_cache_tracks_stdin_sources_and_existing_permissions() {
     let result = sh(
         "mkdir sub && echo 'print(39)' >sub/m.py && printf 'sub/m.py\\n' | python3 -m py_compile - && echo 'print(74)' >sub/m.py && python3 -m py_compile sub/m.py && rm sub/m.py && python3 sub/__pycache__/m.wagent-1.pyc",
@@ -1219,6 +1240,52 @@ fn path_and_explicit_invocation_agree() {
         B64.encode("start: Bourne-Again shell script, ASCII text executable\n/native/bin/file\n")
     );
     assert_eq!(r["status"], 0);
+}
+#[test]
+fn command_location_is_shared_by_lookup_and_execution() {
+    let r = sh(
+        "PATH=/bin; command -v cd echo cat; which cd echo cat; echo $?; /bin/echo ok; /bin/cd .",
+    );
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("cd\necho\n/bin/cat\n/bin/echo\n/bin/cat\n1\nok\n")
+    );
+    assert_eq!(r["status"], 127);
+    assert_eq!(
+        sh("PATH=.; command -v echo; echo yes")["stdout_b64"],
+        B64.encode("echo\nyes\n")
+    );
+    assert_eq!(sh("PATH=.; /usr/bin/which echo")["status"], 1);
+    assert_eq!(sh("PATH=.; which echo")["status"], 127);
+}
+#[test]
+fn path_search_distinguishes_hidden_missing_and_nonexecutable_commands() {
+    let result = sh(
+        "PATH=.:/bin; command -v start; which start; echo $?; start; echo $?; command -v ./start; echo $?; other; echo $?",
+    );
+    assert_eq!(
+        result["stdout_b64"],
+        B64.encode("./start\n1\n126\n1\n127\n")
+    );
+    let result = sh(
+        "mkdir d; cp start d/start; chmod +x d/start; PATH=.:d:/bin; command -v start unknown; echo $?; which start; start",
+    );
+    assert_eq!(
+        result["stdout_b64"],
+        B64.encode("d/start\n0\nd/start\ntwo words\n")
+    );
+    assert_eq!(sh("mkdir d; PATH=.; d")["status"], 127);
+    assert_eq!(sh("mkdir d; ./d")["status"], 126);
+    assert_eq!(sh("mkdir d; chmod 000 d; d/start")["status"], 126);
+    assert_eq!(sh("missing/start")["status"], 127);
+    assert_eq!(
+        sh("mkdir d; chmod 000 d; PATH=d:/bin; cat start")["status"],
+        0
+    );
+    assert_eq!(
+        sh("printf '\\177ELF' >f; chmod 700 f; PATH=.; f")["status"],
+        126
+    );
 }
 #[test]
 fn executable_permission() {

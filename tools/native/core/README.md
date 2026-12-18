@@ -374,8 +374,22 @@ the shell's call stack across yields and binds the root to the SHA-256 of
 the original command. Enter and return records identify the parent call,
 resolved package, tool and exit status. They omit argument vectors, input,
 environment and file contents. The root counts towards the 256-call limit.
-An unresolved command has no route. Missing returns and statuses 126 and
-127 receive no implementation credit. The log marks overflow and unfinished
+Commands entering the shell dispatcher also carry `argc` and `argv_sha256`.
+The latter hashes the bytes of `native-argv-v1` followed by one NUL, then
+each expanded word as its little-endian u64 byte count and its UTF-8 bytes.
+The digest includes argv[0]. Roots, process controls and make recipe
+callbacks have independent identities and no synthetic arguments.
+
+A failed launcher records the shell's lookup decision in `resolution`.
+Missing entries use `not-found`, permission and directory failures use
+`not-executable`, and rejected file contents use `binary` or `interpreter`.
+Unknown names are redacted as `lookup`. A known core command outside PATH
+can retain its catalog name. A failed search retains a non-executable
+only if no later directory supplies an executable.
+Missing returns and statuses 126 and 127 receive no implementation credit.
+A suspended wait or sleep retains a single open call until wakeup or
+cancellation. Expansion, opening redirects and charging the command budget
+happen once, before suspension. The log marks overflow and unfinished
 stacks incomplete. Each of the first 16 spawned children has its own
 stack bound by job ticket and child PID. Starting a child leaves tracing
 of later foreground commands active. If the child returns after the
