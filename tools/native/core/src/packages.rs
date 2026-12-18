@@ -17,25 +17,32 @@ pub(super) enum Package {
     Test(fn(NativeRequest) -> NativeResponse),
 }
 
+enum Program<'a> {
+    Build {
+        make: bool,
+    },
+    Data(Box<wagent_native_data::Prepared<'a>>),
+    Language(Box<Language<'a>>),
+    #[cfg(test)]
+    Test(fn(NativeRequest) -> NativeResponse),
+}
+
 struct Invocation<'a> {
     req: NativeRequest,
-    plan: Option<wagent_native_data::Prepared<'a>>,
-    language: Option<Language<'a>>,
+    program: Program<'a>,
     db: Option<Snapshot>,
-    trace_make: bool,
+    reads_stdin: bool,
 }
 
 // Keep the data parser's enum out of other packages' call frames. In
 // particular, Python can enter the SQL engine far below the shell frame.
 #[inline(never)]
 fn invoke_data(
-    call: Box<Invocation<'_>>,
+    plan: Box<wagent_native_data::Prepared<'_>>,
+    req: NativeRequest,
     capabilities: protocol::Context<'_>,
-) -> Result<NativeResponse> {
-    Ok(call
-        .plan
-        .ok_or("missing data plan")?
-        .invoke(call.req, capabilities))
+) -> NativeResponse {
+    plan.invoke(req, capabilities)
 }
 
 // The shell, explicit paths and command -v see exactly the linked packages.
@@ -121,175 +128,127 @@ impl Context<'_> {
         Ok(Some(Output::default()))
     }
 
-    // The plan identifies the image separately from SQL and .read scripts.
-    // A pinned database keeps its own byte budget and never enters req.files.
-    fn database_input(
-        &self,
-        path: &str,
-        readonly: bool,
-        paths: &mut BTreeSet<String>,
-    ) -> Result<Option<Snapshot>> {
-        paths.insert(parent(path).into());
-        let Some(st) = self.fs.stat(path)? else {
-            return Ok(None);
-        };
-        if st.dir || st.mode & 0o400 == 0 {
-            return Err(format!("{path}: Permission denied"));
-        }
-        if (readonly || st.len > MAX_BYTES || st.mode & 0o200 == 0)
-            && st.len > 0
-            && let Some(pages) = self.fs.snapshot(path)?
-        {
-            if pages.size() != st.len as u64 {
-                return Err("database length changed".into());
-            }
-            return Ok(Some(Snapshot {
-                path: path.into(),
-                mode: st.mode,
-                pages,
-            }));
-        }
-        paths.insert(path.into());
-        Ok(None)
-    }
     pub(super) fn native_executable(
         &mut self,
         path: String,
         data: Vec<u8>,
         args: &[String],
-        stdin: Cow<'_, [u8]>,
+        stdin: &mut Input<'_>,
     ) -> Result<Output> {
         let mut argv = vec![path.clone()];
         argv.extend_from_slice(args);
-        self.from_package(
-            Package::Build,
-            &argv,
-            &mut Input::new(stdin),
-            Some((path, data)),
-        )?
-        .ok_or_else(|| "invalid native executable".into())
+        self.from_package(Package::Build, &argv, stdin, Some((path, data)))?
+            .ok_or_else(|| "invalid native executable".into())
     }
     // File discovery can hold a large plan, dependency sets and staged
     // buffers. Unwind this frame before entering a VM on a worker stack.
     #[inline(never)]
     fn stage_package<'a>(
         &mut self,
-        owner: &Package,
+        owner: Package,
         argv: &'a [String],
         stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
     ) -> Result<ControlFlow<Output, Box<Invocation<'a>>>> {
         let name = argv[0].rsplit('/').next().unwrap();
-        let data = matches!(owner, Package::Data);
-        let mut paths = BTreeSet::new();
-        paths.insert(self.session.cwd.clone());
-        let mut db = None;
-        let mut database_path = None;
-        let sql = data && name == "sqlite3";
-        let language = if matches!(owner, Package::Language) {
-            Some(wagent_native_language::command(argv).ok_or("unknown language command")?)
-        } else {
-            None
-        };
-        let mut operands = Vec::new();
-        let mut stream = true;
-        // Stage while the plan borrows argv and the unread input. Resolution
-        // must finish before taking fd 0, including SQL supplied on stdin.
-        let plan = if data {
-            let plan = wagent_native_data::prepare(argv).ok_or("unknown data command")?;
-            let inputs = plan.inputs(stdin.remaining())?;
-            stream = inputs.reads_stdin;
-            if !stream
-                && let Some(output) = self.filter_revision(name, &argv[1..], &inputs.files)?
-            {
-                return Ok(ControlFlow::Break(output));
-            }
-            if let Some((filename, readonly)) = inputs.database {
-                let p = self.path(filename)?;
-                db = self.database_input(&p, readonly, &mut paths)?;
-                database_path = Some(p);
-            }
-            for arg in inputs.files {
-                if arg != "-" || sql {
-                    paths.insert(self.path(arg)?);
-                }
-            }
-            Some(plan)
-        } else {
-            if language.is_none() {
-                operands.extend(argv.iter().skip(1).map(String::as_str));
-            }
-            None
-        };
+        let mut paths = BTreeSet::from([self.session.cwd.clone()]);
         let mut req = NativeRequest {
             v: 1,
-            argv: if data || language.is_some() {
-                Vec::new()
-            } else {
-                argv.to_vec()
-            },
             env: self.session.env.clone(),
             cwd: self.session.cwd.clone(),
-            stdin: if stream {
-                stdin.take().into_owned()
-            } else {
-                Vec::new()
-            },
             ..Default::default()
         };
-        let stdin = req.stdin.as_slice();
-        let mut size = stdin.len();
-        let build = executable.is_none() && matches!(owner, Package::Build);
+        let mut db = None;
+        let mut database = None;
         let mut databases = BTreeSet::new();
-        if matches!(name, "vim" | "nvim") {
-            for d in [self.session.env.get("HOME"), self.session.env.get("TMPDIR")]
-                .into_iter()
-                .flatten()
-            {
-                if let Ok(p) = self.path(d)
-                    && self.fs.stat(&p)?.is_some_and(|s| s.dir)
+        let mut staged = BTreeMap::new();
+
+        let input = stdin.remaining();
+        enum Dependencies {
+            None,
+            Sql,
+            Build,
+        }
+        let (program, reads_stdin, dependencies) = match owner {
+            Package::Data => {
+                let plan = wagent_native_data::prepare(argv).ok_or("unknown data command")?;
+                let inputs = plan.inputs(input)?;
+                let reads = inputs.reads_stdin;
+                if !inputs.reads_stdin
+                    && let Some(output) = self.filter_revision(name, &argv[1..], &inputs.files)?
                 {
-                    paths.insert(p);
+                    return Ok(ControlFlow::Break(output));
                 }
-            }
-        }
-        let mut staged = if let Some(command) = &language {
-            match command {
-                Language::Python(opts) => {
-                    // The interpreter accepts source names from stdin and can
-                    // replace an existing cache. Include those exact files and
-                    // directory modes, even when they are not argv operands.
-                    for file in opts.compile_inputs(stdin)? {
-                        let path = resolve(&self.session.cwd, &file)?;
-                        if self.fs.stat(&path)?.is_some() {
-                            paths.insert(path);
-                        }
+                let sql = name == "sqlite3";
+                if let Some((filename, readonly)) = inputs.database {
+                    let p = self.path(filename)?;
+                    paths.insert(p.clone());
+                    database = Some((p, readonly));
+                }
+                for arg in inputs.files {
+                    if arg != "-" || sql {
+                        paths.insert(self.path(arg)?);
                     }
-                    self.python_inputs(opts, stdin, &mut paths, &mut databases, &mut operands)?
                 }
-                Language::Pip(args) => {
-                    self.wheel_inputs(args, &mut paths)?;
-                    BTreeMap::new()
+                (
+                    Program::Data(Box::new(plan)),
+                    reads,
+                    if sql {
+                        Dependencies::Sql
+                    } else {
+                        Dependencies::None
+                    },
+                )
+            }
+            Package::Language => {
+                let command =
+                    wagent_native_language::command(argv).ok_or("unknown language command")?;
+                let reads = match &command {
+                    Language::Python(opts) => {
+                        use wagent_native_language::PythonInput::*;
+                        let reads = !matches!(opts.input, Version | Unknown(_) | Missing(_));
+                        if reads {
+                            staged = self.python_inputs(opts, input, &mut paths, &mut databases)?;
+                        }
+                        reads
+                    }
+                    Language::Pip(args) => {
+                        self.wheel_inputs(args, &mut paths)?;
+                        false
+                    }
+                };
+                (
+                    Program::Language(Box::new(command)),
+                    reads,
+                    Dependencies::None,
+                )
+            }
+            Package::Build => {
+                req.argv = argv.to_vec();
+                let make = executable.is_none() && name == "make";
+                if let Some((p, bytes)) = executable {
+                    paths.insert(p.clone());
+                    staged.insert(p, bytes);
+                    (Program::Build { make }, true, Dependencies::None)
+                } else {
+                    self.build_operands(name, &argv[1..], &mut paths)?;
+                    // Make recipes can invoke an executable that reads fd 0.
+                    (Program::Build { make }, make, Dependencies::Build)
                 }
             }
-        } else {
-            if let Some((p, _)) = &executable {
-                paths.insert(p.clone());
+            #[cfg(test)]
+            Package::Test(invoke) => {
+                req.argv = argv.to_vec();
+                paths.insert(self.path(&argv[1])?);
+                (Program::Test(invoke), true, Dependencies::None)
             }
-            executable.into_iter().collect()
         };
-        for s in operands {
-            if s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
-                continue;
-            }
-            if let Ok(p) = self.path(s) {
-                if self.fs.stat(&p)?.is_some() {
-                    paths.insert(p);
-                } else if s.contains('/') {
-                    paths.insert(parent(&p).into());
-                }
-            }
-        }
+        let limit = if matches!(program, Program::Language(_)) {
+            2 * MAX_BYTES
+        } else {
+            MAX_BYTES
+        };
+        let mut size = if reads_stdin { input.len() } else { 0 };
         // Ask the build parser for its actual prerequisites. A negative
         // lookup is also final for this invocation. Avoid copying already
         // staged source files or walking unrelated parts of the workspace.
@@ -297,9 +256,6 @@ impl Context<'_> {
         let mut passes = 0;
         loop {
             for p in core::mem::take(&mut paths) {
-                if db.as_ref().is_some_and(|d| d.path == p) {
-                    continue;
-                }
                 if !visited.insert(p.clone()) {
                     continue;
                 }
@@ -325,14 +281,20 @@ impl Context<'_> {
                     dir = parent(dir);
                 }
                 if let Some(st) = self.fs.stat(&p)? {
+                    let image = database.as_ref().filter(|(path, _)| path == &p);
+                    if image.is_some() && st.dir {
+                        return Err(format!("{p}: Permission denied"));
+                    }
                     if st.dir {
                         req.dirs.insert(p, st.mode);
                     } else if st.mode & 0o400 != 0 {
                         // Only a literal connection target is eligible. Never
                         // turn an arbitrary oversized file into a capability.
-                        if databases.contains(&p)
+                        if (image.is_some() || databases.contains(&p))
                             && st.len > 0
-                            && (st.len > MAX_BYTES || st.mode & 0o200 == 0)
+                            && (image.is_some_and(|(_, readonly)| *readonly)
+                                || st.len > MAX_BYTES
+                                || st.mode & 0o200 == 0)
                             && (db.is_none() || st.len > MAX_BYTES)
                             && let Some(pages) = self.fs.snapshot(&p)?
                         {
@@ -351,23 +313,17 @@ impl Context<'_> {
                         }
                         size = size
                             .checked_add(st.len)
-                            .filter(|n| {
-                                *n <= if language.is_some() {
-                                    2 * MAX_BYTES
-                                } else {
-                                    MAX_BYTES
-                                }
-                            })
+                            .filter(|n| *n <= limit)
                             .ok_or("package input limit")?;
                         let bytes = match staged.remove(&p) {
                             Some(bytes) => bytes,
-                            None => self.read(&p)?,
+                            None => self.read_known(&p, st)?,
                         };
                         if bytes.len() != st.len {
                             return Err(format!("{p}: input changed during lookup"));
                         }
-                        if sql
-                            && database_path.as_ref() != Some(&p)
+                        if matches!(dependencies, Dependencies::Sql)
+                            && image.is_none()
                             && let Ok(script) = core::str::from_utf8(&bytes)
                         {
                             for file in wagent_native_data::sql::scripts(script)? {
@@ -389,38 +345,31 @@ impl Context<'_> {
                     }
                 }
             }
-            if sql && !paths.is_empty() {
-                paths.retain(|p| !visited.contains(p));
-                if !paths.is_empty() {
-                    passes += 1;
-                    if passes > 16 {
-                        return Err("SQL script nesting limit".into());
+            match dependencies {
+                Dependencies::None => break,
+                Dependencies::Sql => paths.retain(|p| !visited.contains(p)),
+                Dependencies::Build => {
+                    if self.fs.cancelled() || self.fs.interrupted() {
+                        return Ok(ControlFlow::Break(Output::error(130, "cancelled")));
                     }
-                    continue;
-                }
-            }
-            if !build || !matches!(name, "make" | "gfortran" | "vim" | "nvim") {
-                break;
-            }
-            if self.fs.cancelled() || self.fs.interrupted() {
-                return Ok(ControlFlow::Break(Output::error(130, "cancelled")));
-            }
-            for hint in wagent_native_build::inputs_native(&req) {
-                if visited.contains(&hint) {
-                    continue;
-                }
-                for path in self.glob(&hint)? {
-                    if let Ok(p) = self.path(&path)
-                        && !visited.contains(&p)
-                    {
-                        paths.insert(p);
-                        if paths.len() > MAX_ARGS {
-                            return Err("package file limit".into());
+                    for hint in wagent_native_build::inputs_native(&req) {
+                        if visited.contains(&hint) {
+                            continue;
+                        }
+                        for path in self.glob(&hint)? {
+                            if let Ok(p) = self.path(&path)
+                                && !visited.contains(&p)
+                            {
+                                paths.insert(p);
+                                if paths.len() > MAX_ARGS {
+                                    return Err("package file limit".into());
+                                }
+                            }
+                        }
+                        if hint.contains(['*', '?']) {
+                            visited.insert(hint);
                         }
                     }
-                }
-                if hint.contains(['*', '?']) {
-                    visited.insert(hint);
                 }
             }
             if paths.is_empty() {
@@ -428,15 +377,19 @@ impl Context<'_> {
             }
             passes += 1;
             if passes > 16 {
-                return Err("build dependency limit".into());
+                return Err(if matches!(dependencies, Dependencies::Sql) {
+                    "SQL script nesting limit"
+                } else {
+                    "build dependency limit"
+                }
+                .into());
             }
         }
         Ok(ControlFlow::Continue(Box::new(Invocation {
             req,
-            plan,
-            language,
+            program,
             db,
-            trace_make: build && name == "make" && self.fs.dispatch_log().is_some(),
+            reads_stdin,
         })))
     }
 
@@ -447,14 +400,21 @@ impl Context<'_> {
         stdin: &mut Input<'_>,
         executable: Option<(String, Vec<u8>)>,
     ) -> Result<Option<Output>> {
-        let mut call = match self.stage_package(&owner, argv, stdin, executable)? {
+        let mut call = match self.stage_package(owner, argv, stdin, executable)? {
             ControlFlow::Break(result) => return Ok(Some(result)),
             ControlFlow::Continue(call) => call,
         };
-        let mut recipes = call.trace_make.then(audit::Recipes::default);
+        let mut recipes = (matches!(call.program, Program::Build { make: true })
+            && self.fs.dispatch_log().is_some())
+        .then(audit::Recipes::default);
         let cancel = || self.fs.cancelled() || self.fs.interrupted();
         if cancel() {
             return Ok(Some(Output::error(130, "cancelled")));
+        }
+        // Borrow during discovery. Commit fd 0 only when dispatching, after
+        // every workspace, quota and cancellation check has succeeded.
+        if call.reads_stdin {
+            call.req.stdin = stdin.take().into_owned();
         }
         let capabilities = protocol::Context {
             cancelled: &cancel,
@@ -462,8 +422,8 @@ impl Context<'_> {
             snapshot: call.db.take(),
             timer: self.fs.timer(),
         };
-        let result = match owner {
-            Package::Build => match &mut recipes {
+        let result = match call.program {
+            Program::Build { .. } => match &mut recipes {
                 Some(log) => wagent_native_build::invoke_native_with_audit(
                     call.req,
                     capabilities,
@@ -471,14 +431,10 @@ impl Context<'_> {
                 ),
                 None => wagent_native_build::invoke_native(call.req, capabilities),
             },
-            Package::Data => Some(invoke_data(call, capabilities)?),
-            Package::Language => Some(
-                call.language
-                    .ok_or("missing interpreter command")?
-                    .invoke(call.req, capabilities),
-            ),
+            Program::Data(plan) => Some(invoke_data(plan, call.req, capabilities)),
+            Program::Language(command) => Some(command.invoke(call.req, capabilities)),
             #[cfg(test)]
-            Package::Test(invoke) => Some(invoke(call.req)),
+            Program::Test(invoke) => Some(invoke(call.req)),
         };
         if let Some(recipes) = recipes
             && let Some(log) = self.fs.dispatch_log()

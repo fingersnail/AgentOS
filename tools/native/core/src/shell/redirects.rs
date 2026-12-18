@@ -3,6 +3,40 @@
 use super::*;
 use core::slice::Iter;
 
+// Keep words unevaluated. The shell expands command arguments before it
+// opens descriptors, even if a redirect precedes the first argument.
+pub(super) enum Redirect<'a> {
+    String(&'a str),
+    Document(&'a str, bool),
+    CopyError,
+    CopyOutput,
+    File(&'static str, &'a str),
+}
+
+impl<'a> Redirect<'a> {
+    pub fn parse(token: &Token, it: &mut Iter<'a, Token>) -> Result<Self> {
+        Ok(match token {
+            Op("2>&1") => Self::CopyError,
+            Op("1>&2" | ">&2") => Self::CopyOutput,
+            Op("<<" | "<<-") => match it.next() {
+                Some(Here(body, expand)) => Self::Document(body, *expand),
+                _ => return Err("missing here-document".into()),
+            },
+            Op("<<<") => match it.next() {
+                Some(Word(w, _)) => Self::String(w),
+                _ => return Err("missing here-string".into()),
+            },
+            Op(op @ (">" | ">>" | "2>" | "2>>" | "<")) => match it.next() {
+                Some(Word(w, _)) => Self::File(op, w),
+                _ => return Err("missing redirect operand".into()),
+            },
+            Op(op) => return Err(format!("unsupported operator {op}")),
+            Here(..) => return Err("unexpected here-document".into()),
+            Word(..) => return Err("expected redirect".into()),
+        })
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Sink {
     Stdout,
@@ -43,45 +77,34 @@ impl Redirects {
     pub fn open(
         &mut self,
         ctx: &mut Context<'_>,
-        token: &Token,
-        it: &mut Iter<'_, Token>,
+        redirect: Redirect<'_>,
         expansion: &mut Expansion,
         stdin: &mut Input<'_>,
     ) -> Result<()> {
         let Self { input, dst, err } = self;
-        match token {
-            Op("<<<") => {
-                let Some(Word(w, _)) = it.next() else {
-                    return Err("missing here-string".into());
-                };
+        match redirect {
+            Redirect::String(w) => {
                 let mut data = ctx.scalar(w, false, expansion, stdin)?.into_bytes();
                 data.push(b'\n');
                 *input = Some(data);
             }
-            Op("<<" | "<<-") => {
-                let Some(Here(body, expand)) = it.next() else {
-                    return Err("missing here-document".into());
-                };
-                *input = Some(if *expand {
+            Redirect::Document(body, expand) => {
+                *input = Some(if expand {
                     ctx.scalar(body, true, expansion, stdin)?.into_bytes()
                 } else {
                     body.as_bytes().to_vec()
                 });
             }
-            Here(..) => return Err("unexpected here-document".into()),
-            Op("2>&1") => *err = dst.clone(),
-            Op("1>&2" | ">&2") => *dst = err.clone(),
-            Op(op @ (">" | ">>" | "2>" | "2>>" | "<")) => {
-                let Some(Word(w, _)) = it.next() else {
-                    return Err("missing redirect operand".into());
-                };
+            Redirect::CopyError => *err = dst.clone(),
+            Redirect::CopyOutput => *dst = err.clone(),
+            Redirect::File(op, w) => {
                 let mut redirects = ctx.words(w, expansion, stdin)?;
                 if redirects.len() != 1 {
                     return Err("ambiguous redirect".into());
                 }
                 let s = redirects.pop().unwrap();
                 let p = if s == "/dev/null" { s } else { ctx.path(&s)? };
-                if *op == "<" {
+                if op == "<" {
                     *input = Some(if p == "/dev/null" {
                         vec![]
                     } else {
@@ -101,8 +124,6 @@ impl Redirects {
                     }
                 }
             }
-            Op(op) => return Err(format!("unsupported operator {op}")),
-            Word(..) => return Err("expected redirect".into()),
         }
         Ok(())
     }

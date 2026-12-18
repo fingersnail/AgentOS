@@ -396,6 +396,28 @@ fn pinned_revisions_for_sql_and_streaming_filters() {
 }
 
 #[test]
+fn staging_leaves_the_shared_cursor_for_non_readers_and_failures() {
+    for command in [
+        "python3 --version >/dev/null",
+        "vim -Nu NONE -es -c 'q!'",
+        "grep pattern - deny 2>/dev/null",
+    ] {
+        let r = sh(&format!(
+            "touch deny; chmod 000 deny; printf kept | sh -c \"{command}; cat\""
+        ));
+        assert_eq!(r["stdout_b64"], B64.encode("kept"), "{command}: {r}");
+    }
+}
+
+#[test]
+fn staging_does_not_open_build_arguments_as_files() {
+    let r = sh(r#"touch 'N=7'; chmod 000 'N=7'
+echo 'all:' > Makefile
+make N=7; echo $?"#);
+    assert_eq!(r["stdout_b64"], B64.encode("0\n"), "{r}");
+}
+
+#[test]
 fn a_prepared_data_command_only_takes_input_it_uses() {
     // A command supplied on the SQL command line supersedes stdin.
     // Neither an inert dot command in a literal nor a bad option is a file read.

@@ -77,9 +77,12 @@ scripts, command substitutions and plain cat. A substitution inherits
 the caller's input position and keeps its own captured stdout. Redirects
 inside it give the child a separate input. A labelled terminal publishes
 earlier top-level output before a substitution can wait for input.
-Package calls consume a whole input buffer. Data filters with only named
-data files leave stdin in place. Partial consumption inside an external
-package cannot be reported through v1. Multi-byte separators, bracket expressions
+The shell expands command arguments before opening redirects in source
+order. Package discovery borrows unread bytes. Only after authorization and
+the cancellation check can a consumer take the buffer. Named-only filters,
+pip, Python version and option errors, editors, proof tools and compilers
+leave it in place. A make recipe or Python script can read stdin. These
+calls still take the buffer because v1 cannot report partial consumption. Multi-byte separators, bracket expressions
 and general job control
 are outside this subset.
 
@@ -305,7 +308,11 @@ support for this operation in the interpreter's delta.
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.
 For make and gfortran the shell asks the build parser for named prerequisites
-until the input set stops growing, limited to 16 passes and 1024 paths.
+until the input set stops growing, limited to 16 dependency rounds and
+1024 paths. A variable assignment or a compiler option does not authorize a
+file read. The build discovery interface omits proof operands and Vim's
+initial buffer. These two families still use file hints from arguments,
+which can mistake non-file operands for files.
 Build commands use the protocol's owned byte request and response. The parser
 borrows the same sparse request on each pass. Execution consumes it once and
 receives a cancellation callback scoped to the current activity. The public

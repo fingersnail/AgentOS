@@ -192,7 +192,7 @@ impl Context<'_> {
             if let Some(log) = self.fs.dispatch_log() {
                 log.resolve("executable", "build");
             }
-            return self.native_executable(path, bytes, args, stdin.take());
+            return self.native_executable(path, bytes, args, stdin);
         }
         if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
             if let Some(log) = self.fs.dispatch_log() {

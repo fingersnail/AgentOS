@@ -108,6 +108,9 @@ function* pages() {
   completed(yield run(': >>empty && wc -c <empty'),0,'0\n');
   completed(yield run('printf ab >>same & printf cd >>same; wait; wc -c <same'),0,'4\n');
   completed(yield run("echo old >log; chmod 200 log; echo new >>log; chmod 400 log; cat log"),0,'old\nnew\n');
+  completed(yield run('echo prior >before; echo >before "$(cat before)"; cat before'),0,'prior\n');
+  completed(yield run(`printf kept | sh -c 'python3 --version >/dev/null; cat'`),0,'kept');
+  completed(yield run(`touch N=8; chmod 000 N=8; echo 'all:' >Makefile; make N=8 && echo built`),0,'built\n');
   const denied = yield run('touch forbidden >>log');
   assert.notEqual(denied.exit_code,0);
   completed(yield run('test ! -e forbidden'),0,'');
@@ -319,7 +322,7 @@ assert(!process.env.AGENT_OS_LINUX_TOOLS);
 await runScenario('native-tools', {
   network:true,memoryMiB:1024,diskMiB:128,smp:2,
   runSequence:boot=>fixedBatch(boot,tasks,{files:{},afterGateway:(_guest,rows)=>{
-    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,20,41,27,26,6,6]);
+    assert.deepEqual(rows.map(r=>r.outcomes.length),[4,3,23,41,27,26,6,6]);
   }})
 }, {cwd:process.cwd(),runner:resolve('tools/run-qemu.sh'),kernel:resolve(process.argv[2]),
     timeoutMs:120000,onEvidence:()=>{}});

@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 mod arithmetic;
 mod expand;
 mod redirects;
-use redirects::Redirects;
+use redirects::{Redirect, Redirects};
 pub(crate) mod input;
 use expand::Expansion;
 #[derive(PartialEq, Debug, Clone)]
@@ -608,6 +608,7 @@ impl Context<'_> {
         let mut assignments = vec![];
         let mut source_line = 0;
         let mut io = Redirects::default();
+        let mut redirects = Vec::new();
         let mut it = t.iter();
         let mut bytes = 0usize;
         while let Some(a) = it.next() {
@@ -640,8 +641,11 @@ impl Context<'_> {
                     }
                     args.extend(values)
                 }
-                _ => io.open(self, a, &mut it, &mut expansion, stdin)?,
+                _ => redirects.push(Redirect::parse(a, &mut it)?),
             }
+        }
+        for redirect in redirects {
+            io.open(self, redirect, &mut expansion, stdin)?;
         }
         // Only plain foreground cat can publish each terminal line as
         // it arrives. Redirects, substitutions and pipes own their output.
@@ -869,7 +873,9 @@ impl Context<'_> {
         let mut expansion = Expansion::default();
         let mut it = t[close + 1..].iter();
         while let Some(token) = it.next() {
-            if let Err(e) = io.open(self, token, &mut it, &mut expansion, stdin) {
+            if let Err(e) = Redirect::parse(token, &mut it)
+                .and_then(|r| io.open(self, r, &mut expansion, stdin))
+            {
                 return Ok(Output::error(1, e));
             }
         }

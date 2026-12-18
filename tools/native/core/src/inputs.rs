@@ -123,17 +123,65 @@ impl Imports {
 }
 
 impl Context<'_> {
-    pub(super) fn python_inputs<'a>(
+    // The build package declares the full make and Fortran dependency
+    // graph. Never probe their raw arguments (variables, flags or goals).
+    // Its current discovery API omits proof files and Vim's initial buffer.
+    pub(super) fn build_operands(
+        &self,
+        name: &str,
+        args: &[String],
+        paths: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        match name {
+            "vim" | "nvim" => {
+                for key in ["HOME", "TMPDIR"] {
+                    if let Some(d) = self.session.env.get(key)
+                        && let Ok(p) = self.path(d)
+                        && self.fs.stat(&p)?.is_some_and(|s| s.dir)
+                    {
+                        paths.insert(p);
+                    }
+                }
+            }
+            "coqc" | "coqchk" => {}
+            _ => return Ok(()),
+        }
+        self.argument_paths(args, paths);
+        Ok(())
+    }
+
+    fn argument_paths(&self, args: &[String], paths: &mut BTreeSet<String>) {
+        for s in args {
+            if s.starts_with('-') || s.len() > 4096 || s.contains('\n') {
+                continue;
+            }
+            if let Ok(p) = self.path(s) {
+                // The loader looks up each leaf once and includes its
+                // parent even if the leaf does not exist yet.
+                paths.insert(p);
+            }
+        }
+    }
+
+    pub(super) fn python_inputs(
         &mut self,
-        opts: &wagent_native_language::PythonOptions<'a>,
+        opts: &wagent_native_language::PythonOptions<'_>,
         stdin: &[u8],
         paths: &mut BTreeSet<String>,
         databases: &mut BTreeSet<String>,
-        operands: &mut Vec<&'a str>,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         // The interpreter owns option parsing, including grouped flags,
         // the end of options marker and the script/console distinction.
         use wagent_native_language::PythonInput::*;
+        if matches!(opts.input, Compile) {
+            for file in opts.compile_inputs(stdin)? {
+                let path = resolve(&self.session.cwd, &file)?;
+                if self.fs.stat(&path)?.is_some() {
+                    paths.insert(path);
+                }
+            }
+            return Ok(BTreeMap::new());
+        }
         let mut imports = Imports::default();
         let mut staged = BTreeMap::new();
         let cwd = &self.session.cwd;
@@ -154,7 +202,7 @@ impl Context<'_> {
         };
         // Only script arguments are candidate file operands.
         if matches!(opts.input, File(_) | Code(_) | Module(_) | Stdin(_)) {
-            operands.extend(opts.args.iter().map(String::as_str));
+            self.argument_paths(opts.args, paths);
         }
         for dir in opts.search_roots(cwd, script_dir.as_deref(), &self.session.env) {
             if imports.roots.len() == 18 {
