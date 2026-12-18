@@ -38,13 +38,20 @@ def cpu_window(first, last):
 
 
 def run(directory, plan_path, kernel, linux_sum, cores, enabled, timeout, timing_cpus):
+    # The registered runner supplies a reference binary for both engines.
+    # Select boot files from the per-arm input passed to this guest.
+    engine = json.loads(plan_path.read_bytes()).get("engine")
+    if engine not in ("stream", "linux"):
+        raise ValueError("unknown workload engine")
     config = directory / "boot.conf"
     config.write_text(f"SCHEDULER_POLICY=dependency\nagentos.wait_sched={int(enabled)}\n")
     command = [str(ROOT / "tools/run-qemu.sh"), "--scenario", "test-subscription-load", "--kernel", str(kernel),
                "--accel", "kvm", "--smp", str(cores), "--no-forward", "--timeout", str(timeout),
                "--memory-mib", "512",
-               "--config", str(config), "--file", f"d68.json={plan_path}", "--file", f"d68-sum={linux_sum}",
+               "--config", str(config), "--file", f"d68.json={plan_path}",
                "--placement-log", str(directory / "placement.json")]
+    if engine == "linux":
+        command += ["--file", f"d68-sum={linux_sum}"]
     if timing_cpus:
         command += ["--vcpu-map", ",".join(map(str, timing_cpus[:cores]))]
     (directory / "command.json").write_text(json.dumps(command))

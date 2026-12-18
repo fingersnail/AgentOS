@@ -159,6 +159,50 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(TIMING[group], list(timing_cpus(slot)))
             self.assertEqual(Path(command[command.index("--publication") + 1]), self.root)
 
+    def test_graph_boot_files_follow_the_serialized_workload(self):
+        from d68 import guest
+
+        plan, worker = self.root / "input.json", self.root / "reference"
+        for engine in ("stream", "linux", "unknown"):
+            plan.write_text(json.dumps({"engine": engine}))
+            with self.subTest(engine=engine), patch.object(guest, "snapshot", side_effect=InterruptedError):
+                with self.assertRaises(ValueError if engine == "unknown" else InterruptedError):
+                    guest.run(self.root, plan, self.root / "probe", worker, 8, True, 60, None)
+                if engine != "unknown":
+                    cmd = json.loads((self.root / "command.json").read_bytes())
+                    files = [cmd[i+1] for i, flag in enumerate(cmd) if flag == "--file"]
+                    self.assertEqual(files, [f"d68.json={plan}"] + ([f"d68-sum={worker}"] if engine == "linux" else []))
+
+    def test_native_graph_requires_both_worker_receipts_and_isolated_inputs(self):
+        argv = ["--loads", "1", "--pairs", "1", "--kernel", "probe"]
+        cell = dict(elf_sha256="elf", kernel_commit="revision")
+        pair = self.root / "stream-1x-p1"
+        pair.mkdir()
+        plan = pair / "input.json"
+        plan.write_text('{"engine":"stream"}')
+        item = dict(directory=pair.name, input_sha256=digest(plan), engine="stream", order=["off", "on"])
+        reg = dict(kernel_sha256="elf", source_revision="revision", schedule=[item])
+        manifest = self.root / "registration.json"
+        manifest.write_text(json.dumps(reg))
+        command = ["--kernel", "probe", "--accel", "kvm", "--file", f"d68.json={plan.resolve()}"]
+        for arm in item["order"]:
+            (pair / arm).mkdir()
+            (pair / arm / "command.json").write_text(json.dumps(command))
+            (pair / arm / "guest.json").write_text('{"engine":"stream"}')
+        campaign.verify_stream_pairs(self.root, argv, cell)
+        for path, value in [(manifest, dict(reg, kernel_sha256="other")), (manifest, dict(reg, schedule=[])),
+                            (manifest, dict(reg, schedule=[item, item])), (plan, {}),
+                            (pair / "on/command.json", command + ["--file", "d68-sum=reference"]),
+                            (pair / "off/command.json", command + ["--tool-volume", "image"]),
+                            (pair / "on/command.json", command + ["--kernel", "wrong"]),
+                            (pair / "off/command.json", command + ["--accel", "tcg"]),
+                            (pair / "off/guest.json", {"engine": "linux"})]:
+            original = path.read_bytes()
+            path.write_text(json.dumps(value))
+            with self.subTest(path=path, value=value), self.assertRaises(ValueError):
+                campaign.verify_stream_pairs(self.root, argv, cell)
+            path.write_bytes(original)
+
     def test_overlapping_timing_layouts_exclude_only_shared_cpus(self):
         import time
         from joint import timing_locks

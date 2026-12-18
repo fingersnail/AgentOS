@@ -153,6 +153,38 @@ def prepare_trace_plan(group, command):
     write(group/"paired-trace.json", compress_arrivals(trace, rate) if rate != 1 else trace)
 
 
+def verify_stream_pairs(data, argv, cell):
+    """Bind each D68 guest observation to its registered probe and stream workload."""
+    def values(command, flag):
+        return [command[i + 1] for i, arg in enumerate(command) if arg == flag]
+
+    reg = read(data / "registration.json")
+    if reg["kernel_sha256"] != cell["elf_sha256"] or reg["source_revision"] != cell["kernel_commit"]:
+        raise ValueError("D68 probe differs from registration")
+    probe = argv[argv.index("--kernel") + 1]
+    loads = argv[argv.index("--loads") + 1].split(",")
+    pairs = int(argv[argv.index("--pairs") + 1])
+    data = data.resolve()
+    expected = {f"stream-{load}x-p{i}" for load in loads for i in range(1, pairs + 1)}
+    for pair in reg["schedule"]:
+        name = pair["directory"]
+        if name not in expected or pair["engine"] != "stream" or sorted(pair["order"]) != ["off", "on"]:
+            raise ValueError("unexpected D68 pair")
+        expected.remove(name)
+        plan = data / name / "input.json"
+        if digest_file(plan) != pair["input_sha256"]:
+            raise ValueError("changed D68 workload")
+        for arm in pair["order"]:
+            folder = plan.parent / arm
+            command = read(folder / "command.json")
+            if (values(command, "--file") != [f"d68.json={plan}"] or "--tool-volume" in command
+                    or values(command, "--kernel") != [probe] or values(command, "--accel") != ["kvm"]
+                    or read(folder / "guest.json")["engine"] != "stream"):
+                raise ValueError(f"{name}/{arm}: unverified native stream execution")
+    if expected:
+        raise ValueError("missing D68 pair")
+
+
 def execute_cell(a, group, plan, home, work, phase, lease_env):
     identity = plan["identity"]
     exp, key, arms = plan["experiment"], plan["key"], plan["arms"]
@@ -239,6 +271,11 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                  if p.is_file() and p.suffix in (".json",".csv")}
         if "--cpu-profile" in argv and code == 0 and not list(data.rglob("cpu-profile.json")):
             code, reason = 1, "guest trace produced no kernel CPU profile"
+        if code == 0 and exp == "E4" and side == "graph-pair" and cell.get("execution") == "native-tools":
+            try:
+                verify_stream_pairs(data, argv, cell)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                code, reason = 1, f"D68 evidence: {exc}"
         if "--require-complete" in argv:
             reports = list(data.glob("*/run.json"))
             reason = "expected one benchmark report"

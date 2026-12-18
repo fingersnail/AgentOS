@@ -199,6 +199,7 @@ pub fn run(r: &Registry) {
     let entropy = r.require::<Arc<dyn Entropy>>();
     let worker = match plan.engine.as_str() {
         "stream" => {
+            assert!(files.get("d68-sum").is_none(), "unexpected Linux worker");
             let streams = r.require::<Arc<Streams>>().clone();
             let batch = streams.open_submission_batch().unwrap();
             let text = format!(
@@ -339,7 +340,11 @@ pub fn run(r: &Registry) {
     }
     let jobs = b.done.with(core::mem::take);
     let ready = b.samples.with(core::mem::take);
-    let result = serde_json::json!({"jobs":jobs,"ready":ready,"start":start,"end":end,
+    let engine = match &b.worker {
+        Worker::Stream(..) => "stream",
+        Worker::Linux(..) => "linux",
+    };
+    let result = serde_json::json!({"engine":engine,"jobs":jobs,"ready":ready,"start":start,"end":end,
         "arrivals":arrivals,"initial_ready":first_ready,"subscription_rank_changes":changes,
         "cpus":agent_base::smp::count(),"work_checksum":n*(n+1)/2});
     print(format_args!(
