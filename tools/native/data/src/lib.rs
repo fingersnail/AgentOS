@@ -21,12 +21,25 @@ pub mod rdf;
 mod search;
 pub use search::{grep_stream, grep_stream_with_cancel};
 pub mod sql;
+mod stream;
+pub use stream::{PageFilter, Stream};
 mod text;
 pub use text::Counts;
 pub const LIMIT: usize = 1024 * 1024;
 pub type Result<T> = core::result::Result<T, String>;
 
 type Cancel<'a> = &'a dyn Fn() -> bool;
+
+// One-shot signals must survive cleanup and error translation.
+fn latched(cancel: Cancel<'_>) -> impl Fn() -> bool + '_ {
+    let stopped = core::cell::Cell::new(false);
+    move || {
+        if !stopped.get() && cancel() {
+            stopped.set(true);
+        }
+        stopped.get()
+    }
+}
 
 fn check_cancel(cancel: Cancel) -> Result<()> {
     if cancel() {

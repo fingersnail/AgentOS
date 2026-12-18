@@ -37,6 +37,7 @@ impl<'a> Inputs<'a> {
 
 enum Command<'a> {
     Text(text::Args<'a>),
+    Wc(text::Wc<'a>),
     Grep(search::Grep<'a>),
     Sed(search::Sed<'a>),
     Sql(sql::Args<'a>),
@@ -61,7 +62,7 @@ fn lookup(cmd: &str) -> Option<(i32, Parse)> {
     Some(match cmd {
         "head" => (1, |_, a| text::Args::parse(Head, a).map(Command::Text)),
         "tail" => (1, |_, a| text::Args::parse(Tail, a).map(Command::Text)),
-        "wc" => (1, |_, a| text::Args::parse(Wc, a).map(Command::Text)),
+        "wc" => (1, |_, a| text::Wc::parse(a).map(Command::Wc)),
         "sort" => (1, |_, a| text::Args::parse(Sort, a).map(Command::Text)),
         "uniq" => (1, |_, a| text::Args::parse(Uniq, a).map(Command::Text)),
         "cut" => (1, |_, a| text::Args::parse(Cut, a).map(Command::Text)),
@@ -124,11 +125,67 @@ pub fn prepare(argv: &[String]) -> Option<Prepared<'_>> {
 }
 
 impl<'a> Prepared<'a> {
+    /// Borrow the optional streaming route without opening a file, taking
+    /// stdin or consuming the plan. If the workspace cannot supply it, the
+    /// original plan is still available for normal staging and invocation.
+    ///
+    /// ```
+    /// use wagent_native_data::{prepare, Stream, Result, sql::Pages};
+    /// # fn example(pinned_log: &dyn Pages, stop: &dyn Fn() -> bool) -> Result<()> {
+    /// let args = ["grep", "-m1", "-efoo", "log"].map(String::from);
+    /// let plan = prepare(&args).unwrap();
+    /// if let Some(Stream::Pages(filter)) = plan.stream() {
+    ///     assert_eq!(filter.path(), "log");
+    ///     let reply = filter.run(pinned_log, stop)?;
+    ///     // Deliver reply including its command status. Never retry a fault.
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// ```
+    /// use wagent_native_data::{prepare, Stream, codec};
+    /// # fn main() -> wagent_native_data::Result<()> {
+    /// let compressed = codec::gzip(b"line\n", 6)?;
+    /// let args = ["gzip", "-dc", "-"].map(String::from);
+    /// let plan = prepare(&args).unwrap();
+    /// let mut staged = Vec::new();
+    /// if let Some(Stream::Gunzip { input: "-" }) = plan.stream() {
+    ///     // Here the caller has already opened a destination with quota 4096.
+    ///     codec::gunzip_into(&compressed, 4096, &|| false, |part| {
+    ///         staged.extend_from_slice(part);
+    ///         Ok(())
+    ///     })?;
+    ///     assert_eq!(staged, b"line\n");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn stream(&self) -> Option<Stream<'_>> {
+        use stream::Filter;
+        let (path, op) = match self.command.as_ref().ok()? {
+            Command::Grep(g) => (g.page_path()?, Filter::Grep(g)),
+            Command::Wc(w) => {
+                let (path, field) = w.single()?;
+                (path, Filter::Wc(field))
+            }
+            Command::Archive(a) => return a.redirect_input().map(|input| Stream::Gunzip { input }),
+            _ => return None,
+        };
+        if matches!(path, "" | "-") {
+            return None;
+        }
+        Some(Stream::Pages(PageFilter {
+            plan: self,
+            path,
+            op,
+        }))
+    }
+
     pub fn inputs<'b>(&'b self, stdin: &'b [u8]) -> Result<Inputs<'b>> {
         use Command::*;
         Ok(match &self.command {
             Err(_) => Inputs::default(),
             Ok(Text(a)) => a.inputs(),
+            Ok(Wc(a)) => Inputs::data(&a.files),
             Ok(Grep(a)) => a.inputs(),
             Ok(Sed(a)) => a.inputs(),
             Ok(Sql(a)) => return a.inputs(stdin),
@@ -149,13 +206,7 @@ impl<'a> Prepared<'a> {
     /// Leave request.argv empty to use the original borrowed arguments.
     /// Supplying different arguments after authorization is an error.
     pub fn invoke(self, mut r: NativeRequest, ctx: protocol::Context<'_>) -> NativeResponse {
-        let stopped = core::cell::Cell::new(false);
-        let cancel = || {
-            if !stopped.get() && (ctx.cancelled)() {
-                stopped.set(true);
-            }
-            stopped.get()
-        };
+        let cancel = latched(ctx.cancelled);
         let stdin = core::mem::take(&mut r.stdin);
         let mut c = Context::new(&r, stdin, &cancel);
         let result = (|| {
@@ -171,6 +222,7 @@ impl<'a> Prepared<'a> {
             }
             match command {
                 Text(a) => a.run(&mut c),
+                Wc(a) => a.run(&mut c),
                 Grep(a) => a.run(&mut c),
                 Sed(a) => a.run(&mut c),
                 Sql(a) => a.run(&mut c, ctx.snapshot),

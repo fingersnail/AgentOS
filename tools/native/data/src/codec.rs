@@ -213,6 +213,7 @@ pub(super) struct Archive<'a> {
     keep: bool,
     test: bool,
     level: u8,
+    direct: bool,
     files: Vec<&'a str>,
 }
 impl<'a> Archive<'a> {
@@ -223,6 +224,7 @@ impl<'a> Archive<'a> {
         let mut keep = false;
         let mut test = false;
         let mut level = 6;
+        let mut direct = true;
         let mut files = vec![];
         for &s in a {
             if !s.starts_with('-') || s == "-" {
@@ -241,8 +243,14 @@ impl<'a> Archive<'a> {
             .bytes()
             {
                 match b {
-                    b'c' => stdout = true,
-                    b'd' => decompress = true,
+                    b'c' => {
+                        stdout = true;
+                        continue;
+                    }
+                    b'd' => {
+                        decompress = true;
+                        continue;
+                    }
                     b'k' => keep = true,
                     b'n' => (),
                     b'f' => force = true,
@@ -253,6 +261,8 @@ impl<'a> Archive<'a> {
                     b'1'..=b'9' => level = b - 48,
                     _ => return Err("invalid option".into()),
                 }
+                // Only -d and -c can use the larger redirect budget.
+                direct = false;
             }
         }
 
@@ -263,11 +273,22 @@ impl<'a> Archive<'a> {
             keep,
             test,
             level,
+            direct,
             files,
         })
     }
     pub(super) fn inputs(&self) -> Inputs<'a> {
         Inputs::data(&self.files)
+    }
+    pub(super) fn redirect_input(&self) -> Option<&'a str> {
+        if !self.decompress || !self.direct {
+            return None;
+        }
+        match self.files.as_slice() {
+            [] | ["-"] => Some("-"),
+            &[p] if self.stdout && !p.is_empty() => Some(p),
+            _ => None,
+        }
     }
 }
 impl Archive<'_> {
@@ -280,6 +301,7 @@ impl Archive<'_> {
             test,
             level,
             files,
+            ..
         } = self;
         for path in operands(files) {
             let (data, target) = c.operand(path)?;

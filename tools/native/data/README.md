@@ -30,6 +30,34 @@ This consumes the parsed values. The direct `invoke_native` and v1
 interfaces use the same execution path. The dispatcher still controls
 workspace access and applies the final effects.
 
+### Streaming an authorized revision or direct redirection
+
+Call `plan.stream()` before staging inputs. The result borrows the plan,
+so the dispatcher can still use `inputs` and `invoke` when the workspace
+cannot provide a suitable snapshot or destination. The package interprets
+all command options. See the runnable examples on
+[`Prepared::stream`](src/plan.rs) and [public API tests](tests/prepared.rs).
+
+* For `Some(Stream::Pages(filter))`, resolve `filter.path()` under the
+  current directory, check ancestors and read permission, and pin a
+  matching file revision. Call `filter.run(pages, cancelled)?` once.
+  The result is a native response, including status 1 on a grep miss,
+  2 on a grep error and 130 on interruption. Storage errors propagate
+  separately. The filter reuses one 32 KiB block. Only a partial grep
+  record and bounded output need to survive a refill. A byte count needs
+  only the pinned length. File labels, external patterns, locale-dependent
+  character counts and multi-column counts use ordinary staging.
+* For `Some(Stream::Gunzip { input })`, direct decoding applies only to
+  an already opened stdout file with an authorized larger quota. Read
+  stdin for `"-"`, otherwise resolve and authorize that single operand.
+  Use `codec::gunzip_into(bytes, quota.min(8 * LIMIT), cancelled, sink)`
+  and stage the output privately. Publish only after every member passes
+  checksum and length validation and the destination still permits the
+  write. Ordinary pipes, tests and in-place changes keep the original
+  1 MiB policy. A gzip source still has the same 1 MiB limit.
+* Once execution begins, propagate errors and cancellation directly.
+  Replaying an input after partial consumption can duplicate effects.
+
 ## Cooperative interruption
 
 The caller supplies a per-invocation predicate. Its first true result

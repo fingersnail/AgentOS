@@ -10,7 +10,6 @@ fn body(b: &[u8]) -> &[u8] {
 pub(super) enum Kind {
     Head,
     Tail,
-    Wc,
     Sort,
     Uniq,
     Cut,
@@ -27,7 +26,6 @@ impl<'a> Args<'a> {
         use Kind::*;
         let (takes, flags) = match kind {
             Head | Tail => ("nc", "#qv"),
-            Wc => ("", "cwlmL"),
             Sort => ("tko", "nrufbs"),
             Uniq => ("", "cdiu"),
             Cut => ("bcfd", "s"),
@@ -61,7 +59,6 @@ impl<'a> Args<'a> {
         use Kind::*;
         match self.kind {
             Head | Tail => slice(c, matches!(self.kind, Tail), self.options),
-            Wc => wc(c, self.options),
             Sort => sort(c, self.options),
             Uniq => uniq(c, self.options),
             Cut => cut(c, self.options),
@@ -236,79 +233,121 @@ impl Counts {
         ]
     }
 }
-fn wc(c: &mut Context, (o, files): Options<'_>) -> Result<()> {
-    let mask = if o.is_empty() {
-        "lwc".to_string()
-    } else {
-        o.into_iter().map(|(f, _)| f).collect()
-    };
-    let named = !files.is_empty();
-    let files = operands(files);
-    let mut totals = [0u64; 5];
-    let mut rows = vec![];
-    let mut size = 0;
-    let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .find_map(|k| c.req.env.get(*k).filter(|s| !s.is_empty()))
-        .is_some_and(|s| s.to_ascii_lowercase().replace('-', "").contains("utf8"));
-    for &p in &files {
-        let Some(b) = read_operand(c, "wc", p)? else {
-            continue;
-        };
-        size += b.len();
-        let mut wc = Counts::default();
-        for chunk in b.chunks(16384) {
-            check_cancel(c.cancel)?;
-            wc.update(chunk)?;
-        }
-        let [newlines, words, bytes, width] = wc.totals();
-        let chars = if utf8 && mask.contains('m') {
-            b.utf8_chunks()
-                .map(|chunk| chunk.valid().chars().count() as u64)
-                .sum()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Lines,
+    Words,
+    Chars,
+    Bytes,
+    Width,
+}
+impl Counts {
+    // A character count depends on the input locale. Only the ordinary
+    // path has the environment and complete UTF-8 sequences.
+    fn row(&self, chars: u64) -> [u64; 5] {
+        let [lines, words, bytes, width] = self.totals();
+        [lines, words, chars, bytes, width]
+    }
+    pub(super) fn field(&self, field: Field) -> u64 {
+        self.row(self.bytes)[field as usize]
+    }
+}
+
+pub(super) struct Wc<'a> {
+    pub(super) files: Vec<&'a str>,
+    fields: Vec<Field>,
+}
+impl<'a> Wc<'a> {
+    pub(super) fn parse(args: &[&'a str]) -> Result<Self> {
+        use Field::*;
+        let (opts, files) = opts(args, "", "lwmcL")?;
+        let columns = [
+            ('l', Lines),
+            ('w', Words),
+            ('m', Chars),
+            ('c', Bytes),
+            ('L', Width),
+        ];
+        let fields = if opts.is_empty() {
+            vec![Lines, Words, Bytes]
         } else {
-            bytes
+            columns
+                .into_iter()
+                .filter_map(|(flag, field)| opts.contains(&(flag, "")).then_some(field))
+                .collect()
         };
-        let count = [newlines, words, chars, bytes, width];
-        for (i, n) in count.iter().enumerate() {
-            if i == 4 {
-                totals[i] = totals[i].max(*n)
+        Ok(Self { files, fields })
+    }
+    pub(super) fn single(&self) -> Option<(&'a str, Field)> {
+        match (self.files.as_slice(), self.fields.as_slice()) {
+            (&[path], &[field]) if field != Field::Chars => Some((path, field)),
+            _ => None,
+        }
+    }
+    pub(super) fn run(self, c: &mut Context) -> Result<()> {
+        let Self { files, fields } = self;
+        let named = !files.is_empty();
+        let files = operands(files);
+        let mut totals = [0u64; 5];
+        let mut rows = vec![];
+        let mut size = 0;
+        let utf8 = fields.contains(&Field::Chars)
+            && ["LC_ALL", "LC_CTYPE", "LANG"]
+                .iter()
+                .find_map(|k| c.req.env.get(*k).filter(|s| !s.is_empty()))
+                .is_some_and(|s| s.to_ascii_lowercase().replace('-', "").contains("utf8"));
+        for &p in &files {
+            let Some(b) = read_operand(c, "wc", p)? else {
+                continue;
+            };
+            size += b.len();
+            let mut wc = Counts::default();
+            for chunk in b.chunks(16384) {
+                check_cancel(c.cancel)?;
+                wc.update(chunk)?;
+            }
+            let chars = if utf8 {
+                b.utf8_chunks()
+                    .map(|chunk| chunk.valid().chars().count() as u64)
+                    .sum()
             } else {
-                totals[i] += n
+                wc.bytes
+            };
+            let count = wc.row(chars);
+            for (i, n) in count.iter().enumerate() {
+                if i == Field::Width as usize {
+                    totals[i] = totals[i].max(*n)
+                } else {
+                    totals[i] += n
+                }
             }
+            rows.push((p, count))
         }
-        rows.push((p, count))
-    }
-    if files.len() > 1 {
-        rows.push(("total", totals))
-    }
-    let fields: Vec<_> = "lwmcL"
-        .chars()
-        .enumerate()
-        .filter(|(_, ch)| mask.contains(*ch))
-        .map(|(i, _)| i)
-        .collect();
-    let width = if fields.len() == 1 && files.len() == 1 {
-        1
-    } else if files.contains(&"-") {
-        7
-    } else {
-        size.to_string().len()
-    };
-    for (p, count) in rows {
-        for (i, &k) in fields.iter().enumerate() {
-            if i != 0 {
-                c.emit(b" ")?
+        if files.len() > 1 {
+            rows.push(("total", totals))
+        }
+        let width = if fields.len() == 1 && files.len() == 1 {
+            1
+        } else if files.contains(&"-") {
+            7
+        } else {
+            size.to_string().len()
+        };
+        for (p, count) in rows {
+            for (i, &k) in fields.iter().enumerate() {
+                if i != 0 {
+                    c.emit(b" ")?
+                }
+                c.emit(format!("{:width$}", count[k as usize]).as_bytes())?
             }
-            c.emit(format!("{:width$}", count[k]).as_bytes())?
+            if named {
+                c.emit(b" ")?;
+                c.emit(p.as_bytes())?
+            }
+            c.emit(b"\n")?
         }
-        if named {
-            c.emit(b" ")?;
-            c.emit(p.as_bytes())?
-        }
-        c.emit(b"\n")?
+        Ok(())
     }
-    Ok(())
 }
 // Compare decimal digits directly. Neither rounding to f64 nor an exponent is
 // part of sort -n. Trim insignificant zeroes so -u also collapses -0, 0 and .0.

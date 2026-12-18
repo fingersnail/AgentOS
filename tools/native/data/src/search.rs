@@ -40,7 +40,7 @@ pub(crate) fn regex(pattern: &str, case: bool) -> Result<Regex> {
         .build()
         .map_err(|e| format!("invalid regular expression: {e}"))
 }
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Flags {
     ignore_case: bool,
     invert: bool,
@@ -199,31 +199,35 @@ impl<'a> Grep<'a> {
         }
         inputs
     }
-    fn compile<'b>(
-        self,
-        mut read: impl FnMut(&str) -> Result<Cow<'b, [u8]>>,
-    ) -> Result<(Search, Vec<&'a str>)> {
-        let Self {
-            cmd,
-            patterns,
-            files,
-            flags,
-            max,
-            extended,
-            fixed,
-        } = self;
+    pub(super) fn page_path(&self) -> Option<&'a str> {
+        let &[file] = self.files.as_slice() else {
+            return None;
+        };
+        // The pinned route supplies only the data file. Labels and
+        // workspace pattern sources stay on the ordinary command path.
+        if self.flags.show_name
+            || self.flags.with_matches
+            || self.flags.without_matches
+            || self.patterns.iter().any(|p| matches!(p, Source::File(_)))
+        {
+            return None;
+        }
+        Some(file)
+    }
+    fn compile<'b>(&self, mut read: impl FnMut(&str) -> Result<Cow<'b, [u8]>>) -> Result<Search> {
+        let flags = self.flags;
         let mut parts = vec![];
         let mut add = |s: &str| -> Result<()> {
-            parts.push(if fixed {
+            parts.push(if self.fixed {
                 regex::escape(s)
-            } else if extended {
+            } else if self.extended {
                 s.to_string()
             } else {
                 basic(s)?
             });
             Ok(())
         };
-        for p in patterns {
+        for &p in &self.patterns {
             match p {
                 Source::Inline(s) => {
                     for line in s.split('\n') {
@@ -250,23 +254,43 @@ impl<'a> Grep<'a> {
             pattern = format!(r"\b(?:{pattern})\b")
         }
         let re = regex(&pattern, flags.ignore_case)?;
-        let ripgrep = cmd == "rg";
+        let ripgrep = self.cmd == "rg";
         let mut alternatives = vec![];
         if !ripgrep && flags.only && !flags.whole && !flags.word && !flags.invert {
             for p in branches(&pattern)? {
                 alternatives.push(regex(p, flags.ignore_case)?);
             }
         }
-        Ok((
-            Search {
-                re,
-                alternatives,
-                flags,
-                max,
-                ripgrep,
-            },
-            files,
-        ))
+        Ok(Search {
+            re,
+            alternatives,
+            flags,
+            max: self.max,
+            ripgrep,
+        })
+    }
+
+    pub(super) fn scan_single<E: From<String>>(
+        &self,
+        file: Option<&str>,
+        feed: impl FnOnce(&mut Chunk<'_>) -> core::result::Result<(), E>,
+        cancel: Cancel,
+        emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> core::result::Result<i32, E> {
+        let search = self.compile(|_| Err("pattern file needs a workspace".into()))?;
+        // Preserve the stdin API's diagnostic order: pattern errors are
+        // reported before rejecting named workspace operands.
+        if file.is_none() && !self.files.is_empty() && self.files != ["-"] {
+            return Err(String::from("file input needs a workspace").into());
+        }
+        let found = search.scan(
+            file.unwrap_or("(standard input)"),
+            search.flags.show_name,
+            feed,
+            cancel,
+            emit,
+        )?;
+        Ok(i32::from(!found))
     }
 }
 impl Search {
@@ -311,14 +335,18 @@ impl Search {
         }
         Ok(())
     }
-    fn scan<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+    fn scan<E: From<String>>(
         &self,
         label: &str,
         multi: bool,
-        chunks: I,
+        feed: impl FnOnce(&mut Chunk<'_>) -> core::result::Result<(), E>,
         cancel: Cancel,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> core::result::Result<bool, E> {
+        // grep -m0 exits without reading input or printing even a count.
+        if self.max == 0 {
+            return Ok(false);
+        }
         let flags = &self.flags;
         let mut budget = Budget::after_poll(cancel);
         let mut count = 0;
@@ -355,9 +383,7 @@ impl Search {
             }
             Ok(count < self.max)
         };
-        if self.max > 0 {
-            records(chunks, cancel, &mut line)?;
-        }
+        records(feed, &mut line)?;
         if !flags.quiet {
             if flags.with_matches || flags.without_matches {
                 if (count > 0) == flags.with_matches {
@@ -375,17 +401,32 @@ impl Search {
         Ok(count > 0)
     }
 }
-fn records<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+// A pull from Pages may fail and a borrowed page cannot escape its
+// refill. Let each producer lend a chunk until the scanner returns.
+pub(super) type Chunk<'a> = dyn FnMut(&[u8]) -> Result<bool> + 'a;
+fn chunks<'a, I: IntoIterator<Item = B> + 'a, B: AsRef<[u8]>>(
     chunks: I,
-    cancel: Cancel,
+    cancel: Cancel<'a>,
+) -> impl FnOnce(&mut Chunk<'_>) -> Result<()> + 'a {
+    move |consume| {
+        let mut chunks = chunks.into_iter();
+        loop {
+            check_cancel(cancel)?;
+            let Some(chunk) = chunks.next() else { break };
+            if !consume(chunk.as_ref())? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+fn records<E: From<String>>(
+    feed: impl FnOnce(&mut Chunk<'_>) -> core::result::Result<(), E>,
     mut line: impl FnMut(&[u8]) -> Result<bool>,
-) -> Result<()> {
+) -> core::result::Result<(), E> {
     let mut partial = Vec::new();
-    let mut chunks = chunks.into_iter();
-    loop {
-        check_cancel(cancel)?;
-        let Some(chunk) = chunks.next() else { break };
-        for part in chunk.as_ref().split_inclusive(|&b| b == b'\n') {
+    feed(&mut |chunk| {
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
             let Some(row) = part.strip_suffix(b"\n") else {
                 extend(&mut partial, part)?;
                 continue;
@@ -402,10 +443,11 @@ fn records<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
                 more
             };
             if !more {
-                return Ok(());
+                return Ok(false);
             }
         }
-    }
+        Ok(true)
+    })?;
     if !partial.is_empty() {
         line(&partial)?;
     }
@@ -436,26 +478,14 @@ pub fn grep_stream_with_cancel<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
     if !plan::grep_name(cmd) || !valid_args(argv.iter().copied()) {
         return Err("invalid grep argv".into());
     }
-    let (search, files) =
-        Grep::parse(cmd, args)?.compile(|_| Err("pattern file needs a workspace".into()))?;
-    if !files.is_empty() && files != ["-"] {
-        return Err("file input needs a workspace".into());
-    }
-    let found = search.scan(
-        "(standard input)",
-        search.flags.show_name,
-        chunks,
-        cancel,
-        emit,
-    )?;
-    Ok(i32::from(!found))
+    Grep::parse(cmd, args)?.scan_single(None, self::chunks(chunks, cancel), cancel, emit)
 }
 impl Grep<'_> {
     pub(super) fn run(self, c: &mut Context) -> Result<()> {
         let cmd = self.cmd;
-        let (search, files) = self.compile(|p| c.input(p))?;
+        let search = self.compile(|p| c.input(p))?;
         let flags = &search.flags;
-        let files = operands(files);
+        let files = operands(self.files);
         let multi = flags.show_name || files.len() > 1 && !flags.hide_name;
         let mut found = false;
         let mut error = false;
@@ -472,7 +502,13 @@ impl Grep<'_> {
                 }
             };
             let label = if p == "-" { "(standard input)" } else { p };
-            found |= search.scan(label, multi, data.chunks(16384), c.cancel, |b| c.emit(b))?;
+            found |= search.scan(
+                label,
+                multi,
+                chunks(data.chunks(16384), c.cancel),
+                c.cancel,
+                |b| c.emit(b),
+            )?;
             if found && flags.quiet {
                 c.status = 0;
                 return Ok(());
