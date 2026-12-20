@@ -13,7 +13,7 @@ use storage::Main;
 
 pub struct Db {
     store: Store,
-    path: Option<String>,
+    pub(super) path: Option<String>,
     revision: Option<alloc::sync::Weak<Vec<u8>>>,
 }
 pub struct Rows {
@@ -78,6 +78,8 @@ impl Vm<'_> {
                 {
                     return Err("OperationalError: SQLite revision already open".into());
                 }
+                self.fs.restore(&path)?;
+                self.fs.closed.remove(&path);
                 if !self.fs.files.contains_key(&path) {
                     self.fs.write(&path, &[], 0, true)?
                 }

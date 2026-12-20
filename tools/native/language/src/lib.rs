@@ -16,6 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 mod entry;
 #[cfg(test)]
 mod entry_tests;
+mod spill;
 pub use entry::*;
 pub use wagent_native_protocol::{
     Context, NativeFile, NativeRequest, NativeResponse, Pages, Snapshot, Timer,
@@ -70,6 +71,10 @@ struct Fs {
     files: BTreeMap<String, (u16, Arc<Vec<u8>>)>,
     dirs: BTreeMap<String, u16>,
     dirty: BTreeSet<String>,
+    output: Option<Rc<dyn wagent_native_protocol::FileOutput>>,
+    staged: BTreeMap<String, (u16, Rc<dyn Pages>)>,
+    closed: BTreeSet<String>,
+    failed: bool,
     created: BTreeSet<String>,
     new_dirs: BTreeMap<String, u16>,
     removed: BTreeSet<String>,
@@ -201,7 +206,7 @@ impl Fs {
         self.snapshot.as_ref().is_some_and(|s| s.path == p)
     }
     fn is_file(&self, p: &str) -> bool {
-        self.pinned(p) || self.files.contains_key(p)
+        self.pinned(p) || self.files.contains_key(p) || self.staged.contains_key(p)
     }
     fn access(&self, p: &str, read: bool, write: bool, create: bool) -> R<u16> {
         if self.pinned(p) {
@@ -215,9 +220,14 @@ impl Fs {
         if self.dirs.contains_key(p) {
             return Err(format!("IsADirectoryError: '{p}'").into());
         }
-        let mode = match self.files.get(p) {
-            Some((m, _)) if (!read || m & 0o400 != 0) && (!write || m & 0o200 != 0) => {
-                return Ok(*m);
+        let mode = match self
+            .files
+            .get(p)
+            .map(|f| f.0)
+            .or_else(|| self.staged.get(p).map(|f| f.0))
+        {
+            Some(m) if (!read || m & 0o400 != 0) && (!write || m & 0o200 != 0) => {
+                return Ok(m);
             }
             Some(_) => None,
             None if create && self.dirs.contains_key(parent(p)) => self
@@ -234,11 +244,21 @@ impl Fs {
         };
         mode.ok_or_else(|| format!("PermissionError: [Errno 13] Permission denied: '{p}'").into())
     }
-    fn read(&self, p: &str) -> R<&[u8]> {
+    // Open descriptors pin their files. Standalone wheel resolution
+    // runs before there can be any staged output.
+    fn resident(&self, p: &str) -> R<&[u8]> {
+        self.access(p, true, false, false)?;
+        self.files
+            .get(p)
+            .map(|f| f.1.as_slice())
+            .ok_or_else(|| "OSError: file not resident".into())
+    }
+    fn read(&mut self, p: &str) -> R<&[u8]> {
         Ok(self.readable(p)?)
     }
-    fn readable(&self, p: &str) -> R<&Arc<Vec<u8>>> {
+    fn readable(&mut self, p: &str) -> R<&Arc<Vec<u8>>> {
         self.access(p, true, false, false)?;
+        self.restore(p)?;
         Ok(&self.files[p].1)
     }
     fn space_for(&self, p: &str) -> usize {
@@ -256,9 +276,15 @@ impl Fs {
         }
         let m = self.access(p, false, true, true)?;
         let n = at.checked_add(b.len()).ok_or("OverflowError")?;
-        limited(n, self.space_for(p))?;
-        if !self.files.contains_key(p) {
-            limited(self.files.len() + 1, 4096)?;
+        self.reserve_file(p, n)?;
+        let exists = self.is_file(p);
+        if truncate {
+            self.withdraw(p)?;
+        } else {
+            self.restore(p)?;
+        }
+        if !exists {
+            limited(self.files.len() + self.staged.len() + 1, 4096)?;
             if !self.removed.contains(p) {
                 self.created.insert(p.into());
             }
@@ -330,5 +356,7 @@ impl Fs {
 #[cfg(test)]
 mod runtime_tests;
 
+#[cfg(test)]
+mod long_tests;
 #[cfg(test)]
 mod pool_tests;

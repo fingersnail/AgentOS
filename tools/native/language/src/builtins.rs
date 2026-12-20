@@ -564,7 +564,7 @@ impl Vm<'_> {
                     if !mode.starts_with('r') && !mode.contains('+') {
                         return Err("UnsupportedOperation: not readable".into());
                     }
-                    let contents = self.fs.read(path)?;
+                    let contents = self.fs.resident(path)?;
                     let tail = contents.get(pos.get()..).unwrap_or_default();
                     let mut lines = vec![];
                     for r in tail.split_inclusive(|b| *b == b'\n') {
@@ -1311,8 +1311,19 @@ impl Vm<'_> {
         }
     }
     pub fn close(&mut self, v: V) -> R<()> {
-        if let File { closed, .. } = &mut self.arena[v.id()?] {
-            *closed = true
+        if let File { path, closed, .. } = &mut self.arena[v.id()?]
+            && !*closed
+        {
+            *closed = true;
+            if self.fs.output.is_some() && self.fs.dirty.contains(path) {
+                let path = path.clone();
+                if !self.arena.iter().any(|o| {
+                    matches!(o,File{path:p,closed:false,..} if *p==path)
+                        || matches!(o,Database(Some(db)) if db.path.as_ref()==Some(&path))
+                }) {
+                    self.fs.closed.insert(path);
+                }
+            }
         }
         Ok(())
     }
@@ -1338,7 +1349,7 @@ impl Vm<'_> {
         ) {
             return Err("ValueError: invalid mode".into());
         }
-        if mode.starts_with('x') && self.fs.files.contains_key(&p) {
+        if mode.starts_with('x') && self.fs.is_file(&p) {
             return Err("FileExistsError".into());
         }
         self.fs.access(
@@ -1347,9 +1358,12 @@ impl Vm<'_> {
             !mode.starts_with('r') || mode.contains('+'),
             !mode.starts_with('r'),
         )?;
-        if mode.starts_with(['w', 'x']) || !self.fs.files.contains_key(&p) {
+        if mode.starts_with(['w', 'x']) || !self.fs.is_file(&p) {
             self.fs.write(&p, &[], 0, true)?
+        } else {
+            self.fs.restore(&p)?;
         }
+        self.fs.closed.remove(&p);
         let pos = if mode.starts_with('a') {
             self.fs.files[&p].1.len()
         } else {
@@ -1517,7 +1531,7 @@ impl Vm<'_> {
                             if !mode.starts_with('r') && !mode.contains('+') {
                                 return Err("UnsupportedOperation: not readable".into());
                             }
-                            let data = self.fs.read(&path)?.get(offset..).unwrap_or_default();
+                            let data = self.fs.resident(&path)?.get(offset..).unwrap_or_default();
                             let len = a.first().map(V::int).transpose()?.unwrap_or(-1);
                             let mut size = data.len().min(len as usize);
                             if n == "readline" {
@@ -2375,7 +2389,7 @@ impl Vm<'_> {
                 .unwrap_or_else(|| a.get(1).cloned().unwrap_or(Nil)),
             "os.path.exists" | "os.path.isfile" | "os.path.isdir" => {
                 let p = self.fs.path(x()?.filename()?)?;
-                B((n != "os.path.isdir" && self.fs.files.contains_key(&p))
+                B((n != "os.path.isdir" && self.fs.is_file(&p))
                     || (n != "os.path.isfile" && self.fs.dirs.contains_key(&p)))
             }
             "os.path.dirname" => V::text(

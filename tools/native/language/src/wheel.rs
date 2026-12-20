@@ -358,7 +358,13 @@ impl WheelPlan<'_> {
             }
             (fs.path(found)?, name, version)
         };
-        let files = prepare(fs.read(&path)?, package, version, self.no_deps, cancelled)?;
+        let files = prepare(
+            fs.resident(&path)?,
+            package,
+            version,
+            self.no_deps,
+            cancelled,
+        )?;
         Ok((files, format!("{package}-{version}")))
     }
 }

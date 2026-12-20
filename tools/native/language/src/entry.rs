@@ -293,6 +293,7 @@ fn dispatch(
     argv: Vec<String>,
     request: impl FnOnce() -> R<NativeRequest>,
     ctx: Context<'_>,
+    native: bool,
 ) -> Option<NativeResponse> {
     if argv.is_empty() {
         return Some(failure("invalid v1 request".into()));
@@ -302,7 +303,7 @@ fn dispatch(
     }
     let cmd = command(&argv)?;
     Some(match request() {
-        Ok(workspace) => cmd.invoke(workspace, ctx),
+        Ok(workspace) => cmd.execute(workspace, ctx, native),
         Err(error) => failure(error),
     })
 }
@@ -312,6 +313,9 @@ impl Command<'_> {
     /// only data and capabilities. Never substitute another argv after
     /// discovery or reinterpret a script argument as a new switch.
     pub fn invoke(self, workspace: NativeRequest, ctx: Context<'_>) -> NativeResponse {
+        self.execute(workspace, ctx, true)
+    }
+    fn execute(self, workspace: NativeRequest, ctx: Context<'_>, native: bool) -> NativeResponse {
         if !workspace.argv.is_empty() {
             return failure("unexpected argv after command selection".into());
         }
@@ -319,7 +323,41 @@ impl Command<'_> {
             Ok(vm) => vm,
             Err(error) => return failure(error),
         };
-        let result = vm.main(self);
+        if native {
+            vm.schedule();
+        }
+        let mut result = if native {
+            vm.checkpoint().and_then(|_| vm.main(self))
+        } else {
+            vm.main(self)
+        };
+        if native
+            && vm.timer.is_some()
+            && let Err(err) = vm.checkpoint()
+        {
+            result = Err(err)
+        }
+        if !vm.fs.staged.is_empty() && !vm.fs.can_stage() && result.is_ok() {
+            result =
+                Err("OSError: staged output requires new files in existing directories".into());
+        }
+        if vm.fs.failed
+            || (!vm.fs.staged.is_empty()
+                && (!matches!(
+                    result,
+                    Ok(0)
+                        | Err(Exception::SystemExit(
+                            Exit::Integer(0) | Exit::None | Exit::Boolean(false)
+                        ))
+                ) || vm.interrupted))
+        {
+            vm.fs.dirty.clear();
+            vm.fs.new_dirs.clear();
+            vm.fs.removed.clear();
+            if vm.fs.failed && result.is_ok() {
+                result = Err("OSError: staging failed".into());
+            }
+        }
         vm.complete(result, false).0
     }
 }
@@ -329,7 +367,7 @@ fn failure(err: Exception) -> NativeResponse {
 }
 
 pub fn invoke_native(mut req: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
-    dispatch(core::mem::take(&mut req.argv), || Ok(req), ctx)
+    dispatch(core::mem::take(&mut req.argv), || Ok(req), ctx, true)
 }
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)
@@ -363,6 +401,7 @@ pub fn invoke_in_process(
             pid,
             snapshot: None,
         },
+        false,
     )
     .map(wire)
 }

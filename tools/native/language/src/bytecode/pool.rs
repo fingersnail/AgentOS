@@ -362,7 +362,7 @@ impl Vm<'_> {
         })
     }
     fn child_work(&mut self, pool: usize, mut a: Vec<V>, kw: Kw) -> R<ChildTask> {
-        if self.fs.snapshot.is_some() {
+        if self.fs.snapshot.is_some() || !self.fs.staged.is_empty() {
             return Err("NotImplementedError: non-transferable page source".into());
         }
         if a.is_empty() {

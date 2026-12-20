@@ -102,6 +102,7 @@ impl Fs {
             if self
                 .files
                 .keys()
+                .chain(self.staged.keys())
                 .chain(self.snapshot.iter().map(|s| &s.path))
                 .chain(self.dirs.keys())
                 .any(|k| parent(k) == p)
@@ -117,6 +118,8 @@ impl Fs {
             if is_dir {
                 return Err("IsADirectoryError".into());
             }
+            self.withdraw(p)?;
+            self.closed.remove(p);
             self.files.remove(p);
             self.dirty.remove(p);
             if !self.created.remove(p) {
@@ -145,7 +148,13 @@ impl Fs {
                 }
             }
         }
-        names.extend(self.files.keys().filter(|k| child(k, p).is_some()).cloned());
+        names.extend(
+            self.files
+                .keys()
+                .chain(self.staged.keys())
+                .filter(|k| child(k, p).is_some())
+                .cloned(),
+        );
         if let Some(s) = &self.snapshot
             && child(&s.path, p).is_some()
         {
@@ -252,6 +261,7 @@ impl Vm<'_> {
                     return Err("PermissionError: immutable snapshot".into());
                 }
                 let m = mode(&a[1])?;
+                self.fs.restore(&p)?;
                 if let Some(f) = self.fs.files.get_mut(&p) {
                     if f.0 & 0o200 == 0 && !self.fs.created.contains(&p) {
                         return Err("PermissionError: read-only workspace file".into());

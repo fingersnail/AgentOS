@@ -156,6 +156,8 @@ pub(crate) struct Vm<'a> {
     pub search: V,
     pub exc: Option<Exception>,
     pub left: usize,
+    deadline: Option<u64>,
+    next_yield: usize,
     pub depth: usize,
     pub budget: usize,
     pub reclaimed: Rc<core::cell::Cell<usize>>,
@@ -195,6 +197,8 @@ impl<'a> Vm<'a> {
             argv: Nil,
             exc: None,
             left: 5_000_000,
+            deadline: None,
+            next_yield: 0,
             depth: 0,
             budget: 32 * MAX,
             reclaimed: Default::default(),
@@ -203,10 +207,56 @@ impl<'a> Vm<'a> {
     pub(super) fn interrupt(&mut self) -> Exception {
         self.interrupted = true;
         self.left = self.left.min(65536);
+        self.next_yield = 0;
         "KeyboardInterrupt".into()
     }
+    // Only the native dispatcher can opt in. One absolute scheduler
+    // deadline, one monotonically decreasing fuel account across all yields.
+    pub(super) fn schedule(&mut self) {
+        if let Some(timer) = self.timer
+            && let Some(end) = timer.deadline_ns()
+        {
+            self.deadline = Some(end);
+            // A wall-clock bound and an independent ceiling even if the clock
+            // stalls. At most one billion VM operations per second granted.
+            let timed = end.saturating_sub(timer.now_ns()).min(1 << 35) as usize;
+            self.left = self.left.max(timed);
+            self.next_yield = self.left.saturating_sub(65536);
+            self.fs.output = timer.file_output();
+        }
+    }
+    pub fn checkpoint(&mut self) -> R<()> {
+        if self.interrupted {
+            return Ok(());
+        }
+        if (self.cancelled)() {
+            return Err(self.interrupt());
+        }
+        if let (Some(end), Some(clock)) = (self.deadline, self.timer) {
+            if clock.now_ns() >= end {
+                self.left = 0;
+                return Err("TimeoutError: execution deadline".into());
+            }
+            if self.left <= self.next_yield {
+                self.next_yield = self.left.saturating_sub(65536);
+                clock.yield_now();
+                if (self.cancelled)() {
+                    return Err(self.interrupt());
+                }
+                if clock.now_ns() >= end {
+                    self.left = 0;
+                    return Err("TimeoutError: execution deadline".into());
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn tick(&mut self) -> R<()> {
-        if !self.interrupted && (self.cancelled)() {
+        if self.deadline.is_some() {
+            if self.left & 1023 == 0 || self.left <= self.next_yield {
+                self.checkpoint()?;
+            }
+        } else if !self.interrupted && (self.cancelled)() {
             return Err(self.interrupt());
         }
         self.left = self
