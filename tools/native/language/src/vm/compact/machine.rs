@@ -1,7 +1,7 @@
 use super::*;
 use core::cmp::Ordering;
 impl Store {
-    fn truth(&self, x: W) -> bool {
+    pub(super) fn truth(&self, x: W) -> bool {
         match x {
             NIL | FALSE | UNSET => false,
             _ if x.is_int() => x.0 != 1 << 30,

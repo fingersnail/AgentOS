@@ -501,8 +501,26 @@ impl Compiler<'_, '_> {
             E::Collect(k, items) => {
                 let base = self.alloc(items.len())?;
                 for (i, x) in items.iter().enumerate() {
+                    let dst = base + i as Reg;
+                    let first = self.code.size;
                     let r = self.expr(x)?;
-                    self.emit(Copy(base + i as u16, r))?;
+                    // Initializers own these consecutive slots. Preload only
+                    // immutable constants. A nested display still allocates a
+                    // fresh object on every execution, directly into its slot.
+                    if (r as usize) >= first
+                        && let Some(&v) = self.code.template.get(r as usize)
+                        && v != UNSET
+                    {
+                        self.code.template[dst as usize] = v;
+                    } else if matches!(&**x, E::Collect(..))
+                        && let Some(Build(out, ..) | Pair(out, ..)) = self.code.ops.last_mut()
+                        && *out == r
+                        && (r as usize) >= first
+                    {
+                        *out = dst;
+                    } else {
+                        self.emit(Copy(dst, r))?;
+                    }
                 }
                 Build(d, kind(*k), base, items.len() as u16)
             }
@@ -726,7 +744,9 @@ impl Compiler<'_, '_> {
         // Rotation removes the unconditional back jump. Both entry and latch
         // execute the same charged iteration step and observe the live source.
         let start = l.start?;
-        if let Next(a, i, index, d, false, _) = self.code.ops[start as usize] {
+        if exits == [start as usize]
+            && let Some(&Next(a, i, index, d, false, _)) = self.code.ops.get(start as usize)
+        {
             self.emit(Next(a, i, index, d, true, start + 1))?;
         } else {
             self.emit(Jump(start))?;
@@ -826,7 +846,15 @@ impl Compiler<'_, '_> {
             }
             _ => {
                 let r = self.expr(e)?;
-                edges.push(self.emit(Branch(r, when, 0))?);
+                if let Some(&v) = self.code.template.get(r as usize)
+                    && v != UNSET
+                {
+                    if self.m.heap.truth(v) == when {
+                        edges.push(self.emit(Jump(0))?);
+                    }
+                } else {
+                    edges.push(self.emit(Branch(r, when, 0))?);
+                }
             }
         }
         self.depth -= 1;

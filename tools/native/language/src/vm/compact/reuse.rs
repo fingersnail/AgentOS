@@ -52,15 +52,19 @@ const WORDS: usize = 32;
 type Key = [W; WORDS];
 #[derive(Default)]
 pub(super) struct Reductions {
-    slots: Vec<(Key, W)>,
+    // Keep the direct index small. Allocate full snapshots only for
+    // occupied buckets, so a short script does not pay for thousands.
+    slots: Vec<u16>,
+    entries: Vec<(Key, W)>,
 }
 impl Reductions {
     pub fn used(&self) -> usize {
-        self.slots.capacity() * core::mem::size_of::<(Key, W)>()
+        self.slots.capacity() * 2 + self.entries.capacity() * core::mem::size_of::<(Key, W)>()
     }
     pub fn lookup(&self, k: &Key) -> Option<W> {
-        let (old, v) = self.slots.get(Self::index(k))?;
-        (old == k && *v != UNSET).then_some(*v)
+        let &slot = self.slots.get(Self::index(k))?;
+        let (old, v) = self.entries.get(slot as usize)?;
+        (old == k).then_some(*v)
     }
     const SLOTS: usize = 4096;
     fn index(k: &Key) -> usize {
@@ -116,24 +120,35 @@ impl Store {
         if !scalar(value) {
             return;
         }
-        // Reserve only once a reduction has actually returned a scalar.
         if self.reductions.slots.is_empty() {
-            let cost = Reductions::SLOTS * core::mem::size_of::<(Key, W)>();
-            if self.room().saturating_sub(self.mem.len()) < cost / 4 {
-                return;
-            }
-            if self
-                .reductions
-                .slots
-                .try_reserve_exact(Reductions::SLOTS)
-                .is_err()
+            if self.room().saturating_sub(self.mem.len()) < Reductions::SLOTS / 2
+                || self
+                    .reductions
+                    .slots
+                    .try_reserve_exact(Reductions::SLOTS)
+                    .is_err()
             {
                 return;
             }
-            self.reductions
-                .slots
-                .resize(Reductions::SLOTS, ([UNSET; WORDS], UNSET));
+            self.reductions.slots.resize(Reductions::SLOTS, u16::MAX);
         }
-        self.reductions.slots[Reductions::index(&key)] = (key, value);
+        let bucket = Reductions::index(&key);
+        let slot = self.reductions.slots[bucket];
+        if slot != u16::MAX {
+            self.reductions.entries[slot as usize] = (key, value);
+            return;
+        }
+        let n = self.reductions.entries.len();
+        if n == self.reductions.entries.capacity() {
+            let more = n.max(4);
+            let cost = more * core::mem::size_of::<(Key, W)>();
+            if self.room().saturating_sub(self.mem.len()) < cost / 4
+                || self.reductions.entries.try_reserve_exact(more).is_err()
+            {
+                return;
+            }
+        }
+        self.reductions.slots[bucket] = n as u16;
+        self.reductions.entries.push((key, value));
     }
 }

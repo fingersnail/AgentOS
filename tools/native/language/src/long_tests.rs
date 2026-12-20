@@ -831,3 +831,46 @@ print(check([0,2,-1,66]))
     let r = run(&c, &invalid, &|| false);
     assert!(r.stderr.starts_with(b"MemoryError") && r.stdout.is_empty());
 }
+
+#[test]
+fn literal_sequences_allocate_fresh_mutable_members_and_preserve_order() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def source(k):
+ if k and True:
+  return [(-1,0,"a"),[1,2,3],k]
+ return [[0],[],k]
+hits=[]
+while True:
+ for k in range(4):
+  row=source(k)
+  if k:
+   row[1][0]=k
+  hits.append(row)
+ break
+print(hits[1][1][0],hits[2][1][0],hits[3][1][0])
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"1 2 3\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let r = run(
+        &c,
+        r#"
+def mark(n):
+ print(n)
+ return n
+while True:
+ for n in range(3):
+  items=[mark(n),1//n,mark(2)]
+ break
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"0\n");
+    assert!(r.stderr.starts_with(b"ZeroDivisionError"));
+}
