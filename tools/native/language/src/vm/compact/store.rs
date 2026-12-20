@@ -1,0 +1,466 @@
+//! Word values and the command-local heap for register code. Offsets rather
+//! than pointers let us relocate live objects at a loop back edge. No reference
+//! into the byte or word pool crosses a dispatch boundary.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct W(pub u32);
+const MASK: u32 = 0xffffff;
+pub(super) const NIL: W = W(0x80000000);
+pub(super) const UNSET: W = W(0x80000001);
+pub(super) const FALSE: W = W(0x80000002);
+pub(super) const TRUE: W = W(0x80000003);
+pub(super) const TEXT: u8 = 0x81;
+pub(super) const EXTERNAL: u8 = 0x82;
+pub(super) const WIDE: u8 = 0x84;
+pub(super) const RANGE: u8 = 0x83;
+pub(super) const LIST: u8 = 0x90;
+pub(super) const TUPLE: u8 = 0x91;
+pub(super) const RECORD: u8 = 0x92;
+pub(super) const DEQUE: u8 = 0x93;
+pub(super) const MAP: u8 = 0x94;
+pub(super) const SET: u8 = 0x95;
+pub(super) const FULL: &str = "MemoryError: compact workspace";
+impl W {
+    pub fn kind(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+    pub fn at(self) -> usize {
+        (self.0 & MASK) as usize
+    }
+    pub fn tagged(tag: u8, n: usize) -> Self {
+        Self(((tag as u32) << 24) | n as u32)
+    }
+    pub fn is_int(self) -> bool {
+        self.0 < 0x80000000
+    }
+    pub fn int(self) -> R<i32> {
+        if self.is_int() {
+            Ok(self.0 as i32 - (1 << 30))
+        } else if self == TRUE || self == FALSE {
+            Ok(i32::from(self == TRUE))
+        } else {
+            Err("TypeError: expected integer".into())
+        }
+    }
+    pub fn integer(x: i64) -> R<W> {
+        if !(-(1 << 30)..1 << 30).contains(&x) {
+            return Err("OverflowError: compact integer".into());
+        }
+        Ok(W((x + (1 << 30)) as u32))
+    }
+    pub fn boolean(x: bool) -> Self {
+        if x { TRUE } else { FALSE }
+    }
+    pub fn stride(self) -> usize {
+        if self.kind() == MAP { 2 } else { 1 }
+    }
+    fn size(self, cap: usize) -> usize {
+        cap * (self.stride()
+            + if cap >= 16 && matches!(self.kind(), MAP | SET) {
+                2
+            } else {
+                0
+            })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Strings {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+    slots: Vec<u32>,
+}
+fn hash(bytes: &[u8]) -> usize {
+    let mut h = 2166136261u32;
+    for &x in bytes {
+        h = (h ^ u32::from(x)).wrapping_mul(16777619)
+    }
+    mix(h)
+}
+fn mix(mut x: u32) -> usize {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    (x ^ (x >> 16)) as usize
+}
+impl Strings {
+    pub fn ascii(&mut self) -> R<()> {
+        self.ends.push(0);
+        for i in 0..128u8 {
+            self.intern(core::str::from_utf8(&[i]).unwrap())?;
+        }
+        Ok(())
+    }
+    pub fn used(&self) -> usize {
+        self.bytes.capacity() + 4 * (self.slots.capacity() + self.ends.capacity())
+    }
+    pub fn get(&self, x: W) -> &str {
+        let i = x.at();
+        core::str::from_utf8(&self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]).unwrap()
+    }
+    pub fn intern(&mut self, text: &str) -> R<W> {
+        let count = self.ends.len() - 1;
+        if text.len() == 1 && count >= 128 {
+            return Ok(W::tagged(TEXT, text.as_bytes()[0] as usize));
+        }
+        if 3 * count >= 2 * self.slots.len() {
+            let size = (self.slots.len() * 2).max(256);
+            limited(size, 1 << 20)?;
+            self.slots = vec![0; size];
+            for i in 0..count {
+                let mut j = hash(self.get(W::tagged(TEXT, i)).as_bytes()) & (size - 1);
+                while self.slots[j] != 0 {
+                    j = (j + 1) & (size - 1)
+                }
+                self.slots[j] = (i + 1) as u32;
+            }
+        }
+        let mask = self.slots.len() - 1;
+        let mut j = hash(text.as_bytes()) & mask;
+        for _ in 0..2048 {
+            let n = self.slots[j];
+            if n == 0 {
+                limited(text.len(), MAX)?;
+                limited(self.bytes.len() + text.len(), 8 * MAX)?;
+                self.slots[j] = (count + 1) as u32;
+                self.bytes.extend_from_slice(text.as_bytes());
+                self.ends.push(self.bytes.len() as u32);
+                return Ok(W::tagged(TEXT, count));
+            }
+            let v = W::tagged(TEXT, n as usize - 1);
+            if self.get(v) == text {
+                return Ok(v);
+            }
+            j = (j + 1) & mask;
+        }
+        Err(FULL.into())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Store {
+    // Three header words: length, payload offset, capacity. Maps keep
+    // insertion-ordered pairs followed by an open-addressed offset index.
+    pub mem: Vec<W>,
+    pub strings: Strings,
+    pub external: Vec<V>,
+    wide: Vec<i64>,
+    pub globals: Vec<W>,
+    pub limit: usize,
+    pub threshold: usize,
+}
+impl Store {
+    pub fn room(&self) -> usize {
+        self.limit.saturating_sub(
+            self.strings.used()
+                + 8 * self.wide.capacity()
+                + self.external.capacity() * core::mem::size_of::<V>()
+                + self.globals.capacity() * 4,
+        ) / 8
+    }
+    // A register holds a small signed value inline. Keep the VM's full
+    // i64 domain when a result crosses the boundary, including map keys.
+    pub fn int(&self, value: W) -> R<i64> {
+        if value.kind() == WIDE {
+            Ok(self.wide[value.at()])
+        } else {
+            value.int().map(i64::from)
+        }
+    }
+    pub fn number(&mut self, value: i64) -> R<W> {
+        if (-(1 << 30)..1 << 30).contains(&value) {
+            return W::integer(value);
+        }
+        let slot = self.wide.len();
+        limited(slot + 1, ITEMS)?;
+        self.wide.push(value);
+        Ok(W::tagged(WIDE, slot))
+    }
+    pub fn ext(&mut self, x: V) -> R<W> {
+        limited(self.external.len() + 1, ITEMS)?;
+        let id = self.external.len();
+        self.external.push(x);
+        Ok(W::tagged(EXTERNAL, id))
+    }
+    pub fn len(&self, x: W) -> usize {
+        self.mem[x.at()].0 as usize
+    }
+    fn base(&self, x: W) -> usize {
+        self.mem[x.at() + 1].0 as usize
+    }
+    fn cap(&self, x: W) -> usize {
+        self.mem[x.at() + 2].0 as usize
+    }
+    pub fn items(&self, x: W) -> &[W] {
+        let at = self.base(x);
+        &self.mem[at..at + self.len(x) * x.stride()]
+    }
+    pub fn items_mut(&mut self, x: W) -> &mut [W] {
+        let at = self.base(x);
+        let end = at + self.len(x) * x.stride();
+        &mut self.mem[at..end]
+    }
+    pub fn make(&mut self, tag: u8, len: usize) -> R<W> {
+        let i = self.mem.len();
+        let x = W::tagged(tag, i);
+        let end = i + 3 + x.size(len);
+        self.grow(end)?;
+        self.mem[i] = W(len as u32);
+        self.mem[i + 1] = W((i + 3) as u32);
+        self.mem[i + 2] = W(len as u32);
+        Ok(x)
+    }
+    fn grow(&mut self, end: usize) -> R<()> {
+        // The live word offsets can move during collection. Reserve
+        // room for both the source and the destination before growing.
+        let room = self.room().min(MASK as usize);
+        if end > room {
+            return Err(FULL.into());
+        }
+        if end > self.mem.capacity() {
+            self.mem
+                .reserve_exact(end.max((self.mem.len() + 65536).min(room)) - self.mem.len());
+        }
+        self.mem.resize(end, W(0));
+        Ok(())
+    }
+    pub fn from_slice(&mut self, tag: u8, row: &[W]) -> R<W> {
+        let x = self.make(tag, row.len())?;
+        self.items_mut(x).copy_from_slice(row);
+        Ok(x)
+    }
+    pub fn copy(&mut self, tag: u8, src: W, start: usize, len: usize) -> R<W> {
+        let x = self.make(tag, len)?;
+        let at = self.base(src) + start;
+        self.mem.copy_within(at..at + len, x.at() + 3);
+        Ok(x)
+    }
+    pub fn pop(&mut self, x: W, front: bool) -> R<W> {
+        let n = self.len(x);
+        if n == 0 {
+            return Err("IndexError: pop from empty sequence".into());
+        }
+        let b = self.base(x);
+        self.mem[x.at()].0 -= 1;
+        if front {
+            self.mem[x.at() + 1].0 += 1;
+            self.mem[x.at() + 2].0 -= 1;
+            Ok(self.mem[b])
+        } else {
+            Ok(self.mem[b + n - 1])
+        }
+    }
+    pub fn eq(&self, x: W, y: W, depth: u8) -> R<bool> {
+        if x == y {
+            return Ok(true);
+        }
+        if x.kind() == WIDE && y.kind() == WIDE {
+            return Ok(self.int(x)? == self.int(y)?);
+        }
+        if x.kind() != y.kind() {
+            return Ok(
+                matches!(x, TRUE | FALSE) && y.is_int() && x.int()? == y.int()?
+                    || matches!(y, TRUE | FALSE) && x.is_int() && x.int()? == y.int()?,
+            );
+        }
+        if matches!(x.kind(), TUPLE | LIST | SET | MAP | DEQUE) {
+            if self.len(x) != self.len(y) {
+                return Ok(false);
+            }
+            if depth > 48 {
+                return Err("RecursionError: comparison".into());
+            }
+            if x.kind() == MAP {
+                for row in self.items(x).chunks_exact(2) {
+                    let Some(index) = self.locate(y, row[0])?.0 else {
+                        return Ok(false);
+                    };
+                    if !self.eq(row[1], self.items(y)[2 * index + 1], depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+            } else if x.kind() == SET {
+                for a in self.items(x) {
+                    if self.locate(y, *a)?.0.is_none() {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                for (a, b) in self.items(x).iter().zip(self.items(y)) {
+                    if !self.eq(*a, *b, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn hash_key(&self, k: W, depth: u8) -> R<usize> {
+        match k.kind() {
+            WIDE => {
+                let n = self.int(k)?;
+                Ok(mix(n as u32 ^ (n >> 32) as u32))
+            }
+            TUPLE => {
+                if depth > 48 {
+                    return Err("RecursionError: key".into());
+                }
+                let mut h = 0x345678usize;
+                for v in self.items(k) {
+                    h = (h ^ self.hash_key(*v, depth + 1)?).wrapping_mul(1000003)
+                }
+                Ok(h ^ (h >> 17))
+            }
+            LIST | MAP | SET | RECORD | DEQUE | EXTERNAL => Err("TypeError: unhashable key".into()),
+            _ if matches!(k, TRUE | FALSE) => Ok(mix(W::integer(k.int()? as i64)?.0)),
+            _ => Ok(mix(k.0)),
+        }
+    }
+    fn bucket(&self, x: W, k: W, check: bool) -> R<(Option<usize>, usize)> {
+        let cap = self.cap(x);
+        let stride = x.stride();
+        let base = self.base(x);
+        let mut at = self.hash_key(k, 0)?;
+        if cap < 16 {
+            for j in 0..self.len(x) {
+                if self.eq(self.mem[base + j * stride], k, 0)? {
+                    return Ok((Some(j), 0));
+                }
+            }
+            return Ok((None, 0));
+        }
+        let mask = cap * 2 - 1;
+        for _ in 0..2048 {
+            let slot = base + cap * stride + (at & mask);
+            let p = self.mem[slot].0 as usize;
+            if p == 0 {
+                return Ok((None, slot));
+            }
+            if check && self.eq(self.mem[base + (p - 1) * stride], k, 0)? {
+                return Ok((Some(p - 1), slot));
+            }
+            at = at.wrapping_add(1)
+        }
+        Err(FULL.into())
+    }
+    pub fn locate(&self, x: W, k: W) -> R<(Option<usize>, usize)> {
+        self.bucket(x, k, true)
+    }
+    fn expand(&mut self, x: W) -> R<()> {
+        let n = self.len(x);
+        let cap = (n * 2).max(4);
+        let old = self.base(x);
+        let next = self.mem.len();
+        let stride = x.stride();
+        self.grow(next + x.size(cap))?;
+        self.mem.copy_within(old..old + n * stride, next);
+        self.mem[x.at() + 1] = W(next as u32);
+        self.mem[x.at() + 2] = W(cap as u32);
+        if matches!(x.kind(), MAP | SET) && cap >= 16 {
+            for j in 0..n {
+                let slot = self.bucket(x, self.mem[next + j * stride], false)?.1;
+                self.mem[slot] = W((j + 1) as u32)
+            }
+        }
+        Ok(())
+    }
+    pub fn insert(&mut self, x: W, k: W, v: W) -> R<()> {
+        let (found, mut slot) = self.locate(x, k)?;
+        if let Some(j) = found {
+            if x.kind() == MAP {
+                self.items_mut(x)[2 * j + 1] = v
+            }
+            return Ok(());
+        }
+        let n = self.len(x);
+        if n == self.cap(x) {
+            self.expand(x)?;
+            if self.cap(x) >= 16 {
+                slot = self.bucket(x, k, false)?.1
+            }
+        }
+        if slot != 0 {
+            self.mem[slot] = W((n + 1) as u32)
+        }
+        self.mem[x.at()].0 += 1;
+        let p = self.base(x) + n * x.stride();
+        self.mem[p] = k;
+        if x.kind() == MAP {
+            self.mem[p + 1] = v
+        }
+        Ok(())
+    }
+    pub fn push(&mut self, x: W, v: W) -> R<()> {
+        let n = self.len(x);
+        if n == self.cap(x) {
+            self.expand(x)?;
+        }
+        let i = self.base(x) + n;
+        self.mem[i] = v;
+        self.mem[x.at()].0 += 1;
+        Ok(())
+    }
+}
+
+// Offsets in the stack, globals and object payloads are the only roots.
+// A forwarding record handles cycles. The table index contains entry
+// numbers, so copying a dictionary needs no rehash.
+impl Store {
+    pub fn collect(&mut self, regs: &mut [W], vm: &mut Vm<'_>) -> R<()> {
+        let limit = self.room().min(MASK as usize);
+        let mut dst = Vec::with_capacity(self.mem.len());
+        let old = &mut self.mem;
+        fn follow(old: &mut [W], dst: &mut Vec<W>, x: W, limit: usize) -> R<W> {
+            if x.kind() < LIST {
+                return Ok(x);
+            }
+            let p = x.at();
+            if old[p].kind() >= LIST {
+                return Ok(old[p]);
+            }
+            let len = old[p];
+            let base = old[p + 1].0 as usize;
+            let cap = old[p + 2];
+            let next = dst.len();
+            let out = W::tagged(x.kind(), next);
+            let n = x.size(cap.0 as usize);
+            if next + 3 + n > limit {
+                return Err(FULL.into());
+            }
+            // Store the tag with the capacity until the breadth-first pass
+            // visits the header. Unused capacity is never interpreted.
+            dst.push(len);
+            dst.push(W(next as u32 + 3));
+            dst.push(W::tagged(x.kind(), cap.0 as usize));
+            dst.extend_from_slice(&old[base..base + n]);
+            old[p] = out;
+            Ok(out)
+        }
+        for x in regs.iter_mut().chain(self.globals.iter_mut()) {
+            *x = follow(old, &mut dst, *x, limit)?;
+        }
+        let mut p = 0;
+        let mut poll = 0;
+        while p < dst.len() {
+            let tag = dst[p + 2];
+            let n = tag.at();
+            dst[p + 2] = W(n as u32);
+            for i in p + 3..p + 3 + dst[p].0 as usize * tag.stride() {
+                if poll == 0 {
+                    vm.checkpoint()?;
+                    poll = 8192
+                }
+                poll -= 1;
+                let v = dst[i];
+                dst[i] = follow(old, &mut dst, v, limit)?;
+            }
+            p += 3 + tag.size(n);
+        }
+        self.threshold = dst.len() + (limit.saturating_sub(dst.len()) / 2).min(2 * 1024 * 1024);
+        self.mem = dst;
+        Ok(())
+    }
+}

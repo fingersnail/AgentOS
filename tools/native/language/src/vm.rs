@@ -1,7 +1,10 @@
 use super::*;
 mod classes;
+mod compact;
 mod console;
 mod modules;
+const LOCAL_STEPS: usize = 5_000_000;
+const NATIVE_STEPS: usize = 10_000_000;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
 mod table;
@@ -196,7 +199,7 @@ impl<'a> Vm<'a> {
             search: Nil,
             argv: Nil,
             exc: None,
-            left: 5_000_000,
+            left: LOCAL_STEPS,
             deadline: None,
             next_yield: 0,
             depth: 0,
@@ -213,16 +216,20 @@ impl<'a> Vm<'a> {
     // Only the native dispatcher can opt in. One absolute scheduler
     // deadline, one monotonically decreasing fuel account across all yields.
     pub(super) fn schedule(&mut self) {
-        if let Some(timer) = self.timer
-            && let Some(end) = timer.deadline_ns()
+        if self.deadline.is_none()
+            && self.left == LOCAL_STEPS
+            && let Some(timer) = self.timer
+            && let Some(end) = timer.execution_deadline_ns()
         {
             self.deadline = Some(end);
-            // A wall-clock bound and an independent ceiling even if the clock
-            // stalls. At most one billion VM operations per second granted.
-            let timed = end.saturating_sub(timer.now_ns()).min(1 << 35) as usize;
-            self.left = self.left.max(timed);
+            // An explicit scheduler grant is independent of wall-clock time.
+            // Only enter once, before main. Resumptions share this account.
+            self.left = NATIVE_STEPS;
             self.next_yield = self.left.saturating_sub(65536);
-            self.fs.output = timer.file_output();
+            self.fs.workspace = timer.workspace_bytes().map(|n| n.min(WORKSPACE_BYTES));
+            if self.fs.workspace.is_some_and(|n| n > MAX) {
+                self.fs.output = timer.file_output();
+            }
         }
     }
     pub fn checkpoint(&mut self) -> R<()> {
@@ -237,7 +244,7 @@ impl<'a> Vm<'a> {
                 self.left = 0;
                 return Err("TimeoutError: execution deadline".into());
             }
-            if self.left <= self.next_yield {
+            if self.left != 0 && self.left <= self.next_yield {
                 self.next_yield = self.left.saturating_sub(65536);
                 clock.yield_now();
                 if (self.cancelled)() {
@@ -273,6 +280,27 @@ impl<'a> Vm<'a> {
             .ok_or("MemoryError: allocation budget")?;
         Ok(())
     }
+    fn object_charge(&self, o: &mut Object) -> R<usize> {
+        let size = match &*o {
+            Seq(_, v) | Iter(v, _) => v.len(),
+            Map(v) => v.len() * 2,
+            Set(v) => v.len(),
+            _ => 2,
+        };
+        limited(size, ITEMS * 2)?;
+        let extra = match o {
+            Map(v) => {
+                v.order = v.initial_order(self);
+                v.order.len()
+            }
+            Set(v) => {
+                v.order = v.initial_order(self);
+                v.order.len()
+            }
+            _ => 0,
+        };
+        Ok(128 + size * core::mem::size_of::<V>() + extra * 4)
+    }
     pub fn alloc(&mut self, mut o: Object) -> R<V> {
         // Arrow tables and schemas are retained by the arena. Charge the
         // owned frame and labels even when the input was compressed, or a
@@ -291,25 +319,7 @@ impl<'a> Vm<'a> {
             }
             _ => {}
         }
-        let size = match &o {
-            Seq(_, v) | Iter(v, _) => v.len(),
-            Map(v) => v.len() * 2,
-            Set(v) => v.len(),
-            _ => 2,
-        };
-        limited(size, ITEMS * 2)?;
-        let extra = match &mut o {
-            Map(v) => {
-                v.order = v.initial_order(self);
-                v.order.len()
-            }
-            Set(v) => {
-                v.order = v.initial_order(self);
-                v.order.len()
-            }
-            _ => 0,
-        };
-        let charge = 128 + size * core::mem::size_of::<V>() + extra * 4;
+        let charge = self.object_charge(&mut o)?;
         self.charge(charge)?;
         if let Function(f) = &o {
             self.scopes[f.parent].captured = true;
@@ -520,7 +530,14 @@ impl<'a> Vm<'a> {
     }
     pub fn block(&mut self, body: &[Stmt]) -> R<Flow> {
         use Stmt as T;
-        for st in body.iter() {
+        for (i, st) in body.iter().enumerate() {
+            if self.depth == 1
+                && self.at == 0
+                && matches!(st, T::While(..))
+                && let Some(flow) = self.region(&body[i..])
+            {
+                return flow;
+            }
             self.tick()?;
             let f = match st {
                 T::Eval(e) => {
@@ -1076,7 +1093,9 @@ impl<'a> Vm<'a> {
                     self.at = old;
                     return self.alloc(Async(tasks::Awaitable::Coro(Some((scope, fun.body)))));
                 }
-                let res = self.run(&fun.body);
+                let res = self
+                    .region(&fun.body)
+                    .unwrap_or_else(|| self.run(&fun.body));
                 self.leave_local(old);
                 match res? {
                     Next => Ok(Nil),

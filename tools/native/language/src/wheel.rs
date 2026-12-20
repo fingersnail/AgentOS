@@ -231,7 +231,7 @@ impl Fs {
                 return Err("FileExistsError: install target is occupied".into());
             }
             total += data.len();
-            limited(total, MAX)?;
+            limited(total, self.workspace.unwrap_or(MAX).min(MAX))?;
             let mut dir = parent(&path);
             while !self.dirs.contains_key(dir) {
                 if writes.contains_key(dir) || self.is_file(dir) {

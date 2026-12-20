@@ -21,7 +21,7 @@ pub use entry::*;
 pub use wagent_native_protocol::{
     Context, NativeFile, NativeRequest, NativeResponse, Pages, Snapshot, Timer,
 };
-use wagent_native_protocol::{valid_mode, valid_path as valid};
+use wagent_native_protocol::{WORKSPACE_BYTES, valid_mode, valid_path as valid};
 mod array;
 mod binary;
 mod random;
@@ -74,6 +74,7 @@ struct Fs {
     output: Option<Rc<dyn wagent_native_protocol::FileOutput>>,
     staged: BTreeMap<String, (u16, Rc<dyn Pages>)>,
     closed: BTreeSet<String>,
+    workspace: Option<usize>,
     failed: bool,
     created: BTreeSet<String>,
     new_dirs: BTreeMap<String, u16>,
@@ -261,7 +262,7 @@ impl Fs {
         self.restore(p)?;
         Ok(&self.files[p].1)
     }
-    fn space_for(&self, p: &str) -> usize {
+    fn resident_space(&self, p: &str) -> usize {
         let other: usize = self
             .files
             .iter()

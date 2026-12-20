@@ -28,7 +28,7 @@ fn exported(module: &str, name: &str) -> bool {
             "argsort array asarray copy dot empty exp eye isfinite load log max maximum mean min minimum ogrid ones ones_like reshape save savetxt sqrt sum unique zeros zeros_like"
         }
         "numpy.linalg" => "LinAlgError lstsq norm solve",
-        "os" => "chmod getcwd getenv getpid kill makedirs mkdir remove rmdir unlink",
+        "os" => "chmod getcwd getenv getpid kill makedirs mkdir remove rename replace rmdir unlink",
         "os.path" => "abspath basename dirname exists isdir isfile join",
         "pandas" => {
             "DataFrame concat isna notna read_csv read_json read_parquet to_datetime to_numeric"
@@ -1850,7 +1850,14 @@ impl Vm<'_> {
             "pathlib" | "shutil" => return self.path_call(n, a, kw),
             "os" if matches!(
                 n,
-                "os.mkdir" | "os.makedirs" | "os.remove" | "os.rmdir" | "os.unlink" | "os.chmod"
+                "os.mkdir"
+                    | "os.makedirs"
+                    | "os.remove"
+                    | "os.rmdir"
+                    | "os.unlink"
+                    | "os.chmod"
+                    | "os.rename"
+                    | "os.replace"
             ) =>
             {
                 return self.path_call(n, a, kw);

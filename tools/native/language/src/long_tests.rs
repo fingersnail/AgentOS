@@ -44,6 +44,7 @@ struct Clock {
     sink: Rc<Sink>,
     end: Cell<Option<u64>>,
     turns: Cell<u64>,
+    quota: Cell<Option<usize>>,
 }
 impl Timer for Clock {
     fn now_ns(&self) -> u64 {
@@ -52,7 +53,10 @@ impl Timer for Clock {
     fn wait_until_ns(&self, _: u64) {
         panic!()
     }
-    fn deadline_ns(&self) -> Option<u64> {
+    fn workspace_bytes(&self) -> Option<usize> {
+        self.quota.get().or(Some(usize::MAX))
+    }
+    fn execution_deadline_ns(&self) -> Option<u64> {
         self.end.get()
     }
     fn yield_now(&self) {
@@ -165,4 +169,349 @@ fn permissions_and_stage_failure_do_not_publish() {
     assert!(out.writes.is_empty());
     assert!(out.stderr.ends_with(b"disk full\n"));
     assert!(c.sink.files.borrow().is_empty());
+}
+
+#[test]
+fn suspended_loops_keep_identity_and_resume_only_when_consumed() {
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(
+        &c,
+        r#"
+def values(seq):
+    for n in seq:
+        yield n
+        if n == 7:
+            yield 1//0
+def take(seq):
+    while True:
+        result=[]
+        for n in values(seq):
+            if n<0:
+                continue
+            result.append(n*n)
+            if n == 7:
+                break
+        return result
+print(take([-1,3,7,19]))
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"[9, 49]\n");
+}
+#[test]
+fn nested_indices_compound_conditions_and_shadowed_binding() {
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(
+        &c,
+        r#"
+def between(i,n): return 0 <= i < n
+def gather(rows):
+    n=0
+    found={}
+    while n<len(rows):
+        val=rows[n]
+        for i in range(len(val)):
+            if between(i,2):
+                found[(n,i)]=val[i]
+        n+=1
+    return found
+print(gather(['azd','td'])[(0,1)])
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"z\n", "{:?}", String::from_utf8_lossy(&r.stderr));
+}
+#[test]
+fn compact_indexes_survive_moving_collection_and_missing_keys() {
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(
+        &c,
+        r#"
+def pairs(n):
+    i=0
+    d={}
+    while i<n:
+        for j in range(1):
+            t=(i,i+7+j)
+            d[t]=[i,t]
+        i+=1
+    return d[(n-1,n+6)]
+print(pairs(110000))
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"[109999, (109999, 110006)]\n",
+        "{:?}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(c.turns.get() > 10);
+    let r = run(&c, "m={}\nwhile True:\n print(m['absent'])", &|| false);
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.starts_with(b"KeyError"));
+}
+
+#[test]
+fn authorized_workspace_replaces_deletes_and_bounds_each_version() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    vm.timer = Some(&c);
+    vm.fs.init(request("pass")).unwrap();
+    vm.schedule();
+    let fs = &mut vm.fs;
+    let block = vec![1; MAX];
+    for i in 0..8 {
+        let p = format!("/work/{i}");
+        fs.write(&p, &block[..MAX - usize::from(i == 7)], 0, true)
+            .unwrap();
+        fs.closed.insert(p);
+    }
+    assert_eq!(fs.space_for("/work/extra"), 1);
+    fs.write("/work/7", b"x", MAX - 1, false).unwrap();
+    assert_eq!(fs.space_for("/work/extra"), 0);
+    assert!(fs.write("/work/extra", b"x", 0, true).is_err());
+    assert!(!fs.is_file("/work/extra"));
+    fs.write("/work/0", b"changed", 0, true).unwrap();
+    assert_eq!(fs.space_for("/work/extra"), MAX - 7);
+    fs.closed.insert("/work/0".into());
+    vm.path_call("os.remove", vec![V::text("1")], Kw::new())
+        .unwrap();
+    let fs = &mut vm.fs;
+    fs.write("/work/extra", &block, 0, true).unwrap();
+    assert_eq!(fs.free_except("/work/1"), MAX - 7);
+    fs.closed.insert("/work/extra".into());
+    assert!(fs.write("/work/extra", b"z", MAX, false).is_err());
+    assert_eq!(fs.read("/work/0").unwrap(), b"changed");
+}
+#[test]
+fn instructions_stop_at_the_total_not_the_quantum() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    vm.timer = Some(&c);
+    vm.schedule();
+    for _ in 1..10_000_000 {
+        vm.tick().unwrap();
+    }
+    assert_eq!(vm.left, 1);
+    vm.tick().unwrap();
+    assert_eq!(vm.left, 0);
+    assert!(vm.tick().is_err());
+    assert_eq!(vm.left, 0);
+    assert_eq!(c.turns.get(), 10_000_000 / 65536);
+}
+
+#[test]
+fn mutation_and_iterator_bindings_are_shared_with_the_caller() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def visit(source, out):
+    while True:
+        for x in source:
+            source = []
+            out.append(x)
+        return out
+x = []
+y = visit('αβ', x)
+print(x, x is y)
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        "['α', 'β'] True\n".as_bytes(),
+        "{:?}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+#[test]
+fn mutation_before_an_exception_survives_but_effects_never_restart() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def act(dest, seq):
+    while True:
+        for n in seq:
+            dest[n]=10//n
+        break
+x={}
+try:
+    act(x,[5,0,2])
+except ZeroDivisionError:
+    print(x[5], len(x))
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"2 1\n",
+        "{:?}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+#[test]
+fn explicit_workspace_grant_is_not_a_stream_or_file_grant() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    c.quota.set(Some(400000));
+    let r = run(
+        &c,
+        "open('a','wb').write(b'x'*400000)\nopen('b','wb').write(b'x')",
+        &|| false,
+    );
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.starts_with(b"MemoryError"));
+    assert!(r.writes.is_empty());
+    c.quota.set(Some(2 * WORKSPACE_BYTES));
+    let r = run(&c, "open('a','wb').write(b'x'*2097153)", &|| false);
+    assert_eq!(r.status, 1);
+    let r = run(&c, "print('z'*2097152)", &|| false);
+    assert_eq!(r.status, 1);
+    let r = run(
+        &c,
+        "for n in range(17):\n with open(str(n), 'wb') as f:\n  f.write(b'y'*1048576)",
+        &|| false,
+    );
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.starts_with(b"MemoryError"));
+    assert!(r.writes.is_empty());
+}
+#[test]
+fn register_loop_interrupt_and_total_are_terminal() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = "i=0\nwhile True:\n for x in range(3):\n  i+=x";
+    let r = run(&c, code, &|| c.turns.get() >= 2);
+    assert_eq!(r.status, 130);
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stderr, b"TimeoutError: instruction limit\n");
+    assert_eq!(c.turns.get(), 2 + 10_000_000 / 65536);
+}
+
+#[test]
+fn moving_closed_outputs_keeps_only_the_last_version() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    c.quota.set(Some(2_700_000));
+    let code = format!(
+        "{MANY}import os\nos.rename('0','new')\nos.replace('1','new')\nopen('new','wb').write(b't')\nprint(open('new','rb').read())"
+    );
+    let r = run(&c, &code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"b't'\n",
+        "{:?}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    let pending = c.sink.files.borrow();
+    assert_eq!(pending.len() + r.writes.len(), 5);
+    assert!(!pending.contains_key("/work/0") && !pending.contains_key("/work/1"));
+    assert!(r.removes.is_empty());
+    assert_eq!(r.writes["/work/new"].data, b"t");
+}
+#[test]
+fn mixed_changes_and_interruption_cannot_publish_an_inline_suffix() {
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(&c, &format!("{MANY}import os\nos.mkdir('dir')"), &|| false);
+    assert_ne!(r.status, 0);
+    assert!(r.writes.is_empty() && r.mkdirs.is_empty());
+    // The owner discards the pending set on nonzero status.
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(
+        &c,
+        &format!("{MANY}while True:\n for i in range(10):\n  pass"),
+        &|| c.turns.get() > 0,
+    );
+    assert_eq!(r.status, 130);
+    assert!(r.writes.is_empty() && !c.sink.files.borrow().is_empty());
+}
+#[test]
+fn closing_over_a_sequence_does_not_turn_a_generator_into_a_list() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def f(items):
+    while True:
+        for x in items:
+            steps=(8//n for n in x)
+            return next(steps)
+print(f([[2,0]]))
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"4\n", "{:?}", String::from_utf8_lossy(&r.stderr));
+}
+
+#[test]
+fn overflowing_a_word_keeps_the_python_integer_and_hash_key() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def large(xs):
+    m={}
+    while True:
+        for x in xs:
+            n=x*x
+            m[n]=n//7
+        return (m[70000*70000], -n % 11, abs(-n))
+print(large([3,70000]))
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"(700000000, 6, 4900000000)\n",
+        "{:?}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn scope_changes_are_visible_across_compiled_calls_and_empty_iterations() {
+    let c = Clock::default();
+    c.end.set(Some(30_000_000_000));
+    let r = run(
+        &c,
+        r#"
+counter = 0
+def current():
+    return counter
+while counter < 3:
+    for _ in range(1):
+        counter += 1
+        print(current())
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"1\n2\n3\n");
+    let r = run(
+        &c,
+        r#"
+def last(xs):
+    while True:
+        for x in xs:
+            pass
+        return x
+print(last([]))
+"#,
+        &|| false,
+    );
+    assert!(r.stderr.starts_with(b"NameError") || r.stderr.starts_with(b"UnboundLocalError"));
 }

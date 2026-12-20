@@ -81,6 +81,40 @@ fn mode(v: &V) -> R<u16> {
 }
 
 impl Fs {
+    fn rename(&mut self, p: &str, to: &str) -> R<()> {
+        self.access(p, false, true, false)?;
+        if p == to {
+            return Ok(());
+        }
+        self.access(to, false, true, true)?;
+        if self.dirs[parent(p)] & 0o300 != 0o300 || self.dirs[parent(to)] & 0o300 != 0o300 {
+            return Err("PermissionError: rename".into());
+        }
+        if self.deleted_dirs.contains_key(to) {
+            return Err("NotImplementedError: replace directory with file".into());
+        }
+        // Do not allocate or charge a temporary second copy. Complete all
+        // fallible reads and withdrawals before changing either binding.
+        let existed = self.is_file(to);
+        self.restore(p)?;
+        self.withdraw(to)?;
+        let file = self
+            .files
+            .remove(p)
+            .ok_or("OSError: missing rename source")?;
+        self.dirty.remove(p);
+        if !self.created.remove(p) {
+            self.removed.insert(p.into());
+        }
+        if !self.removed.remove(to) && !existed {
+            self.created.insert(to.into());
+        }
+        self.files.insert(to.into(), file);
+        self.closed.remove(p);
+        self.closed.insert(to.into());
+        self.dirty.insert(to.into());
+        Ok(())
+    }
     fn unlink(&mut self, p: &str, dir: bool) -> R<()> {
         if p == "/" || child(&self.cwd, p).is_some() {
             return Err("PermissionError: active directory".into());
@@ -242,6 +276,23 @@ impl Vm<'_> {
             return Err("NotImplementedError: removing an open file".into());
         }
         match n {
+            "os.rename" | "os.replace" if a.len() == 2 && kw.is_empty() => {
+                let dest = self.fs.path(a[1].filename()?)?;
+                if self.arena.iter().any(|o| match o {
+                    Object::File {
+                        path,
+                        closed: false,
+                        ..
+                    } => path == &p || path == &dest,
+                    Object::Database(Some(db)) => {
+                        db.path.as_ref().is_some_and(|s| s == &p || s == &dest)
+                    }
+                    _ => false,
+                }) {
+                    return Err("NotImplementedError: moving an open file".into());
+                }
+                self.fs.rename(&p, &dest)?
+            }
             "os.remove" | "os.unlink" | "os.rmdir" if a.len() == 1 && kw.is_empty() => {
                 self.fs.unlink(&p, n == "os.rmdir")?
             }

@@ -9,17 +9,40 @@ impl Fs {
             && self.removed.is_empty()
             && self.dirty.is_subset(&self.created)
     }
+    // A file has one current version, resident or staged. Replacing it
+    // never needs a second file's worth of logical capacity.
+    pub(super) fn free_except(&self, path: &str) -> usize {
+        let resident: usize = self
+            .files
+            .iter()
+            .filter(|(p, _)| p.as_str() != path)
+            .map(|(_, (_, b))| b.len())
+            .sum();
+        let staged: usize = self
+            .staged
+            .iter()
+            .filter(|(p, _)| p.as_str() != path)
+            .map(|(_, (_, b))| b.size() as usize)
+            .sum();
+        self.workspace
+            .unwrap_or(MAX)
+            .saturating_sub(resident + staged)
+    }
+    pub(super) fn space_for(&self, path: &str) -> usize {
+        self.free_except(path).min(self.resident_space(path))
+    }
     pub(super) fn reserve_file(&mut self, path: &str, n: usize) -> R<()> {
         limited(n, MAX)?;
-        if n <= self.space_for(path) {
-            return Ok(());
+        if n > self.free_except(path) {
+            // A workspace transaction may not leak a prefix of its output.
+            if self.workspace.is_some() {
+                self.failed = true;
+            }
+            return Err("MemoryError: workspace limit".into());
         }
-        if !self.can_stage() {
-            return Err("MemoryError: native allocation limit".into());
-        }
-        while n > self.space_for(path) {
-            let Some(sink) = &self.output else {
-                return limited(n, self.space_for(path));
+        while n > self.resident_space(path) {
+            let Some(sink) = self.output.as_ref().filter(|_| self.can_stage()) else {
+                return Err("MemoryError: native allocation limit".into());
             };
             let Some(p) = self.closed.iter().find(|s| s.as_str() != path).cloned() else {
                 return Err("MemoryError: native allocation limit".into());

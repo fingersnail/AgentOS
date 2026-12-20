@@ -25,6 +25,10 @@ pub(super) struct Boundary {
 }
 
 impl Recycler {
+    pub(super) fn replace_charge(&mut self, id: usize, charge: usize) -> usize {
+        core::mem::replace(&mut self.charges[id], charge)
+    }
+
     pub(super) fn boundary(&self) -> Boundary {
         Boundary {
             prefix: self.charges.len(),
