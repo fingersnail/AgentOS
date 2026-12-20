@@ -57,6 +57,7 @@ struct Desk {
     toolbox: Option<Arc<dyn Builtins>>,
     streams: Option<Arc<dyn iface_stream::ProgramStreams>>,
     file_metadata: Option<Arc<dyn iface_harness::FileMetadata>>,
+    workspace_capacity: Option<u64>,
     workspace_quota: Option<u64>,
     trace_enabled: bool,
     audit_tools: bool,
@@ -292,12 +293,11 @@ fn mount_desk(
     let has_tools = crate::has_toolbox(boot.as_ref());
     let config = r.require::<Arc<dyn iface_platform::BootConfig>>();
     let trace_enabled = config.get("GATEWAY_TRACE") == Some("1");
+    let workspace_capacity = r.get::<Arc<dyn iface_platform::MemoryAccounting>>()
+        .and_then(|memory| memory.capacity_bytes());
     let desk = Arc::new(Desk {
-        workspace_quota: model_harness::cli::workspace_quota(
-            r.get::<Arc<dyn iface_platform::MemoryAccounting>>()
-                .and_then(|memory| memory.capacity_bytes()),
-            has_tools,
-        ),
+        workspace_capacity,
+        workspace_quota: model_harness::cli::workspace_quota(workspace_capacity, has_tools),
         route_writers: core::array::from_fn(|_| Default::default()),
         route_wait: Arc::clone(r.require()),
         trace_enabled,

@@ -24,6 +24,15 @@ impl iface_harness::FileMetadata for Platform {
         region.length
     }
 }
+impl iface_platform::MemoryAccounting for Platform {
+    fn snapshot(&self) -> iface_platform::MemoryUsage {
+        iface_platform::MemoryUsage {
+            kernel_image_bytes: 0, heap_allocated_bytes: 0, heap_reserved_bytes: 0,
+            frame_bytes: 0, used_bytes: 0,
+        }
+    }
+    fn capacity_bytes(&self) -> Option<u64> { Some(64 << 20) }
+}
 impl Clock for Platform {
     fn now_ns(&self) -> u64 {
         self.0.fetch_add(1, Ordering::Relaxed)
@@ -103,6 +112,7 @@ impl Fixture {
         let mut r = Registry::default();
         let platform = Arc::new(Platform::default());
         r.provide::<Arc<dyn Clock>>(platform.clone());
+        r.provide::<Arc<dyn iface_platform::MemoryAccounting>>(platform.clone());
         r.provide::<Arc<dyn Entropy>>(platform.clone());
         r.provide::<Arc<dyn BootFiles>>(platform.clone());
         r.provide::<Arc<dyn BootConfig>>(Arc::new(config));
@@ -1284,4 +1294,33 @@ fn public_readers_observe_uncommitted_forks_and_watches() {
     drop(trial);
     assert_eq!(desk.events.subscriptions(&worker.agent), watches);
     assert_eq!(desk.objects.list(&parent.kind).unwrap(), before);
+}
+
+#[test]
+fn native_workspace_reserves_only_the_uploaded_immutable_inputs_separately() {
+    use iface_display::{EntryKind, UploadedFile};
+    if !model_harness::cli::NATIVE_TOOLS { return; }
+    let f = Fixture::new();
+    let desk = &f.desk;
+    let file = |path: &str, mode| UploadedFile {
+        path: path.into(),
+        kind: EntryKind::File,
+        mode: Some(mode),
+        bytes: b"input".to_vec(),
+    };
+    let message = desk.records.message_with_files(
+        &desk.chat, "files", vec![file("work/a", 0o440), file("work/b", 0o640)],
+    ).unwrap();
+    let (_, trial) = f.trial(&message);
+    let view = &trial.view;
+    let writer = &message;
+    let limit = desk.workspace_quota.unwrap();
+    desk.env.chmod(view, "/work/b", 0o440).unwrap();
+    desk.env.reserve_local_output(view, writer, "/tmp/r", limit - 5).unwrap();
+    assert!(desk.env.reserve_local_output(view, writer, "/work/extra", 1).is_err());
+    assert!(desk.env.chmod(view, "/work/a", 0o640).is_err());
+    desk.env.cancel_local_outputs(view, writer, None);
+    desk.env.chmod(view, "/work/a", 0o640).unwrap();
+    desk.env.reserve_local_output(view, writer, "/tmp/r", limit - 10).unwrap();
+    assert!(desk.env.reserve_local_output(view, writer, "/work/extra", 1).is_err());
 }

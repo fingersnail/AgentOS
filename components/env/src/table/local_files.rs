@@ -41,6 +41,21 @@ impl OpenFile {
     }
 }
 
+/// A private descriptor is the identity of one admitted input. Its last
+/// strong reference here protects raw region writes as well as file writes.
+/// Promotion drops the protection for all names and is never reversed.
+struct Workspace {
+    writable: u64,
+    capacity: u64,
+    inputs: BTreeMap<ObjectId, Arc<()>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Usage {
+    writable: u64,
+    total: u64,
+}
+
 #[derive(Default)]
 pub(super) struct LocalFiles {
     shared: BTreeMap<Window, Arc<AtomicU64>>,
@@ -52,7 +67,8 @@ pub(super) struct LocalFiles {
     next: u64,
     handles: BTreeMap<LocalFileId, OpenFile>,
     open_windows: BTreeMap<Window, LocalFileId>,
-    pub(super) charged: Option<u64>,
+    workspace: Option<Workspace>,
+    pub(super) charged: Option<Usage>,
     // Private producers share the EOF reservation counter with live handles.
     // These names are never part of a lookup, a fork or a snapshot.
     outputs: BTreeMap<ObjectId, BTreeMap<String, u64>>,
@@ -254,7 +270,117 @@ impl BindingTable {
             .collect()
     }
 
-    fn charged_file_bytes(&mut self) -> Result<u64, Error> {
+    pub(crate) fn grant_workspace(
+        &mut self,
+        writable: u64,
+        capacity: u64,
+        grants: &[(Slot, Region)],
+    ) -> Result<BTreeMap<ObjectId, alloc::sync::Weak<()>>, EnvironmentError> {
+        if self.trial_copies.is_none() || self.files.workspace.is_some()
+            || !self.files.handles.is_empty() || !self.files.outputs.is_empty()
+            || self.has_pending() || !self.local_dirs.contains_key("/")
+        {
+            return Err(EnvironmentError::Busy);
+        }
+        let mut inputs = BTreeMap::new();
+        for (slot, region) in grants {
+            let binding = self.resolve(*slot)?;
+            if binding.path.is_none() || self.region(*slot)? != region
+                || region.offset != 0 || self.files.eofs.contains_key(&key(region))
+                || inputs.insert(region.object.clone(), Arc::new(())).is_some()
+            {
+                return Err(EnvironmentError::TypeMismatch);
+            }
+        }
+        for binding in self.file_view() {
+            if let Target::Region(r) = &binding.target
+                && inputs.contains_key(&r.object)
+                && self.modes.get(binding.path.as_deref().unwrap()).is_none_or(|m| m & 0o222 != 0)
+            {
+                return Err(EnvironmentError::TypeMismatch);
+            }
+        }
+        let guards = inputs.iter().map(|(id, token)| (id.clone(), Arc::downgrade(token))).collect();
+        let writable = writable.min(self.local_dirs["/"].quota_bytes.unwrap_or(u64::MAX));
+        self.files.workspace = Some(Workspace { writable, capacity, inputs });
+        self.files.charged = None;
+        if let Err(error) = self.check_usage(None, 0, 0) {
+            self.files.workspace = None;
+            self.files.charged = None;
+            return Err(error);
+        }
+        Ok(guards)
+    }
+
+    pub(super) fn workspace_limit(&self) -> Option<u64> {
+        self.files.workspace.as_ref().map(|w| w.writable)
+    }
+
+    pub(super) fn input_backing(&self, object: &ObjectId) -> bool {
+        self.files.workspace.as_ref().is_some_and(|w| w.inputs.contains_key(object))
+    }
+
+    /// Raw named binds and standalone backing replacement do not carry an
+    /// EOF reservation. Count the new window before making it visible. An old
+    /// alias or live descriptor continues to retain the replaced bytes.
+    pub(crate) fn check_window(
+        &mut self, slot: Slot, next: &Region,
+    ) -> Result<(), EnvironmentError> {
+        if self.files.workspace.is_none() { return Ok(()); }
+        let state = self.state(slot)?;
+        let binding = &state.entry.binding;
+        let path = self.native_path(binding).or_else(|| {
+            state.queued.and_then(|i| self.pending[i].removed_path.as_ref().map(|p| p.0.as_str()))
+        });
+        let Some(path) = path else { return Ok(()) };
+        let limit = self.local_ceiling(path);
+        let mut window = next.clone();
+        if let Some(id) = self.effective_object(&next.object) {
+            window.object = id.clone();
+        }
+        let retained = |r: &Region| self.files.open_windows.contains_key(&key(r))
+            || self.file_view().any(|b| b.slot != slot && matches!(&b.target, Target::Region(t) if t == r));
+        if retained(&window) { return Ok(()); }
+        let release = match &binding.target {
+            Target::Region(old) if state.entry.present && binding.path.is_some()
+                && !self.input_backing(&old.object) && !retained(old) =>
+                self.files.eofs.get(&key(old)).copied().unwrap_or(old.length),
+            _ => 0,
+        };
+        let len = self.files.eofs.get(&key(&window)).copied().unwrap_or(window.length);
+        if len > release {
+            let total = self.files.reserved.checked_add(len - release).ok_or(EnvironmentError::Exhausted)?;
+            self.check_usage(limit, total, 0)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn promote_input(&mut self, limit: Option<u64>, region: &Region) -> Result<(), EnvironmentError> {
+        // No host growth: the full original window moves into the
+        // writable sum under the same lock as chmod and all reservations.
+        self.check_usage(limit, self.files.reserved, region.length)?;
+        self.files.workspace.as_mut().unwrap().inputs.remove(&region.object);
+        self.files.charged = None;
+        Ok(())
+    }
+
+    fn check_usage(
+        &mut self, limit: Option<u64>, reserved: u64, promoted: u64,
+    ) -> Result<(), EnvironmentError> {
+        let used = self.charged_file_bytes()?;
+        let writable = used.writable.checked_add(reserved)
+            .and_then(|n| n.checked_add(promoted)).ok_or(EnvironmentError::Exhausted)?;
+        if limit.is_some_and(|n| writable > n)
+            || self.files.workspace.as_ref().is_some_and(|w| {
+                writable > w.writable || used.total.checked_add(reserved).is_none_or(|n| n > w.capacity)
+            })
+        {
+            return Err(EnvironmentError::Exhausted);
+        }
+        Ok(())
+    }
+
+    fn charged_file_bytes(&mut self) -> Result<Usage, EnvironmentError> {
         if let Some(used) = self.files.charged {
             return Ok(used);
         }
@@ -263,9 +389,8 @@ impl BindingTable {
         let mut files = BTreeMap::new();
         for binding in self.file_view() {
             if let Target::Region(r) = &binding.target
-                && self
-                    .local_policy(binding.path.as_deref().unwrap())
-                    .is_some()
+                && (self.files.workspace.is_some()
+                    || self.local_policy(binding.path.as_deref().unwrap()).is_some())
             {
                 let k = key(r);
                 let len = self.files.eofs.get(&k).copied().unwrap_or(r.length);
@@ -275,12 +400,29 @@ impl BindingTable {
         for opened in self.files.handles.values() {
             files.insert(key(&opened.region), opened.eof);
         }
-        let used = files
-            .values()
-            .try_fold(0u64, |n, len| n.checked_add(*len))
-            .ok_or_else(exhausted)?;
+        let mut used = Usage::default();
+        for ((object, _, _), len) in files {
+            used.total = used.total.checked_add(len).ok_or(EnvironmentError::Exhausted)?;
+            if !self.input_backing(&object) {
+                used.writable += len;
+            }
+        }
         self.files.charged = Some(used);
         Ok(used)
+    }
+
+    // Policy changes and moves are rare. Tighten live descriptions here
+    // instead of rescanning every alias during each ordinary write.
+    pub(super) fn tighten_open_limits(&mut self) {
+        if self.files.workspace.is_none() || self.files.handles.is_empty() { return; }
+        let limits: Vec<_> = self.file_view().filter_map(|b| {
+            let Target::Region(r) = &b.target else { return None };
+            Some((self.open_file_identity(r)?, self.local_ceiling(b.path.as_deref()?)?))
+        }).collect();
+        for (id, limit) in limits {
+            let file = self.files.handles.get_mut(&id).unwrap();
+            file.quota = Some(limit.min(file.quota.unwrap_or(u64::MAX)));
+        }
     }
 
     pub(crate) fn open_local(
@@ -292,9 +434,9 @@ impl BindingTable {
         if b.target != Target::Region(expected.clone()) {
             return Err(Error::Busy);
         }
-        let Some(policy) = b.path.as_deref().and_then(|p| self.local_policy(p)) else {
-            return Ok(None);
-        };
+        let Some(path) = b.path.as_deref() else { return Ok(None) };
+        let Some(policy) = self.local_policy(path) else { return Ok(None) };
+        let quota = policy.quota_bytes.or_else(|| self.local_ceiling(path));
         let k = key(expected);
         let id = if let Some(&id) = self.files.open_windows.get(&k) {
             let f = self.files.handles.get_mut(&id).unwrap();
@@ -312,7 +454,7 @@ impl BindingTable {
                     slot,
                     eof,
                     references: 1,
-                    quota: policy.quota_bytes,
+                    quota,
                     reservation: None,
                 },
             );
@@ -343,9 +485,7 @@ impl BindingTable {
     ) -> Result<(), Error> {
         let limit = self.check_new_output(path)?;
         let reserved = self.files.reserved.checked_add(bytes).ok_or_else(exhausted)?;
-        if self.charged_file_bytes()?.checked_add(reserved).is_none_or(|n| n > limit) {
-            return Err(exhausted());
-        }
+        self.check_usage(Some(limit), reserved, 0).map_err(Error::Environment)?;
         let names = self.files.outputs.entry(writer.clone()).or_default();
         if names.contains_key(path) {
             return Err(Error::Busy);
@@ -377,16 +517,15 @@ impl BindingTable {
         }
         // Directory permissions, policy, free space and names can all change
         // while the producer runs. Check the full set under one table lock.
-        let total = self.charged_file_bytes()?.checked_add(self.files.reserved).ok_or_else(exhausted)?;
+        let mut limit = u64::MAX;
         let mut nodes = self.nodes.clone();
         let mut unique = BTreeSet::new();
         let mut entries = Vec::with_capacity(files.len());
         for (path, (mode, region)) in files {
-            if total > self.check_new_output(path)? {
-                return Err(exhausted());
-            }
+            limit = limit.min(self.check_new_output(path)?);
             let name = format!("linux.local.{}", region.object);
             if self.lookup_name(&name).is_some() || !unique.insert(&region.object)
+                || self.input_backing(&region.object)
                 || region.object.kind == iface_environment::TOOL_VOLUME_FILE_KIND
                 || self.trial_copies.as_ref().is_some_and(|copies| copies.contains_key(&region.object))
             {
@@ -396,6 +535,7 @@ impl BindingTable {
             let slot = Slot::try_from(self.slot_count() + entries.len()).map_err(|_| exhausted())?;
             entries.push((slot, name, path, *mode, region));
         }
+        self.check_usage(Some(limit), self.files.reserved, 0).map_err(Error::Environment)?;
         self.slots.try_reserve(entries.len()).map_err(|_| Error::Environment(EnvironmentError::OutOfMemory))?;
         let mut changes = Vec::with_capacity(entries.len());
         if stopped() { return Err(Error::Busy); }
@@ -418,6 +558,9 @@ impl BindingTable {
         eof: u64,
     ) -> Result<(), Error> {
         let file = self.files.handles.get(&id).ok_or(Error::Missing)?;
+        if self.input_backing(&file.region.object) {
+            return Err(Error::PermissionDenied);
+        }
         if file.reservation.as_ref().is_some_and(|(w, _)| w != writer) {
             return Err(Error::Busy);
         }
@@ -425,14 +568,8 @@ impl BindingTable {
         let reserved = (self.files.reserved - file.reserved())
             .checked_add(needed)
             .ok_or_else(exhausted)?;
-        if needed > file.reserved()
-            && let Some(limit) = file.quota
-            && self
-                .charged_file_bytes()?
-                .checked_add(reserved)
-                .is_none_or(|bytes| bytes > limit)
-        {
-            return Err(exhausted());
+        if needed > file.reserved() && (file.quota.is_some() || self.files.workspace.is_some()) {
+            self.check_usage(file.quota, reserved, 0).map_err(Error::Environment)?;
         }
         self.files.reserved = reserved;
         self.files.handles.get_mut(&id).unwrap().reservation = Some((writer.clone(), eof));
@@ -462,6 +599,7 @@ impl BindingTable {
         }
         let mut by_window = BTreeMap::new();
         let mut destinations = BTreeSet::new();
+        let mut growth_limit = None;
         for u in updates {
             let file = self.files.handles.get(&u.file).ok_or(Error::Missing)?;
             if file.region != u.expected
@@ -479,6 +617,12 @@ impl BindingTable {
                         || (u.backing.object == u.expected.object && u.expected.offset != 0)))
             {
                 return Err(Error::InvalidPath);
+            }
+            if u.eof > file.eof && let Some(limit) = file.quota {
+                growth_limit = Some(limit.min(growth_limit.unwrap_or(u64::MAX)));
+            }
+            if self.input_backing(&u.backing.object) {
+                return Err(Error::PermissionDenied);
             }
             let dest = key(&u.backing);
             if !destinations.insert(dest.clone())
@@ -499,6 +643,9 @@ impl BindingTable {
             {
                 return Err(Error::Busy);
             }
+        }
+        if self.files.workspace.is_some() && growth_limit.is_some() {
+            self.check_usage(growth_limit, self.files.reserved, 0).map_err(Error::Environment)?;
         }
         let mut changes = Vec::new();
         // Select every still-linked alias of the expected backing before editing any slot.

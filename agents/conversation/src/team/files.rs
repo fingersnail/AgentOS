@@ -443,7 +443,7 @@ impl Desk {
             .fork(&worker.environment, ForkMode::TrialCopyOnWrite)
             .map_err(err)?;
         let trial = CandidateTrial::new(self, view);
-        self.attach_files(&trial.view, &attachments)?;
+        let inputs = self.attach_files(&trial.view, &attachments)?;
         // A toolbox-free native worker still has a private HOME and TMPDIR.
         // Create it once per assignment, after attaching the input tree.
         // Never replace an existing directory, file or its permissions.
@@ -461,6 +461,9 @@ impl Desk {
                     quota_bytes: self.workspace_quota,
                 })).map_err(err)?;
             }
+            if let (Some(limit), Some(capacity)) = (self.workspace_quota, self.workspace_capacity) {
+                self.env.grant_workspace(&trial.view, limit, capacity, &inputs).map_err(err)?;
+            }
         }
         trial.watch_missing(self.trace_enabled, |view, delivery| {
             self.subscribe(
@@ -472,9 +475,12 @@ impl Desk {
         })
     }
 
-    fn attach_files(&self, view: &ObjectId, attachments: &[MessageFile]) -> Result<(), String> {
+    fn attach_files(
+        &self, view: &ObjectId, attachments: &[MessageFile],
+    ) -> Result<Vec<(iface_environment::Slot, ObjectVersion)>, String> {
+        let mut inputs = Vec::new();
         if attachments.is_empty() {
-            return Ok(());
+            return Ok(inputs);
         }
         let files: BTreeSet<_> = attachments
             .iter()
@@ -583,6 +589,11 @@ impl Desk {
             self.env
                 .bind(view, file_slot, Target::Region(region.clone()))
                 .map_err(err)?;
+            // Only revisions supplied by this message can be input grants.
+            // A missing mode retains normal writable attachment semantics.
+            if file.mode.is_some_and(|mode| mode & 0o222 == 0) {
+                inputs.push((file_slot, revision.clone()));
+            }
             // Keep a pre-existing file slot visible to its other callers. Both names refer
             // to the same writable bytes in this handoff, including writes made by Linux.
             if self.env.find(view, &name).ok() != Some(file_slot) {
@@ -603,7 +614,7 @@ impl Desk {
                     .map_err(err)?;
             }
         }
-        Ok(())
+        Ok(inputs)
     }
 
     pub(super) fn attachment_name(

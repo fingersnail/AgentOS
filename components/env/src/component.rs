@@ -109,6 +109,9 @@ pub struct EnvironmentState {
     // A lazy load can outlive a completed delete, including its reservation.
     table_delete_epoch: u64,
     pub(crate) regions: crate::cache::RegionCache,
+    // Resolved-region writes and page leases do not carry a path or an
+    // environment. Only the live workspace owns the corresponding guards.
+    pub(crate) input_guards: BTreeMap<ObjectId, Weak<()>>,
     pub(crate) sources: BTreeMap<ObjectId, (u64, Arc<[VersionHandle]>)>,
     pub(crate) saved_bindings: BTreeMap<ObjectId, crate::provider::SavedHead>,
     pub(crate) prototype: Option<(Arc<crate::table::BuiltinSlots>, ObjectData)>,
@@ -122,6 +125,12 @@ pub struct EnvironmentState {
     last_checked_request: Option<ObjectId>,
     requests_since_sweep: usize,
     stream_calls: Option<Arc<dyn iface_environment::StreamCalls>>,
+}
+
+impl EnvironmentState {
+    pub(crate) fn sealed_input(&self, id: &ObjectId) -> bool {
+        self.input_guards.get(id).is_some_and(|guard| guard.strong_count() != 0)
+    }
 }
 
 fn default_subscription(env: &ObjectId) -> ObjectId {
@@ -778,6 +787,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
         let mut apply = |table: &mut BindingTable, effects: &mut Effects, target, doc, fresh: Option<&ObjectId>| {
             let fills_open = !matches!(target, Target::Open(_))
                 && table.resolve(slot).ok().is_none_or(|b| matches!(b.target, Target::Open(_)));
+            if let Target::Region(region) = &target {
+                table.check_window(slot, region)?;
+            }
             let (change, used) = table.bind_prepared(slot, target, fresh, doc, fill_only)?;
             if let Some(change) = change {
                 if fills_open && let Some(init) = initialize
@@ -1125,6 +1137,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
         next: Region,
     ) -> Result<(), iface_environment::FilePathError> {
         self.with_table(env, |table, effects| {
+            table.check_window(slot, &next)?;
             match table.publish_local_backing(slot, expected, next) {
                 Ok(Some(change)) => self.applied(effects, table, env, change)?,
                 Ok(None) => (),
@@ -1560,6 +1573,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> EnvironmentComponent<L
             .into_iter()
             .map(|(id, index, write)| {
                 let mut pin = self.mapping_pin(&id)?;
+                if write && !pin.write {
+                    return Err(EnvironmentError::Busy);
+                }
                 pin.write = write;
                 Ok((pin, index))
             })
@@ -2183,6 +2199,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
     fn capture_writable_region(&self, env: &ObjectId, region: &Region, mapped_epoch: Option<u64>) -> Result<Region, EnvironmentError> {
         let mut result = region.clone();
         self.capture_regions(env, core::iter::once(&mut result), mapped_epoch)?;
+        if result.object.kind == region::TRIAL_REGION_KIND && self.state.with(|s| s.sealed_input(&result.object)) {
+            return Err(EnvironmentError::Busy);
+        }
         Ok(result)
     }
     fn describe_binding(
@@ -2438,10 +2457,14 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
             }
         };
         let mut source = target.clone();
+        let mut write = true;
         let mut _descriptor = None;
         let mut seen = BTreeSet::new();
         while source.id.kind == region::TRIAL_REGION_KIND {
-            if source == target && self.state.with(|s| s.regions.direct(id, target.version)) {
+            if source == target && self.state.with(|s| {
+                write = !s.sealed_input(id);
+                s.regions.direct(id, target.version)
+            }) {
                 break;
             }
             if !seen.insert((source.id.clone(), source.version)) {
@@ -2459,11 +2482,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
             }
             source = next;
         }
-        Ok(BytePin {
-            target,
-            source,
-            write: true,
-        })
+        Ok(BytePin { target, source, write })
     }
     fn finish_tool_volume_mount(&self, env: &ObjectId) -> Result<(), EnvironmentError> {
         self.with_table(env, |table, _| {
@@ -2576,7 +2595,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
                 FileEntry::Directory => crate::table::DIRECTORY,
                 FileEntry::File(b) => {
                     if let Target::Region(region) = &b.target {
-                        t.chmod_file(path, region, mode);
+                        t.chmod_file(path, region, mode)?;
                         if let Some(now) = self.file_now() { t.stamp_entry(path, now, false); }
                         return Ok(());
                     }
@@ -2615,6 +2634,37 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
             if let Some(now) = self.file_now() { t.stamp_created(path, now); }
             Ok(())
         })
+    }
+    fn grant_workspace(
+        &self,
+        env: &ObjectId,
+        writable: u64,
+        capacity: u64,
+        inputs: &[(Slot, ObjectVersion)],
+    ) -> Result<(), EnvironmentError> {
+        // The owner calls this before exposing the private view. Check the
+        // immutable descriptor chain without holding a table lock or reading
+        // file bodies, then revalidate every live slot together.
+        let grants = self.with_table(env, |table, _| {
+            inputs.iter().map(|(slot, _)| Ok((*slot, table.region(*slot)?.clone())))
+                .collect::<Result<Vec<_>, EnvironmentError>>()
+        })?;
+        for ((_, r), (_, revision)) in grants.iter().zip(inputs) {
+            if r.object.kind != region::TRIAL_REGION_KIND {
+                return Err(EnvironmentError::TypeMismatch);
+            }
+            let pin = self.mapping_pin(&r.object)?;
+            if !pin.write || pin.source != *revision || pin.source == pin.target {
+                return Err(EnvironmentError::TypeMismatch);
+            }
+        }
+        let guards = self.with_table(env, |table, _| {
+            table.grant_workspace(writable, capacity, &grants)
+        })?;
+        if !guards.is_empty() {
+            self.state.with(|s| s.input_guards.extend(guards));
+        }
+        Ok(())
     }
     fn set_local_directory(
         &self,
@@ -2899,6 +2949,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
         offset: u64,
         src: &[u8],
     ) -> Result<(), EnvironmentError> {
+        if region.object.kind == region::TRIAL_REGION_KIND && self.state.with(|s| s.sealed_input(&region.object)) {
+            return Err(EnvironmentError::Busy);
+        }
         region::write_region(self.services.objects.as_ref(), region, offset, src)
     }
     fn read_region(

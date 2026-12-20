@@ -271,7 +271,8 @@ pub enum FilePathError {
 }
 
 /// Creation policy inherited by descendants of a declared directory. The quota
-/// bounds the sum of local file bytes in the environment.
+/// bounds the sum of charged local file bytes in the environment. Only a
+/// trusted workspace grant can identify separately authorized input bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LocalDirectory {
     pub quota_bytes: Option<u64>,
@@ -1085,6 +1086,20 @@ pub trait Environments: Send + Sync {
         Err(EnvironmentError::Unknown)
     }
     fn mkdir(&self, _env: &ObjectId, _path: &str, _mode: u16) -> Result<(), EnvironmentError> {
+        Err(EnvironmentError::Unknown)
+    }
+    /// Finish assembling an unpublished private trial, once. The workspace
+    /// owner supplies only its authorized, read-only (file slot, source
+    /// revision) pairs. A local copy or mode change cannot grant input credit.
+    /// The writable limit includes reservations. Capacity also covers inputs.
+    /// This live authority is not reconstructed from a saved file view.
+    fn grant_workspace(
+        &self,
+        _env: &ObjectId,
+        _writable: u64,
+        _capacity: u64,
+        _inputs: &[(Slot, ObjectVersion)],
+    ) -> Result<(), EnvironmentError> {
         Err(EnvironmentError::Unknown)
     }
     /// Set a declaration on an existing directory. Removal takes effect at the

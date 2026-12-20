@@ -391,6 +391,7 @@ impl BindingTable {
             self.claim_file_name(&new);
             self.modes.insert(new, mode);
         }
+        self.tighten_open_limits();
         Ok(())
     }
 }
@@ -406,8 +407,21 @@ impl BindingTable {
             .last()
     }
 
+    pub(super) fn local_ceiling(&self, path: &str) -> Option<u64> {
+        let limit = self.workspace_limit()?;
+        Some(path_ancestors(path).chain(core::iter::once(path))
+            .filter_map(|p| self.local_dirs.get(p)?.quota_bytes)
+            .fold(limit, u64::min))
+    }
+
     pub(crate) fn local_policy(&self, path: &str) -> Option<LocalDirectory> {
-        self.local_dirs.get(self.local_root(path)?).copied()
+        let mut policy = *self.local_dirs.get(self.local_root(path)?)?;
+        // A smaller ancestor remains binding. No explicit output capability
+        // is inferred for a declaration which does not have one.
+        if policy.quota_bytes.is_some() && let Some(limit) = self.local_ceiling(path) {
+            policy.quota_bytes = Some(limit);
+        }
+        Some(policy)
     }
 
     pub(crate) fn link_local(
@@ -458,19 +472,27 @@ impl BindingTable {
         Ok((LocalLink::Linked, change))
     }
 
-    pub(crate) fn chmod_file(&mut self, path: &str, region: &Region, mode: u16) {
+    pub(crate) fn chmod_file(
+        &mut self, path: &str, region: &Region, mode: u16,
+    ) -> Result<(), iface_environment::EnvironmentError> {
         if let Some(root) = self.local_root(path) {
             let aliases: Vec<_> = self.file_view().filter_map(|b| {
                 let name = b.path.as_deref()?;
                 (matches!(&b.target, Target::Region(r) if r == region)
-                    && self.local_root(name) == Some(root)).then(|| String::from(name))
+                    && (self.workspace_limit().is_some() || self.local_root(name) == Some(root)))
+                    .then(|| String::from(name))
             }).collect();
+            if mode & 0o222 != 0 && self.input_backing(&region.object) {
+                let limit = aliases.iter().filter_map(|p| self.local_ceiling(p)).min();
+                self.promote_input(limit, region)?;
+            }
             for name in aliases {
                 self.modes.insert(name, mode);
             }
         } else {
             self.modes.insert(path.into(), mode);
         }
+        Ok(())
     }
 
     pub(crate) fn set_local_dir(
@@ -494,7 +516,9 @@ impl BindingTable {
                 self.claim_file_name(path);
                 self.modes.entry(path.into()).or_insert(DIRECTORY | 0o755);
             }
+            self.tighten_open_limits();
         } else if self.local_dirs.contains_key(path) {
+            if path == "/" && self.workspace_limit().is_some() { return Err(Error::Busy); }
             self.pending_local_removals.insert(path.into());
         }
         Ok(())
@@ -512,6 +536,9 @@ impl BindingTable {
         }
         let path = binding.path.as_deref().ok_or(Error::Missing)?;
         if self.local_policy(path).is_none() {
+            return Err(Error::PermissionDenied);
+        }
+        if self.input_backing(&expected.object) || self.input_backing(&next.object) {
             return Err(Error::PermissionDenied);
         }
         if next.offset != 0 || next.length < expected.length {
@@ -584,6 +611,9 @@ impl BindingTable {
         }
         if mode > 0o777 || region.offset != 0 {
             return Err(Error::InvalidPath);
+        }
+        if self.input_backing(&region.object) {
+            return Err(Error::PermissionDenied);
         }
         let name = format!("linux.local.{}", region.object);
         if self.find(&name).is_ok() {

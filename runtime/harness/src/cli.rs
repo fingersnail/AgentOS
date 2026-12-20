@@ -32,8 +32,9 @@ mod readiness;
 const OUTPUT_CHUNK: usize = 32 * 1024;
 pub const NATIVE_TOOLS: bool = cfg!(feature = "native-tools");
 
-/// Bind the native limit once, before directories or open descriptions
-/// inherit it. A missing capacity never grants the output capability.
+/// Limit new workspace bytes, including pending output and promoted inputs.
+/// The grant also retains the original capacity for the combined footprint.
+/// A missing capacity never grants the output capability.
 pub fn workspace_quota(capacity: Option<u64>, has_toolbox: bool) -> Option<u64> {
     #[cfg(feature = "native-tools")]
     if !has_toolbox {

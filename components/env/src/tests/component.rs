@@ -2456,3 +2456,167 @@ fn first_capture_after_rebind_keeps_the_observed_volume_source() {
     f.env.read_region(&env, slot, 0, &mut current).unwrap();
     assert_eq!(current, [0]);
 }
+
+fn workspace_attachment(f: &Fixture, n: usize) -> (ObjectId, iface_environment::Slot, iface_object::ObjectVersion) {
+    use iface_environment::LocalDirectory;
+    let env = f.env.fork(&f.env.create().unwrap(), ForkMode::TrialCopyOnWrite).unwrap();
+    f.env.set_local_directory(&env, "/", Some(LocalDirectory { quota_bytes: Some(16) })).unwrap();
+    let id = f.object("bytes", n);
+    let revision = iface_object::ObjectVersion { version: f.objects.current_version(&id).unwrap(), id };
+    let source = Region::from_revision(f.objects.as_ref(), &revision, n as u64).unwrap();
+    let slot = f.env.declare(&env, "input", TargetKind::Region, Some("/in")).unwrap();
+    f.env.bind(&env, slot, Target::Region(source)).unwrap();
+    f.env.boundary(&env).unwrap();
+    f.env.chmod(&env, "/in", 0o444).unwrap();
+    (env, slot, revision)
+}
+
+#[test]
+fn workspace_inputs_require_revision_and_share_both_budgets() {
+    use iface_environment::{FilePathError, LocalDirectory};
+    let f = Fixture::new();
+    let (env, slot, rev) = workspace_attachment(&f, 23);
+    let writer = f.object("writer", 0);
+    let other = f.object("writer", 0);
+    let reserve = |n| f.env.reserve_local_output(&env, &writer, "/out", n);
+    let full = Err(FilePathError::Environment(EnvironmentError::Exhausted));
+    assert_eq!(reserve(1), full); // chmod alone grants nothing.
+    let mut wrong = rev.clone();
+    wrong.version += 1;
+    assert!(f.env.grant_workspace(&env, 16, 39, &[(slot, wrong)]).is_err());
+    assert_eq!(reserve(1), full);
+    f.env.grant_workspace(&env, 16, 39, &[(slot, rev)]).unwrap();
+    assert!(f.env.grant_workspace(&env, 50, 100, &[]).is_err());
+    let source = local_window(&f, &env, "/in");
+    assert!(!f.env.mapping_pin(&source.backing.object).unwrap().write);
+    assert!(f.env.reserve_local_eof(&env, source.id, &writer, 0).is_err());
+    assert!(f.env.write_region(&env, slot, 0, b"x").is_err());
+    assert!(f.env.write_resolved_region(&source.backing, 0, b"x").is_err());
+    assert!(f.env.bind(&env, slot, Target::Region(Region { length: 1, ..source.backing.clone() })).is_err());
+    assert!(f.env.create_local_file(&env, "/bad", 0o600, source.backing.clone()).is_err());
+    assert!(f.env.grow_local_file(&env, slot, &source.backing, 24).is_err());
+    assert_eq!(f.env.chmod(&env, "/in", 0o644), Err(EnvironmentError::Exhausted));
+    assert_eq!(f.env.file_mode(&env, "/in").unwrap(), Some(0o444));
+    f.env.mkdir(&env, "/sub", 0o700).unwrap();
+    f.env.set_local_directory(&env, "/sub", Some(LocalDirectory { quota_bytes: Some(100) })).unwrap();
+    let backing = Region { object: f.object("bytes", 4096), offset: 0, length: 4096 };
+    f.env.create_local_file(&env, "/sub/copy", 0o444, backing).unwrap();
+    let copy = local_window(&f, &env, "/sub/copy");
+    reserve(15).unwrap();
+    f.env.reserve_local_eof(&env, copy.id, &other, 1).unwrap();
+    assert_eq!(f.env.reserve_local_eof(&env, copy.id, &other, 2), full);
+    f.env.cancel_local_outputs(&env, &writer, None);
+    assert_eq!(f.env.reserve_local_eof(&env, copy.id, &other, 17), full);
+    publish_eof(&f, &env, &other, &copy, 16);
+    assert_eq!(reserve(1), full);
+    f.env.unlink_file(&env, "/sub/copy").unwrap();
+    assert_eq!(reserve(1), full);
+    f.env.close_local_file(&env, copy.id);
+    reserve(16).unwrap();
+    f.env.cancel_local_outputs(&env, &writer, None);
+    assert_eq!(reserve(17), full);
+    f.env.close_local_file(&env, source.id);
+
+    let (small, slot, rev) = workspace_attachment(&f, 23);
+    f.env.grant_workspace(&small, 16, 24, &[(slot, rev)]).unwrap();
+    assert_eq!(f.env.reserve_local_output(&small, &writer, "/x", 2), full);
+    f.env.reserve_local_output(&small, &writer, "/x", 1).unwrap();
+}
+
+#[test]
+fn workspace_promotion_is_once_per_backing_and_serialized_with_publication() {
+    use iface_environment::{FileEntry, LocalDirectory, LocalLink};
+    let f = Fixture::new();
+    let (env, slot, rev) = workspace_attachment(&f, 6);
+    f.env.grant_workspace(&env, 16, 100, &[(slot, rev)]).unwrap();
+    let w = f.object("writer", 0);
+    let other = f.object("writer", 0);
+    assert_eq!(f.env.link_local_file(&env, "/in", "/alias"), Ok(LocalLink::Linked));
+    f.env.rename_path(&env, "/in", "/renamed").unwrap();
+    let reserve = |p: &str, n| f.env.reserve_local_output(&env, &w, p, n);
+    reserve("/x", 5).unwrap();
+    reserve("/y", 6).unwrap();
+    assert_eq!(f.env.chmod(&env, "/alias", 0o644), Err(EnvironmentError::Exhausted));
+    assert_eq!(f.env.file_mode(&env, "/renamed").unwrap(), Some(0o444));
+    f.env.cancel_local_outputs(&env, &w, Some("/y"));
+    f.env.chmod(&env, "/alias", 0o644).unwrap();
+    assert_eq!(f.env.file_mode(&env, "/renamed").unwrap(), Some(0o644));
+    let open = local_window(&f, &env, "/alias");
+    assert!(f.env.mapping_pin(&open.backing.object).unwrap().write);
+    f.env.close_local_file(&env, open.id);
+    f.env.chmod(&env, "/renamed", 0o444).unwrap();
+    reserve("/y", 5).unwrap();
+    assert!(f.env.reserve_local_output(&env, &other, "/new", 1).is_err());
+    let file = || (0o444, Region { object: f.object("bytes", 5), offset: 0, length: 5 });
+    let files = alloc::collections::BTreeMap::from([("/x".into(), file()), ("/y".into(), file())]);
+    assert!(f.env.publish_local_outputs(&env, &w, &files, &|| true).is_err());
+    for p in ["/x", "/y"] { assert_eq!(f.env.lookup_file(&env, p), Ok(FileEntry::Absent)); }
+    f.env.cancel_local_outputs(&env, &w, None);
+    f.env.mkdir(&env, "/sub", 0o700).unwrap();
+    f.env.set_local_directory(&env, "/sub", Some(LocalDirectory { quota_bytes: Some(30) })).unwrap();
+    f.env.set_local_directory(&env, "/", Some(LocalDirectory { quota_bytes: Some(9) })).unwrap();
+    assert!(reserve("/sub/file", 4).is_err());
+    reserve("/sub/file", 3).unwrap();
+}
+
+#[test]
+fn workspace_raw_copy_and_changed_parent_recheck_outstanding_eof() {
+    use iface_environment::{LocalDirectory, LocalFileUpdate};
+    let f = Fixture::new();
+    let (env, slot, rev) = workspace_attachment(&f, 19);
+    f.env.grant_workspace(&env, 16, 100, &[(slot, rev.clone())]).unwrap();
+    let copy = f.env.declare(&env, "copy", TargetKind::Region, Some("/copy")).unwrap();
+    let data = Region::from_revision(f.objects.as_ref(), &rev, 19).unwrap();
+    assert_eq!(f.env.bind(&env, copy, Target::Region(data)), Err(EnvironmentError::Exhausted));
+    f.env.mkdir(&env, "/low", 0o700).unwrap();
+    f.env.set_local_directory(&env, "/low", Some(LocalDirectory { quota_bytes: Some(2) })).unwrap();
+    let backing = Region { object: f.object("bytes", 4096), offset: 0, length: 4096 };
+    f.env.create_local_file(&env, "/tmp", 0o600, backing).unwrap();
+    let live = local_window(&f, &env, "/tmp");
+    let w = f.object("writer", 0);
+    f.env.reserve_local_eof(&env, live.id, &w, 3).unwrap();
+    f.env.rename_path(&env, "/tmp", "/low/tmp").unwrap();
+    let change = LocalFileUpdate {
+        file: live.id, expected: live.backing.clone(), backing: live.backing.clone(), eof: 3,
+    };
+    assert!(f.env.publish_local_files(&env, &w, &[change]).is_err());
+    assert_eq!(local_window(&f, &env, "/low/tmp").eof, 0);
+    f.env.cancel_local_eof(&env, live.id, &w);
+    publish_eof(&f, &env, &w, &live, 2);
+    assert!(f.env.reserve_local_eof(&env, live.id, &w, 3).is_err());
+}
+
+#[test]
+fn workspace_live_and_staged_writers_compete_for_the_same_last_byte() {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let f = Fixture::new();
+    let (env, slot, rev) = workspace_attachment(&f, 25);
+    f.env.set_local_directory(&env, "/", Some(iface_environment::LocalDirectory {
+        quota_bytes: Some(LIMIT),
+    })).unwrap();
+    f.env.grant_workspace(&env, LIMIT, LIMIT + 100, &[(slot, rev)]).unwrap();
+    let a = f.object("writer", 0);
+    let b = f.object("writer", 0);
+    f.env.create_local_file(&env, "/copy", 0o600, Region {
+        object: f.object("bytes", 4096), offset: 0, length: 4096,
+    }).unwrap();
+    let file = local_window(&f, &env, "/copy");
+    assert!(f.env.reserve_local_output(&env, &a, "/too-big", LIMIT + 1).is_err());
+    f.env.reserve_local_output(&env, &a, "/prefix", LIMIT - 1).unwrap();
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let eof = scope.spawn(|| {
+            start.wait();
+            f.env.reserve_local_eof(&env, file.id, &b, 1)
+        });
+        start.wait();
+        let staged = f.env.reserve_local_output(&env, &a, "/last", 1);
+        assert_ne!(staged.is_ok(), eof.join().unwrap().is_ok());
+    });
+    f.env.cancel_local_outputs(&env, &a, None);
+    f.env.cancel_local_eof(&env, file.id, &b);
+    f.env.close_local_file(&env, file.id);
+    f.env.reserve_local_output(&env, &a, "/all", LIMIT).unwrap();
+    assert!(f.env.reserve_local_output(&env, &b, "/extra", 1).is_err());
+    f.env.cancel_local_outputs(&env, &a, None);
+}

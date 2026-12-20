@@ -490,6 +490,9 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> TypeProvider for Store
         Ok(row)
     }
     fn update(&self, id: &ObjectId, mut data: ObjectData) -> Result<Version, ObjectError> {
+        if self.kind == TRIAL_REGION_KIND && self.state.with(|s| s.sealed_input(id)) {
+            return Err(ObjectError::Conflict);
+        }
         if self.kind == TRIAL_REGION_KIND
             && let Some(inserts) = iface_environment::region_insert::decode(id, &data)?
         {
@@ -536,6 +539,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> TypeProvider for Store
             self.store.delete(id)?;
             self.state.with(|s| {
                 s.regions.forget(id);
+                s.input_guards.remove(id);
                 s.sources.remove(id)
             });
             return Ok(());

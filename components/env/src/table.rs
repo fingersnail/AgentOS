@@ -669,6 +669,11 @@ impl BindingTable {
                 remember = Some((region.object.clone(), private.clone()));
                 region.object = private.clone();
             }
+            // Only link_local may alias a granted input. It reuses the
+            // entire window and the source mode under this table lock.
+            if self.input_backing(&region.object) {
+                return Err(EnvironmentError::Busy);
+            }
         }
         if fill_only {
             let state = self.state(slot)?;
