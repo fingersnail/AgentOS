@@ -23,7 +23,7 @@ def fingerprint(value):
     return sha256(raw).hexdigest()
 
 
-def plans(pack, blobs):
+def plans(pack, blobs, *, default_seconds=180):
     """Use the same fixed deadlines as the gateway CLI, including registered overrides."""
     from q1.bundle_gateway import encode
     from q1.bundle_task import delivery_paths
@@ -36,7 +36,7 @@ def plans(pack, blobs):
     os.environ["AGENT_OS_D77_SCRIPT_SHA256"] = script["script_sha256"]
     try:
         result = {arm: encode(task, pack, blobs, 1000*budget.get("foreground_wait_s", 30),
-                              1000*budget.get("total_s", 180), separate_shell_deadlines=True,
+                              1000*budget.get("total_s", default_seconds), separate_shell_deadlines=True,
                               native_tools=arm == "native") for arm in ARMS}
     finally:
         if saved is None:

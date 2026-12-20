@@ -196,23 +196,32 @@ class CheckerRejected(ValueError):
     """A genuine submission failed the original first check."""
 
 
+def submitted(event, row, task, lane):
+    file = event["file"]
+    raw = base64.b64decode(file["base64"], validate=True)
+    require(event["id"] == lane and row["task"] == task
+            and row["file"] == {k: v for k, v in file.items() if k != "base64"}
+            and len(raw) == file["bytes"] and sha256(raw).hexdigest() == file["sha256"] == row["answer_sha256"],
+            "submitted bytes or lane identity changed")
+    return raw
+
+
 def deliveries(root, task, rows):
     from q1.row_archive import read_rows
     require(Path(task).name == task and task not in ("", ".", ".."), "invalid registered task")
     hashes = []
     for lane, (event, row) in enumerate(zip(read_rows(root/"gateway-outputs.json"), rows, strict=True)):
         file = event["file"]
-        raw = base64.b64decode(file["base64"], validate=True)
+        raw = submitted(event, row, task, lane)
         directory = root/"answers"/f"{lane:04d}-{task}"
         path = directory/"check.json"
         grade = read(path)
         output = grade["output"]
-        require(event["id"] == lane and row["task"] == task == grade["task"]
+        require(task == grade["task"]
                 and Path(row["check_record"]).parts[-3:] == path.parts[-3:]
                 and Path(output).name == output and output not in ("", ".", "..")
-                and file["path"] == "app/"+output and row["file"] == {k: v for k, v in file.items() if k != "base64"}
-                and len(raw) == file["bytes"] == grade["bytes"]
-                and sha256(raw).hexdigest() == file["sha256"] == grade["sha256"] == row["answer_sha256"]
+                and file["path"] == "app/"+output and file["bytes"] == grade["bytes"]
+                and file["sha256"] == grade["sha256"]
                 and (directory/output).read_bytes() == raw, "submitted bytes, lane or checker identity changed")
         require(row["passed"] is grade["first"]["passed"], "checker verdict changed")
         if grade["first"]["passed"] is False:
@@ -220,6 +229,21 @@ def deliveries(root, task, rows):
         require(grade["first"]["passed"] is True and grade["recheck"] is None, "missing or retried first grade")
         hashes.append(digest(path))
     return hashes
+
+
+def native_launch(boot, cpus, memory_mib, kernel):
+    observed = inspect_argv(boot["argv"], True, cpus, memory_mib)
+    require(all(boot[k] == v for k, v in observed.items())
+            and boot["native"] is True and boot["kvm"] is True and boot["elf_sha256"] == kernel
+            and boot["guard_sha256"] == digest(Path(__file__).with_name("guard.py"))
+            and boot["argv"].count("-kernel") == 1 and len(boot["multiboot_sha256"]) == 64,
+            "kernel or emulator proof mismatch")
+
+
+def no_toolbox(*stages):
+    require(not any(data.get(k) for data in stages for k in
+                    ("tool_volume", "tool_volume_sha256", "linux", "toolbox", "toolbox_sha256", "external_tools")),
+            "Linux toolbox or disk present")
 
 
 def review(root, native, settings):
@@ -263,20 +287,13 @@ def review(root, native, settings):
     require(boot["cpus"] == settings["cpus"] and boot["memory_mib"] == settings["memory_mib"]
             and boot["native"] is native and boot["kvm"] is True, "QEMU evidence")
     if native:
-        observed = inspect_argv(boot["argv"], True, settings["cpus"], settings["memory_mib"])
+        native_launch(boot, settings["cpus"], settings["memory_mib"], settings["native"])
         launch_sha = digest(root / launch_file)
         require(all(value.get("execution") == "native-tools" and not value.get("native_evidence_error")
                     and value["launch_sha256"] == launch_sha
                     for value in (trial, capture)), "missing or failed native launch stage")
-        require(boot["elf_sha256"] == settings["native"]
-                and boot["guard_sha256"] == digest(Path(__file__).with_name("guard.py"))
-                and boot["drives"] == observed["drives"] and boot["boot_files"] == observed["boot_files"]
-                and boot["argv"].count("-kernel") == 1 and len(boot["multiboot_sha256"]) == 64,
-                "kernel or emulator proof mismatch")
-        require(plan["execution"] == "native-tools" and not trial["toolbox_sha256"] and
-                not any(data.get(k) for data in (capture, trial, boot) for k in
-                        ("tool_volume", "tool_volume_sha256", "linux", "toolbox", "external_tools")),
-                "Linux toolbox or disk present")
+        require(plan["execution"] == "native-tools" and not trial["toolbox_sha256"], "native route missing")
+        no_toolbox(capture, trial, boot)
     else:
         require(plan.get("execution") != "native-tools", "missing original arm")
     reply, samples, observations, inner, actual = pages(root, rows, plan, native, records)

@@ -57,13 +57,17 @@ def registered_exit(plan, key):
 
 
 def check_completion(end, plan, key):
+    _completion(end, plan, key, None)
+
+
+def _completion(end, plan, key, expected_exit):
     """Tool transport success and the observed process exit are independent."""
     state, code, error = end.get("state"), end.get("exit_code"), end.get("error_class")
     require(end["success"] is True, "failed tool completion")
     if end["tool"] not in ("native_run", "shell_run", "shell_output"):
         require(error is None and state not in ("failed", "timed_out"), "failed tool completion")
         return
-    if code in (126, 127):
+    if code in (126, 127) and code != expected_exit:
         raise CommandUnavailable("command unavailable or not executable")
     step = plan.get("recorded_sessions", {}).get(key)
     if state == "running":
@@ -79,7 +83,15 @@ def check_completion(end, plan, key):
             require(code == registered_exit(plan, key), f"unexpected foreground exit at {key}")
 
 
+def argument_shape(args):
+    return [["text", len(value.encode())] if isinstance(value, str) else ["u64"] for value in args]
+
+
 def audit(row, plan, calls, native, wanted):
+    return _audit(row, plan, calls, native, wanted, None)
+
+
+def _audit(row, plan, calls, native, wanted, expected):
     """Bind serial pairs and gateway IDs together in the registered order."""
     log = row["mechanisms"]["tool_audit"]
     retry_free(log)
@@ -104,12 +116,31 @@ def audit(row, plan, calls, native, wanted):
         for c in controls.pop(i, []):
             planned.append((c["id"], i, c["index"], c["number"]+1, "shell_output"))
     require(not controls and planned and len(events) == 2*len(planned), "serial retry or missing completion")
+    if expected is not None:
+        sequence = []
+        for sample in calls:
+            sequence.append("request")
+            count = 1 if sample.get("shell_control") else len(plan["guest"][sample["logical_round"]])
+            sequence.extend(["tool-call", "tool"] * count)
+        require([e["kind"] for e in log["inputs"][0]] == sequence, "serial request order")
+        labels = {}
     for pos, (name, i, j, page, tool) in enumerate(planned):
         start, end = events[2*pos:2*pos+2]
         require(start["kind"] == "tool-call" and end["kind"] == "tool"
                 and start["tool"] == end["tool"] == tool and start.get("tool_id") == end.get("tool_id"),
                 "serial order or route mismatch")
-        check_completion(end, plan, f"{i}/{j}")
+        key = f"{i}/{j}"
+        outer = None
+        if expected is not None:
+            require(type(start["tool_id"]) is int and type(end["tool_id"]) is int
+                    and start["tool_id"] == labels.setdefault(tool, len(labels)+1), "wrong serial tool ID")
+            if not page:
+                require(start["arguments"] == argument_shape(plan["guest"][i][j][1]),
+                        "serial arguments differ")
+            if tool in ("native_run", "shell_output"):
+                require(type(end["truncated"]) is bool, "missing serial page state")
+                outer = expected[key]["events"][-1]["status"]
+        _completion(end, plan, key, outer)
         require(name not in wanted, "reused gateway call ID")
         wanted[name] = row["id"], i, j, page, end
     return names
@@ -133,9 +164,18 @@ def identity(job, native):
 
 
 def call_tree(events, *, child=False):
+    return _tree(events, child=child, expected=None)
+
+
+def _tree(events, *, child=False, expected):
     """Validate one stack. Event IDs are local to this worker."""
     stack, opened = [], set()
     waited = False
+    if expected is not None:
+        # A bound tree includes every enter AND return, even when an outer
+        # shell propagated an unavailable status. Keep JSON booleans distinct.
+        require(not child and json.dumps(events, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                "dispatch differs from prebound tree")
     for e in events:
         retry_free(e)
         ident = e.get("id")
@@ -148,7 +188,7 @@ def call_tree(events, *, child=False):
                     "orphan or repeated dispatch")
             require(e["route"] in ("core", "data", "language", "build", "program", "workspace")
                     and e["tool"] and not e["tool"].startswith(("linux.", "shell_", "host."))
-                    and "attempt" in e and e["implemented"] is True
+                    and "attempt" in e and (e["implemented"] is True or expected is not None)
                     and e["interface"] in ("bytes", "program", "workspace"),
                     "old interface, fallback or missing tool")
             if child and not stack:
@@ -159,7 +199,7 @@ def call_tree(events, *, child=False):
             status = e.get("status")
             require(stack and stack[-1]["id"] == ident and type(status) is int and 0 <= status <= 255,
                     "unmatched dispatch return")
-            if status in (126, 127):
+            if status in (126, 127) and expected is None:
                 raise CommandUnavailable("unsupported command in dispatch")
             start = stack.pop()
             require(all(e[k] == start[k] for k in ("tool", "interface", "route") if k in e)
@@ -240,6 +280,10 @@ def coordinate(record):
 
 
 def dispatch(row, plan, jobs):
+    return _dispatch(row, plan, jobs, None)
+
+
+def _dispatch(row, plan, jobs, expected):
     """Bind ordered foreground tickets and independent (ticket, PID) stacks."""
     calls = [(i, j, args) for i, group in enumerate(plan["guest"]) for j, (tool, args) in enumerate(group)
              if tool == "native_run" and f"{i}/{j}" not in plan.get("pre_spawn_rejections", {})]
@@ -247,6 +291,9 @@ def dispatch(row, plan, jobs):
     detail = audit_log.get("native_dispatch")
     groups = audit_log.get("native_children", [])
     require(isinstance(groups, list), "invalid child groups")
+    if expected is not None:
+        require(detail and not groups and set(expected) == {f"{i}/{j}" for i,j,_ in calls},
+                "missing or unscheduled worker tree")
     if not calls:
         require(not groups and (detail is None or detail == {"complete": True, "jobs": []}),
                 "unscheduled dispatch")
@@ -282,7 +329,8 @@ def dispatch(row, plan, jobs):
         step = plan.get("recorded_sessions", {}).get(key)
         control = step and step["action"] != "open"
         events = trace["events"]
-        entered, status, waited = call_tree(events)
+        tree = None if expected is None else expected[key]["events"]
+        entered, status, waited = _tree(events, expected=tree)
         count += entered
         if control:
             # A successful control returns zero even when the worker exited nonzero.
@@ -309,6 +357,8 @@ def dispatch(row, plan, jobs):
         else:
             require("child_pids" not in trace and not (groups and waited), f"missing child group at {coord}")
     require(not by_parent, "orphan child parent")
+    if expected is not None:
+        return dict(state="matched-tree", entries=count)
     return dict(state="observed", events=count)
 
 
@@ -352,6 +402,10 @@ def session_page(step, job, data, previous, native):
 
 
 def pages(root, rows, plan, native, records):
+    return _pages(root, rows, plan, native, records, expected=None)
+
+
+def _pages(root, rows, plan, native, records, *, expected):
     from q1.shell_controls import logical_calls, page_ids, remember_page
     trace = defaultdict(list)
     for event in records(root/"delay.jsonl"):
@@ -362,7 +416,7 @@ def pages(root, rows, plan, native, records):
     for lane, row in enumerate(rows):
         message = row["message"]
         calls = sorted(trace[message], key=lambda e: e["start_ns"])
-        observations_by_lane[lane] = audit(row, plan, calls, native, wanted)
+        observations_by_lane[lane] = _audit(row, plan, calls, native, wanted, expected)
         samples[lane] = calls
     seen, pieces = {}, defaultdict(dict)
     for item in records(root/"tool-results.jsonl"):
@@ -387,10 +441,16 @@ def pages(root, rows, plan, native, records):
         else:
             seen[name] = h, {request}
             require(not body.startswith(b"tool error:"), "worker rejected tool")
+            if expected is not None and tool == "work.declare_delivery":
+                require(json.loads(body, object_pairs_hook=unique) == [], "unexpected delivery acknowledgement")
             if tool in ("shell_run", "native_run", "shell_output", "file_write"):
                 job = json.loads(body, object_pairs_hook=unique)
                 retry_free(job)
-                if job.get("exit_code") in (126, 127):
+                if expected is not None:
+                    require(job.get("error_class", completion.get("error_class")) == completion.get("error_class")
+                            and job.get("success", True) is True, "contradictory gateway outcome")
+                if job.get("exit_code") in (126, 127) and (
+                        expected is None or job["exit_code"] != completion.get("exit_code")):
                     raise CommandUnavailable("command unavailable or not executable")
                 require(all(type(completion[k]) is type(job[k]) and completion[k] == job[k]
                             for k in ("state", "exit_code", "truncated")
@@ -440,5 +500,5 @@ def pages(root, rows, plan, native, records):
             require(all(image[k] == v for k, v in plan["image_observations"][key].items())
                     and image["width"] > 0 and image["height"] > 0, "image observation changed")
         replies[coord] = code, len(data), sha256(data).hexdigest()
-    inner = [dispatch(row, plan, jobs[lane]) for lane, row in enumerate(rows)] if native else []
+    inner = [_dispatch(row, plan, jobs[lane], expected) for lane, row in enumerate(rows)] if native else []
     return replies, samples, observations_by_lane, inner, sum(len(calls) for calls in trace.values())

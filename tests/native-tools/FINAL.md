@@ -6,6 +6,9 @@ original controller, scoring, frozen inputs and historical attempts intact.
 Use the [private scratch setup](README.md) and the parser packages in
 [the inventory](COVERAGE.md). Keep all generated files outside both checkouts.
 
+For recorded shell failures, [bind the recording and control oracles](REJECTIONS.md)
+before sending any input. Preserve the strict error. Recheck on every candidate.
+
 ## Before guest execution
 
 Run from the repository root with the approved offline toolchain. Supply the

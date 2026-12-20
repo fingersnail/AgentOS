@@ -4,6 +4,8 @@ Use the [full checklist and static trigger index](FINAL.md) to review the
 registered workload, controller commands and native launch evidence.
 See [protocol acceptance](PROTOCOL.md) for the frozen v1 comparison, byte
 adapters, activity faults, profiling controls and guest evidence requirements.
+Use the [independent lookup-rejection check](REJECTIONS.md) for a recorded
+negative. Keep the strict outcome, execution counts, grade and timing separate.
 
 This opt-in test path leaves the A/B registration, scoring code, deadlines and
 ordinary regression entry points unchanged. Start with [the inventory](COVERAGE.md).
