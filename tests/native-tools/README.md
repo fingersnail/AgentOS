@@ -6,6 +6,7 @@ See [protocol acceptance](PROTOCOL.md) for the frozen v1 comparison, byte
 adapters, activity faults, profiling controls and guest evidence requirements.
 Use the [independent lookup-rejection check](REJECTIONS.md) for a recorded
 negative. Keep the strict outcome, execution counts, grade and timing separate.
+For predeclared environmental differences, use the separate [offline capability review](ENVIRONMENT.md).
 
 This opt-in test path leaves the A/B registration, scoring code, deadlines and
 ordinary regression entry points unchanged. Start with [the inventory](COVERAGE.md).

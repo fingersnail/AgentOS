@@ -142,7 +142,7 @@ def _control(root, spec, tickets):
     return job["activity"]
 
 
-def _original(root, bound):
+def _original(root, bound, differences=None):
     candidate = bound["candidate"]
     cap = read(root/"capture.json")
     receipts.retry_free(cap)
@@ -165,7 +165,8 @@ def _original(root, bound):
     require(len(rows) == candidate["width"] and [r["id"] for r in rows] == list(range(len(rows)))
             and all(type(r["id"]) is int for r in rows) and len({r["file"]["input"] for r in rows}) == len(rows),
             "missing or duplicate lane")
-    replies, samples, _, inner, actual = receipts._pages(root, rows, plan, True, records, expected=bound["jobs"])
+    replies, samples, _, inner, actual = receipts._pages(root, rows, plan, True, records,
+                                                       expected=bound["jobs"], differences=differences)
     expected = len(rows)*len(plan["rounds"])
     require(actual == cap["actual_http"] and cap["expected_http"] == expected
             and actual == expected + cap["control_requests"] and all(i["state"] == "matched-tree" for i in inner),
@@ -207,6 +208,12 @@ def _original(root, bound):
 
 def verify(bound, *, pin, bundle, original, controls):
     """Consume closed artifacts only. Never change a strict, score or timing verdict."""
+    return _review(bound, pin=pin, bundle=bundle, original=original, controls=controls)[0]
+
+
+def _review(bound, *, pin, bundle, original, controls, collect=False):
+    # Only release divergent payloads once every independent control passed.
+    differences = {} if collect else None
     result = dict(state="blocked", binding_sha256=pin, executed=0, rejected=0, propagated=0,
                   unverified=None, details=[], performance_eligible=False)
     try:
@@ -221,7 +228,7 @@ def verify(bound, *, pin, bundle, original, controls):
         sealed_bundle(bundle, bound["bundle_sha256"], bound["script_sha256"])
         used = dict(roots={bundle.resolve(strict=True)}, runs=set(), files=set())
         root = _arm(bound, pin, "original", original, used)
-        tickets, executed, propagated, details, mismatches = _original(root, bound)
+        tickets, executed, propagated, details, mismatches = _original(root, bound, differences)
         result.update(details=details, output_mismatches=mismatches, observed_implemented=executed)
         require(controls.keys() == bound["controls"].keys(), "missing or extra positive control")
         positives = {}
@@ -230,9 +237,11 @@ def verify(bound, *, pin, bundle, original, controls):
             positives[key] = _control(folder, spec, tickets)
         for detail in details:
             detail["control_activity"] = positives[detail["coordinate"]]
-        require(not mismatches, "historical command output differs")
+        if mismatches:
+            result["error"] = "historical command output differs"
+            return result, differences
         result.update(state="expected-rejection-verified", executed=executed, rejected=len(details),
                       propagated=propagated, unverified=0)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
         result["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
-    return result
+    return result, None

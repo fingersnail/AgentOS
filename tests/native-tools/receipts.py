@@ -405,7 +405,7 @@ def pages(root, rows, plan, native, records):
     return _pages(root, rows, plan, native, records, expected=None)
 
 
-def _pages(root, rows, plan, native, records, *, expected):
+def _pages(root, rows, plan, native, records, *, expected, differences=None):
     from q1.shell_controls import logical_calls, page_ids, remember_page
     trace = defaultdict(list)
     for event in records(root/"delay.jsonl"):
@@ -500,5 +500,7 @@ def _pages(root, rows, plan, native, records, *, expected):
             require(all(image[k] == v for k, v in plan["image_observations"][key].items())
                     and image["width"] > 0 and image["height"] > 0, "image observation changed")
         replies[coord] = code, len(data), sha256(data).hexdigest()
+        if differences is not None and replies[coord][2] != expected[key]["output_sha256"]:
+            differences[f"{lane}:{key}"] = first["activity"], bytes(data)
     inner = [_dispatch(row, plan, jobs[lane], expected) for lane, row in enumerate(rows)] if native else []
     return replies, samples, observations_by_lane, inner, sum(len(calls) for calls in trace.values())
