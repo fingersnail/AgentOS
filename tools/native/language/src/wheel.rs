@@ -221,7 +221,8 @@ fn record(files: &mut BTreeMap<String, Vec<u8>>, info: &str, requested: bool) ->
 }
 impl Fs {
     pub(crate) fn install(&mut self, root: &str, files: BTreeMap<String, Vec<u8>>) -> R<()> {
-        let mut total: usize = self.files.values().map(|(_, b)| b.len()).sum();
+        let available = self.space_for(root); // The install root is a directory.
+        let mut total = 0;
         limited(self.files.len() + files.len(), 4096)?;
         let mut dirs = BTreeSet::new();
         let mut writes = BTreeMap::new();
@@ -230,8 +231,9 @@ impl Fs {
             if self.is_file(&path) || self.dirs.contains_key(&path) || dirs.contains(&path) {
                 return Err("FileExistsError: install target is occupied".into());
             }
+            limited(data.len(), MAX)?;
             total += data.len();
-            limited(total, self.workspace.unwrap_or(MAX).min(MAX))?;
+            limited(total, available)?;
             let mut dir = parent(&path);
             while !self.dirs.contains_key(dir) {
                 if writes.contains_key(dir) || self.is_file(dir) {

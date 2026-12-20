@@ -87,12 +87,9 @@ fn run(clock: &Clock, code: &str, stop: &dyn Fn() -> bool) -> NativeResponse {
 }
 const LOOP: &str = "i=0\nwhile i<1200000:\n i+=1\nprint(i)";
 #[test]
-fn only_timed_native_commands_can_span_quanta() {
+fn shared_budget_only_timed_native_commands_yield() {
     let c = Clock::default();
-    assert_eq!(
-        run(&c, LOOP, &|| false).stderr,
-        b"TimeoutError: instruction limit\n"
-    );
+    assert_eq!(run(&c, LOOP, &|| false).stdout, b"1200000\n");
     c.end.set(Some(30_000_000_000));
     let got = run(&c, LOOP, &|| false);
     assert_eq!(got.stdout, b"1200000\n");
@@ -104,8 +101,8 @@ fn only_timed_native_commands_can_span_quanta() {
     let reply: serde_json::Value =
         serde_json::from_slice(&invoke_timed(&wire, &|| false, Some(&c)).unwrap()).unwrap();
     assert_eq!(
-        decode(reply["stderr_b64"].as_str().unwrap()).unwrap(),
-        b"TimeoutError: instruction limit\n"
+        decode(reply["stdout_b64"].as_str().unwrap()).unwrap(),
+        b"1200000\n"
     );
     assert_eq!(c.turns.get(), before);
 }
@@ -126,7 +123,7 @@ const MANY: &str = "for i in range(6):\n with open(str(i),'wb') as f:\n  f.write
 #[test]
 fn evict_closed_outputs_and_read_or_replace_a_staged_file() {
     let c = Clock::default();
-    assert_ne!(run(&c, MANY, &|| false).status, 0);
+    assert_eq!(run(&c, MANY, &|| false).writes.len(), 6);
     assert!(c.sink.files.borrow().is_empty());
     c.end.set(Some(30_000_000_000));
     let code = format!(
@@ -259,8 +256,13 @@ print(pairs(110000))
 fn authorized_workspace_replaces_deletes_and_bounds_each_version() {
     let c = Clock::default();
     c.end.set(Some(u64::MAX));
-    let mut vm = Vm::new(Fs::default(), &|| false);
-    vm.timer = Some(&c);
+    let mut vm = Vm::in_context(
+        Fs::default(),
+        &Context {
+            timer: Some(&c),
+            ..Default::default()
+        },
+    );
     vm.fs.init(request("pass")).unwrap();
     vm.schedule();
     let fs = &mut vm.fs;
@@ -283,7 +285,7 @@ fn authorized_workspace_replaces_deletes_and_bounds_each_version() {
         .unwrap();
     let fs = &mut vm.fs;
     fs.write("/work/extra", &block, 0, true).unwrap();
-    assert_eq!(fs.free_except("/work/1"), MAX - 7);
+    assert_eq!(fs.space_for("/work/1"), MAX - 7);
     fs.closed.insert("/work/extra".into());
     assert!(fs.write("/work/extra", b"z", MAX, false).is_err());
     assert_eq!(fs.read("/work/0").unwrap(), b"changed");
@@ -514,4 +516,64 @@ print(last([]))
         &|| false,
     );
     assert!(r.stderr.starts_with(b"NameError") || r.stderr.starts_with(b"UnboundLocalError"));
+}
+
+fn interactive() -> Interpreter<'static> {
+    let mut req = request("");
+    req.argv.truncate(1);
+    Interpreter::new_native(req, Context::default()).unwrap()
+}
+#[test]
+fn session_steps_are_shared_and_schedule_never_refills() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    assert_eq!(vm.left, 10_000_000);
+    vm.tick().unwrap();
+    vm.timer = Some(&c);
+    vm.schedule();
+    assert_eq!(vm.left, 9_999_999);
+    let mut py = interactive();
+    assert_eq!(py.execute_native(LOOP, b"").status, 0);
+    let r = py.execute_native(&format!("open('before','w').write('a')\n{LOOP}"), b"");
+    assert!(r.writes.is_empty() && py.is_closed());
+    assert_eq!(r.stderr, b"TimeoutError: instruction limit\n");
+    assert_eq!(py.execute_native("pass", b"").status, 1);
+}
+#[test]
+fn direct_quota_and_per_file_limits_are_independent() {
+    let mut fs = Fs::default();
+    fs.init(request("pass")).unwrap();
+    let block = vec![7; MAX];
+    for n in 0..8 {
+        let end = MAX - usize::from(n == 7);
+        fs.write(&format!("/work/{n}"), &block[..end], 0, true)
+            .unwrap();
+    }
+    assert_eq!(fs.space_for("/work/tail"), 1);
+    fs.write("/work/7", b"!", MAX - 1, false).unwrap();
+    assert_eq!(fs.space_for("/work/tail"), 0);
+    assert!(fs.write("/work/tail", b"!", 0, true).is_err());
+    assert!(!fs.is_file("/work/tail"));
+    let code = "for i in range(17):\n with open(str(i),'wb') as f:\n  f.write(b'a'*1048576)";
+    let fail = invoke_native(request(code), Context::default()).unwrap();
+    assert_eq!(fail.status, 1);
+    assert!(fail.writes.is_empty());
+    let mut py = interactive();
+    let fail = py.execute_native(code, b"");
+    assert_eq!(fail.status, 1);
+    assert!(fail.writes.is_empty() && py.is_closed());
+}
+#[test]
+fn plain_clock_can_constrain_but_not_grant_staging() {
+    let c = Clock::default();
+    c.quota.set(Some(12));
+    let r = run(
+        &c,
+        "open('a','wb').write(b'x'*12)\nopen('b','wb').write(b'y')",
+        &|| false,
+    );
+    assert_eq!(r.status, 1);
+    assert!(r.writes.is_empty());
+    assert!(c.sink.files.borrow().is_empty());
 }

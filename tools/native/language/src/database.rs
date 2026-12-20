@@ -147,7 +147,10 @@ impl Vm<'_> {
                 return Err("OperationalError: SQLite revision changed".into());
             }
             let data = db.store.revision()?;
-            limited(data.len(), self.fs.space_for(path))?;
+            limited(data.len(), self.fs.space_for(path).min(MAX))?;
+            if self.fs.output.is_some() {
+                limited(data.len(), self.fs.resident_space(path))?;
+            }
             db.revision = Some(Arc::downgrade(&data));
             self.fs.files.get_mut(path).unwrap().1 = data;
             self.fs.dirty.insert(path.clone());

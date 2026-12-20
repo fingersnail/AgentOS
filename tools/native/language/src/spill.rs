@@ -11,7 +11,7 @@ impl Fs {
     }
     // A file has one current version, resident or staged. Replacing it
     // never needs a second file's worth of logical capacity.
-    pub(super) fn free_except(&self, path: &str) -> usize {
+    pub(super) fn space_for(&self, path: &str) -> usize {
         let resident: usize = self
             .files
             .iter()
@@ -25,22 +25,17 @@ impl Fs {
             .map(|(_, (_, b))| b.size() as usize)
             .sum();
         self.workspace
-            .unwrap_or(MAX)
+            .unwrap_or(WORKSPACE_BYTES)
             .saturating_sub(resident + staged)
-    }
-    pub(super) fn space_for(&self, path: &str) -> usize {
-        self.free_except(path).min(self.resident_space(path))
     }
     pub(super) fn reserve_file(&mut self, path: &str, n: usize) -> R<()> {
         limited(n, MAX)?;
-        if n > self.free_except(path) {
+        if n > self.space_for(path) {
             // A workspace transaction may not leak a prefix of its output.
-            if self.workspace.is_some() {
-                self.failed = true;
-            }
+            self.failed = true;
             return Err("MemoryError: workspace limit".into());
         }
-        while n > self.resident_space(path) {
+        while self.output.is_some() && n > self.resident_space(path) {
             let Some(sink) = self.output.as_ref().filter(|_| self.can_stage()) else {
                 return Err("MemoryError: native allocation limit".into());
             };

@@ -257,11 +257,15 @@ impl<'a> Vm<'a> {
     pub(crate) fn in_context(fs: Fs, ctx: &Context<'a>) -> Self {
         let mut vm = Self::new(fs, ctx.cancelled);
         vm.timer = ctx.timer;
+        vm.fs.workspace = ctx
+            .timer
+            .and_then(Timer::workspace_bytes)
+            .map(|n| n.min(WORKSPACE_BYTES));
         vm.pid = ctx.pid;
         vm
     }
     fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
-        let (result, keep) = match result {
+        let (mut result, mut keep) = match result {
             _ if self.interrupted
                 || matches!(&result, Err(e) if e.kind() == "KeyboardInterrupt") =>
             {
@@ -279,6 +283,23 @@ impl<'a> Vm<'a> {
             }
             other => (other, interactive),
         };
+        // Check the final exit status, including SystemExit. A failed batch
+        // must not survive in an interactive session or publish a prefix.
+        let staged = !self.fs.staged.is_empty();
+        if staged && !self.fs.can_stage() && matches!(result, Ok(0)) {
+            result =
+                Err("OSError: staged output requires new files in existing directories".into());
+        }
+        let exhausted = self.left == 0 && matches!(&result, Err(e) if e.kind()=="TimeoutError");
+        if self.fs.failed || exhausted || (staged && !matches!(result, Ok(0))) {
+            self.fs.dirty.clear();
+            self.fs.new_dirs.clear();
+            self.fs.removed.clear();
+            keep = false;
+            if matches!(result, Ok(0)) {
+                result = Err("OSError: output transaction failed".into());
+            }
+        }
         if !keep {
             self.finish_workers();
             self.arena.clear();
@@ -336,27 +357,6 @@ impl Command<'_> {
             && let Err(err) = vm.checkpoint()
         {
             result = Err(err)
-        }
-        if !vm.fs.staged.is_empty() && !vm.fs.can_stage() && result.is_ok() {
-            result =
-                Err("OSError: staged output requires new files in existing directories".into());
-        }
-        if vm.fs.failed
-            || (!vm.fs.staged.is_empty()
-                && (!matches!(
-                    result,
-                    Ok(0)
-                        | Err(Exception::SystemExit(
-                            Exit::Integer(0) | Exit::None | Exit::Boolean(false)
-                        ))
-                ) || vm.interrupted))
-        {
-            vm.fs.dirty.clear();
-            vm.fs.new_dirs.clear();
-            vm.fs.removed.clear();
-            if vm.fs.failed && result.is_ok() {
-                result = Err("OSError: staging failed".into());
-            }
         }
         vm.complete(result, false).0
     }

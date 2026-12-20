@@ -60,6 +60,8 @@ pub use wheel::{WheelPlan, wheel_plan};
 mod exception;
 use exception::{Exception, Exit};
 type R<T> = Result<T, Exception>;
+// Per-file, decoded input and stream bound. Only staged transfers
+// need a resident window of this size. Aggregate usage uses WORKSPACE_BYTES.
 const MAX: usize = 2 * 1024 * 1024;
 const ITEMS: usize = 65536;
 

@@ -314,6 +314,12 @@ fn rejected_publication_discards_private_commit_and_unread_cursor() {
     );
     req.files.insert("/work/db".into(), db);
     let mut s = Interpreter::new_native(req, Context::default()).unwrap();
+    // Start with the maximum valid input and fill the remaining workspace
+    // through the interpreter. The commit needs more than the old DB image.
+    let fill = "for n in range(7):
+ with open('extra'+str(n),'wb') as f:
+  f.write(b'x'*2097152)";
+    assert_eq!(ok(s.execute_native(fill, b"")).writes.len(), 7);
     let r=s.execute_native("import sqlite3\nd=sqlite3.connect('db')\nc=d.execute('insert into t values(?,?)',(22,'x'*25000))\nr=d.execute('select * from t')\nd.commit()",b"");
     assert!(
         r.stderr.starts_with(b"MemoryError"),

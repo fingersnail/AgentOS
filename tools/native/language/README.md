@@ -95,12 +95,16 @@ is safe Rust with no_std and alloc. No program stream is generated.
   numeric format. Object data and pickle loading are rejected. Floating-point results can differ in the low bits.
 * Allocation and step guards apply to each invocation. The adapter bounds
   request bytes at 4 MiB and combined decoded file input plus stdin at 2 MiB.
-  Standalone file deltas and the resident file window are limited to
-  2 MiB. With a scheduler deadline, an explicit workspace grant and a
-  private output sink, a native command can close new regular files in
-  existing directories and stage them up to the smaller of the grant and
-  16 MiB. A single file is still limited to 2 MiB. Reopening materializes
-  only that file and withdraws its private copy. The owner checks versions
+  Workspace files together use at most 16 MiB (16,777,216 bytes), or
+  a smaller ceiling supplied by the owner. Replacement counts the current
+  version once. Single files and individual streams retain their 2 MiB
+  limits. A direct command can keep multiple files resident up to the
+  workspace ceiling. A timed native command with an explicit grant and
+  a private sink uses a 2 MiB resident transfer window and stages closed
+  new regular files in existing directories. Resident and staged bytes
+  share the same total. A workspace overflow discards the batch and ends
+  a retaining session. Reopening a staged file materializes only that
+  file and withdraws its private copy. The owner checks versions
   and quotas and publishes the complete set on success. Owner permission
   bits govern input access and changes.
   Supply files referenced by a script as well as the script itself.
@@ -109,11 +113,11 @@ is safe Rust with no_std and alloc. No program stream is generated.
   scopes and iterator state. Active generators, async tasks and opaque
   backend objects inhibit this collection. It returns only a recycled slot's
   original charge. Later growth is charged conservatively until exit.
-  The logical allocation budget is 64 MiB. Independent calls, wire
-  requests and interactive sessions have a five million step guard.
-  A scheduler-authorized native command has at most ten million VM steps
-  for its entire execution and the original absolute deadline. It can
-  yield every 65,536 steps. Resuming does not replenish the counter.
+  The logical allocation budget is 64 MiB. Each VM has 10,000,000
+  steps total, including standalone and wire calls. An interactive
+  session shares that total across all cells. A scheduled native command
+  also respects the original absolute deadline and can yield every
+  65,536 steps. Scheduling and resumption never replenish the counter.
   The interpreter returns the binding charge on popping an uncaptured
   call frame. Logical allocation guards do not measure allocator overhead.
 * Timed native commands can link synchronous nested loops and their

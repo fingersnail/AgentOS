@@ -3,8 +3,7 @@ mod classes;
 mod compact;
 mod console;
 mod modules;
-const LOCAL_STEPS: usize = 5_000_000;
-const NATIVE_STEPS: usize = 10_000_000;
+const STEPS: usize = 10_000_000;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
 mod table;
@@ -199,7 +198,7 @@ impl<'a> Vm<'a> {
             search: Nil,
             argv: Nil,
             exc: None,
-            left: LOCAL_STEPS,
+            left: STEPS,
             deadline: None,
             next_yield: 0,
             depth: 0,
@@ -217,16 +216,11 @@ impl<'a> Vm<'a> {
     // deadline, one monotonically decreasing fuel account across all yields.
     pub(super) fn schedule(&mut self) {
         if self.deadline.is_none()
-            && self.left == LOCAL_STEPS
             && let Some(timer) = self.timer
             && let Some(end) = timer.execution_deadline_ns()
         {
             self.deadline = Some(end);
-            // An explicit scheduler grant is independent of wall-clock time.
-            // Only enter once, before main. Resumptions share this account.
-            self.left = NATIVE_STEPS;
             self.next_yield = self.left.saturating_sub(65536);
-            self.fs.workspace = timer.workspace_bytes().map(|n| n.min(WORKSPACE_BYTES));
             if self.fs.workspace.is_some_and(|n| n > MAX) {
                 self.fs.output = timer.file_output();
             }
