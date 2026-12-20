@@ -85,14 +85,14 @@ fn run(clock: &Clock, code: &str, stop: &dyn Fn() -> bool) -> NativeResponse {
     )
     .unwrap()
 }
-const LOOP: &str = "i=0\nwhile i<1200000:\n i+=1\nprint(i)";
+const LOOP: &str = "i=0\nwhile i<2200000:\n i+=1\nprint(i)";
 #[test]
 fn shared_budget_only_timed_native_commands_yield() {
     let c = Clock::default();
-    assert_eq!(run(&c, LOOP, &|| false).stdout, b"1200000\n");
+    assert_eq!(run(&c, LOOP, &|| false).stdout, b"2200000\n");
     c.end.set(Some(30_000_000_000));
     let got = run(&c, LOOP, &|| false);
-    assert_eq!(got.stdout, b"1200000\n");
+    assert_eq!(got.stdout, b"2200000\n");
     assert!(c.turns.get() > 1);
     let before = c.turns.get();
     let wire =
@@ -102,7 +102,7 @@ fn shared_budget_only_timed_native_commands_yield() {
         serde_json::from_slice(&invoke_timed(&wire, &|| false, Some(&c)).unwrap()).unwrap();
     assert_eq!(
         decode(reply["stdout_b64"].as_str().unwrap()).unwrap(),
-        b"1200000\n"
+        b"2200000\n"
     );
     assert_eq!(c.turns.get(), before);
 }
@@ -296,8 +296,11 @@ fn instructions_stop_at_the_total_not_the_quantum() {
     c.end.set(Some(u64::MAX));
     let mut vm = Vm::new(Fs::default(), &|| false);
     vm.timer = Some(&c);
+    assert_eq!(vm.left, 1_000_000_000);
+    // Start near the end. The real register loop below runs to exhaustion.
+    vm.left = 65537;
     vm.schedule();
-    for _ in 1..10_000_000 {
+    for _ in 1..65537 {
         vm.tick().unwrap();
     }
     assert_eq!(vm.left, 1);
@@ -305,7 +308,7 @@ fn instructions_stop_at_the_total_not_the_quantum() {
     assert_eq!(vm.left, 0);
     assert!(vm.tick().is_err());
     assert_eq!(vm.left, 0);
-    assert_eq!(c.turns.get(), 10_000_000 / 65536);
+    assert_eq!(c.turns.get(), 1);
 }
 
 #[test]
@@ -397,7 +400,7 @@ fn register_loop_interrupt_and_total_are_terminal() {
     assert_eq!(r.status, 130);
     let r = run(&c, code, &|| false);
     assert_eq!(r.stderr, b"TimeoutError: instruction limit\n");
-    assert_eq!(c.turns.get(), 2 + 10_000_000 / 65536);
+    assert_eq!(c.turns.get(), 2 + 1_000_000_000 / 65536);
 }
 
 #[test]
@@ -524,21 +527,15 @@ fn interactive() -> Interpreter<'static> {
     Interpreter::new_native(req, Context::default()).unwrap()
 }
 #[test]
-fn session_steps_are_shared_and_schedule_never_refills() {
+fn scheduling_never_refills_a_partially_used_vm() {
     let c = Clock::default();
     c.end.set(Some(u64::MAX));
     let mut vm = Vm::new(Fs::default(), &|| false);
-    assert_eq!(vm.left, 10_000_000);
+    assert_eq!(vm.left, 1_000_000_000);
     vm.tick().unwrap();
     vm.timer = Some(&c);
     vm.schedule();
-    assert_eq!(vm.left, 9_999_999);
-    let mut py = interactive();
-    assert_eq!(py.execute_native(LOOP, b"").status, 0);
-    let r = py.execute_native(&format!("open('before','w').write('a')\n{LOOP}"), b"");
-    assert!(r.writes.is_empty() && py.is_closed());
-    assert_eq!(r.stderr, b"TimeoutError: instruction limit\n");
-    assert_eq!(py.execute_native("pass", b"").status, 1);
+    assert_eq!(vm.left, 999_999_999);
 }
 #[test]
 fn direct_quota_and_per_file_limits_are_independent() {

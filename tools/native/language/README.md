@@ -113,9 +113,10 @@ is safe Rust with no_std and alloc. No program stream is generated.
   scopes and iterator state. Active generators, async tasks and opaque
   backend objects inhibit this collection. It returns only a recycled slot's
   original charge. Later growth is charged conservatively until exit.
-  The logical allocation budget is 64 MiB. Each VM has 10,000,000
+  The logical allocation budget is 64 MiB. Each VM has 1,000,000,000
   steps total, including standalone and wire calls. An interactive
-  session shares that total across all cells. A scheduled native command
+  session shares that total across all cells. Coroutines share the enclosing
+  VM counter. Each independent Python subprocess starts its own VM. A scheduled native command
   also respects the original absolute deadline and can yield every
   65,536 steps. Scheduling and resumption never replenish the counter.
   The interpreter returns the binding charge on popping an uncaptured

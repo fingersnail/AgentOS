@@ -464,3 +464,23 @@ impl<'a> Interpreter<'a> {
         reply
     }
 }
+
+#[test]
+fn session_exhaustion_is_terminal_across_cells() {
+    let mut py = Interpreter::new(
+        br#"{"v":1,"argv":["python"],"cwd":"/work"}"#,
+        &|| false,
+        None,
+    )
+    .unwrap();
+    let vm = py.vm.as_mut().unwrap();
+    assert_eq!(vm.left, 1_000_000_000);
+    vm.left = 1024;
+    assert_eq!(py.execute_native("x=7", b"").status, 0);
+    let left = py.vm.as_ref().unwrap().left;
+    assert!(left > 0 && left < 1024);
+    let r = py.execute_native("open('before','w').write('a')\nwhile True:\n x+=1", b"");
+    assert!(r.writes.is_empty() && py.is_closed());
+    assert_eq!(r.stderr, b"TimeoutError: instruction limit\n");
+    assert_eq!(py.execute_native("pass", b"").status, 1);
+}

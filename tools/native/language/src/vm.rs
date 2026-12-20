@@ -3,7 +3,7 @@ mod classes;
 mod compact;
 mod console;
 mod modules;
-const STEPS: usize = 10_000_000;
+const STEPS: usize = 1_000_000_000;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
 mod table;
