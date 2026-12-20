@@ -107,6 +107,99 @@ class Independent(unittest.TestCase):
         self.assertEqual(self.review()["state"], "blocked")
 
 
+class CommandLists(unittest.TestCase):
+    """Bind from the sealed source and the complete job tree, without running it."""
+
+    def setUp(self):
+        self.f = fixture.Rejections()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.listing = dict(directory="/app", stat={"/app/demo": ["user", "user", "Feb  1 10:30"]})
+        self.long = "-rwxr--r-- 1 user user 11 Feb  1 10:30 /app/demo\n"
+
+    def replace(self, i, cmd, output):
+        f = self.f
+        f.tape["rounds"][i]["operations"][0]["arguments"]["cmd"] = cmd
+        if cmd.startswith("chmod +x "):
+            f.tape["artifacts"][f.name]["mode"] = 0o755
+        f.plan["guest"][i][-1][1][0] = cmd
+        for turn in f.tape["rounds"][i+1:]:
+            turn["tool_results"][i]["output"] = f"Process exited with code {0 if i else 127}\nOutput:\n"+output
+
+    def bind(self, bound, rules):
+        return env.bind(bound, pin=fingerprint(bound), bundle=self.f.bundle, rules=rules,
+                        observer_sha256=sha("observer"))
+
+    def test_listing_after_mode_change_before_nested_script(self):
+        cmd = 'chmod +x /app/demo && ls -l /app/demo && /app/demo; echo "status=$?"'
+        self.replace(2, cmd, self.long+"done\nstatus=0\n")
+        bound = self.f.prepare()
+        rules = {"2/0": dict(listing=self.listing)}
+        policy = self.bind(bound, rules)
+        proof = dict(activity="job", listing=dict(stat={"/app/demo": ["guest", "guest", "Feb  1 10:30"]}))
+        new = self.long.replace("user", "guest")+"done\nstatus=0\n"
+        env.classify(policy, "2/0", new.encode(), proof)
+        with self.assertRaises(ValueError):
+            env.classify(policy, "2/0", new.replace("done", "other").encode(), proof)
+        for mutation in (lambda e: e[3].update(argv_sha256=sha("another ls")),
+                         lambda e: e[6].update(parent=0), lambda e: e.pop(6),
+                         lambda e: e.insert(-1, e[3])):
+            altered = deepcopy(bound)
+            mutation(altered["jobs"]["2/0"]["events"])
+            with self.assertRaises(ValueError):
+                self.bind(altered, rules)
+
+    def test_listing_must_be_executed_and_unambiguous(self):
+        self.replace(0, "inspect /app/demo && ls -la /app", self.f.outputs[0])
+        with self.assertRaises(ValueError):
+            self.bind(self.f.prepare(), {"0/1": dict(listing=self.listing)})
+        self.replace(2, "chmod +x /app/demo && ls -l /app/demo && ls -l /app/demo", self.long*2)
+        with self.assertRaises(ValueError):
+            self.bind(self.f.prepare(), {"2/0": dict(listing=self.listing)})
+        self.replace(2, "chmod +x /app/demo && ls -n /app/demo", self.long)
+        with self.assertRaisesRegex(ValueError, "unsupported listing form"):
+            self.bind(self.f.prepare(), {"2/0": dict(listing=self.listing)})
+
+    def version_case(self):
+        self.replace(0, "ls -la /app && inspect /app/demo && python3 -c 'import sample; sample.skipped()'",
+                     self.f.outputs[0])
+        self.replace(1, "python3 -c 'import sample; print(sample.__version__)'", "1.0\n")
+        self.f.good.pop("1/0")
+        self.replace(2, "chmod +x /app/demo && python3 -c 'import sample as s; s.array([1])'", "")
+        rule = dict(module="sample", release="native", artifact=sha("artifact"),
+                    calls=[dict(coordinate="2/0", api="array", args=sha("args"), result=sha("result"))])
+        return self.f.prepare(), {"1/0": dict(version=rule)}
+
+    def test_only_proved_short_circuit_skips_python(self):
+        bound, rules = self.version_case()
+        self.assertEqual(self.bind(bound, rules)["rules"], rules)
+        for mutation in (lambda j: j.update(rejection=None),
+                         lambda j: j["events"][4].update(status=0),
+                         lambda j: j["events"][3].update(implemented=True),
+                         lambda j: j["events"][3].pop("resolution"),
+                         lambda j: j["events"][3].update(tool="unknown"),
+                         lambda j: j["events"].pop(4)):
+            altered = deepcopy(bound)
+            mutation(altered["jobs"]["0/1"])
+            with self.assertRaises(ValueError):
+                self.bind(altered, rules)
+        calls = rules["1/0"]["version"]["calls"]
+        for extra in (calls[0], dict(calls[0], coordinate="0/1", api="skipped")):
+            calls.append(extra)
+            with self.assertRaises(ValueError):
+                self.bind(bound, rules)
+            calls.pop()
+
+    def test_executed_python_cannot_disappear(self):
+        _, rules = self.version_case()
+        for suffix in ("python3 -c 'import sample; sample.unknown()'", "python3 script.py",
+                       "python3 && cat <<'PY'\nimport sample; sample.array([1])\nPY",
+                       "python3 -c 'import sample; sample.array([1])' && python3 -c 'print(2)'"):
+            self.replace(2, "chmod +x /app/demo && "+suffix, "")
+            with self.assertRaises(ValueError):
+                self.bind(self.f.prepare(), rules)
+
+
 class Differences(unittest.TestCase):
     def test_file_fields_and_diagnostic_are_separate(self):
         old = "-rw-r--r-- 1 bench bench 11 Feb  1 10:30 /app/x\n"
@@ -124,7 +217,9 @@ class Differences(unittest.TestCase):
             env.listing(old, rule, {"stat": {}})
 
     def test_directory_proof(self):
-        old = ("total 4\ndr-xr-xr-x 2 owner owner 40 May  1 00:00 .mount\n"
+        prefix = ("total 4\ndrwxr-xr-x 3 owner owner 40 May  1 00:00 .\n"
+                  "dr-xr-xr-x 5 owner owner 60 May  1 00:00 ..\n")
+        old = (prefix+"dr-xr-xr-x 2 owner owner 40 May  1 00:00 .mount\n"
                "-rw-r--r-- 1 owner owner 7 May  1 00:00 input\n")
         directory = "/app/.mount"
         policy = {"initial": {"/app/input": sha("payload")}, "directories": ["/app"],
@@ -133,11 +228,12 @@ class Differences(unittest.TestCase):
                     mounts={directory: "auxiliary", "/app/input": sha("payload")})
         observed = dict(stat={}, mounts={"/app/input": sha("payload")}, reads={"1/0": ["/app/input"]})
         env.check_mounts(policy, "0/1", rule, observed)
-        new = "total 4\n"+old.splitlines(True)[-1]
+        new = prefix+old.splitlines(True)[-1]
         policy.update(rules={"0/1": dict(listing=rule)}, outputs={"0/1": old})
         proof = dict(activity="ticket", listing=observed)
         env.classify(policy, "0/1", new.encode(), proof)
-        for extra in (new.replace("total 4", "total 8"), "total 4\n", new+"extra\n"):
+        for extra in (new.replace("total 4", "total 8"), new.replace("drwxr-xr-x 3", "dr-xr-xr-x 2"),
+                      new.replace(" 60 ", " 64 "), prefix, new+"extra\n"):
             with self.assertRaises(ValueError):
                 env.classify(policy, "0/1", extra.encode(), proof)
         for delta in (dict(mounts={}), dict(mounts=rule["mounts"]), dict(reads={}),
@@ -155,11 +251,13 @@ class Differences(unittest.TestCase):
                    calls=[dict(coordinate="2/0", api="array", args=sha("args"), result=sha("result"))])
         sources = {"0/0": "python3 -c 'import sample; print(sample.__version__)'",
                    "2/0": "python3 <<'PY'\nimport sample as s\ns.array([3])\nPY"}
-        env.api_scope(sources, "0/0", ref)
+        trees = {key: env.python_source(cmd) for key, cmd in sources.items()}
+        env.api_scope(trees, "0/0", ref)
         with self.assertRaises(ValueError):
-            env.api_scope({**sources, "3/0": "python -c 'import sample; sample.sort()'"}, "0/0", ref)
+            env.api_scope({**trees, "3/0": env.python_source("python -c 'import sample; sample.sort()'")}, "0/0", ref)
         with self.assertRaises(ValueError):
-            env.api_scope({**sources, "3/0": "python -c 'import sample; f=getattr(sample, name)'"}, "0/0", ref)
+            indirect = env.python_source("python -c 'import sample; f=getattr(sample, name)'")
+            env.api_scope({**trees, "3/0": indirect}, "0/0", ref)
         proof = dict(ref, probe="native-build\n", status=0)
         self.assertEqual(env.version("1.2.3\n", ref, proof), "native-build\n")
         for altered in (dict(release="1.2.3"), dict(probe="pretend\n"), dict(artifact=sha("other")),

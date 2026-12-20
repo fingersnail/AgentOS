@@ -55,9 +55,23 @@ trace blocks issuance of the observer record.
 line may coexist. The synthetic fixtures in test_environment.py show the
 data shapes. Fields outside the described changes remain byte-exact.
 
-* **listing** binds the first long ls operand, its absolute `directory`
+Binding reconstructs each foreground list from the sealed source in workspace
+order, using the same compiler as the rejection plan. It checks the entire
+tree against the pin, including nested entries, parent IDs, argument hashes,
+lookup causes and returns. Only a proved short circuit can suppress a command.
+For example, in `ls -la /app && file /app/input && python3 -c '...'` a
+recorded and bound lookup failure at file with exit 127 leaves no Python
+entry. A missing return, unexplained omission or extra entry blocks binding.
+The independent driver still calls `env.bind` with the original pin. Do not
+trim the source, alter the plan or pass a list to the single-command
+`python_source` helper.
+
+* **listing** binds one executed direct long ls, its absolute `directory`
   and `stat` mapping absolute entry paths to recorded [owner, group, time]
-  strings. Independently stat the same objects with the run's identity map,
+  strings. A successful silent chmod can precede ls. A later script and its
+  children stay in the tree, and their output must still match. An ambiguous
+  listing, unsupported flags or unknown output origin blocks binding.
+  Independently stat the same objects with the run's identity map,
   timezone and clock. Supply measured `stat` in that format. Preserve padding,
   permissions, links, size, names, totals and every other byte.
   A missing directory also needs prebound `absent` paths and sealed `mounts`
@@ -79,8 +93,13 @@ data shapes. Fields outside the described changes remain byte-exact.
   repeated calls and attribute accesses. Observe the actual calls and loaded
   artifact separately and provide those same four fields plus the independent
   version query's exact `probe` output and integer zero `status`. A version
-  string alone cannot verify compatibility. The static check supports direct
-  Python module attributes only. The observer must prove full runtime coverage.
+  string alone cannot verify compatibility. The static check uses the argv
+  of the actual Python entry, including a reachable call after a successful
+  prefix. It requires matching counts by job and direct module attribute.
+  Multiple interpreters in one job, nested interpreters and indirect or
+  unresolved API sources block binding. Version and unordered output must
+  each come from an isolated command. The observer must still prove complete,
+  ordered runtime coverage, including results.
 * **unordered** binds ordered `groups` of [header without LF, element count,
   literal Python set variable] and `effects` from the independent reference.
   Supply independently traced `emitted` groups of [variable, "set", list of

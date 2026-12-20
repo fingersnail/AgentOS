@@ -15,7 +15,7 @@ from evidence import read, records
 import expected_rejections
 import receipts
 from registration import fingerprint
-from rejection_plan import checked_sha, commands, history, observation, sealed_bundle
+from rejection_plan import checked_sha, commands, compile_job, history, observation, sealed_bundle
 
 
 def sha(text):
@@ -122,9 +122,11 @@ def diagnostic(old, cmd, rule, trace):
     return text
 
 
-def python_source(cmd):
-    argv, = list(commands(cmd))
-    words, _ = argv
+def python_source(cmd, words=None):
+    if words is None:
+        calls = list(commands(cmd))
+        require(len(calls) == 1, "a command list needs a bound Python entry")
+        words, _ = calls[0]
     require(PurePosixPath(words[0]).name in ("python", "python3"), "not a Python command")
     if len(words) == 3 and words[1] == "-c":
         return ast.parse(words[2])
@@ -148,18 +150,16 @@ def version(old, rule, measured):
     return measured["probe"]
 
 
-def api_scope(sources, key, rule):
+def api_scope(trees, key, rule):
     """The version print alone supplies no evidence for the APIs being used."""
     module = rule["module"]
     require(module.isidentifier(), "invalid module")
     expected = ast.parse(f"import {module}; print({module}.__version__)")
-    require(ast.dump(python_source(sources[key])) == ast.dump(expected), "not a pure version query")
-    required = set()
-    for coord, source in sources.items():
-        if coord == key or not any(PurePosixPath(words[0]).name in ("python", "python3")
-                                   for words, _ in commands(source)):
+    require(key in trees and ast.dump(trees[key]) == ast.dump(expected), "not a pure version query")
+    required = Counter()
+    for coord, tree in trees.items():
+        if coord == key:
             continue
-        tree = python_source(source)
         aliases = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -171,10 +171,10 @@ def api_scope(sources, key, rule):
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
                 direct.add(node.value)
-                required.add((coord, node.attr))
+                required[coord, node.attr] += 1
         require(all(node in direct for node in ast.walk(tree) if isinstance(node, ast.Name)
                     and node.id in aliases), "indirect module use")
-    actual = {(item["coordinate"], item["api"]) for item in rule["calls"]}
+    actual = Counter((item["coordinate"], item["api"]) for item in rule["calls"])
     require(required and required == actual, "incomplete API reference")
 
 
@@ -197,23 +197,67 @@ def unordered(old, new, rule, measured):
     require(offset == len(original), "unknown output outside groups")
 
 
+def _executions(bound, bundle, pack, script, jobs):
+    """Recover direct arguments from the sealed source, in workspace order."""
+    results = history(script)
+    calls = [(i, op) for i, t in enumerate(script["rounds"]) for op in t["operations"]
+             if op["tool"] not in ("message", "complete", "declare_delivery")]
+    modes = dict(pack["layout"]["files"])
+    routes = {e.get("tool"): e.get("route") for job in bound["jobs"].values() for e in job["events"]
+              if e.get("kind") == "enter" and e.get("implemented") and e.get("parent") is not None}
+    for key, (i, op) in zip(jobs, calls, strict=True):
+        job = bound["jobs"][key]
+        recorded = results[op["call_id"]]
+        require(key.startswith(f"{i}/") and fingerprint(op["call_id"]) == job["call_sha256"]
+                and fingerprint(recorded) == job["history_sha256"], "misbound recorded operation")
+        if op["tool"] == "view_image":
+            count, status, _ = receipts.call_tree(job["events"])
+            require(count == 2 and status == 0 and job["events"][0]["tool"] == "bash"
+                    and job["events"][1]["tool"] == "view_image" and job["rejection"] is None,
+                    "unexpected image invocation")
+            continue
+        require(op["tool"] == "exec_command" and job["events"], "unrecognized operation")
+        source = op["arguments"]["cmd"]
+        outer = job["events"][-1].get("status")
+        output = observation(recorded, outer)
+        require(sha(output) == job["output_sha256"], "original output changed")
+        # The pin contains argument digests. Recover the arguments only if
+        # the same source reproduces every entry and return in that tree.
+        events, denial, direct = compile_job(pack, bundle/"blobs", source, outer, output, routes, modes)
+        receipts._tree(events, expected=job["events"])
+        require(fingerprint(denial) == fingerprint(job["rejection"]) and bool(denial) == (key in bound["controls"]),
+                "unproved lookup or continuation")
+        yield key, source, output, events, direct
+
+
 def bind(bound, *, pin, bundle, rules, observer_sha256):
     """Compile the allowed sources before launch. No candidate output is an input."""
     require(fingerprint(bound) == checked_sha(pin) and rules, "missing frozen reference")
     pack, script = sealed_bundle(bundle, bound["bundle_sha256"], bound["script_sha256"])
-    results = history(script)
-    calls = {fingerprint(op["call_id"]): op for t in script["rounds"] for op in t["operations"]
-             if op["tool"] == "exec_command"}
     jobs = sorted(bound["jobs"], key=lambda key: tuple(map(int, key.split("/"))))
-    sources, outputs = {}, {}
-    for key in jobs:
-        job = bound["jobs"][key]
-        op = calls.get(job["call_sha256"])
-        if op:
-            sources[key] = op["arguments"]["cmd"]
-            if key in rules:
-                outputs[key] = observation(results[op["call_id"]], job["events"][-1]["status"])
-                require(sha(outputs[key]) == job["output_sha256"], "original output changed")
+    sources, outputs, trees, listings = {}, {}, {}, {}
+    for key, source, output, events, direct in _executions(bound, bundle, pack, script, jobs):
+        spec = rules.get(key, {})
+        if key in rules:
+            sources[key], outputs[key] = source, output
+        for entry in events:
+            tool = entry.get("tool")
+            if tool not in ("ls", "python", "python3"):
+                continue
+            require(entry["parent"] == 0 and entry["implemented"], "unresolved nested or unavailable command")
+            ident = entry["id"]
+            argv = direct[ident]
+            if tool == "ls":
+                if "listing" in spec:
+                    prefix = (e["tool"] for e in events if e["kind"] == "enter" and 0 < e["id"] < ident)
+                    require(key not in listings and all(name == "chmod" for name in prefix),
+                            "ambiguous listing origin")
+                    listings[key] = argv
+                continue
+            require(key not in trees, "ambiguous Python invocation")
+            if len(argv) == 1 or "version" in spec or "unordered" in spec:
+                require(len(direct) == 1, "ambiguous Python input or output")
+            trees[key] = python_source(source, argv)
     require(outputs.keys() == rules.keys(), "unbound policy coordinate")
     for key, spec in rules.items():
         kinds = set(spec)
@@ -223,10 +267,9 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
         if "line" in spec:
             require(job["rejection"] and set(spec["line"]) == {"prefix", "suffix"}, "no historical diagnostic")
         if "listing" in spec:
-            require(any(e.get("tool") == "ls" and e.get("parent") == 0 for e in job["events"]),
-                    "no executed listing")
+            require(key in listings, "no executed listing")
             listing_rule = spec["listing"]
-            argv, _ = next(commands(sources[key]))
+            argv = listings[key]
             directory = absolute(listing_rule["directory"])
             require(len(argv) == 3 and PurePosixPath(argv[0]).name == "ls"
                     and argv[1] in ("-l", "-la", "-al"), "unsupported listing form")
@@ -240,9 +283,10 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
                         sum(e["kind"] == "enter" for e in job["events"]) == 3,
                         "unverified same-job consumers")
         if "version" in spec:
-            api_scope(sources, key, spec["version"])
+            api_scope(trees, key, spec["version"])
         if "unordered" in spec:
-            tree = python_source(sources[key])
+            require(key in trees, "no executed Python")
+            tree = trees[key]
             sets = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign)
                     and isinstance(node.value, ast.Set) for target in node.targets if isinstance(target, ast.Name)}
             order = spec["unordered"]
@@ -255,7 +299,7 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
     return dict(binding_sha256=pin, observer_sha256=checked_sha(observer_sha256),
                 rules=deepcopy(rules), initial=pack["initial"],
                 directories=list(pack["layout"]["directories"]), jobs=jobs, outputs=outputs,
-                commands={key:sources[key] for key in rules})
+                commands=sources)
 
 
 def classify(policy, key, raw, proof):

@@ -49,12 +49,13 @@ def bind(bundle, *, bundle_sha256, script_sha256, candidate, path, positive_outp
             outer = receipts.registered_exit(plan, key)
             original = results[op["call_id"]]
             output = None if key in plan.get("image_observations", {}) else observation(original, outer)
-            events, denial = compile_job(pack, blobs, args, outer, output, path, routes, modes)
+            events, denial, direct = compile_job(pack, blobs, args[0], outer, output, routes, modes)
             output_sha = image_digest(original) if output is None else sha256(output.encode()).hexdigest()
             if denial:
                 require(key in positive_outputs and positive_outputs[key] != output_sha,
                         "missing or indistinguishable positive oracle")
-                controls[key] = prepare_control(denial, pack, blobs, args, sent, routes, positive_outputs[key])
+                controls[key] = prepare_control(denial, direct[denial["id"]], pack, blobs, args, sent, routes,
+                                                positive_outputs[key])
             jobs[key] = dict(call_sha256=fingerprint(op["call_id"]), history_sha256=fingerprint(original),
                              output_sha256=output_sha, events=events, rejection=denial)
     require(controls and positive_outputs.keys() == controls.keys(), "missing or extra historical negative")

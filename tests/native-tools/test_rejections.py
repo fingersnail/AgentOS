@@ -105,7 +105,7 @@ class Rejections(unittest.TestCase):
         for key, spec in self.bound["controls"].items():
             self.control(key, spec)
 
-    def prepare(self):
+    def prepare(self, path="/usr/bin:/bin"):
         self.pack["script"] = sha(json.dumps(self.tape))
         store(self.blobs/self.pack["script"], self.tape)
         self.pack["blobs"] = [self.pack["script"], *self.pack["initial"].values()]
@@ -114,8 +114,12 @@ class Rejections(unittest.TestCase):
         with patch("expected_rejections.plans", return_value={"native": self.plan}):
             return bind(self.bundle, bundle_sha256=digest(self.bundle/"bundle.json"),
                         script_sha256=self.tape["script_sha256"], candidate=self.candidate,
-                        path="/usr/bin:/bin",
+                        path=path,
                         positive_outputs={k: sha(v) for k, v in self.good.items()})
+
+    def test_search_miss_requires_original_path_without_native_bin(self):
+        with self.assertRaisesRegex(ValueError, "unproven path miss"):
+            self.prepare(path="/usr/bin:/native/bin:/bin")
 
     def capture(self):
         store(self.data/"logical-plans.json", {"participant": self.plan})

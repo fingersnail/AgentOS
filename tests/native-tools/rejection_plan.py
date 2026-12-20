@@ -178,13 +178,17 @@ def observation(recorded, outer):
     return output
 
 
-def compile_job(pack, blobs, args, outer, output, path, routes, modes):
-    """Only a shell diagnostic tied to the actual invocation can create a rejection."""
-    source = args[0]
+def compile_job(pack, blobs, source, outer, output, routes, modes):
+    """Return the complete tree, rejection and direct argv indexed by entry ID.
+
+    Keep argv transient. Only the tree and rejection go into the sealed job.
+    A skipped conditional has neither an entry nor an argv.
+    """
     denied = re.findall(r"^(?:/[\w./-]+|bash|sh): line [1-9]\d*: (.+): "
                         r"(Permission denied|command not found)$", output or "", re.M)
     require(len(denied) <= 1, "ambiguous historical failure")
     events = [enter(0, None, "bash", status=outer)]
+    direct = {}
     index = 0
     rejection = None
     status = 0
@@ -196,6 +200,7 @@ def compile_job(pack, blobs, args, outer, output, path, routes, modes):
         index += 1
         parent = index
         argv = [w.replace("$?", str(status)) for w in words]
+        direct[parent] = argv
         name = argv[0]
         tool = PurePosixPath(name).name
         status, resolution = 0, None
@@ -208,7 +213,7 @@ def compile_job(pack, blobs, args, outer, output, path, routes, modes):
                         "unproven execution denial")
                 status, resolution, tool = 126, "not-executable", "lookup"
             else:
-                require("/" not in name and "/native/bin" not in path.split(":")
+                require("/" not in name
                         and len(argv) > 1 and any(a in pack["initial"] for a in argv[1:]),
                         "unproven path miss")
                 for operand in argv[1:]:
@@ -217,7 +222,7 @@ def compile_job(pack, blobs, args, outer, output, path, routes, modes):
                         require(modes[operand] == pack["layout"]["files"][operand], "changed operand mode")
                 status, resolution = 127, "not-found"
             rejection = dict(id=index, parent=0, status=status, outer=outer, resolution=resolution,
-                             argv_sha256=argv_hash(argv), argv=argv)
+                             argv_sha256=argv_hash(argv))
         elif name in pack["initial"]:
             require(modes[name] & 0o100, "execution without a registered permission change")
             tool = "script"
@@ -248,7 +253,7 @@ def compile_job(pack, blobs, args, outer, output, path, routes, modes):
                 and len(output.splitlines()) >= 2 and output.splitlines()[-2].endswith(": " + denied[0][1]),
                 "no independent evidence of the failed child and continuation")
     events.append(leave(0, outer))
-    return events, rejection
+    return events, rejection, direct
 
 
 def inputs(pack, script_sha256, bundle_sha256, path):
@@ -256,11 +261,11 @@ def inputs(pack, script_sha256, bundle_sha256, path):
                 initial=pack["initial"], layout=pack["layout"])
 
 
-def prepare_control(job, pack, blobs, args, sent, routes, expected_output):
+def prepare_control(job, argv, pack, blobs, args, sent, routes, expected_output):
     """Start an isolated, untimed invocation. Never edit the original workspace."""
-    argv = job.pop("argv")
     corrected = deepcopy(sent)
     if job["resolution"] == "not-found":
+        require("/native/bin" not in sent["path"].split(":"), "unproven path miss")
         path = "/native/bin:" + sent["path"]
         source = "PATH=" + shlex.quote(path) + "; " + shlex.join(argv)
         corrected["path"] = path
@@ -270,8 +275,7 @@ def prepare_control(job, pack, blobs, args, sent, routes, expected_output):
         corrected["layout"]["files"][argv[0]] |= 0o100
         source = args[0]
         # The positive tree has the same continuation, with the successful status expanded.
-        tree, _ = compile_job(pack, blobs, args, 0, None, sent["path"], routes,
-                              dict(corrected["layout"]["files"]))
+        tree, _, _ = compile_job(pack, blobs, source, 0, None, routes, dict(corrected["layout"]["files"]))
     call = [source, *args[1:]]
     require(expected_output != sha256(b"").hexdigest(), "empty control oracle")
     return dict(args=call, input_sha256=fingerprint(dict(corrected, args=call)), events=tree,
