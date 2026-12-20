@@ -459,7 +459,7 @@ impl<'a> Vm<'a> {
                 }
             }
         };
-        let result = code.and_then(|body| self.run_top(&body));
+        let result = code.and_then(|body| self.top_level(&body, !opts.interactive));
         if opts.interactive {
             if let Err(error) = result {
                 self.console_error(error)?;
@@ -471,7 +471,11 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn run_top(&mut self, block: &Block) -> R<()> {
-        match self.run(block)? {
+        self.top_level(block, false)
+    }
+
+    fn top_level(&mut self, block: &Block, terminal: bool) -> R<()> {
+        match self.run_frame(block, terminal)? {
             Next => Ok(()),
             _ => Err("SyntaxError: flow outside block".into()),
         }
@@ -514,21 +518,27 @@ impl<'a> Vm<'a> {
         })
     }
     fn run(&mut self, body: &Block) -> R<Flow> {
+        self.run_frame(body, false)
+    }
+    fn run_frame(&mut self, body: &Block, terminal: bool) -> R<Flow> {
         if self.depth >= 44 {
             return Err("RecursionError: maximum nesting".into());
         }
         self.depth += 1;
-        let result = self.block(body);
+        let result = self.statements(body, terminal);
         self.depth -= 1;
         result
     }
     pub fn block(&mut self, body: &[Stmt]) -> R<Flow> {
+        self.statements(body, false)
+    }
+    fn statements(&mut self, body: &[Stmt], terminal: bool) -> R<Flow> {
         use Stmt as T;
         for (i, st) in body.iter().enumerate() {
             if self.depth == 1
                 && self.at == 0
                 && matches!(st, T::While(..))
-                && let Some(flow) = self.region(&body[i..])
+                && let Some(flow) = self.region(&body[i..], terminal)
             {
                 return flow;
             }
@@ -1088,7 +1098,7 @@ impl<'a> Vm<'a> {
                     return self.alloc(Async(tasks::Awaitable::Coro(Some((scope, fun.body)))));
                 }
                 let res = self
-                    .region(&fun.body)
+                    .region(&fun.body, false)
                     .unwrap_or_else(|| self.run(&fun.body));
                 self.leave_local(old);
                 match res? {

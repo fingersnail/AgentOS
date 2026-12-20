@@ -119,7 +119,7 @@ struct Machine {
     save: BTreeMap<usize, (usize, String)>,
 }
 impl Vm<'_> {
-    pub(super) fn region(&mut self, body: &[Stmt]) -> Option<R<Flow>> {
+    pub(super) fn region(&mut self, body: &[Stmt], terminal: bool) -> Option<R<Flow>> {
         if self.deadline.is_none() || self.interrupted || !matches!(self.echo, Echo::Off) {
             return None;
         }
@@ -133,6 +133,6 @@ impl Vm<'_> {
         }
         let mut machine = Machine::default();
         let linked = machine.lower(self, body)?;
-        Some(linked.and_then(|_| machine.execute(self)))
+        Some(linked.and_then(|_| machine.execute(self, terminal)))
     }
 }

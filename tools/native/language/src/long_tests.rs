@@ -966,3 +966,36 @@ while i<1:
     assert!(r.stdout.is_empty());
     assert!(r.stderr.starts_with(b"IndexError"));
 }
+
+#[test]
+fn terminal_script_does_not_materialize_dead_maps_or_mask_errors() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = "d={}\ni=0\nwhile i<1:\n for k in range(65537):\n  d[k]=k\n i+=1\nprint(len(d))\n";
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout, b"65537\n");
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    let r = run(&c, &format!("{code}print(1//0)"), &|| false);
+    assert_eq!(r.stdout, b"65537\n");
+    assert!(r.stderr.starts_with(b"ZeroDivisionError"));
+}
+
+#[test]
+fn interactive_continuation_sees_compiled_mutation() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let mut q =
+        request("xs=[]\ny=xs\ni=0\nwhile i<1:\n for j in range(2):\n  xs.append(j+3)\n i+=1");
+    q.argv.insert(1, "-i".into());
+    q.stdin = b"print(y[1])\n".to_vec();
+    let r = invoke_native(
+        q,
+        Context {
+            timer: Some(&c),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.status, 0);
+    assert_eq!(r.stdout, b"4\n", "{}", String::from_utf8_lossy(&r.stderr));
+}

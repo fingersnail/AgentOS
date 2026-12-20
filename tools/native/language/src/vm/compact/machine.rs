@@ -177,12 +177,21 @@ impl Store {
     }
 }
 impl Machine {
-    pub(super) fn execute(&mut self, vm: &mut Vm<'_>) -> R<Flow> {
+    pub(super) fn execute(&mut self, vm: &mut Vm<'_>, terminal: bool) -> R<Flow> {
         self.regs.extend_from_slice(&self.program.code[0].template);
         for &(r, g) in &self.program.code[0].init {
             self.regs[r as usize] = self.heap.globals[g as usize];
         }
         let result = self.dispatch(vm, 0, 0, 0);
+        // Only the complete suffix of a non-interactive command has no
+        // caller. I/O is already in the VM. Rebuilding dead module globals
+        // here can fail after successful output or hide the original error.
+        if terminal {
+            return match result? {
+                UNSET => Ok(Flow::Next),
+                _ => Err("SyntaxError: flow outside block".into()),
+            };
+        }
         self.leave(vm, result)
     }
     fn field(&self, obj: W, name: u16) -> R<usize> {
