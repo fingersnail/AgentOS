@@ -2781,6 +2781,33 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
     fn cancel_local_eof(&self, env: &ObjectId, file: iface_environment::LocalFileId, writer: &ObjectId) {
         let _ = self.with_table(env, |table, _| { table.cancel_eof(file, writer); Ok(()) });
     }
+    fn reserve_local_output(
+        &self, env: &ObjectId, writer: &ObjectId, path: &str, bytes: u64,
+    ) -> Result<(), iface_environment::FilePathError> {
+        self.with_table(env, |t, _| Ok(t.reserve_output(writer, path, bytes)))
+            .map_err(iface_environment::FilePathError::Environment)?
+    }
+    fn cancel_local_outputs(&self, env: &ObjectId, writer: &ObjectId, path: Option<&str>) {
+        let _ = self.with_table(env, |t, _| Ok(t.cancel_outputs(writer, path)));
+    }
+    fn publish_local_outputs(
+        &self, env: &ObjectId, writer: &ObjectId, files: &BTreeMap<String, (u16, Region)>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), iface_environment::FilePathError> {
+        self.with_table(env, |t, effects| {
+            let changes = match t.publish_outputs(writer, files, stopped) {
+                Ok(changes) => changes,
+                Err(e) => return Ok(Err(e)),
+            };
+            if let Some(now) = self.file_now() {
+                for path in files.keys() { t.stamp_created(path, now); }
+            }
+            for change in changes {
+                self.applied(effects, t, env, change).expect("newly published slot");
+            }
+            Ok(Ok(()))
+        }).map_err(iface_environment::FilePathError::Environment)?
+    }
     fn publish_local_files(
         &self,
         env: &ObjectId,

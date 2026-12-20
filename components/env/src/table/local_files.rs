@@ -2,6 +2,8 @@
 use super::{BindingChange, BindingTable, Entry};
 use alloc::{
     collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
     sync::Arc,
     vec::Vec,
 };
@@ -51,6 +53,9 @@ pub(super) struct LocalFiles {
     handles: BTreeMap<LocalFileId, OpenFile>,
     open_windows: BTreeMap<Window, LocalFileId>,
     pub(super) charged: Option<u64>,
+    // Private producers share the EOF reservation counter with live handles.
+    // These names are never part of a lookup, a fork or a snapshot.
+    outputs: BTreeMap<ObjectId, BTreeMap<String, u64>>,
     reserved: u64,
 }
 
@@ -331,6 +336,79 @@ impl BindingTable {
             file.references = file.references.saturating_sub(1);
         }
         self.reap_file(id);
+    }
+
+    pub(crate) fn reserve_output(
+        &mut self, writer: &ObjectId, path: &str, bytes: u64,
+    ) -> Result<(), Error> {
+        let limit = self.check_new_output(path)?;
+        let reserved = self.files.reserved.checked_add(bytes).ok_or_else(exhausted)?;
+        if self.charged_file_bytes()?.checked_add(reserved).is_none_or(|n| n > limit) {
+            return Err(exhausted());
+        }
+        let names = self.files.outputs.entry(writer.clone()).or_default();
+        if names.contains_key(path) {
+            return Err(Error::Busy);
+        }
+        names.insert(path.into(), bytes);
+        self.files.reserved = reserved;
+        Ok(())
+    }
+
+    pub(crate) fn cancel_outputs(&mut self, writer: &ObjectId, path: Option<&str>) {
+        let Some(names) = self.files.outputs.get_mut(writer) else { return };
+        if let Some(p) = path {
+            self.files.reserved -= names.remove(p).unwrap_or_default();
+            if !names.is_empty() { return; }
+        }
+        self.files.reserved -= names.values().sum::<u64>();
+        self.files.outputs.remove(writer);
+    }
+
+    pub(crate) fn publish_outputs(
+        &mut self, writer: &ObjectId, files: &BTreeMap<String, (u16, Region)>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<BindingChange>, Error> {
+        let names = self.files.outputs.get(writer).ok_or(Error::Missing)?;
+        if files.len() != names.len() || files.iter().any(|(p, (mode, r))| {
+            *mode > 0o777 || r.offset != 0 || names.get(p) != Some(&r.length)
+        }) {
+            return Err(Error::InvalidPath);
+        }
+        // Directory permissions, policy, free space and names can all change
+        // while the producer runs. Check the full set under one table lock.
+        let total = self.charged_file_bytes()?.checked_add(self.files.reserved).ok_or_else(exhausted)?;
+        let mut nodes = self.nodes.clone();
+        let mut unique = BTreeSet::new();
+        let mut entries = Vec::with_capacity(files.len());
+        for (path, (mode, region)) in files {
+            if total > self.check_new_output(path)? {
+                return Err(exhausted());
+            }
+            let name = format!("linux.local.{}", region.object);
+            if self.lookup_name(&name).is_some() || !unique.insert(&region.object)
+                || region.object.kind == iface_environment::TOOL_VOLUME_FILE_KIND
+                || self.trial_copies.as_ref().is_some_and(|copies| copies.contains_key(&region.object))
+            {
+                return Err(Error::Busy);
+            }
+            nodes.introduce(path, false).map_err(Error::Environment)?;
+            let slot = Slot::try_from(self.slot_count() + entries.len()).map_err(|_| exhausted())?;
+            entries.push((slot, name, path, *mode, region));
+        }
+        self.slots.try_reserve(entries.len()).map_err(|_| Error::Environment(EnvironmentError::OutOfMemory))?;
+        let mut changes = Vec::with_capacity(entries.len());
+        if stopped() { return Err(Error::Busy); }
+        self.nodes = nodes;
+        for (slot, name, path, mode, region) in entries {
+            self.insert_slot(slot, &name, iface_environment::TargetKind::Region, Some(path));
+            let change = self.fill_local(slot, path, mode, region.clone(), region.length)
+                .expect("fresh region slot and dedicated zero-offset backing")
+                .expect("first fill");
+            changes.push(change);
+        }
+        self.cancel_outputs(writer, None);
+        Ok(changes)
     }
 
     pub(crate) fn reserve_eof(

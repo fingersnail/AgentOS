@@ -24,8 +24,8 @@ mod shell;
 mod variables;
 pub use commands::owns;
 pub use protocol::{
-    ChildActivities, ChildError, ChildTask, Context as NativeContext, NativeFile, NativeRequest,
-    NativeResponse, Pages, Timer,
+    ChildActivities, ChildError, ChildTask, Context as NativeContext, FileOutput, NativeFile, NativeRequest,
+    NativeResponse, Pages, Timer, valid_path,
 };
 use shell::input::Input;
 pub use shell::{Script, Step};
@@ -44,6 +44,11 @@ pub trait Terminal {
     fn read_line(&self) -> Result<Option<Vec<u8>>>;
     fn publish(&self, part: Output) -> Result<()>;
 }
+/// The workspace retains the only publication right. A package sees only
+/// FileOutput. Dropping an uncommitted batch must release all reservations.
+pub trait PendingFiles {
+    fn publish(self: alloc::boxed::Box<Self>, resident: BTreeMap<String, NativeFile>) -> Result<()>;
+}
 pub trait Workspace {
     /// Optional execution evidence owned by this job. No arguments or file
     /// contents are recorded, and the CLI never returns this to the program.
@@ -57,6 +62,10 @@ pub trait Workspace {
     // The stateless v1 adapter provides no clock or process namespace.
     fn timer(&self) -> Option<&dyn Timer> {
         None
+    }
+    /// Detach the current invocation's private output, closing its producer.
+    fn take_pending_files(&mut self) -> Result<Option<alloc::boxed::Box<dyn PendingFiles>>> {
+        Ok(None)
     }
     fn process_id(&self) -> Option<core::num::NonZeroU32> {
         None

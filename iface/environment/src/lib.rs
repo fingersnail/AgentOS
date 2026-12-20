@@ -1182,6 +1182,25 @@ pub trait Environments: Send + Sync {
     }
     /// Discard this writer's reservation when its lease is abandoned.
     fn cancel_local_eof(&self, _env: &ObjectId, _file: LocalFileId, _writer: &ObjectId) {}
+    /// Charge a prospective new file against the same quota as open writers.
+    /// This reserves bytes, not a visible name. The transaction owns its
+    /// fresh backings until publish succeeds. Unwind must release the charge.
+    fn reserve_local_output(
+        &self, _env: &ObjectId, _writer: &ObjectId, _path: &str, _bytes: u64,
+    ) -> Result<(), FilePathError> {
+        Err(FilePathError::Unsupported)
+    }
+    /// Release one pending name, or every reservation of this writer.
+    fn cancel_local_outputs(&self, _env: &ObjectId, _writer: &ObjectId, _path: Option<&str>) {}
+    /// Revalidate the entire set and install all fresh, exclusively owned
+    /// regions at their exact logical lengths in one namespace edit. The stop
+    /// predicate must be nonblocking and must not call back into the table.
+    fn publish_local_outputs(
+        &self, _env: &ObjectId, _writer: &ObjectId,
+        _files: &BTreeMap<String, (u16, Region)>, _stopped: &dyn Fn() -> bool,
+    ) -> Result<(), FilePathError> {
+        Err(FilePathError::Unsupported)
+    }
     /// Publish one environment's EOFs and backings after the object group has
     /// committed. Descriptions of replaced or unlinked files retain their
     /// identity. New bindings at the old paths take precedence.

@@ -497,10 +497,21 @@ impl Context<'_> {
         {
             recipes.append(log);
         }
-        result.map(|r| self.apply(r)).transpose()
+        match result {
+            Some(r) => self.apply(r).map(Some),
+            None => {
+                if self.fs.take_pending_files()?.is_some() {
+                    return Err("unclaimed package output".into());
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn apply(&mut self, r: NativeResponse) -> Result<Output> {
+        // Claim before validating. All error returns then discard this
+        // command's private objects, including errors in the inline delta.
+        let pending = self.fs.take_pending_files()?;
         if r.v != 1
             || !(0..=255).contains(&r.status)
             || r.writes.len() + r.mkdirs.len() + r.removes.len() > MAX_ARGS
@@ -515,6 +526,24 @@ impl Context<'_> {
         let mut size = output.stdout.len() + output.stderr.len();
         if size > MAX_BYTES {
             return Err("package output limit".into());
+        }
+        for f in r.writes.values() {
+            size = size.checked_add(f.data.len()).ok_or("file size overflow")?;
+            if size > 2 * MAX_BYTES {
+                return Err("package file delta exceeds 2 MiB".into());
+            }
+        }
+        if let Some(batch) = pending {
+            if self.fs.cancelled() || self.fs.interrupted() {
+                return Ok(Output::error(130, "cancelled"));
+            }
+            if output.status == 0 {
+                if !r.mkdirs.is_empty() || !r.removes.is_empty() {
+                    return Err("cannot mix staged files with directory edits or removals".into());
+                }
+                batch.publish(r.writes)?;
+            }
+            return Ok(output);
         }
         let mut seen = BTreeSet::new();
         // Validate the entire delta before the first side effect, including
@@ -562,10 +591,6 @@ impl Context<'_> {
                     .is_some_and(|s| s.dir || s.mode & 0o200 == 0)
             {
                 return Err(format!("{p}: Permission denied"));
-            }
-            size = size.checked_add(f.data.len()).ok_or("file size overflow")?;
-            if f.data.len() > 2 * MAX_BYTES || size > 2 * MAX_BYTES {
-                return Err("package file delta exceeds 2 MiB".into());
             }
         }
         for p in &r.removes {

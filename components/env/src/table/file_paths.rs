@@ -560,6 +560,14 @@ impl BindingTable {
         Ok((true, change))
     }
 
+    pub(super) fn check_new_output(&mut self, path: &str) -> Result<u64, Error> {
+        self.check_edit_parent(path)?;
+        if self.is_symlink(path) || self.path_slot(path).is_some() || self.lookup_path(path) != FileEntry::Absent {
+            return Err(Error::Busy);
+        }
+        self.local_policy(path).and_then(|policy| policy.quota_bytes).ok_or(Error::Unsupported)
+    }
+
     pub(crate) fn create_local(
         &mut self,
         path: &str,
@@ -581,23 +589,29 @@ impl BindingTable {
         if self.find(&name).is_ok() {
             return Err(Error::Busy);
         }
-        let object = region.object.clone();
         let slot = self
             .declare(&name, TargetKind::Region, Some(path))
             .map_err(Error::Environment)?;
-        // A freshly allocated backing belongs exclusively to this environment,
-        // including when it was prepared for a new file in a trial.
-        let (change, _) = self
-            .bind_prepared(slot, Target::Region(region.clone()), Some(&object), None, true)
-            .map_err(Error::Environment)?;
-        self.files.set_eof(&region, 0);
-        if path.starts_with("/dev/shm/") {
-            self.files.remember_shared(&region);
-        }
-        self.modes.insert(path.into(), mode);
+        let change = self.fill_local(slot, path, mode, region, 0)?;
         Ok((
             LocalCreate::Created(self.resolve(slot).map_err(Error::Environment)?.clone()),
             change,
         ))
+    }
+
+    pub(super) fn fill_local(
+        &mut self, slot: Slot, path: &str, mode: u16, region: Region, eof: u64,
+    ) -> Result<Option<BindingChange>, Error> {
+        // A freshly allocated backing belongs exclusively to this environment,
+        // including when it was prepared for a new file in a trial.
+        let (change, _) = self.bind_prepared(
+            slot, Target::Region(region.clone()), Some(&region.object), None, true,
+        ).map_err(Error::Environment)?;
+        self.files.set_eof(&region, eof);
+        if path.starts_with("/dev/shm/") {
+            self.files.remember_shared(&region);
+        }
+        self.modes.insert(path.into(), mode);
+        Ok(change)
     }
 }

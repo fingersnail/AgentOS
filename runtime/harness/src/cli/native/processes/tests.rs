@@ -23,6 +23,7 @@ fn package_tasks_have_separate_claims_and_single_use_replies() {
     let stop = Arc::new(AtomicBool::new(false));
     let mut trace = DispatchLog::new("parent");
     let view = View {
+        output: RefCell::new(None),
         cli: &cli,
         start: &start,
         caller: &caller,

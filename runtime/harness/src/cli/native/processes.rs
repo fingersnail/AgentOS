@@ -310,6 +310,7 @@ impl Group {
                 .map(Box::new),
         };
         let mut view = View {
+            output: RefCell::new(None),
             audit: RefCell::new(log.as_deref_mut()),
             cli,
             caller,

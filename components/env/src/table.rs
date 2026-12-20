@@ -322,6 +322,14 @@ impl BindingTable {
         let slot = Slot::try_from(self.slot_count())
             .map_err(|_| EnvironmentError::Exhausted)?;
         if let Some(path) = path { self.nodes.introduce(path, false)?; }
+        self.insert_slot(slot, name, kind, path);
+        Ok(slot)
+    }
+
+    // The caller has checked both namespaces, the parent inodes and slot
+    // capacity. A group of new files can now install without a fallible edit.
+    fn insert_slot(&mut self, slot: Slot, name: &str, kind: TargetKind, path: Option<&str>) {
+        debug_assert_eq!(slot as usize, self.slot_count());
         self.names.insert(name.into(), slot);
         if let Some(path) = path {
             self.claim_file_name(path);
@@ -341,7 +349,6 @@ impl BindingTable {
             },
             queued: None,
         });
-        Ok(slot)
     }
 
     pub fn find(&self, name: &str) -> Result<Slot, EnvironmentError> {

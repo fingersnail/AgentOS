@@ -1580,6 +1580,60 @@ fn renaming_over_an_open_path_publishes_one_directory_state() {
 }
 
 #[test]
+fn staged_outputs_share_live_quota_and_publish_all_or_none() {
+    use alloc::string::String;
+    use iface_environment::{FileEntry, FilePathError, LocalDirectory};
+    let f = Fixture::new();
+    let view = f.env.create().unwrap();
+    let a = f.object("bytes", 1);
+    let b = f.object("bytes", 1);
+    let reserve = |writer, p: &str, n| f.env.reserve_local_output(&view, writer, p, n);
+    let absent = |p: &str| assert_eq!(f.env.lookup_file(&view, p), Ok(FileEntry::Absent));
+    f.env.mkdir(&view, "/w", 0o700).unwrap();
+    assert_eq!(reserve(&a, "/w/a", 1), Err(FilePathError::Unsupported));
+    f.env.set_local_directory(&view, "/w", Some(LocalDirectory { quota_bytes: Some(9) })).unwrap();
+    assert!(reserve(&a, "/w/../bad", 1).is_err());
+    reserve(&a, "/w/a", 4).unwrap();
+    reserve(&a, "/w/b", 5).unwrap();
+    absent("/w/a");
+    assert!(reserve(&b, "/w/c", 1).is_err());
+    f.env.cancel_local_outputs(&view, &a, Some("/w/b"));
+    reserve(&b, "/w/c", 5).unwrap();
+    assert!(reserve(&a, "/w/b", 5).is_err());
+    f.env.cancel_local_outputs(&view, &b, None);
+    reserve(&a, "/w/b", 5).unwrap();
+    let region = |n| Region { object: f.object("bytes", n), offset: 0, length: n as u64 };
+    let mut files = alloc::collections::BTreeMap::from([
+        (String::from("/w/a"), (0o640, region(4))),
+        (String::from("/w/b"), (0o600, region(6))),
+    ]);
+    assert!(f.env.publish_local_outputs(&view, &a, &files, &|| false).is_err());
+    absent("/w/a");
+    files.get_mut("/w/b").unwrap().1 = region(5);
+    assert!(f.env.publish_local_outputs(&view, &a, &files, &|| true).is_err());
+    absent("/w/a");
+    f.env.chmod(&view, "/w", 0o500).unwrap();
+    assert_eq!(f.env.publish_local_outputs(&view, &a, &files, &|| false), Err(FilePathError::PermissionDenied));
+    absent("/w/a");
+    f.env.chmod(&view, "/w", 0o700).unwrap();
+    f.env.mkdir(&view, "/w/b", 0o700).unwrap();
+    assert!(f.env.publish_local_outputs(&view, &a, &files, &|| false).is_err());
+    absent("/w/a");
+    f.env.cancel_local_outputs(&view, &a, None);
+    let (_, file) = files.remove_entry("/w/b").unwrap();
+    files.insert("/w/d".into(), file);
+    reserve(&b, "/w/a", 4).unwrap();
+    reserve(&b, "/w/d", 5).unwrap();
+    f.env.publish_local_outputs(&view, &b, &files, &|| false).unwrap();
+    for (p, (mode, r)) in files {
+        let FileEntry::File(binding) = f.env.lookup_file(&view, &p).unwrap() else { panic!() };
+        assert_eq!(binding.target, Target::Region(r));
+        assert_eq!(f.env.file_mode(&view, &p), Ok(Some(mode)));
+    }
+    assert!(reserve(&a, "/w/e", 1).is_err());
+}
+
+#[test]
 fn local_creation_publishes_one_winner_and_inherits_only_published_policy() {
     use iface_environment::{FileEntry, FilePathError, LocalCreate, LocalDirectory};
     let f = Fixture::new();
