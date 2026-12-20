@@ -76,7 +76,8 @@ enum Op {
     Iterate(Reg, Reg),
     Jump(u32),
     Branch(Reg, bool, u32),
-    Next(Reg, Reg, Reg, Reg, u32),
+    // First test exits on exhaustion, the latch branches on a value.
+    Next(Reg, Reg, Reg, Reg, bool, u32),
     Invoke(Reg, Call, Reg, u16),
     Return(Reg),
     Close(Reg),

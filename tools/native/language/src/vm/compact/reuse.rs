@@ -59,13 +59,8 @@ impl Reductions {
         self.slots.capacity() * core::mem::size_of::<(Key, W)>()
     }
     pub fn lookup(&self, k: &Key) -> Option<W> {
-        let (old, v) = &self.slots[Self::index(k)];
+        let (old, v) = self.slots.get(Self::index(k))?;
         (old == k && *v != UNSET).then_some(*v)
-    }
-    pub fn remember(&mut self, k: Key, v: W) {
-        if scalar(v) {
-            self.slots[Self::index(&k)] = (k, v);
-        }
     }
     const SLOTS: usize = 4096;
     fn index(k: &Key) -> usize {
@@ -78,7 +73,7 @@ impl Reductions {
 }
 
 impl Store {
-    pub(super) fn reduction_key(&mut self, id: usize, args: &[W]) -> Option<Key> {
+    pub(super) fn reduction_key(&self, id: usize, args: &[W]) -> Option<Key> {
         let mut key = [UNSET; WORDS];
         key[0] = W(id as u32);
         let mut at = 1;
@@ -115,19 +110,30 @@ impl Store {
                 }
             }
         }
+        Some(key)
+    }
+    pub(super) fn remember(&mut self, key: Key, value: W) {
+        if !scalar(value) {
+            return;
+        }
+        // Reserve only once a reduction has actually returned a scalar.
         if self.reductions.slots.is_empty() {
             let cost = Reductions::SLOTS * core::mem::size_of::<(Key, W)>();
             if self.room().saturating_sub(self.mem.len()) < cost / 4 {
-                return None;
+                return;
             }
-            self.reductions
+            if self
+                .reductions
                 .slots
                 .try_reserve_exact(Reductions::SLOTS)
-                .ok()?;
+                .is_err()
+            {
+                return;
+            }
             self.reductions
                 .slots
                 .resize(Reductions::SLOTS, ([UNSET; WORDS], UNSET));
         }
-        Some(key)
+        self.reductions.slots[Reductions::index(&key)] = (key, value);
     }
 }

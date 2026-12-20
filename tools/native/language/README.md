@@ -129,6 +129,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
   against the region heap. External writes, untracked inputs, nested
   user dispatch and identity tests preclude reuse. Every invocation is
   still metered, including hits. Failed calls never populate the table.
+  Conditional expressions used only for branching retain short-circuit
+  order without materializing intermediate operands. A rotated for-loop
+  tests the live iterator at entry and on each back edge. Fixed-size
+  parallel assignments can omit a temporary container while retaining
+  source bindings through the last RHS evaluation. Integer formatting
+  reuses successful conversions by exact format ID and integer value.
   Calls, back edges and register instructions use the same running VM
   counter. An execution error never restarts the script. Register code
   uses small inline integers and a bounded pool for wider i64 values,

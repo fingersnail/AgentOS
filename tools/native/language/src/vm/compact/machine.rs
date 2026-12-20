@@ -362,19 +362,26 @@ impl Machine {
                         source
                     }
                 }
-                Next(a, i, index, d, to) => {
+                Next(a, i, index, d, repeat, to) => {
                     let j = value!(i).int()? as usize;
                     if let Some(v) = self.heap.read_at(value!(a), j)? {
                         if index != u16::MAX {
                             reg!(index) = value!(i)
                         }
                         reg!(d) = v;
-                        reg!(i).0 += 1
-                    } else {
+                        reg!(i).0 += 1;
+                        if repeat {
+                            pc = to as usize;
+                        }
+                    } else if !repeat {
                         pc = to as usize
                     }
                 }
                 Invoke(d, call, i, n) => {
+                    if n == 1 && !matches!(call, Call::Construct(_)) {
+                        // A unary call may consume its source register directly.
+                        let _ = value!(i);
+                    }
                     if matches!(call, Call::Method(_)) && reg!(i).kind() != TEXT {
                         key = None;
                     }
@@ -383,7 +390,7 @@ impl Machine {
                 Return(r) => {
                     let v = if r == u16::MAX { UNSET } else { value!(r) };
                     if let Some(k) = key {
-                        self.heap.reductions.remember(k, v);
+                        self.heap.remember(k, v);
                     }
                     return Ok(v);
                 }
@@ -400,9 +407,7 @@ impl Machine {
                     reg!(d) = if fmt.is_empty() && value.kind() == TEXT {
                         value
                     } else if value.is_int() && fmt.ends_with('d') {
-                        self.heap
-                            .strings
-                            .intern(&vm.format(&I(value.int()? as i64), fmt)?)?
+                        self.heap.strings.decimal(vm, value, f, fmt)?
                     } else {
                         key = None;
                         let v = self.export(vm, value)?;

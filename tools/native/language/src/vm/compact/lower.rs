@@ -248,7 +248,7 @@ impl Compiler<'_, '_> {
     fn patch(&mut self, i: usize) {
         let p = self.pc();
         match &mut self.code.ops[i] {
-            Jump(d) | Branch(_, _, d) | Next(_, _, _, _, d) => *d = p,
+            Jump(d) | Branch(_, _, d) | Next(_, _, _, _, _, d) => *d = p,
             _ => unreachable!(),
         }
     }
@@ -317,6 +317,39 @@ impl Compiler<'_, '_> {
             Operand::Integer(n) => self.literal(W::integer(*n).ok()?),
             Operand::Expr(v) => self.expr(v),
             _ => None,
+        }
+    }
+    fn predicate_body(&self, fun: &Func, params: &[(String, Ex)]) -> Option<Ex> {
+        if let [T::Return(value)] = fun.body.as_ref()
+            && !fun.async_
+            && !fun.decl.generator
+            && fun.args.len() == params.len()
+            && params.iter().all(|(k, _)| k.is_empty())
+            && self.vm.at != 0
+            && predicate(value)
+        {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+    fn enter_predicate(&mut self, fun: &Func, params: &[(String, Ex)]) -> Option<ScopeMap> {
+        let mut scope = ScopeMap {
+            scope: fun.parent,
+            ..Default::default()
+        };
+        for ((name, _), (_, arg)) in fun.args.iter().zip(params) {
+            scope.vars.insert(name.clone(), self.expr(arg)?);
+        }
+        Some(core::mem::replace(&mut self.scope, scope))
+    }
+    fn inputs(&mut self, a: &[(String, Ex)]) -> Option<Reg> {
+        if let [(key, arg)] = a
+            && key.is_empty()
+        {
+            self.expr(arg)
+        } else {
+            self.arguments(a, 0)
         }
     }
     fn arguments(&mut self, a: &[(String, Ex)], offset: usize) -> Option<Reg> {
@@ -396,7 +429,16 @@ impl Compiler<'_, '_> {
             }
             E::Unary(op, v) => match op.as_str() {
                 "not" => Not(d, self.expr(v)?),
-                "-" => Neg(d, self.expr(v)?),
+                "-" => {
+                    let src = self.expr(v)?;
+                    if let Some(&w) = self.code.template.get(src as usize)
+                        && w.is_int()
+                        && let Ok(n) = W::integer(-i64::from(w.int().ok()?))
+                    {
+                        return self.literal(n);
+                    }
+                    Neg(d, src)
+                }
                 _ => return None,
             },
             E::Arithmetic(op, a, b) => Binary(d, math(op)?, self.operand(a)?, self.operand(b)?),
@@ -482,29 +524,15 @@ impl Compiler<'_, '_> {
                         let Function(fun) = &self.vm.arena[i] else {
                             return None;
                         };
-                        if let [T::Return(value)] = fun.body.as_ref()
-                            && !fun.async_
-                            && !fun.decl.generator
-                            && fun.args.len() == params.len()
-                            && params.iter().all(|(k, _)| k.is_empty())
-                            && self.vm.at != 0
-                            && predicate(value)
-                        {
-                            let mut scope = ScopeMap {
-                                scope: fun.parent,
-                                ..Default::default()
-                            };
-                            for ((name, _), (_, arg)) in fun.args.iter().zip(params) {
-                                scope.vars.insert(name.clone(), self.expr(arg)?);
-                            }
-                            let caller = core::mem::replace(&mut self.scope, scope);
-                            let r = self.expr(value)?;
+                        if let Some(value) = self.predicate_body(fun, params) {
+                            let caller = self.enter_predicate(fun, params)?;
+                            let r = self.expr(&value)?;
                             self.scope = caller;
                             return Some(r);
                         }
                         (
                             Call::Function(self.function(i, None)?),
-                            self.arguments(params, 0)?,
+                            self.inputs(params)?,
                             params.len(),
                         )
                     }
@@ -526,12 +554,29 @@ impl Compiler<'_, '_> {
                             "hashlib.sha256" => N::Sha256,
                             _ => return None,
                         };
-                        (Call::Library(lib), self.arguments(params, 0)?, params.len())
+                        let src = self.inputs(params)?;
+                        // Immutable ranges have no allocation or mutable cursor.
+                        // Fold only statically valid bounds. Invalid bounds must
+                        // still raise at the actual call and in source order.
+                        if matches!(lib, N::Range)
+                            && params.len() == 1
+                            && let Some(v) = self.code.template.get(src as usize)
+                            && v.is_int()
+                            && let Ok(bound) = v.int()
+                            && bound <= 0xffffff
+                        {
+                            return self.literal(W::tagged(RANGE, bound.max(0) as usize));
+                        }
+                        (Call::Library(lib), src, params.len())
                     }
                     None if let E::Dot(obj, n) = &**f => {
                         let recv = self.expr(obj)?;
                         let sym = self.symbol(n)?;
                         self.methods.insert(sym);
+                        if params.is_empty() {
+                            self.emit(Invoke(d, Call::Method(sym), recv, 1))?;
+                            return Some(d);
+                        }
                         let base = if n == "join"
                             && let [(k, gen_expr)] = params.as_slice()
                             && k.is_empty()
@@ -574,6 +619,27 @@ impl Compiler<'_, '_> {
                 Copy(dst, value)
             }
             E::Collect('(' | '[', fields) => {
+                if !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|t| matches!(&**t,E::Atom(n) if !self.scope.global.contains(n)))
+                {
+                    let mut locals = Vec::new();
+                    for t in fields {
+                        let E::Atom(n) = &**t else { return None };
+                        locals.push(self.local(n, shadow)?);
+                    }
+                    if locals.windows(2).all(|w| w[1] == w[0] + 1) {
+                        self.emit(Unpack(locals[0], value, locals.len() as u16))?;
+                    } else {
+                        let base = self.alloc(locals.len())?;
+                        self.emit(Unpack(base, value, locals.len() as u16))?;
+                        for (i, r) in locals.into_iter().enumerate() {
+                            self.emit(Copy(r, base + i as u16))?;
+                        }
+                    }
+                    return Some(());
+                }
                 let base = self.alloc(fields.len())?;
                 self.emit(Unpack(base, value, fields.len() as u16))?;
                 for (i, t) in fields.iter().enumerate() {
@@ -648,17 +714,26 @@ impl Compiler<'_, '_> {
             && !self.scope.global.contains(n)
         {
             let item = self.local(n, shadow)?;
-            return self.emit(Next(iter, ix, index, item, 0));
+            return self.emit(Next(iter, ix, index, item, false, 0));
         }
         let item = self.alloc(1)?;
-        let jump = self.emit(Next(iter, ix, index, item, 0))?;
+        let jump = self.emit(Next(iter, ix, index, item, false, 0))?;
         self.bind(target, item, shadow)?;
         Some(jump)
     }
-    fn end(&mut self, j: usize, other: &[Stmt]) -> Option<()> {
+    fn end(&mut self, exits: &[usize], other: &[Stmt]) -> Option<()> {
         let l = self.loops.pop()?;
-        self.emit(Jump(l.start?))?;
-        self.patch(j);
+        // Rotation removes the unconditional back jump. Both entry and latch
+        // execute the same charged iteration step and observe the live source.
+        let start = l.start?;
+        if let Next(a, i, index, d, false, _) = self.code.ops[start as usize] {
+            self.emit(Next(a, i, index, d, true, start + 1))?;
+        } else {
+            self.emit(Jump(start))?;
+        }
+        for &exit in exits {
+            self.patch(exit);
+        }
         self.suite(other)?;
         for k in l.exits {
             self.patch(k)
@@ -673,7 +748,7 @@ impl Compiler<'_, '_> {
                 self.emit(Branch(r, false, self.loops.last()?.start?))?;
             }
             self.comp(d, item, rest)?;
-            self.end(j, &[])
+            self.end(&[j], &[])
         } else {
             let r = self.expr(item)?;
             self.emit(Append(d, r))?;
@@ -715,6 +790,48 @@ impl Compiler<'_, '_> {
         self.emit(Copy(dst, value))?;
         Some(())
     }
+    // In a truth-only context there is no Python operand to materialize.
+    // Route short circuits to the final target or directly past the RHS.
+    fn condition(&mut self, e: &Ex, when: bool, edges: &mut Vec<usize>) -> Option<()> {
+        self.depth += 1;
+        if self.depth > 48 {
+            return None;
+        }
+        if let E::Call(f, params) = &**e
+            && let Some(Obj(i)) = self.direct(f)
+            && let Function(fun) = &self.vm.arena[i]
+            && let Some(value) = self.predicate_body(fun, params)
+        {
+            let caller = self.enter_predicate(fun, params)?;
+            self.condition(&value, when, edges)?;
+            self.scope = caller;
+            self.depth -= 1;
+            return Some(());
+        }
+        match &**e {
+            E::Unary(op, a) if op == "not" => self.condition(a, !when, edges)?,
+            E::Binary(op, a, b) if op == "and" || op == "or" => {
+                let short = op == "or";
+                if short == when {
+                    self.condition(a, when, edges)?;
+                    self.condition(b, when, edges)?;
+                } else {
+                    let mut skip = Vec::new();
+                    self.condition(a, short, &mut skip)?;
+                    self.condition(b, when, edges)?;
+                    for i in skip {
+                        self.patch(i);
+                    }
+                }
+            }
+            _ => {
+                let r = self.expr(e)?;
+                edges.push(self.emit(Branch(r, when, 0))?);
+            }
+        }
+        self.depth -= 1;
+        Some(())
+    }
     fn suite(&mut self, body: &[Stmt]) -> Option<()> {
         self.depth += 1;
         if self.depth > 48 {
@@ -738,6 +855,32 @@ impl Compiler<'_, '_> {
                         self.assign_local(n, e)?;
                         continue;
                     }
+                    if op == "="
+                        && let [lhs] = vars.as_slice()
+                        && let E::Collect('(' | '[', fields) = &**lhs
+                        && let E::Collect('(' | '[', values) = &**e
+                        && fields.len() == values.len()
+                        && fields.iter().all(|t| matches!(&**t, E::Atom(_)))
+                    {
+                        // The temporary sequence never escapes. Snapshot any
+                        // source binding before a later target can overwrite it.
+                        let mut regs = Vec::new();
+                        for v in values {
+                            let before = self.code.size;
+                            let src = self.expr(v)?;
+                            regs.push(if (src as usize) < before {
+                                let tmp = self.alloc(1)?;
+                                self.emit(Copy(tmp, src))?;
+                                tmp
+                            } else {
+                                src
+                            });
+                        }
+                        for (t, r) in fields.iter().zip(regs) {
+                            self.bind(t, r, false)?;
+                        }
+                        continue;
+                    }
                     let mut r = self.expr(e)?;
                     for t in vars {
                         if op != "=" {
@@ -750,16 +893,20 @@ impl Compiler<'_, '_> {
                     }
                 }
                 T::If(c, b, other) => {
-                    let r = self.expr(c)?;
-                    let i = self.emit(Branch(r, false, 0))?;
+                    let mut exits = Vec::new();
+                    self.condition(c, false, &mut exits)?;
                     self.suite(b)?;
-                    if other.is_empty() {
-                        self.patch(i)
+                    let skip = if other.is_empty() {
+                        None
                     } else {
-                        let j = self.emit(Jump(0))?;
+                        Some(self.emit(Jump(0))?)
+                    };
+                    for i in exits {
                         self.patch(i);
+                    }
+                    if let Some(j) = skip {
                         self.suite(other)?;
-                        self.patch(j)
+                        self.patch(j);
                     }
                 }
                 T::While(e, b, other) => {
@@ -767,10 +914,10 @@ impl Compiler<'_, '_> {
                         start: Some(self.pc()),
                         ..Default::default()
                     });
-                    let r = self.expr(e)?;
-                    let j = self.emit(Branch(r, false, 0))?;
+                    let mut exits = Vec::new();
+                    self.condition(e, false, &mut exits)?;
                     self.suite(b)?;
-                    self.end(j, other)?
+                    self.end(&exits, other)?
                 }
                 T::For(t, s, b, other) => {
                     if let E::Call(f, args) = &**s
@@ -808,7 +955,7 @@ impl Compiler<'_, '_> {
                     } else {
                         let j = self.begin(t, s, false)?;
                         self.suite(b)?;
-                        self.end(j, other)?
+                        self.end(&[j], other)?
                     }
                 }
                 T::Yield(e) => {

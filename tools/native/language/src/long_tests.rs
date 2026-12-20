@@ -714,3 +714,120 @@ while i<1:
         String::from_utf8_lossy(&r.stderr)
     );
 }
+
+#[test]
+fn register_loops_preserve_test_order_unpack_and_late_binding() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def mark(v):
+ print(v)
+ return v
+def pair(xs):
+ a,b = 3,4
+ for x,y in xs:
+  a,b = b+x,a+y
+  if x==0:
+   continue
+  if y==4:
+   break
+ else:
+  print(a,b)
+ return a+b
+step=0
+while step<1:
+ for items in [[],[(0,1),(2,3)],[(1,4),(9,9)]]:
+  print(pair(items))
+ for x in range(3):
+  if not (mark(x) and mark(x-1)) or (mark(3) and not mark(0)):
+   print(-1)
+ step+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"3 4\n7\n6 7\n13\n12\n0\n-1\n1\n0\n-1\n2\n1\n3\n0\n-1\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let r = run(
+        &c,
+        r#"
+i=0
+while i<1:
+ for x,y in [(1,2),(3,)]:
+  print(x,y)
+ i+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"1 2\n");
+    assert!(r.stderr.starts_with(b"ValueError"));
+}
+
+#[test]
+fn assignment_evaluates_all_operands_before_any_store() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def inspect():
+ print(a,b)
+ return 11
+a,b=7,9
+i=0
+while i<1:
+ for j in range(1):
+  a,b=b,inspect()
+  print(a,b)
+  a,a=5,8
+  print(a)
+  a,b=inspect(),1//0
+ i+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"7 9\n9 11\n8\n8 11\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(r.stderr.starts_with(b"ZeroDivisionError"));
+}
+
+#[test]
+fn rotated_loops_keep_live_sources_and_format_ids_select_exact_text() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def safe(x,y):
+ return x != 0 and 4 // x == y
+def check(xs):
+ i=0
+ while i<1:
+  for n in xs:
+   if n==0:
+    xs.append(2)
+   if not safe(n,2) or n<0:
+    continue
+   print(f'{n:03d}', f'{n:05d}')
+  i+=1
+ return len(xs)
+print(check([0,2,-1,66]))
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"002 00002\n002 00002\n5\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let invalid = code.replace("03d", "129d");
+    let r = run(&c, &invalid, &|| false);
+    assert!(r.stderr.starts_with(b"MemoryError") && r.stdout.is_empty());
+}

@@ -70,6 +70,8 @@ pub(super) struct Strings {
     bytes: Vec<u8>,
     ends: Vec<u32>,
     slots: Vec<u32>,
+    // Region-local format IDs and interned text IDs never move.
+    decimals: Vec<(W, u16, W)>,
 }
 fn hash(bytes: &[u8]) -> usize {
     let mut h = 2166136261u32;
@@ -94,11 +96,27 @@ impl Strings {
         Ok(())
     }
     pub fn used(&self) -> usize {
-        self.bytes.capacity() + 4 * (self.slots.capacity() + self.ends.capacity())
+        self.bytes.capacity()
+            + 4 * (self.slots.capacity() + self.ends.capacity())
+            + self.decimals.capacity() * core::mem::size_of::<(W, u16, W)>()
     }
     pub fn get(&self, x: W) -> &str {
         let i = x.at();
         core::str::from_utf8(&self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]).unwrap()
+    }
+    pub fn decimal(&mut self, vm: &Vm<'_>, value: W, id: u16, fmt: &str) -> R<W> {
+        let index = (value.0 ^ u32::from(id).wrapping_mul(31)) as usize % 64;
+        if let Some(&(x, f, text)) = self.decimals.get(index)
+            && (x, f) == (value, id)
+        {
+            return Ok(text);
+        }
+        let text = self.intern(&vm.format(&I(i64::from(value.int()?)), fmt)?)?;
+        if self.decimals.is_empty() {
+            self.decimals.resize(64, (UNSET, 0, UNSET));
+        }
+        self.decimals[index] = (value, id, text);
+        Ok(text)
     }
     pub fn intern(&mut self, text: &str) -> R<W> {
         let count = self.ends.len() - 1;
