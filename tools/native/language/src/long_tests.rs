@@ -874,3 +874,98 @@ while True:
     assert_eq!(r.stdout, b"0\n");
     assert!(r.stderr.starts_with(b"ZeroDivisionError"));
 }
+
+#[test]
+fn direct_initializers_preserve_aliases_and_order() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let src = r#"
+class Token:
+ def __init__(self, xs):
+  self.saved=xs
+  self.offset=xs.index(3)
+class Source:
+ def index(self, k):
+  print(k)
+  return k+7
+items=[]
+step=0
+while step<1:
+ for x in [[3,4],[2,3],Source()]:
+  v=Token(x)
+  items.append(v)
+  print(v.offset)
+ items[0].saved[0]=77
+ print(items[1].saved[0])
+ step+=1
+"#;
+    let r = run(&c, src, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"0\n1\n3\n10\n2\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    let r = run(&c, &src.replace("[2,3]", "[2,0]"), &|| false);
+    assert_eq!(r.stdout, b"0\n");
+    assert!(r.stderr.starts_with(b"ValueError"));
+}
+#[test]
+fn branch_on_none_keeps_false_values_and_single_evaluation() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def pick(x):
+ print(x)
+ if x==1:
+  return None
+ return 0
+i=0
+while i<1:
+ for k in range(3):
+  v=pick(k)
+  if v is not None:
+   print(v+4)
+ i+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout, b"0\n4\n1\n2\n4\n");
+}
+
+#[test]
+fn repeated_reads_end_at_alias_mutation_and_joins() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let src = r#"
+def change(xs):
+ xs[0][0]=8
+ return 0
+i=0
+while i<1:
+ a=[[3,4]]
+ b=a
+ print(a[0][0]+a[0][1])
+ print(a[0][0]+change(b)+a[0][0])
+ for k in [3,8]:
+  if k not in a[0]:
+   print(k)
+  if k in a[0]:
+   print(k+1)
+ i+=1
+"#;
+    let r = run(&c, src, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"7\n11\n3\n9\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    let r = run(&c, &src.replace("a=[[3,4]]", "a=[]"), &|| false);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.starts_with(b"IndexError"));
+}

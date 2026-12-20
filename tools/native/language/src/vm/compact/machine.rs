@@ -347,6 +347,36 @@ impl Machine {
                         _ => return Err("TypeError: slice".into()),
                     }
                 }
+                BranchHas(a, b, cond, to) => {
+                    let key = value!(a);
+                    let collection = value!(b);
+                    if self.heap.contains(collection, key)? == cond {
+                        pc = to as usize
+                    }
+                }
+                BranchNil(a, cond, to) => {
+                    if (value!(a) == NIL) == cond {
+                        pc = to as usize
+                    }
+                }
+                New(d, c, arg) => {
+                    let _ = value!(arg);
+                    if depth >= 24 {
+                        return Err("RecursionError: call depth".into());
+                    }
+                    reg!(d) = self.record(c)?;
+                }
+                Method1(d, s, obj, arg, init) => {
+                    let pair = [value!(obj), value!(arg)];
+                    reg!(d) = self.invoke(
+                        vm,
+                        Call::Method(s),
+                        0,
+                        2,
+                        depth + usize::from(init),
+                        Some(pair),
+                    )?;
+                }
                 Branch(a, cond, to) => {
                     if self.heap.truth(value!(a)) == cond {
                         pc = to as usize
@@ -385,7 +415,7 @@ impl Machine {
                     if matches!(call, Call::Method(_)) && reg!(i).kind() != TEXT {
                         key = None;
                     }
-                    reg!(d) = self.invoke(vm, call, base + i as usize, n as usize, depth)?
+                    reg!(d) = self.invoke(vm, call, base + i as usize, n as usize, depth, None)?
                 }
                 Return(r) => {
                     let v = if r == u16::MAX { UNSET } else { value!(r) };
@@ -441,17 +471,34 @@ impl Machine {
         self.regs.truncate(base);
         Ok(if v == UNSET { NIL } else { v })
     }
+    fn record(&mut self, c: u16) -> R<W> {
+        let obj = self
+            .heap
+            .make(RECORD, 1 + self.program.classes[c as usize].fields.len())?;
+        let fields = self.heap.items_mut(obj);
+        fields.fill(UNSET);
+        fields[0] = W(c as u32);
+        Ok(obj)
+    }
     #[inline(never)]
-    fn invoke(&mut self, vm: &mut Vm<'_>, kind: Call, i: usize, n: usize, depth: usize) -> R<W> {
-        let a = &self.regs[i..i + n];
+    fn invoke(
+        &mut self,
+        vm: &mut Vm<'_>,
+        kind: Call,
+        i: usize,
+        n: usize,
+        depth: usize,
+        pair: Option<[W; 2]>,
+    ) -> R<W> {
+        let a = match &pair {
+            Some(p) => &p[..],
+            None => &self.regs[i..i + n],
+        };
         let out = match kind {
             Call::Function(id) => return self.call(vm, id, i, n, depth),
             Call::Construct(c) => {
+                let obj = self.record(c)?;
                 let class = &self.program.classes[c as usize];
-                let obj = self.heap.make(RECORD, 1 + class.fields.len())?;
-                let fields = self.heap.items_mut(obj);
-                fields.fill(UNSET);
-                fields[0] = W(c as u32);
                 if let Some(&f) = class.methods.get(&self.program.constructor) {
                     self.regs[i] = obj;
                     if self.call(vm, f, i, n, depth)? != NIL {
@@ -472,6 +519,13 @@ impl Machine {
                             .methods
                             .get(&sym)
                             .ok_or("AttributeError: method")?;
+                        if let Some(args) = pair {
+                            let base = self.regs.len();
+                            self.regs.extend_from_slice(&args);
+                            let result = self.call(vm, *method, base, 2, depth);
+                            self.regs.truncate(base);
+                            return result;
+                        }
                         return self.call(vm, *method, i, n, depth);
                     }
                     (LIST | DEQUE, "append", [v]) => {

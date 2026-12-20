@@ -34,6 +34,8 @@ struct Compiler<'a, 'v> {
     code: Code,
     loops: Vec<Loop>,
     sink: Option<YieldTo>,
+    in_init: bool,
+    read_start: usize,
     remaining: usize,
     depth: u8,
 }
@@ -105,6 +107,8 @@ impl Machine {
             code: Code::default(),
             loops: vec![],
             sink: None,
+            in_init: false,
+            read_start: 0,
             remaining: 16384,
             depth: 0,
         };
@@ -228,6 +232,7 @@ impl Compiler<'_, '_> {
     fn finish(&mut self) -> Option<()> {
         self.emit(Return(u16::MAX))?;
         self.code.template.resize(self.code.size, UNSET);
+        self.read_start = 0;
         self.code.reducer = self.code.can_reduce(&self.m.program);
         self.m.program.code.push(core::mem::take(&mut self.code));
         Some(())
@@ -247,8 +252,13 @@ impl Compiler<'_, '_> {
     }
     fn patch(&mut self, i: usize) {
         let p = self.pc();
+        self.read_start = p as usize;
         match &mut self.code.ops[i] {
-            Jump(d) | Branch(_, _, d) | Next(_, _, _, _, _, d) => *d = p,
+            Jump(d)
+            | BranchNil(_, _, d)
+            | BranchHas(_, _, _, d)
+            | Branch(_, _, d)
+            | Next(_, _, _, _, _, d) => *d = p,
             _ => unreachable!(),
         }
     }
@@ -342,6 +352,48 @@ impl Compiler<'_, '_> {
             scope.vars.insert(name.clone(), self.expr(arg)?);
         }
         Some(core::mem::replace(&mut self.scope, scope))
+    }
+    // A straight-line initializer can bind the already evaluated argument
+    // and write the fresh record in place. Do not substitute expressions,
+    // reorder stores, or inline escapes of self or explicit returns.
+    fn field_initializer(&self, id: usize) -> Option<Func> {
+        let Class(_, s) = self.vm.arena[id] else {
+            return None;
+        };
+        let Obj(i) = self.vm.scopes[s].vars.get("__init__")? else {
+            return None;
+        };
+        let Function(f) = &self.vm.arena[*i] else {
+            return None;
+        };
+        let [(this, None), (arg, None)] = f.args.as_slice() else {
+            return None;
+        };
+        if f.async_ || f.decl.generator || self.in_init || f.body.len() > 12 {
+            return None;
+        }
+        for st in f.body.iter() {
+            let T::Set(target, op, rhs) = st else {
+                return None;
+            };
+            let [dst] = target.as_slice() else {
+                return None;
+            };
+            if op != "=" || !matches!(&**dst,E::Dot(x,_) if matches!(&**x,E::Atom(a) if a==this)) {
+                return None;
+            }
+            match &**rhs {
+                E::Atom(x) if x == arg => (),
+                E::Call(fun, args)
+                    if matches!(&**fun,E::Dot(x,n) if n!="join" && matches!(&**x,E::Atom(a) if a==arg))
+                        && matches!(args.as_slice(),[(k,v)] if k.is_empty() && matches!(&**v,E::Atom(n) if n.parse::<i32>().is_ok())) =>
+                {
+                    ()
+                }
+                _ => return None,
+            }
+        }
+        Some(f.clone())
     }
     fn inputs(&mut self, a: &[(String, Ex)]) -> Option<Reg> {
         if let [(key, arg)] = a
@@ -533,11 +585,34 @@ impl Compiler<'_, '_> {
             }
             E::Call(f, params) => {
                 let (call, r, n) = match self.direct(f) {
-                    Some(Obj(i)) if matches!(self.vm.arena[i], Class(..)) => (
-                        Call::Construct(self.m.class(i)?),
-                        self.arguments(params, 1)?,
-                        params.len() + 1,
-                    ),
+                    Some(Obj(i)) if matches!(self.vm.arena[i], Class(..)) => {
+                        let class = self.m.class(i)?;
+                        if let [(k, arg)] = params.as_slice()
+                            && k.is_empty()
+                            && let Some(init) = self.field_initializer(i)
+                        {
+                            let src = self.expr(arg)?;
+                            self.emit(New(d, class, src))?;
+                            let mut scope = ScopeMap {
+                                scope: init.parent,
+                                class: Some(class as usize),
+                                ..Default::default()
+                            };
+                            scope.vars.insert(init.args[0].0.clone(), d);
+                            scope.vars.insert(init.args[1].0.clone(), src);
+                            let caller = core::mem::replace(&mut self.scope, scope);
+                            self.in_init = true;
+                            self.suite(&init.body)?;
+                            self.in_init = false;
+                            self.scope = caller;
+                            return Some(d);
+                        }
+                        (
+                            Call::Construct(class),
+                            self.arguments(params, 1)?,
+                            params.len() + 1,
+                        )
+                    }
                     Some(Obj(i)) => {
                         let Function(fun) = &self.vm.arena[i] else {
                             return None;
@@ -591,6 +666,14 @@ impl Compiler<'_, '_> {
                         let recv = self.expr(obj)?;
                         let sym = self.symbol(n)?;
                         self.methods.insert(sym);
+                        if let [(key, arg)] = params.as_slice()
+                            && key.is_empty()
+                            && n != "join"
+                        {
+                            let a = self.expr(arg)?;
+                            self.emit(Method1(d, sym, recv, a, self.in_init))?;
+                            return Some(d);
+                        }
                         if params.is_empty() {
                             self.emit(Invoke(d, Call::Method(sym), recv, 1))?;
                             return Some(d);
@@ -622,6 +705,31 @@ impl Compiler<'_, '_> {
             }
             _ => return None,
         };
+        // Only reuse an already successful read in the same straight-line
+        // run. Compact reads have no user hooks. Any call, store, register
+        // assignment, branch or join ends the proof, even through an alias.
+        if matches!(op, Get(..) | Field(..)) {
+            let constant = |i: Reg| {
+                self.code
+                    .template
+                    .get(i as usize)
+                    .copied()
+                    .filter(|v| *v != UNSET)
+            };
+            for prev in self.code.ops[self.read_start..].iter().rev().take(12) {
+                match (op, *prev) {
+                    (Field(_, a, s), Field(r, b, t)) if a == b && s == t => return Some(r),
+                    (Get(_, a, i), Get(r, b, j))
+                        if a == b
+                            && (i == j || constant(i).is_some_and(|x| Some(x) == constant(j))) =>
+                    {
+                        return Some(r);
+                    }
+                    (_, Get(..) | Field(..)) => {}
+                    _ => break,
+                }
+            }
+        }
         self.emit(op)?;
         Some(d)
     }
@@ -784,11 +892,13 @@ impl Compiler<'_, '_> {
         if value as usize >= first
             && let Some(op) = self.code.ops.last_mut()
         {
+            let call_result = matches!(op, Invoke(..) | Method1(..));
             let result = match op {
                 Binary(r, ..)
                 | Get(r, ..)
                 | Field(r, ..)
                 | Invoke(r, ..)
+                | Method1(r, ..)
                 | Neg(r, ..)
                 | Not(r, ..)
                 | Pair(r, ..)
@@ -798,10 +908,11 @@ impl Compiler<'_, '_> {
             };
             if let Some(r) = result
                 && *r == value
-                && !matches!(
-                    &**expr,
-                    E::Binary(..) | E::Choice(..) | E::Fmt(..) | E::Call(..)
-                )
+                && ((call_result && matches!(&**expr, E::Call(..)))
+                    || !matches!(
+                        &**expr,
+                        E::Binary(..) | E::Choice(..) | E::Fmt(..) | E::Call(..)
+                    ))
             {
                 *r = dst;
                 return Some(());
@@ -829,6 +940,18 @@ impl Compiler<'_, '_> {
             return Some(());
         }
         match &**e {
+            E::Binary(op, x, y) if matches!(op.as_str(), "in" | "not in") => {
+                let k = self.expr(x)?;
+                let o = self.expr(y)?;
+                edges.push(self.emit(BranchHas(k, o, when == (op == "in"), 0))?);
+            }
+            E::Binary(op, x, y)
+                if matches!(op.as_str(), "is" | "is not")
+                    && matches!(&**y,E::Atom(n) if n=="None") =>
+            {
+                let r = self.expr(x)?;
+                edges.push(self.emit(BranchNil(r, when == (op == "is"), 0))?);
+            }
             E::Unary(op, a) if op == "not" => self.condition(a, !when, edges)?,
             E::Binary(op, a, b) if op == "and" || op == "or" => {
                 let short = op == "or";
@@ -866,6 +989,7 @@ impl Compiler<'_, '_> {
             return None;
         }
         for st in body {
+            self.read_start = self.code.ops.len();
             match st {
                 T::Pass => {}
                 T::Eval(e) => {
