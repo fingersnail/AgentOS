@@ -686,6 +686,36 @@ fn sparse_python_tree_walks_keep_siblings_private_and_remove_children_first() {
     assert_eq!(blocked["removes"], json!([]));
 }
 #[test]
+fn computed_python_names_use_the_actual_parent_without_reading_a_prefix_file() {
+    let ok = sh(
+        r#"mkdir spool; echo untouched >spool/entry; chmod 000 spool/entry; python3 -c 'n=19
+with open("spool/entry"+str(n),"wb") as f: f.write(b"ok")
+with open(f"spool/other{n}","w") as f: f.write("done")'"#,
+    );
+    assert_eq!(ok["status"], 0, "{ok}");
+    assert_eq!(
+        ok["writes"]["/w/spool/entry19"]["data_b64"],
+        B64.encode("ok")
+    );
+    assert_eq!(
+        ok["writes"]["/w/spool/other19"]["data_b64"],
+        B64.encode("done")
+    );
+    for (path, mode) in [("dir", "500"), ("nest/dir", "000")] {
+        let denied = sh(&format!(
+            r#"mkdir -p {path}; chmod {mode} {path}; python3 -c 'open("{path}/item"+str(2),"w")'"#
+        ));
+        assert_eq!(denied["status"], 1, "{denied}");
+        let err = decode(denied["stderr_b64"].as_str().unwrap()).unwrap();
+        assert!(err.starts_with(b"PermissionError:"), "{denied}");
+        assert_eq!(denied["writes"], json!({}));
+    }
+    let absent = sh(r#"python3 -c 'open("missing/item"+str(2),"w")'"#);
+    let err = decode(absent["stderr_b64"].as_str().unwrap()).unwrap();
+    assert!(err.starts_with(b"FileNotFoundError:"), "{absent}");
+}
+
+#[test]
 fn pathlib_joins_stage_only_the_named_file_in_each_directory() {
     let script = r#"from pathlib import Path
 root = Path('/w')

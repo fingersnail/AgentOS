@@ -16,7 +16,7 @@ fn word(s: &str) -> (&str, &str) {
         .count();
     s.split_at(n)
 }
-fn literal(s: &str) -> Option<(&str, &str)> {
+pub(super) fn literal(s: &str) -> Option<(&str, &str)> {
     let quote = s.chars().next()?;
     if !matches!(quote, '\'' | '"') {
         return None;

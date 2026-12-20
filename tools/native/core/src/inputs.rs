@@ -286,15 +286,14 @@ impl Context<'_> {
             // evaluate a Python expression here.
             if !fields.starts_with('#') {
                 bound_paths.line(fields, self, paths, imports)?;
-                for (i, quote) in line.match_indices(['\'', '"']) {
+                for (i, _) in line.match_indices(['\'', '"']) {
                     if imports.probes >= 256 {
                         break;
                     }
-                    let literal = &line[i + 1..];
-                    let Some((p, _)) = literal.split_once(quote) else {
+                    let Some((p, tail)) = path_hints::literal(&line[i..]) else {
                         continue;
                     };
-                    if line[..i].trim_end().ends_with('/') {
+                    if line[..i].trim_end().ends_with('/') || tail.trim_start().starts_with('+') {
                         continue;
                     }
                     if !p.starts_with('/')
@@ -309,7 +308,7 @@ impl Context<'_> {
                     {
                         continue;
                     }
-                    if p.len() > 4096 || p.contains(['\\', '*', '?']) || p == "/" {
+                    if p.contains(['*', '?']) || p == "/" {
                         continue;
                     }
                     imports.probes += 1;
@@ -377,25 +376,40 @@ impl Context<'_> {
                     continue;
                 }
                 let s = line[i + 1..].trim_start();
-                let Some(q @ ('\'' | '"')) = s.chars().next() else {
+                let formatted = s.strip_prefix(['f', 'F']);
+                let Some((literal, tail)) = path_hints::literal(formatted.unwrap_or(s)) else {
                     continue;
                 };
-                let Some((file, tail)) = s[1..].split_once(q) else {
-                    continue;
+                // A computed leaf is unknown. Supply just the directory
+                // metadata up to the first substitution. Never open a
+                // coincidentally named prefix or evaluate the expression.
+                let file = match formatted {
+                    Some(_) => literal.split('{').next().unwrap(),
+                    None => literal,
                 };
-                if file.contains('\\') || !tail.trim_start().starts_with([',', ')']) {
+                let complete = file == literal && tail.trim_start().starts_with([',', ')']);
+                if !complete && !file.contains('/') {
                     continue;
                 }
                 imports.probes += 1;
-                if let Ok(p) = self.path(file) {
-                    if self.fs.stat(&p)?.is_some() {
+                match self.checked_path(file) {
+                    Ok(p) if complete && self.fs.stat(&p)?.is_some() => {
                         if call == Some("connect") && file != ":memory:" {
                             imports.databases.insert(p.clone());
                         }
                         paths.insert(p);
-                    } else {
+                    }
+                    Ok(p) if file.ends_with('/') => {
+                        paths.insert(p);
+                    }
+                    Ok(p) => {
                         paths.insert(parent(&p).into());
                     }
+                    Err(PathError::Denied(dir)) => {
+                        paths.insert(dir);
+                    }
+                    Err(PathError::Missing(_)) => {}
+                    Err(PathError::Workspace(e)) => return Err(e),
                 }
             }
         }
