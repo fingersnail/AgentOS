@@ -69,12 +69,36 @@ pub trait Pages {
     fn size(&self) -> u64;
     fn read_exact_at(&self, offset: u64, dest: &mut [u8]) -> Result<(), String>;
 }
+/// Private output of one command. Only the workspace bridge can publish it.
+/// A producer can evict a completed file from its resident window, then
+/// read its bytes through Pages without exposing it to another command.
+pub trait FileOutput {
+    /// Transfer a complete regular file at a canonical absolute path.
+    /// Do not include the same path in NativeResponse. A staging failure
+    /// aborts the transaction. Propagate it, without a second write path.
+    fn stage(&self, path: &str, mode: u16, data: Vec<u8>) -> Result<Rc<dyn Pages>, String>;
+    /// Withdraw a staged file before removing it or returning a replacement.
+    fn discard(&self, path: &str) -> Result<(), String>;
+}
 pub trait Timer {
     fn now_ns(&self) -> u64;
     fn unix_seconds(&self) -> Option<i64> {
         None
     }
     fn wait_until_ns(&self, deadline: u64);
+    /// Absolute monotonic execution deadline enforced by this scheduler.
+    /// Ordinary clocks do not authorize running beyond a local step budget.
+    fn deadline_ns(&self) -> Option<u64> {
+        None
+    }
+    /// Cooperatively hand off the current carrier. Resume at this call
+    /// site. Check Context::cancelled before and after yielding.
+    fn yield_now(&self) {}
+    /// A bounded, invocation-local sink. None keeps the original aggregate
+    /// limit. A nonzero exit or cancellation cannot publish staged files.
+    fn file_output(&self) -> Option<Rc<dyn FileOutput>> {
+        None
+    }
     /// The existing scheduler view may also provide a scoped child
     /// table. This optional hook keeps Context literals and clocks
     /// source-compatible. A clock alone cannot start work.

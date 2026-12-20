@@ -1,0 +1,35 @@
+# Native package capabilities
+
+An invocation receives a borrowed `Context`. The v1 byte adapter cannot
+construct workspace capabilities. A package with only a clock keeps its
+existing input, output and instruction limits.
+
+## Writing more than the resident window
+
+Obtain `ctx.timer.and_then(Timer::file_output)` once per invocation. If it
+is absent, keep the ordinary bounded `NativeResponse`. When present, close
+or evict complete regular files by moving their bytes to
+`output.stage(absolute_path, mode, bytes)?`. Keep the returned `Rc<dyn Pages>`
+for local reads using `size` and `read_exact_at`. Charge every resident buffer
+against the same window, including bytes paged back in. The workspace owns
+the private backing and checks live directory permissions and total usage.
+
+Each staged name is pending until the invocation returns. Omit it from
+`NativeResponse.writes`. To replace or withdraw a pending file call
+`output.discard(absolute_path)?` first. Propagate errors. The bridge
+publishes a validated set together on success. Cancellation, a failed
+stage, validation failure or a nonzero exit discards that set. A token
+cannot be reused by a later invocation. The initial bridge supports
+new regular files in existing writable local directories. Keep edits to
+existing files or directory changes on the bounded path. Do not mix them
+with a staged set.
+
+## Scheduling
+
+`timer.deadline_ns()` is an optional trusted bound in the same time domain
+as `timer.now_ns()`. A timer without a deadline cannot extend the local
+instruction budget. Check `(ctx.cancelled)()` and the deadline regularly,
+including across long builtins. At a scheduling boundary, call
+`timer.yield_now()` outside locks. The same stack resumes at the next
+instruction. Recheck cancellation and expiry before continuing. Yielding
+does not restart the command, reset memory limits or extend its lifetime.

@@ -137,6 +137,10 @@ mod tests {
 
     #[test]
     fn legacy_and_cancelled_contexts_cannot_start_children() {
+        let clock = Clock;
+        assert!(clock.file_output().is_none());
+        assert_eq!(clock.deadline_ns(), None);
+        clock.yield_now();
         let mut ctx = Context {
             cancelled: &|| false,
             timer: Some(&Clock),
