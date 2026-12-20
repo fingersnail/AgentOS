@@ -8,6 +8,7 @@ use store::*;
 mod bridge;
 mod lower;
 mod machine;
+mod reuse;
 
 type Reg = u16;
 #[derive(Clone, Copy)]
@@ -83,6 +84,7 @@ enum Op {
 }
 #[derive(Default)]
 struct Code {
+    reducer: bool,
     template: Vec<W>,
     init: Vec<(Reg, u16)>,
     ops: Vec<Op>,

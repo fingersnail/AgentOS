@@ -123,6 +123,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * Timed native commands can link synchronous nested loops and their
   reachable functions into register instructions. Linking precedes the
   first instruction. Unsupported syntax stays in the tree evaluator.
+  Synchronous reductions with scalar results can reuse completed calls
+  within a linked region. Keys capture the current scalar fields and flat
+  sequences by value. The table is bounded to 4096 entries and charged
+  against the region heap. External writes, untracked inputs, nested
+  user dispatch and identity tests preclude reuse. Every invocation is
+  still metered, including hits. Failed calls never populate the table.
   Calls, back edges and register instructions use the same running VM
   counter. An execution error never restarts the script. Register code
   uses small inline integers and a bounded pool for wider i64 values,

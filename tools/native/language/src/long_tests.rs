@@ -577,3 +577,140 @@ fn plain_clock_can_constrain_but_not_grant_staging() {
     assert!(r.writes.is_empty());
     assert!(c.sink.files.borrow().is_empty());
 }
+
+#[test]
+fn repeated_reductions_use_argument_values_and_observe_alias_writes() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+class Series:
+ def __init__(self, values):
+  self.values = values
+ def score(self, weights):
+  total = 0
+  lookup = {}
+  for i,w in enumerate(weights):
+   lookup[i] = w
+  for i,x in enumerate(self.values):
+   total += abs(x-lookup[i])
+  return total
+v = Series([2,5,8,10])
+a = v.values
+b = [5,3,9,10]
+t = 0
+while t < 3:
+ for i in range(500):
+  z = v.score(b)
+ print(z)
+ a[t] += 2
+ b[t] -= 1
+ t += 1
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"6\n3\n6\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(c.turns.get(), 0);
+}
+
+#[test]
+fn no_reuse_of_writes_returns_identity_globals_or_failures() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def mutation(x, a):
+ for v in x:
+  a[0] += v
+ return x[0]
+def build(x):
+ y=[]
+ for v in x:
+  y.append(v)
+ return y
+def read(x):
+ total=0
+ for v in x:
+  total += v + factor
+ return total
+def quot(x):
+ total=0
+ for v in x:
+  total += 6 // v
+ return total
+x=[1,2]
+factor=0
+while factor < 2:
+ for i in range(2):
+  fresh=[0]
+  mutation(x,fresh)
+  y=build(x)
+  print(fresh[0],y[0],read(x),quot(x))
+  y[0]=99
+ factor+=1
+ x[1]-=2
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"3 1 3 9\n3 1 3 9\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(r.stderr.starts_with(b"ZeroDivisionError"));
+}
+
+#[test]
+fn cached_calls_still_observe_cancellation_and_cannot_mask_side_effects() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def scalar(xs):
+ n=0
+ for v in xs:
+  n+=v*v
+ return n
+i=0
+while True:
+ for x in range(16):
+  i+=scalar([2,7,4])
+"#,
+        &|| c.turns.get() > 0,
+    );
+    assert_eq!(r.status, 130);
+    let r = run(
+        &c,
+        r#"
+def rewrite(a,b):
+ for i in range(1):
+  a[i] = 7
+ return b[0]
+def report(xs):
+ for n in xs:
+  print(n)
+ return 0
+i=0
+while i<1:
+ for n in range(2):
+  a=[2]
+  print(rewrite(a,[2]),a[0])
+  print(rewrite(a,a))
+  report([7])
+ i+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        b"2 7\n7\n7\n2 7\n7\n7\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}

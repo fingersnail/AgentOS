@@ -228,6 +228,7 @@ impl Compiler<'_, '_> {
     fn finish(&mut self) -> Option<()> {
         self.emit(Return(u16::MAX))?;
         self.code.template.resize(self.code.size, UNSET);
+        self.code.reducer = self.code.can_reduce(&self.m.program);
         self.m.program.code.push(core::mem::take(&mut self.code));
         Some(())
     }

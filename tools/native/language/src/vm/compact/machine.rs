@@ -201,6 +201,22 @@ impl Machine {
     fn dispatch(&mut self, vm: &mut Vm<'_>, id: usize, base: usize, depth: usize) -> R<W> {
         use Op::*;
         use Op::{Next, Return};
+        let code = &self.program.code[id];
+        let mut key = if code.reducer {
+            self.heap
+                .reduction_key(id, &self.regs[base..base + code.defaults.len()])
+        } else {
+            None
+        };
+        if let Some(k) = &key
+            && let Some(v) = self.heap.reductions.lookup(k)
+        {
+            // The caller already paid for Invoke. A hit avoids entering the body.
+            return Ok(v);
+        }
+        // No collection occurs in a nested frame. Writes to older storage
+        // are visible to the caller, even when two parameters alias.
+        let fresh = self.heap.mem.len();
         let mut pc = 0usize;
         macro_rules! value {
             ($r:expr) => {{
@@ -278,6 +294,9 @@ impl Machine {
                 Pair(d, a, b) => reg!(d) = self.heap.from_slice(TUPLE, &[value!(a), value!(b)])?,
                 Append(d, a) => {
                     let obj = value!(d);
+                    if obj.at() < fresh {
+                        key = None;
+                    }
                     if obj.kind() == SET {
                         self.heap.insert(obj, value!(a), NIL)?
                     } else {
@@ -313,7 +332,13 @@ impl Machine {
                         .ok_or("AttributeError: missing field")? = value!(a)
                 }
                 Get(d, a, b) => reg!(d) = self.heap.get(value!(a), value!(b))?,
-                Put(x, k, v) => self.heap.put(value!(x), value!(k), value!(v))?,
+                Put(x, k, v) => {
+                    let obj = value!(x);
+                    if obj.at() < fresh {
+                        key = None;
+                    }
+                    self.heap.put(obj, value!(k), value!(v))?
+                }
                 Slice(d, a) => {
                     let x = value!(a);
                     reg!(d) = match x.kind() {
@@ -350,9 +375,18 @@ impl Machine {
                     }
                 }
                 Invoke(d, call, i, n) => {
+                    if matches!(call, Call::Method(_)) && reg!(i).kind() != TEXT {
+                        key = None;
+                    }
                     reg!(d) = self.invoke(vm, call, base + i as usize, n as usize, depth)?
                 }
-                Return(r) => return Ok(if r == u16::MAX { UNSET } else { value!(r) }),
+                Return(r) => {
+                    let v = if r == u16::MAX { UNSET } else { value!(r) };
+                    if let Some(k) = key {
+                        self.heap.reductions.remember(k, v);
+                    }
+                    return Ok(v);
+                }
                 Close(f) => {
                     let v = value!(f);
                     if v.kind() != EXTERNAL {
@@ -370,6 +404,7 @@ impl Machine {
                             .strings
                             .intern(&vm.format(&I(value.int()? as i64), fmt)?)?
                     } else {
+                        key = None;
                         let v = self.export(vm, value)?;
                         let s = if fmt.is_empty() || fmt == "!r" {
                             vm.str_value(&v, fmt == "!r")?
