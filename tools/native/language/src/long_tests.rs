@@ -999,3 +999,211 @@ fn interactive_continuation_sees_compiled_mutation() {
     assert_eq!(r.status, 0);
     assert_eq!(r.stdout, b"4\n", "{}", String::from_utf8_lossy(&r.stderr));
 }
+
+#[test]
+fn private_rows_snapshot_and_detach_on_first_write() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def changed(xs,k):
+ rows=[list(r) for r in xs]
+ first=rows[0][k]
+ rows[0][k]='A'
+ rows[0][k]='Z'
+ return [first,rows[1][k],''.join([x for line in rows for x in line])]
+def exposed(xs):
+ rows=[list(r) for r in xs]
+ alias=rows[0]
+ alias[0]='Q'
+ return rows[0][0]
+i=0
+while i<1:
+ for x in ['xy','ay','úy']:
+  xs=[x,x]
+  y=changed(xs,0)
+  print(y[0],y[1],y[2],exposed(xs),xs[0])
+ i+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stdout,
+        "x x Zyxy Q xy\na a Zyay Q ay\nú ú Zyúy Q úy\n".as_bytes()
+    );
+}
+
+#[test]
+fn observed_cells_cover_shape_mutation_and_exceptions() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def read(xs):
+ rows=[list(v) for v in xs]
+ rows[0][0]='?'
+ return rows[0][0]+rows[1][1]
+xs=['xy','ab']
+alias=xs
+n=0
+while n<1:
+ for v in ['ab','xb','xc','']:
+  alias[1]=v
+  print(read(xs))
+ n+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout, b"?b\n?b\n?c\n");
+    assert_eq!(r.stderr, b"IndexError: list index out of range\n");
+    let r = run(&c, &code.replace("'xc',''", "'xc',7"), &|| false);
+    assert_eq!(r.stdout, b"?b\n?b\n?c\n");
+    assert!(r.stderr.starts_with(b"TypeError"));
+}
+
+#[test]
+fn projected_scans_restore_fresh_results_and_key_global_values() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+cols=[0,1]
+def matches(xs,ch):
+ result=[]
+ for j in cols:
+  if xs[0][j]==ch:
+   result.append([j])
+ return result
+a=['ad']
+z=0
+while z<1:
+ for s in ['ad','at','ta','ta']:
+  a[0]=s
+  r=matches(a,'a')
+  print(len(r))
+  if r:
+   print(r[0][0])
+   r[0][0]=7
+  if s=='ta':
+   cols[1]=0
+ z+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"1\n0\n1\n0\n1\n1\n0\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn repeated_scans_do_not_alias_returns_or_suppress_side_effects() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def sample(xs,called):
+ pair=[]
+ result=[pair,pair]
+ for i in range(2):
+  if xs[0][i]=='x':
+   pair.append(i)
+ called.append(3)
+ return result
+i=0
+calls=[]
+while i<1:
+ for text in ['xa','xb','xx']:
+  out=sample([text],calls)
+  out[0].append(4)
+  print(len(out[1]),len(calls))
+ i+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout, b"2 1\n2 2\n3 3\n");
+    let r = run(&c, &code.replace(" called.append(3)", ""), &|| false);
+    assert_eq!(r.stdout, b"2 0\n2 0\n3 0\n");
+}
+
+#[test]
+fn projected_hits_charge_invocations_and_observe_cancellation() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def count(xs,ch):
+ n=0
+ for i in range(8):
+  for j in range(8):
+   if xs[i][j]==ch:
+    n+=1
+ return n
+xs=['abcdefgh','abcdefgh','aaaaaaaa','abcdefgh','abcdefgh','abcdefgh','abcdefgh','abcdefgh']
+n=0
+while n<1:
+ for j in range(1000):
+  r=count(xs,'a')
+ print(r)
+ n+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout, b"15\n", "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(c.turns.get(), 0);
+    let r = run(&c, &code.replace("n<1", "True"), &|| c.turns.get() > 0);
+    assert_eq!(r.status, 130);
+}
+
+#[test]
+fn row_escapes_and_unmatched_predicates_cannot_reuse_stale_cells() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def shared(xs):
+ rows=other=[list(t) for t in xs]
+ other[0][0]='x'
+ return rows[0][0]
+def marked(xs,needle):
+ n=0
+ for j in range(2):
+  if xs[0][j]==needle:
+   n+=1
+  if xs[0][j]=='q':
+   n+=2
+ return n
+i=0
+while i<1:
+ for v in ['qa','ma','qq','qm']:
+  print(shared([v]),marked([v],'a'))
+ i+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"x 3\nx 1\nx 4\nx 2\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+}
+
+#[test]
+fn copied_rows_preserve_non_ascii_and_write_order() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"
+def update(xs):
+ rows=[list(v) for v in xs]
+ rows[-1][-1]='!'
+ return [''.join(v) for v in rows]
+i=0
+while i<1:
+ for v in ['abcd','世界','123456789','x']:
+  result=update([v,v])
+  print(result[0],result[1])
+ i+=1
+"#,
+        &|| false,
+    );
+    assert_eq!(
+        r.stdout,
+        "abcd abc!\n世界 世!\n123456789 12345678!\nx !\n".as_bytes()
+    );
+}

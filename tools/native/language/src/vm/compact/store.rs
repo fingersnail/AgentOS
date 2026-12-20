@@ -160,6 +160,7 @@ impl Strings {
 #[derive(Default)]
 pub(super) struct Store {
     pub reductions: reuse::Reductions,
+    pub projections: rows::Memo,
     // Three header words: length, payload offset, capacity. Maps keep
     // insertion-ordered pairs followed by an open-addressed offset index.
     pub mem: Vec<W>,
@@ -175,6 +176,7 @@ impl Store {
         self.limit.saturating_sub(
             self.strings.used()
                 + self.reductions.used()
+                + self.projections.used()
                 + 8 * self.wide.capacity()
                 + self.external.capacity() * core::mem::size_of::<V>()
                 + self.globals.capacity() * 4,

@@ -9,6 +9,7 @@ mod bridge;
 mod lower;
 mod machine;
 mod reuse;
+mod rows;
 
 type Reg = u16;
 #[derive(Clone, Copy)]
@@ -67,6 +68,10 @@ enum Op {
     Field(Reg, Reg, u16),
     PutField(Reg, u16, Reg),
     Get(Reg, Reg, Reg),
+    CopyRows(Reg, Reg, u32),
+    Detach(Reg, Reg, Reg),
+    CellRead(Reg, Reg, Reg, Reg),
+    CompareCell(Reg, Math, Reg, Reg),
     Put(Reg, Reg, Reg),
     Inside(Reg, Reg, Reg, Reg),
     Slice(Reg, Reg),
@@ -90,6 +95,7 @@ enum Op {
 #[derive(Default)]
 struct Code {
     reducer: bool,
+    projection: Option<rows::Plan>,
     template: Vec<W>,
     init: Vec<(Reg, u16)>,
     ops: Vec<Op>,

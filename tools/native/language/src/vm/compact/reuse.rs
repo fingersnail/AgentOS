@@ -10,7 +10,11 @@ impl Code {
             && self.ops.iter().any(|op| matches!(op, Op::Next(..)))
             && self.ops.iter().all(|op| match *op {
                 // No mutable closure, identity test, I/O, callbacks or nested dispatch.
-                Global(..)
+                CopyRows(..)
+                | Detach(..)
+                | CellRead(..)
+                | CompareCell(..)
+                | Global(..)
                 | Root(..)
                 | Save(..)
                 | Close(..)
@@ -45,7 +49,7 @@ impl Code {
     }
 }
 
-fn scalar(x: W) -> bool {
+pub(super) fn scalar(x: W) -> bool {
     x.is_int() || matches!(x, TRUE | FALSE | NIL) || x.kind() == TEXT
 }
 

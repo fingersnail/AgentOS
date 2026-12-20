@@ -130,6 +130,14 @@ is safe Rust with no_std and alloc. No program stream is generated.
   against the region heap. External writes, untracked inputs, nested
   user dispatch and identity tests preclude reuse. Every invocation is
   still metered, including hits. Failed calls never populate the table.
+  For local row copies whose uses are proven at link time, short ASCII
+  rows can share immutable text until the first write or row iteration.
+  The outer list is a snapshot. Each materialized row owns its own copy.
+  Pure scans can reuse a completed result if the shape and observed
+  comparisons or read cells match, along with all other arguments and
+  globals. Only fresh, unaliased container trees can be reconstructed.
+  The region charges this separate four-way table against the same heap,
+  with up to 8,192 entries. Unproven cases retain normal execution.
   Conditional expressions used only for branching retain short-circuit
   order without materializing intermediate operands. A rotated for-loop
   tests the live iterator at entry and on each back edge. Fixed-size

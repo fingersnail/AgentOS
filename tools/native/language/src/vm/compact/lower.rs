@@ -36,6 +36,7 @@ struct Compiler<'a, 'v> {
     sink: Option<YieldTo>,
     in_init: bool,
     read_start: usize,
+    rows: Option<(usize, Reg, u32)>,
     remaining: usize,
     depth: u8,
 }
@@ -109,6 +110,7 @@ impl Machine {
             sink: None,
             in_init: false,
             read_start: 0,
+            rows: None,
             remaining: 16384,
             depth: 0,
         };
@@ -233,7 +235,8 @@ impl Compiler<'_, '_> {
         self.emit(Return(u16::MAX))?;
         self.code.template.resize(self.code.size, UNSET);
         self.read_start = 0;
-        self.code.reducer = self.code.can_reduce(&self.m.program);
+        self.code.plan_rows(&self.m.program, self.rows.take());
+        self.code.reducer = self.code.projection.is_none() && self.code.can_reduce(&self.m.program);
         self.m.program.code.push(core::mem::take(&mut self.code));
         Some(())
     }
@@ -577,9 +580,25 @@ impl Compiler<'_, '_> {
                 Build(d, kind(*k), base, items.len() as u16)
             }
             E::Comp(k, item, clauses) if *k != '{' => {
-                self.emit(Build(d, kind(*k), 0, 0))?;
+                let start = self.emit(Build(d, kind(*k), 0, 0))?;
                 let saved = self.scope.clone();
                 self.comp(d, item, clauses)?;
+                // Record only an unfiltered copy of each element via the
+                // actual list builtin. Escape analysis runs after lowering.
+                if kind(*k) == LIST
+                    && let [clause] = clauses.as_slice()
+                    && clause.filters.is_empty()
+                    && let (E::Atom(name), E::Atom(input)) = (&*clause.target, &*clause.iterable)
+                    && let E::Call(f, args) = &**item
+                    && matches!(self.direct(f),Some(Builtin(ref s)) if s=="list")
+                    && let [(key, x)] = args.as_slice()
+                    && key.is_empty()
+                    && matches!(&**x,E::Atom(id) if id==name)
+                    && let Some(&r) = saved.vars.get(input)
+                    && (r as usize) < self.code.defaults.len()
+                {
+                    self.rows = Some((start, r, self.pc()));
+                }
                 self.scope = saved;
                 return Some(d);
             }

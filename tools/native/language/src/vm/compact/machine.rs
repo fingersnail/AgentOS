@@ -30,6 +30,9 @@ impl Store {
         }
     }
     fn get(&mut self, x: W, k: W) -> R<W> {
+        self.subscript(x, k, "IndexError: string index out of range")
+    }
+    fn subscript(&mut self, x: W, k: W, text_bounds: &'static str) -> R<W> {
         if x.kind() == MAP {
             let j = self.locate(x, k)?.0.ok_or("KeyError")?;
             return Ok(self.items(x)[j * 2 + 1]);
@@ -49,10 +52,7 @@ impl Store {
                     let i = if i < 0 { i + s.len() as i32 } else { i };
                     Ok(W::tagged(
                         TEXT,
-                        *s.as_bytes()
-                            .get(i as usize)
-                            .ok_or("IndexError: string index out of range")?
-                            as usize,
+                        *s.as_bytes().get(i as usize).ok_or(text_bounds)? as usize,
                     ))
                 } else {
                     let i = if i < 0 {
@@ -60,15 +60,21 @@ impl Store {
                     } else {
                         i
                     };
-                    let ch = s
-                        .chars()
-                        .nth(i as usize)
-                        .ok_or("IndexError: string index out of range")?;
+                    let ch = s.chars().nth(i as usize).ok_or(text_bounds)?;
                     self.strings.intern(ch.encode_utf8(&mut [0; 4]))
                 }
             }
             _ => Err("TypeError: not subscriptable".into()),
         }
+    }
+    fn detach(&mut self, vm: &mut Vm<'_>, rows: W, index: W, x: W) -> R<W> {
+        if x.kind() != TEXT {
+            return Ok(x);
+        }
+        vm.tick()?; // the delayed list conversion itself is still paid
+        let owned = self.sequence(LIST, x)?;
+        self.put(rows, index, owned)?;
+        Ok(owned)
     }
     fn put(&mut self, x: W, k: W, v: W) -> R<()> {
         if x.kind() == MAP {
@@ -211,6 +217,12 @@ impl Machine {
         use Op::*;
         use Op::{Next, Return};
         let code = &self.program.code[id];
+        let mut probe = self.heap.probe(id, code, &self.regs[base..]);
+        if let Some(p) = &probe
+            && let Some(value) = self.heap.projected_hit(p)?
+        {
+            return Ok(value);
+        }
         let mut key = if code.reducer {
             self.heap
                 .reduction_key(id, &self.regs[base..base + code.defaults.len()])
@@ -304,6 +316,7 @@ impl Machine {
                 Append(d, a) => {
                     let obj = value!(d);
                     if obj.at() < fresh {
+                        probe = None;
                         key = None;
                     }
                     if obj.kind() == SET {
@@ -340,10 +353,49 @@ impl Machine {
                         .get_mut(j)
                         .ok_or("AttributeError: missing field")? = value!(a)
                 }
+                CopyRows(d, src, end) => {
+                    if probe.is_some() {
+                        let source = value!(src);
+                        reg!(d) = self.heap.copy(LIST, source, 0, self.heap.len(source))?;
+                        pc = end as usize;
+                    } else {
+                        reg!(d) = self.heap.make(LIST, 0)?;
+                    }
+                }
+                Detach(d, a, b) => {
+                    let rows = value!(a);
+                    let index = value!(b);
+                    let x = self.heap.get(rows, index)?;
+                    reg!(d) = self.heap.detach(vm, rows, index, x)?;
+                }
+                CellRead(d, a, b, i) => {
+                    // An undetached row is still a Python list.
+                    let v = self.heap.subscript(
+                        value!(a),
+                        value!(b),
+                        "IndexError: list index out of range",
+                    )?;
+                    if let Some(p) = &mut probe
+                        && !p.observe(&self.heap, reg!(i), reg!(b))
+                    {
+                        probe = None
+                    }
+                    reg!(d) = v
+                }
+                CompareCell(d, op, a, b) => {
+                    let v = self.heap.binary(op, value!(a), value!(b))?;
+                    if let Some(p) = &probe
+                        && p.needle != reg!(b)
+                    {
+                        probe = None
+                    }
+                    reg!(d) = v
+                }
                 Get(d, a, b) => reg!(d) = self.heap.get(value!(a), value!(b))?,
                 Put(x, k, v) => {
                     let obj = value!(x);
                     if obj.at() < fresh {
+                        probe = None;
                         key = None;
                     }
                     self.heap.put(obj, value!(k), value!(v))?
@@ -376,6 +428,11 @@ impl Machine {
                     reg!(d) = self.record(c)?;
                 }
                 Method1(d, s, obj, arg, init) => {
+                    if probe.is_some()
+                        && (!matches!(reg!(obj).kind(), LIST | SET) || reg!(obj).at() < fresh)
+                    {
+                        probe = None
+                    }
                     let pair = [value!(obj), value!(arg)];
                     reg!(d) = self.invoke(
                         vm,
@@ -393,6 +450,14 @@ impl Machine {
                 }
                 Jump(to) => pc = to as usize,
                 Iterate(d, s) => {
+                    if probe.is_some()
+                        && self.program.code[id]
+                            .projection
+                            .as_ref()
+                            .is_some_and(|p| p.iterates(s))
+                    {
+                        probe = None
+                    }
                     let source = value!(s);
                     reg!(d) = if source.kind() == TEXT && !self.heap.strings.get(source).is_ascii()
                     {
@@ -407,7 +472,16 @@ impl Machine {
                         if index != u16::MAX {
                             reg!(index) = value!(i)
                         }
-                        reg!(d) = v;
+                        reg!(d) = if v.kind() == TEXT
+                            && self.program.code[id]
+                                .projection
+                                .as_ref()
+                                .is_some_and(|p| p.rows_iter(a))
+                        {
+                            self.heap.detach(vm, reg!(a), reg!(i), v)?
+                        } else {
+                            v
+                        };
                         reg!(i).0 += 1;
                         if repeat {
                             pc = to as usize;
@@ -421,6 +495,13 @@ impl Machine {
                         // A unary call may consume its source register directly.
                         let _ = value!(i);
                     }
+                    if probe.is_some()
+                        && matches!(call, Call::Method(_))
+                        && !(reg!(i).kind() == TEXT
+                            || reg!(i).kind() == LIST && reg!(i).at() >= fresh)
+                    {
+                        probe = None
+                    }
                     if matches!(call, Call::Method(_)) && reg!(i).kind() != TEXT {
                         key = None;
                     }
@@ -428,6 +509,9 @@ impl Machine {
                 }
                 Return(r) => {
                     let v = if r == u16::MAX { UNSET } else { value!(r) };
+                    if let Some(p) = probe {
+                        self.heap.remember_projected(p, v, fresh)
+                    }
                     if let Some(k) = key {
                         self.heap.remember(k, v);
                     }
