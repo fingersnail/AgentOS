@@ -523,24 +523,17 @@ impl Context<'_> {
             stdout: core::mem::take(&mut r.stdout),
             stderr: core::mem::take(&mut r.stderr),
         };
-        let mut size = output.stdout.len() + output.stderr.len();
-        if size > MAX_BYTES {
+        if output.stdout.len() + output.stderr.len() > MAX_BYTES {
             return Err("package output limit".into());
         }
-        let limit = if r.writes.is_empty() {
-            0
-        } else if let Some(n) = self.fs.timer().and_then(Timer::workspace_bytes) {
-            // Only file contents are charged against a live workspace.
-            size = 0;
-            n.min(WORKSPACE_BYTES)
-        } else {
-            2 * MAX_BYTES
-        };
+        // The inline delta alone must fit. The owner charges it together
+        // with live and staged files under the publication lock.
+        let mut remaining = workspace_limit(self.fs.timer());
         for f in r.writes.values() {
-            size = size.checked_add(f.data.len()).ok_or("file size overflow")?;
-            if f.data.len() > 2 * MAX_BYTES || size > limit {
+            if f.data.len() > 2 * MAX_BYTES || f.data.len() > remaining {
                 return Err("package file delta exceeds workspace limit".into());
             }
+            remaining -= f.data.len();
         }
         if let Some(batch) = pending {
             if self.fs.cancelled() || self.fs.interrupted() {
@@ -702,12 +695,26 @@ mod tests {
         assert!(
             apply(
                 &mut independent,
-                BTreeMap::from([("/x".into(), file(2 * MAX_BYTES))]),
+                BTreeMap::from([("/x".into(), file(2 * MAX_BYTES + 1))]),
                 vec![]
             )
             .is_err()
         );
         assert!(independent.files.is_empty());
+        let parts = (0..64)
+            .map(|i| (format!("/file{i}"), file(53910 + usize::from(i < 27))))
+            .collect();
+        apply(&mut independent, parts, vec![]).unwrap();
+        assert_eq!(independent.used, 3_450_267);
+        for i in 0..64 {
+            let p = format!("/file{i}");
+            assert_eq!(independent.stat(&p).unwrap().unwrap().mode, 0o600);
+            assert_eq!(
+                independent.read(&p).unwrap(),
+                vec![7; 53910 + usize::from(i < 27)]
+            );
+        }
+        let mut independent = Memory::default();
         let small = Budget(1);
         independent.caps.timer = Some(&small);
         assert!(independent.write("/x", b"xx", 0o600).is_err());

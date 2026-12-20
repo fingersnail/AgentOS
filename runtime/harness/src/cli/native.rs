@@ -176,7 +176,7 @@ impl wagent_native_core::Timer for View<'_> {
     fn workspace_bytes(&self) -> Option<usize> {
         self.output_limit()
     }
-    fn deadline_ns(&self) -> Option<u64> {
+    fn execution_deadline_ns(&self) -> Option<u64> {
         Some(self.deadline)
     }
     fn yield_now(&self) {

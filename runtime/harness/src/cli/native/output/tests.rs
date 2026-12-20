@@ -40,6 +40,7 @@ fn private_output_expires_on_detach_and_rolls_back_all_charges() {
         audit: RefCell::new(None),
     };
     assert_eq!(view.deadline_ns(), Some(u64::MAX));
+    assert_eq!(view.execution_deadline_ns(), Some(view.deadline));
     assert!(view.file_output().is_none());
     assert_eq!(view.workspace_bytes(), None);
     cli.s

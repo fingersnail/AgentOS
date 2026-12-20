@@ -34,7 +34,7 @@ pub const MAX_ARGS: usize = 1024;
 fn workspace_limit(timer: Option<&dyn Timer>) -> usize {
     timer
         .and_then(Timer::workspace_bytes)
-        .unwrap_or(2 * MAX_BYTES)
+        .unwrap_or(WORKSPACE_BYTES)
         .min(WORKSPACE_BYTES)
 }
 pub type Result<T> = core::result::Result<T, String>;

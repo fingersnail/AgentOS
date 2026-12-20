@@ -165,13 +165,12 @@ fn handing_off_an_owned_buffer_retains_the_allocation_and_the_limits() {
     assert_eq!(fs.files["/item"].data.as_ptr(), address);
     assert!(fs.append_owned("/item", vec![0], 0o600).is_err());
     assert!(
-        fs.write_owned("/other", vec![0; MAX_BYTES + 1], 0o600)
+        fs.write_owned("/other", vec![0; 2 * MAX_BYTES + 1], 0o600)
             .is_err()
     );
     assert_eq!(fs.files["/item"].data.len(), MAX_BYTES);
     assert_eq!(fs.files["/item"].mode, 0o600);
     fs.write_owned("/other", vec![1; MAX_BYTES], 0o700).unwrap();
-    assert!(fs.write("/over", b"x", 0o644).is_err());
     assert_eq!(fs.used, 2 * MAX_BYTES);
     fs.rename("/other", "/item").unwrap();
     assert_eq!(fs.used, MAX_BYTES);
@@ -180,6 +179,44 @@ fn handing_off_an_owned_buffer_retains_the_allocation_and_the_limits() {
     assert_eq!(fs.used, 2);
     fs.remove("/item").unwrap();
     assert_eq!(fs.used, 0);
+}
+
+#[test]
+fn independent_workspace_counts_total_without_changing_command_or_wire_limits() {
+    let mut fs = Memory::default();
+    let files = (0..16)
+        .map(|i| {
+            (
+                format!("/part{i}"),
+                NativeFile {
+                    mode: 0o600,
+                    data: vec![0; MAX_BYTES - usize::from(i == 15)],
+                },
+            )
+        })
+        .collect();
+    fs.load(&mut NativeRequest {
+        cwd: "/".into(),
+        files,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(fs.used, WORKSPACE_BYTES - 1);
+    fs.append("/part15", b"x", 0o600).unwrap();
+    assert_eq!(fs.used, WORKSPACE_BYTES);
+    assert!(fs.write("/excess", b"x", 0o600).is_err());
+    assert!(fs.stat("/excess").unwrap().is_none());
+    fs.remove("/part14").unwrap();
+    assert!(fs.append("/part15", b"y", 0o600).is_err());
+    fs.write("/part14", &vec![0; MAX_BYTES], 0o600).unwrap();
+    assert_eq!(fs.used, WORKSPACE_BYTES);
+    let mut wire = br#"{"v":1,"argv":["true"],"cwd":"/"}"#.to_vec();
+    wire.resize(2 * MAX_BYTES, b' ');
+    let status =
+        |v: &[u8]| serde_json::from_slice::<Value>(&dispatch(v)).unwrap()["status"].clone();
+    assert_eq!(status(&wire), 0);
+    wire.push(b' ');
+    assert_eq!(status(&wire), 2);
 }
 
 #[test]

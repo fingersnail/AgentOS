@@ -11,8 +11,10 @@ logical files across the workspace). `timer.workspace_bytes()` is an
 upper bound. A smaller directory policy or concurrent reservation may
 still prevent a write. It never grants access to a path. Keep the
 2 MiB standalone request budget and resident window, per-file limits,
-stream limits, and allocation limits separate. A missing grant keeps
-the standalone ceiling. Count the final bytes of a replaced file once.
+stream limits, and allocation limits separate. The core in-memory
+workspace also counts up to 16 MiB without a clock. This does not grant
+external storage, scheduling or access to a live view. Count the final
+bytes of a replaced file once.
 
 Obtain `ctx.timer.and_then(Timer::file_output)` once per invocation. If it
 is absent, keep the ordinary bounded `NativeResponse`. When present, close
@@ -34,10 +36,14 @@ with a staged set.
 
 ## Scheduling
 
-`timer.deadline_ns()` is an optional trusted bound in the same time domain
+`timer.execution_deadline_ns()` is an optional trusted bound in the same time domain
 as `timer.now_ns()`. A timer without a deadline cannot extend the local
 instruction budget. Check `(ctx.cancelled)()` and the deadline regularly,
 including across long builtins. At a scheduling boundary, call
 `timer.yield_now()` outside locks. The same stack resumes at the next
 instruction. Recheck cancellation and expiry before continuing. Yielding
 does not restart the command, reset memory limits or extend its lifetime.
+The original `deadline_ns()` spelling reads the same bound from the
+runtime. The interpreter's 10,000,000-step ceiling applies to the entire
+scheduled execution, including all resumptions. An earlier deadline,
+cancellation or a smaller independent guard can terminate it sooner.

@@ -140,6 +140,7 @@ mod tests {
         let clock = Clock;
         assert!(clock.file_output().is_none());
         assert_eq!(clock.deadline_ns(), None);
+        assert_eq!(clock.execution_deadline_ns(), None);
         clock.yield_now();
         let mut ctx = Context {
             cancelled: &|| false,

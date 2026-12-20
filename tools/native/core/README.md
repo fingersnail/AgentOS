@@ -14,8 +14,10 @@ the program stream interfaces.
   process identity, cancellation callback and one immutable file revision
   are outside the JSON schema. A revision cannot shadow a supplied path.
   Reads check its mode, writes and removals are rejected. The byte adapter
-  retains the 1 MiB command and 2 MiB sparse workspace limits. A move or
-  replacement releases the displaced file's charge.
+  retains the 1 MiB command and 2 MiB wire limits. Both the sparse view
+  and the live native workspace count up to 16 MiB of logical files,
+  subject to any smaller grant. A move, removal or replacement releases
+  the displaced file's charge. Standard streams have a separate budget.
 * A UTF-8 JSON request contains v (1), argv (including command name), cwd
   (absolute), env (string map), stdin_b64, files (absolute paths mapped to
   mode and data_b64), and dirs (absolute paths mapped to integer modes).
@@ -312,8 +314,13 @@ Dynamic imports and other computed input paths may still fail. The Python implem
 is a subset. The interpreter and worker share one argument parser and wheel
 selection policy. The worker can pass a local wheel and locate installed modules
 under `.native/site-packages`. There is no network package fetch or binary
-extension loader. Each file is limited to 1 MiB and the Python input and
-write sets to 2 MiB each. Explicit `rglob("*")`, `rglob("*.ext")` and
+extension loader. Ordinary reads retain the 1 MiB limit. The Python input
+window and each inline file in a package delta are bounded at 2 MiB.
+The 16 MiB aggregate includes staged and resident files. An authorized
+producer can evict closed files through the [protocol](../protocol/README.md)
+and reopen them privately. Publication of a staged set requires new files
+in existing directories. Larger mixed edits cannot use sequential writes.
+Explicit `rglob("*")`, `rglob("*.ext")` and
 `rmtree` requests can stage a bounded subtree rooted at a literal path
 or a literal path variable. The directory walk includes dotfiles, checks
 permissions and uses the shell's walk budget. Suffix filters exclude

@@ -96,14 +96,18 @@ pub trait Timer {
     }
     /// Absolute monotonic execution deadline enforced by this scheduler.
     /// Ordinary clocks do not authorize running beyond a local step budget.
-    fn deadline_ns(&self) -> Option<u64> {
+    fn execution_deadline_ns(&self) -> Option<u64> {
         None
+    }
+    /// Compatibility for packages using the original scheduler spelling.
+    fn deadline_ns(&self) -> Option<u64> {
+        self.execution_deadline_ns()
     }
     /// Cooperatively hand off the current carrier. Resume at this call
     /// site. Check Context::cancelled before and after yielding.
     fn yield_now(&self) {}
-    /// A bounded, invocation-local sink. None keeps the original aggregate
-    /// limit. A nonzero exit or cancellation cannot publish staged files.
+    /// A bounded, invocation-local sink. Without it the producer must keep
+    /// its output resident. Nonzero exit or cancellation discards the set.
     fn file_output(&self) -> Option<Rc<dyn FileOutput>> {
         None
     }
