@@ -28,34 +28,44 @@ struct PrivateFile {
 }
 
 impl View<'_> {
-    pub(super) fn output_sink(&self) -> Option<Rc<dyn FileOutput>> {
-        if self.signal.is_some() || self.cancelled() {
+    pub(super) fn output_limit(&self) -> Option<usize> {
+        if self.signal.is_some()
+            || self.cancelled()
+            || !self.cli.s.workspaces.owns_view(self.start).ok()?
+        {
             return None;
         }
+        let limit = self
+            .cli
+            .s
+            .env
+            .local_directory(self.env(), "/")
+            .ok()??
+            .quota_bytes?;
+        Some(limit.min(wagent_native_core::WORKSPACE_BYTES as u64) as usize)
+    }
+
+    pub(super) fn output_sink(&self) -> Option<Rc<dyn FileOutput>> {
         let mut slot = self.output.borrow_mut();
         if slot.is_none() {
-            if !self.cli.s.workspaces.owns_view(self.start).ok()? {
-                return None;
-            }
-            self.cli
-                .s
-                .env
-                .local_directory(self.env(), "/")
-                .ok()??
-                .quota_bytes?;
-            *slot = Some(Rc::new(RefCell::new(Batch {
-                cli: self.cli.this.upgrade()?,
-                start: self.start.clone(),
-                writer: self.group.job.clone(),
-                activity: self.caller.activity.clone(),
-                stop: self.interrupted.clone(),
-                deadline: self.deadline,
-                files: BTreeMap::new(),
-                used: false,
-                failed: false,
-            })));
+            *slot = Some(Rc::new(RefCell::new(self.begin_output()?)));
         }
         Some(Rc::new(Sink(Rc::downgrade(slot.as_ref()?))))
+    }
+
+    pub(super) fn begin_output(&self) -> Option<Batch> {
+        self.output_limit()?;
+        Some(Batch {
+            cli: self.cli.this.upgrade()?,
+            start: self.start.clone(),
+            writer: self.group.job.clone(),
+            activity: self.caller.activity.clone(),
+            stop: self.interrupted.clone(),
+            deadline: self.deadline,
+            files: BTreeMap::new(),
+            used: false,
+            failed: false,
+        })
     }
 
     pub(super) fn detach_output(&mut self) -> CmdResult<Option<Box<dyn PendingFiles>>> {
@@ -213,6 +223,7 @@ impl Pages for PrivateFile {
 
 impl PendingFiles for Batch {
     fn publish(mut self: Box<Self>, resident: BTreeMap<String, NativeFile>) -> CmdResult<()> {
+        self.used = true;
         for (path, file) in resident {
             self.insert(&path, file.mode, file.data)?;
         }

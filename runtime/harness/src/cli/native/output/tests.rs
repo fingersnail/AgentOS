@@ -5,6 +5,16 @@ use iface_environment::LocalDirectory;
 use wagent_native_core::Timer;
 
 #[test]
+fn assigned_workspace_intersects_native_and_machine_capacity() {
+    let n = wagent_native_core::WORKSPACE_BYTES as u64;
+    assert_eq!(workspace_quota(None, false), None);
+    assert_eq!(workspace_quota(Some(n - 1), false), Some(n - 1));
+    assert_eq!(workspace_quota(Some(n), false), Some(n));
+    assert_eq!(workspace_quota(Some(n + 1), false), Some(n));
+    assert_eq!(workspace_quota(Some(n + 1), true), Some(n + 1));
+}
+
+#[test]
 fn private_output_expires_on_detach_and_rolls_back_all_charges() {
     let registry = test_registry();
     let services = shell_services(&registry);
@@ -31,6 +41,7 @@ fn private_output_expires_on_detach_and_rolls_back_all_charges() {
     };
     assert_eq!(view.deadline_ns(), Some(u64::MAX));
     assert!(view.file_output().is_none());
+    assert_eq!(view.workspace_bytes(), None);
     cli.s
         .env
         .set_local_directory(
@@ -46,6 +57,15 @@ fn private_output_expires_on_detach_and_rolls_back_all_charges() {
         mode: 0o640,
         data: vec![9; n],
     };
+    assert_eq!(view.workspace_bytes(), Some(8194));
+    let delta = wagent_native_core::NativeResponse {
+        v: 1,
+        writes: BTreeMap::from([("/x".into(), file(8193)), ("/y".into(), file(2))]),
+        ..Default::default()
+    };
+    assert!(view.commit_files(delta, true).is_err());
+    absent("/x");
+    absent("/y");
     let sink = view.file_output().unwrap();
     assert!(sink.stage("/../x", 0o600, vec![]).is_err());
     assert!(

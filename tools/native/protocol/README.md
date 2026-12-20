@@ -6,6 +6,14 @@ existing input, output and instruction limits.
 
 ## Writing more than the resident window
 
+The workspace owner may authorize up to `WORKSPACE_BYTES` (16 MiB of
+logical files across the workspace). `timer.workspace_bytes()` is an
+upper bound. A smaller directory policy or concurrent reservation may
+still prevent a write. It never grants access to a path. Keep the
+2 MiB standalone request budget and resident window, per-file limits,
+stream limits, and allocation limits separate. A missing grant keeps
+the standalone ceiling. Count the final bytes of a replaced file once.
+
 Obtain `ctx.timer.and_then(Timer::file_output)` once per invocation. If it
 is absent, keep the ordinary bounded `NativeResponse`. When present, close
 or evict complete regular files by moving their bytes to

@@ -24,13 +24,19 @@ mod shell;
 mod variables;
 pub use commands::owns;
 pub use protocol::{
-    ChildActivities, ChildError, ChildTask, Context as NativeContext, FileOutput, NativeFile, NativeRequest,
-    NativeResponse, Pages, Timer, valid_path,
+    ChildActivities, ChildError, ChildTask, Context as NativeContext, FileOutput, NativeFile,
+    NativeRequest, NativeResponse, Pages, Timer, WORKSPACE_BYTES, valid_path,
 };
 use shell::input::Input;
 pub use shell::{Script, Step};
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
+fn workspace_limit(timer: Option<&dyn Timer>) -> usize {
+    timer
+        .and_then(Timer::workspace_bytes)
+        .unwrap_or(2 * MAX_BYTES)
+        .min(WORKSPACE_BYTES)
+}
 pub type Result<T> = core::result::Result<T, String>;
 #[derive(Clone, Copy, Debug)]
 pub struct Stat {
@@ -47,7 +53,8 @@ pub trait Terminal {
 /// The workspace retains the only publication right. A package sees only
 /// FileOutput. Dropping an uncommitted batch must release all reservations.
 pub trait PendingFiles {
-    fn publish(self: alloc::boxed::Box<Self>, resident: BTreeMap<String, NativeFile>) -> Result<()>;
+    fn publish(self: alloc::boxed::Box<Self>, resident: BTreeMap<String, NativeFile>)
+    -> Result<()>;
 }
 pub trait Workspace {
     /// Optional execution evidence owned by this job. No arguments or file
@@ -66,6 +73,11 @@ pub trait Workspace {
     /// Detach the current invocation's private output, closing its producer.
     fn take_pending_files(&mut self) -> Result<Option<alloc::boxed::Box<dyn PendingFiles>>> {
         Ok(None)
+    }
+    /// Apply a validated, non-staged delta. The owner still has to enforce
+    /// live space and name availability at the point of publication.
+    fn commit_files(&mut self, delta: NativeResponse, _fresh: bool) -> Result<()> {
+        apply_files(self, delta)
     }
     fn process_id(&self) -> Option<core::num::NonZeroU32> {
         None
@@ -440,6 +452,19 @@ impl Output {
         }
     }
 }
+pub fn apply_files(fs: &mut (impl Workspace + ?Sized), delta: NativeResponse) -> Result<()> {
+    for (p, m) in &delta.mkdirs {
+        fs.mkdir(p, *m)?;
+    }
+    for (p, file) in delta.writes {
+        fs.write_owned(&p, file.data, file.mode)?;
+    }
+    for p in &delta.removes {
+        fs.remove(p)?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Memory<'a> {
     #[cfg(test)]
@@ -456,6 +481,72 @@ struct Memory<'a> {
     removed_dirs: alloc::collections::BTreeSet<String>,
 }
 impl Workspace for Memory<'_> {
+    fn commit_files(&mut self, delta: NativeResponse, _fresh: bool) -> Result<()> {
+        // Nothing can race this sparse view. Count the final map, not
+        // transient growth in lexical order during a rename or replacement.
+        let mut used = self.used;
+        let mut names = self.dirty.len();
+        for p in delta
+            .writes
+            .keys()
+            .chain(delta.mkdirs.keys())
+            .chain(&delta.removes)
+        {
+            self.mutable(p)?;
+            names += usize::from(!self.dirty.contains(p));
+            if let Some(old) = self.files.get(p) {
+                used -= old.data.len();
+            }
+        }
+        let limit = workspace_limit(self.caps.timer);
+        for file in delta.writes.values() {
+            used = used
+                .checked_add(file.data.len())
+                .ok_or("file size overflow")?;
+        }
+        if used > limit || names > 4096 {
+            return Err("workspace limit".into());
+        }
+        for p in &delta.removes {
+            if self.dirs.contains_key(p) {
+                let prefix = format!("{p}/");
+                if self
+                    .dirs
+                    .keys()
+                    .chain(self.files.keys())
+                    .chain(self.caps.snapshot.iter().map(|s| &s.path))
+                    .any(|s| s.starts_with(&prefix) && !delta.removes.contains(s))
+                    || delta
+                        .writes
+                        .keys()
+                        .chain(delta.mkdirs.keys())
+                        .any(|s| s.starts_with(&prefix))
+                {
+                    return Err("directory not empty".into());
+                }
+            }
+        }
+        if self.cancelled() {
+            return Err("cancelled".into());
+        }
+        for p in delta.removes {
+            if self.dirs.remove(&p).is_some() {
+                self.removed_dirs.insert(p.clone());
+            }
+            self.files.remove(&p);
+            self.dirty.insert(p);
+        }
+        for (p, mode) in delta.mkdirs {
+            self.dirty.insert(p.clone());
+            self.dirs.insert(p, mode);
+        }
+        for (p, file) in delta.writes {
+            self.dirty.insert(p.clone());
+            self.files.insert(p, file);
+        }
+        self.used = used;
+        Ok(())
+    }
     #[cfg(test)]
     fn defer_reap(&self, pid: Option<u32>) -> Option<u64> {
         let (child, ready) = self.child?;
@@ -545,7 +636,10 @@ impl Workspace for Memory<'_> {
     fn write_owned(&mut self, p: &str, d: Vec<u8>, mode: u16) -> Result<()> {
         self.mutable(p)?;
         let used = self.used - self.files.get(p).map_or(0, |f| f.data.len());
-        if used + d.len() > 2 * MAX_BYTES || self.dirty.len() >= 4096 {
+        if d.len() > 2 * MAX_BYTES
+            || used + d.len() > workspace_limit(self.caps.timer)
+            || self.dirty.len() >= 4096
+        {
             return Err("workspace limit".into());
         }
         self.used = used + d.len();
@@ -554,6 +648,7 @@ impl Workspace for Memory<'_> {
         Ok(())
     }
     fn append(&mut self, p: &str, data: &[u8], mode: u16) -> Result<()> {
+        let limit = workspace_limit(self.caps.timer);
         let Some(file) = self.files.get_mut(p) else {
             return self.write(p, data, mode);
         };
@@ -561,7 +656,7 @@ impl Workspace for Memory<'_> {
             return Ok(());
         }
         if file.data.len() + data.len() > MAX_BYTES
-            || self.used + data.len() > 2 * MAX_BYTES
+            || self.used + data.len() > limit
             || self.dirty.len() >= 4096
         {
             return Err("workspace limit".into());
@@ -679,6 +774,7 @@ impl Memory<'_> {
             }
         }
         let mut used = 0usize;
+        let limit = workspace_limit(self.caps.timer);
         for (p, f) in &r.files {
             check_path(p)?;
             if !protocol::valid_mode(f.mode) || self.dirs.contains_key(p) {
@@ -686,7 +782,7 @@ impl Memory<'_> {
             }
             used = used
                 .checked_add(f.data.len())
-                .filter(|n| *n <= 2 * MAX_BYTES)
+                .filter(|n| *n <= limit && f.data.len() <= 2 * MAX_BYTES)
                 .ok_or("workspace limit")?;
         }
         self.files = core::mem::take(&mut r.files);

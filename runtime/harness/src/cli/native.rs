@@ -173,6 +173,9 @@ impl View<'_> {
 }
 
 impl wagent_native_core::Timer for View<'_> {
+    fn workspace_bytes(&self) -> Option<usize> {
+        self.output_limit()
+    }
     fn deadline_ns(&self) -> Option<u64> {
         Some(self.deadline)
     }
@@ -203,6 +206,20 @@ impl wagent_native_core::Timer for View<'_> {
     }
 }
 impl Workspace for View<'_> {
+    fn commit_files(&mut self, delta: wagent_native_core::NativeResponse, fresh: bool) -> CmdResult<()> {
+        use wagent_native_core::PendingFiles;
+        self.check()?;
+        if fresh && let Some(batch) = self.begin_output() {
+            return Box::new(batch).publish(delta.writes);
+        }
+        // The ordinary file service may modify an existing inode, unlink or
+        // create a directory. It has no group commit for these operations.
+        // Do not extend that path to larger multi-file transactions.
+        if delta.writes.values().map(|f| f.data.len()).sum::<usize>() > 2 * MAX_BYTES {
+            return Err("large output requires fresh workspace files".into());
+        }
+        wagent_native_core::apply_files(self, delta)
+    }
     fn take_pending_files(&mut self) -> CmdResult<Option<Box<dyn wagent_native_core::PendingFiles>>> {
         self.detach_output()
     }

@@ -508,7 +508,7 @@ impl Context<'_> {
         }
     }
 
-    fn apply(&mut self, r: NativeResponse) -> Result<Output> {
+    fn apply(&mut self, mut r: NativeResponse) -> Result<Output> {
         // Claim before validating. All error returns then discard this
         // command's private objects, including errors in the inline delta.
         let pending = self.fs.take_pending_files()?;
@@ -520,17 +520,26 @@ impl Context<'_> {
         }
         let output = Output {
             status: r.status,
-            stdout: r.stdout,
-            stderr: r.stderr,
+            stdout: core::mem::take(&mut r.stdout),
+            stderr: core::mem::take(&mut r.stderr),
         };
         let mut size = output.stdout.len() + output.stderr.len();
         if size > MAX_BYTES {
             return Err("package output limit".into());
         }
+        let limit = if r.writes.is_empty() {
+            0
+        } else if let Some(n) = self.fs.timer().and_then(Timer::workspace_bytes) {
+            // Only file contents are charged against a live workspace.
+            size = 0;
+            n.min(WORKSPACE_BYTES)
+        } else {
+            2 * MAX_BYTES
+        };
         for f in r.writes.values() {
             size = size.checked_add(f.data.len()).ok_or("file size overflow")?;
-            if size > 2 * MAX_BYTES {
-                return Err("package file delta exceeds 2 MiB".into());
+            if f.data.len() > 2 * MAX_BYTES || size > limit {
+                return Err("package file delta exceeds workspace limit".into());
             }
         }
         if let Some(batch) = pending {
@@ -583,13 +592,11 @@ impl Context<'_> {
                 return Err("invalid directory creation".into());
             }
         }
+        let mut fresh = !r.writes.is_empty() && r.mkdirs.is_empty() && r.removes.is_empty();
         for (p, f) in &r.writes {
-            if f.mode > 0o777
-                || self
-                    .fs
-                    .stat(p)?
-                    .is_some_and(|s| s.dir || s.mode & 0o200 == 0)
-            {
+            let existing = self.fs.stat(p)?;
+            fresh &= existing.is_none();
+            if f.mode > 0o777 || existing.is_some_and(|s| s.dir || s.mode & 0o200 == 0) {
                 return Err(format!("{p}: Permission denied"));
             }
         }
@@ -604,14 +611,8 @@ impl Context<'_> {
             }
             return Ok(Output::error(130, "cancelled"));
         }
-        for (p, m) in &r.mkdirs {
-            self.fs.mkdir(p, *m)?;
-        }
-        for (p, file) in r.writes {
-            self.fs.write_owned(&p, file.data, file.mode)?;
-        }
-        for p in &r.removes {
-            self.fs.remove(p)?;
+        if !seen.is_empty() {
+            self.fs.commit_files(r, fresh)?;
         }
         Ok(output)
     }
@@ -620,6 +621,98 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_changes_charge_final_bytes_and_never_install_a_prefix() {
+        struct Budget(usize);
+        impl Timer for Budget {
+            fn now_ns(&self) -> u64 {
+                0
+            }
+            fn wait_until_ns(&self, _: u64) {}
+            fn workspace_bytes(&self) -> Option<usize> {
+                Some(self.0)
+            }
+        }
+        let grant = Budget(usize::MAX);
+        let mut fs = Memory::default();
+        fs.caps.timer = Some(&grant);
+        fs.load(&mut NativeRequest {
+            cwd: "/".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = Session::new("/").unwrap();
+        let file = |n| NativeFile {
+            mode: 0o600,
+            data: vec![7; n],
+        };
+        let mut apply = |fs: &mut Memory<'_>, writes, removes| {
+            Context {
+                combined: false,
+                fs,
+                session: &mut session,
+                left: 10,
+                depth: 0,
+                delay: None,
+            }
+            .apply(NativeResponse {
+                v: 1,
+                writes,
+                removes,
+                stdout: vec![1],
+                ..Default::default()
+            })
+        };
+        let files = (0..16)
+            .map(|i| (format!("/p{i}"), file(MAX_BYTES - usize::from(i == 0))))
+            .collect();
+        apply(&mut fs, files, vec![]).unwrap();
+        assert_eq!(fs.used, WORKSPACE_BYTES - 1);
+        let batch = BTreeMap::from([("/a".into(), file(1)), ("/b".into(), file(1))]);
+        assert!(apply(&mut fs, batch, vec![]).is_err());
+        assert!(!fs.files.contains_key("/a") && !fs.files.contains_key("/b"));
+        fs.append("/p0", &[2], 0o600).unwrap();
+        assert_eq!(fs.used, WORKSPACE_BYTES);
+        assert!(fs.write("/excess", b"x", 0o600).is_err());
+        apply(
+            &mut fs,
+            BTreeMap::from([
+                ("/a".into(), file(MAX_BYTES)),
+                ("/p0".into(), file(MAX_BYTES)),
+            ]),
+            vec!["/p1".into()],
+        )
+        .unwrap();
+        assert_eq!(fs.used, WORKSPACE_BYTES);
+        fs.rename("/a", "/p0").unwrap();
+        assert_eq!(fs.used, WORKSPACE_BYTES - MAX_BYTES);
+        fs.remove("/p0").unwrap();
+        assert_eq!(fs.used, WORKSPACE_BYTES - 2 * MAX_BYTES);
+        assert!(
+            fs.write_owned("/large", vec![0; 2 * MAX_BYTES + 1], 0o600)
+                .is_err()
+        );
+        let mut independent = Memory::default();
+        independent
+            .load(&mut NativeRequest {
+                cwd: "/".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            apply(
+                &mut independent,
+                BTreeMap::from([("/x".into(), file(2 * MAX_BYTES))]),
+                vec![]
+            )
+            .is_err()
+        );
+        assert!(independent.files.is_empty());
+        let small = Budget(1);
+        independent.caps.timer = Some(&small);
+        assert!(independent.write("/x", b"xx", 0o600).is_err());
+        independent.write("/x", b"x", 0o600).unwrap();
+    }
     fn fake(r: NativeRequest) -> NativeResponse {
         assert_eq!(r.files.len(), 1);
         assert_eq!(r.files["/d/x"].data, b"seed");

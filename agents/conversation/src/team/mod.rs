@@ -293,8 +293,11 @@ fn mount_desk(
     let config = r.require::<Arc<dyn iface_platform::BootConfig>>();
     let trace_enabled = config.get("GATEWAY_TRACE") == Some("1");
     let desk = Arc::new(Desk {
-        workspace_quota: r.get::<Arc<dyn iface_platform::MemoryAccounting>>()
-            .and_then(|memory| memory.capacity_bytes()),
+        workspace_quota: model_harness::cli::workspace_quota(
+            r.get::<Arc<dyn iface_platform::MemoryAccounting>>()
+                .and_then(|memory| memory.capacity_bytes()),
+            has_tools,
+        ),
         route_writers: core::array::from_fn(|_| Default::default()),
         route_wait: Arc::clone(r.require()),
         trace_enabled,

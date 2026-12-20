@@ -32,6 +32,17 @@ mod readiness;
 const OUTPUT_CHUNK: usize = 32 * 1024;
 pub const NATIVE_TOOLS: bool = cfg!(feature = "native-tools");
 
+/// Bind the native limit once, before directories or open descriptions
+/// inherit it. A missing capacity never grants the output capability.
+pub fn workspace_quota(capacity: Option<u64>, has_toolbox: bool) -> Option<u64> {
+    #[cfg(feature = "native-tools")]
+    if !has_toolbox {
+        return capacity.map(|n| n.min(wagent_native_core::WORKSPACE_BYTES as u64));
+    }
+    let _ = has_toolbox;
+    capacity
+}
+
 #[derive(Clone, Copy)]
 struct OutputPage {
     offset: u64,

@@ -11,6 +11,9 @@ mod children;
 pub use children::{Child, ChildActivities, ChildError, ChildTask};
 
 pub const VERSION: u8 = 1;
+/// Total logical file bytes in an authorized native workspace. Not a
+/// transport, allocation, per-file, stdio or resident-window budget.
+pub const WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
     pub mode: u16,
@@ -86,6 +89,11 @@ pub trait Timer {
         None
     }
     fn wait_until_ns(&self, deadline: u64);
+    /// An explicit ceiling, never an assertion of remaining free space.
+    /// The owner rechecks live usage, path policy and pending reservations.
+    fn workspace_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Absolute monotonic execution deadline enforced by this scheduler.
     /// Ordinary clocks do not authorize running beyond a local step budget.
     fn deadline_ns(&self) -> Option<u64> {
