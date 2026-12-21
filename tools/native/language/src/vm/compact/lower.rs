@@ -577,7 +577,16 @@ impl Compiler<'_, '_> {
                         self.emit(Copy(dst, r))?;
                     }
                 }
-                Build(d, kind(*k), base, items.len() as u16)
+                Build(
+                    d,
+                    if *k == 's' && sets::folded(items) {
+                        FOLDED
+                    } else {
+                        kind(*k)
+                    },
+                    base,
+                    items.len() as u16,
+                )
             }
             E::Comp(k, item, clauses) if *k != '{' => {
                 let start = self.emit(Build(d, kind(*k), 0, 0))?;

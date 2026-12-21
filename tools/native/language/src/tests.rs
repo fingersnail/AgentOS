@@ -1228,3 +1228,198 @@ print(v.tolist(),t.shape,v.sum())
         assert_eq!(stream(&output, "stdout_b64"), "");
     }
 }
+#[test]
+fn set_layout() {
+    assert_eq!(
+        success(
+            r#"a=[8,0,16,32,24,40]
+print(list(set(a)),list({8,0,16,32,24,40}))
+z=8
+print(list({z,0,16,32,24,40}),list({n for n in a}))
+print(list({-1,-2,6,14,-10}),list(set([-1,-2,6,14,-10])))
+print(list({(10,11),(8,0),(0,8),(21,3),(2,1),(8,2)}))
+print(list({(x,-x,(x%3,)) for x in [5,8,1,0,10,-1,-2,2]}))
+print(list(set([True,1,1.0,False,0,2,2.0])))
+print(list(set([0,2305843009213693951,-1,-2,4611686018427387902])))
+d={}
+for x in a+[8,32]:
+ d[x]=-x
+print(list(d),list(d.values()),list(set(d)))
+"#
+        ),
+        r#"[0, 32, 8, 40, 16, 24] [0, 32, 16, 8, 24, 40]
+[0, 32, 8, 40, 16, 24] [0, 32, 8, 40, 16, 24]
+[6, -10, -2, -1, 14] [6, 14, -10, -2, -1]
+[(10, 11), (2, 1), (21, 3), (0, 8), (8, 0), (8, 2)]
+[(2, -2, (2,)), (0, 0, (0,)), (-2, 2, (1,)), (1, -1, (1,)), (-1, 1, (2,)), (8, -8, (2,)), (10, -10, (1,)), (5, -5, (2,))]
+[False, True, 2]
+[0, 2305843009213693951, 4611686018427387902, -2, -1]
+[8, 0, 16, 32, 24, 40] [-8, 0, -16, -32, -24, -40] [0, 16, 32, 8, 24, 40]
+"#
+    );
+}
+#[test]
+fn set_grow() {
+    assert_eq!(
+        success(
+            r#"for n in [0,1,4,5,8,9,18,19,75,76,77,150,307,308,309,1231]:
+ s=set()
+ for i in range(n):
+  v=((i*257)%4093,i%7)
+  s.add(v)
+  s.add(v)
+ z=0
+ for x,y in s:
+  z=(z*65537+x*11+y)%1000000007
+ print(n,len(s),z)
+"#
+        ),
+        r#"0 0 0
+1 1 0
+4 4 133396680
+5 5 589928113
+8 8 440529187
+9 9 146484747
+18 18 564265299
+19 19 342223533
+75 75 89367413
+76 76 67953633
+77 77 506968186
+150 150 41680731
+307 307 843028105
+308 308 813466280
+309 309 65793097
+1231 1231 747915237
+"#
+    );
+}
+#[test]
+fn set_delete() {
+    assert_eq!(
+        success(
+            r#"s=set([1,9,17,25])
+s.remove(9)
+s.discard(17)
+s.discard(17)
+s.add(33)
+s.add(9)
+print(list(s),9 in s,17 in s)
+try:
+ s.remove(17)
+except KeyError:
+ print('missing')
+print(s.pop(),s.pop(),list(s))
+s.clear()
+try:
+ s.pop()
+except KeyError:
+ print('empty')
+for k in range(7):
+ for x in range(24):
+  s.add(32*x+k)
+ for x in range(23):
+  s.remove(32*x+k)
+print(list(s),list(s.copy()),list(set(s)))
+try:
+ s.add((1,[]))
+except TypeError:
+ print('unhashable')
+try:
+ for x in s:
+  s.remove(x)
+except RuntimeError:
+ print('mutated')
+"#
+        ),
+        r#"[1, 25, 9, 33] True False
+missing
+1 25 [9, 33]
+empty
+[741, 736, 737, 738, 739, 740, 742] [736, 737, 738, 739, 740, 741, 742] [736, 737, 738, 739, 740, 741, 742]
+unhashable
+mutated
+"#
+    );
+}
+#[test]
+fn set_merge() {
+    assert_eq!(
+        success(
+            r#"a=set([8,0,16,32,24,40])
+b={3,11,19,27,35,43,51}
+print(list(a),list(a.copy()),list(set(a)))
+print(list(a.union(b)),list(a|b))
+a.update(b)
+a.update(a)
+print(list(a),a==b,b==b.copy())
+a.update({96:0,112:1,128:2,144:3})
+print(list(a))
+"#
+        ),
+        r#"[0, 32, 8, 40, 16, 24] [0, 32, 16, 8, 24, 40] [0, 32, 16, 8, 24, 40]
+[0, 32, 35, 3, 8, 40, 43, 11, 16, 19, 51, 24, 27] [0, 32, 35, 3, 8, 40, 43, 11, 16, 19, 51, 24, 27]
+[0, 32, 35, 3, 8, 40, 43, 11, 16, 19, 51, 24, 27] False True
+[0, 32, 96, 35, 3, 128, 8, 40, 43, 11, 16, 112, 144, 19, 51, 24, 27]
+"#
+    );
+}
+#[test]
+fn set_fold() {
+    assert_eq!(
+        success(
+            r#"for x in [8,2]:
+ print(list({x,0,16,32,24,40}))
+print(list({96,64,0,160,128,32,224,192,48,-16,240,208,16,80,112,144,176,272,256,304,288,320}))
+print(list({(0,2),(0,2),(2,0),(2,2),(4,1),(1,4),(2,2)}))
+print(list({(4,-1,()), (2,3,()), (0,0,()),(0,-3,())}))
+"#
+        ),
+        r#"[0, 32, 8, 40, 16, 24]
+[0, 32, 2, 40, 16, 24]
+[0, 256, 128, 64, 192, 320, 144, 16, 272, 208, 80, 160, 32, 288, 96, 224, 48, 176, 304, -16, 240, 112]
+[(0, 2), (4, 1), (2, 2), (2, 0), (1, 4)]
+[(0, -3, ()), (0, 0, ()), (2, 3, ()), (4, -1, ())]
+"#
+    );
+}
+#[test]
+fn set_types() {
+    assert_eq!(
+        success(
+            r#"print(list(set([None,0,True,2.5,0.5,2,1.0,-3.75,-2.0,3,-1,0.0])))
+print(list(set([(True,0), (1.0,False), (1,0), (-2,-1),(-1,-2)])))
+print(list({1,2,3,5,2,1,4,6,0,-1}))
+print(list({33,1}),list({33,1,33}))
+"#
+        ),
+        r#"[None, 0, 2.5, True, 0.5, 2, 3, -1, -3.75, -2.0]
+[(True, 0), (-1, -2), (-2, -1)]
+[0, 1, 2, 3, 4, 5, 6, -1]
+[33, 1] [33, 1]
+"#
+    );
+}
+
+#[test]
+fn set_iterator_is_live_and_retains_the_source() {
+    assert_eq!(
+        success(
+            r#"s={8,0,16,32,24,40}
+it=iter(s)
+s.add(8)
+print(next(it))
+s.remove(32)
+try:
+ next(it)
+except RuntimeError:
+ print('size')
+print(list(iter({3,1,9})))
+it=iter(s)
+print(list(it)==list(s))
+s.add(32)
+print(next(it,None))
+"#
+        ),
+        "0\nsize\n[1, 3, 9]\nTrue\nNone\n"
+    );
+}

@@ -780,6 +780,7 @@ pub(super) enum Values {
     Snapshot(alloc::vec::IntoIter<V>),
     Observed(u32, Box<Values>),
     Sequence(usize, usize),
+    Set(usize, usize, usize),
     Until(usize),
     Suspended(usize),
     Enumerate(usize),
@@ -828,6 +829,12 @@ impl Values {
                 pos.set(pos.get() + usize::from(next.is_some()));
                 Ok(next)
             }
+            Self::Set(id, len, pos) => {
+                let Object::Set(s) = &vm.arena[*id] else {
+                    unreachable!()
+                };
+                s.next(*len, pos)
+            }
             Self::Sequence(id, index) => {
                 let Object::Seq(_, xs) = &vm.arena[*id] else {
                     unreachable!()
@@ -837,6 +844,12 @@ impl Values {
                 Ok(value)
             }
             Self::Iter(id) => {
+                if let Object::SetIter(source, len, pos) = &vm.arena[*id] {
+                    let Object::Set(s) = &vm.arena[*source] else {
+                        unreachable!()
+                    };
+                    return s.advance(*len, pos);
+                }
                 let Object::Iter(xs, at) = &vm.arena[*id] else {
                     unreachable!()
                 };
@@ -898,7 +911,7 @@ impl Vm<'_> {
         if self.audit.is_some()
             && matches!(
                 iter,
-                Values::Snapshot(_) | Values::Sequence(..) | Values::Iter(_)
+                Values::Snapshot(_) | Values::Set(..) | Values::Sequence(..) | Values::Iter(_)
             )
         {
             let id = self.iter_start(v);
@@ -933,7 +946,7 @@ impl Vm<'_> {
             return Ok(Values::Suspended(*id));
         }
         if let Obj(id) = v
-            && matches!(self.arena[*id], Object::Iter(..))
+            && matches!(self.arena[*id], Object::Iter(..) | Object::SetIter(..))
         {
             return Ok(Values::Iter(*id));
         }
@@ -941,6 +954,12 @@ impl Vm<'_> {
             && matches!(self.arena[*id], Object::Seq('[' | '(', _))
         {
             return Ok(Values::Sequence(*id, 0));
+        }
+        if let Obj(id) = v
+            && let Object::Set(s) = &self.arena[*id]
+        {
+            self.unpack_set(v);
+            return Ok(Values::Set(*id, s.len(), 0));
         }
         let items = self.items(v)?;
         self.charge(items.len() * core::mem::size_of::<V>())?;

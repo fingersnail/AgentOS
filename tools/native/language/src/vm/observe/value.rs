@@ -160,10 +160,15 @@ impl Audit<'_> {
                         p.width,
                         sha(&p.data)
                     ]),
-                    Seq(k, v) => {
-                        self.series(vm, if *k == '(' { "tuple" } else { "list" }, id, v, depth)?
-                    }
-                    Set(v) => self.series(vm, "set", id, v, depth)?,
+                    Seq(k, v) => self.series(
+                        vm,
+                        if *k == '(' { "tuple" } else { "list" },
+                        id,
+                        v.len(),
+                        v.iter(),
+                        depth,
+                    )?,
+                    Set(v) => self.series(vm, "set", id, v.len(), v.iter(), depth)?,
                     Map(v) => {
                         if v.len() > 1024 {
                             return None;
@@ -192,18 +197,26 @@ impl Audit<'_> {
                     } => json!(["file", id, sha(path.as_bytes()), pos.get(), mode, closed]),
                     Class(n, _) => json!(["class", id, label(n)?]),
                     Instance(c, _) => json!(["instance", id, self.id(*c)]),
-                    Iter(_, pos) => json!(["iterator", id, pos.get()]),
+                    SetIter(_, _, pos) | Iter(_, pos) => json!(["iterator", id, pos.get()]),
                     _ => return None,
                 }
             }
             _ => return None,
         })
     }
-    fn series(&mut self, vm: &Vm, k: &str, id: u32, xs: &[V], depth: usize) -> Option<Json> {
-        if xs.len() > 2048 {
+    fn series<'a>(
+        &mut self,
+        vm: &Vm,
+        k: &str,
+        id: u32,
+        n: usize,
+        xs: impl Iterator<Item = &'a V>,
+        depth: usize,
+    ) -> Option<Json> {
+        if n > 2048 {
             return None;
         }
-        let mut data = Vec::with_capacity(xs.len());
+        let mut data = Vec::with_capacity(n);
         for x in xs {
             data.push(self.typed(vm, x, depth + 1)?)
         }

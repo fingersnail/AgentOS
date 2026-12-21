@@ -20,6 +20,9 @@ pub(super) const RECORD: u8 = 0x92;
 pub(super) const DEQUE: u8 = 0x93;
 pub(super) const MAP: u8 = 0x94;
 pub(super) const SET: u8 = 0x95;
+pub(super) const SET_ITER: u8 = 0x96;
+// Instruction tag only. The result is always a mutable SET.
+pub(super) const FOLDED: u8 = 0x97;
 pub(super) const FULL: &str = "MemoryError: compact workspace";
 impl W {
     pub fn kind(self) -> u8 {
@@ -56,8 +59,11 @@ impl W {
         if self.kind() == MAP { 2 } else { 1 }
     }
     fn size(self, cap: usize) -> usize {
+        if self.kind() == SET {
+            return cap + set_space(cap);
+        }
         cap * (self.stride()
-            + if cap >= 16 && matches!(self.kind(), MAP | SET) {
+            + if cap >= 16 && self.kind() == MAP {
                 2
             } else {
                 0
@@ -227,11 +233,12 @@ impl Store {
     pub fn make(&mut self, tag: u8, len: usize) -> R<W> {
         let i = self.mem.len();
         let x = W::tagged(tag, i);
-        let end = i + 3 + x.size(len);
+        let cap = if tag == SET { sets::MIN } else { len };
+        let end = i + 3 + x.size(cap);
         self.grow(end)?;
         self.mem[i] = W(len as u32);
         self.mem[i + 1] = W((i + 3) as u32);
-        self.mem[i + 2] = W(len as u32);
+        self.mem[i + 2] = W(cap as u32);
         Ok(x)
     }
     fn grow(&mut self, end: usize) -> R<()> {
@@ -369,6 +376,9 @@ impl Store {
         Err(FULL.into())
     }
     pub fn locate(&self, x: W, k: W) -> R<(Option<usize>, usize)> {
+        if x.kind() == SET {
+            return self.set_probe(x, k, self.set_hash(k, 0)?);
+        }
         self.bucket(x, k, true)
     }
     fn expand(&mut self, x: W) -> R<()> {
@@ -381,7 +391,7 @@ impl Store {
         self.mem.copy_within(old..old + n * stride, next);
         self.mem[x.at() + 1] = W(next as u32);
         self.mem[x.at() + 2] = W(cap as u32);
-        if matches!(x.kind(), MAP | SET) && cap >= 16 {
+        if x.kind() == MAP && cap >= 16 {
             for j in 0..n {
                 let slot = self.bucket(x, self.mem[next + j * stride], false)?.1;
                 self.mem[slot] = W((j + 1) as u32)
@@ -390,6 +400,9 @@ impl Store {
         Ok(())
     }
     pub fn insert(&mut self, x: W, k: W, v: W) -> R<()> {
+        if x.kind() == SET {
+            return self.set_insert(x, k);
+        }
         let (found, mut slot) = self.locate(x, k)?;
         if let Some(j) = found {
             if x.kind() == MAP {
@@ -484,5 +497,148 @@ impl Store {
         self.threshold = dst.len() + (limit.saturating_sub(dst.len()) / 2).min(2 * 1024 * 1024);
         self.mem = dst;
         Ok(())
+    }
+}
+
+// A register set stores the traced words first and a raw, 1-based slot
+// index after them. Only the live words are references for moving GC.
+// The dense prefix has space for the insertion that triggers growth.
+fn set_space(cap: usize) -> usize {
+    (cap.saturating_sub(1) * 3).div_ceil(5)
+}
+impl Store {
+    pub(super) fn set_hash(&self, k: W, depth: u8) -> R<u64> {
+        if depth > 48 {
+            return Err("RecursionError: set key".into());
+        }
+        Ok(match k {
+            NIL => sets::NONE,
+            _ if k.is_int() || matches!(k, TRUE | FALSE) || k.kind() == WIDE => {
+                sets::integer(self.int(k)?)
+            }
+            _ if k.kind() == TEXT => sets::text(self.strings.get(k).as_bytes()),
+            _ if k.kind() == TUPLE => {
+                sets::tuple(self.items(k).iter().map(|x| self.set_hash(*x, depth + 1)))?
+            }
+            _ => return Err("TypeError: unhashable key".into()),
+        })
+    }
+    pub(super) fn slots(&self, x: W) -> &[W] {
+        let cap = self.cap(x);
+        let base = self.base(x) + set_space(cap);
+        &self.mem[base..base + cap]
+    }
+    fn set_probe(&self, x: W, k: W, h: u64) -> R<(Option<usize>, usize)> {
+        let slots = self.slots(x);
+        sets::probe(
+            h,
+            slots.len(),
+            |p| slots[p].0,
+            |j| self.eq(self.items(x)[j], k, 0),
+        )
+    }
+    fn reset_slots(&mut self, x: W, cap: usize) -> R<usize> {
+        let base = self.base(x);
+        let len = self.len(x);
+        let next = self.mem.len();
+        self.grow(next + x.size(cap))?;
+        self.mem.copy_within(base..base + len, next);
+        self.mem[x.at() + 1] = W(next as u32);
+        self.mem[x.at() + 2] = W(cap as u32);
+        Ok(next + set_space(cap))
+    }
+    pub(super) fn install_slots(&mut self, x: W, slots: &[u32]) -> R<()> {
+        if self.cap(x) != slots.len() {
+            self.reset_slots(x, slots.len())?;
+        }
+        let base = self.base(x) + set_space(slots.len());
+        for (i, &word) in slots.iter().enumerate() {
+            self.mem[base + i] = W(word)
+        }
+        Ok(())
+    }
+    fn set_insert(&mut self, x: W, k: W) -> R<()> {
+        let h = self.set_hash(k, 0)?;
+        let (found, pos) = self.set_probe(x, k, h)?;
+        if found.is_some() {
+            return Ok(());
+        }
+        let n = self.len(x) + 1;
+        limited(n, ITEMS)?;
+        let base = self.base(x);
+        let cap = self.cap(x);
+        let index = base + set_space(cap);
+        self.mem[index + pos] = W(n as u32);
+        self.mem[base + n - 1] = k;
+        self.mem[x.at()] = W(n as u32);
+        if sets::full(n, cap) {
+            let size = sets::growth(n);
+            let dst = self.reset_slots(x, size)?;
+            for p in index..index + cap {
+                let word = self.mem[p];
+                if word.0 != 0 {
+                    let h = self.set_hash(self.mem[base + word.0 as usize - 1], 0)?;
+                    let pos = sets::probe(h, size, |j| self.mem[dst + j].0, |_| Ok(false))?.1;
+                    self.mem[dst + pos] = word;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn fold_set(&mut self, x: W) -> R<()> {
+        let n = self.len(x);
+        if self.mem.len() + self.cap(x) + n > self.room() {
+            return Err(FULL.into());
+        }
+        let hashes = self
+            .items(x)
+            .iter()
+            .map(|k| self.set_hash(*k, 0))
+            .collect::<R<Vec<_>>>()?;
+        let slots = sets::literal(self.slots(x).iter().map(|p| p.0), n, |j| hashes[j]);
+        self.install_slots(x, &slots)
+    }
+    pub(super) fn set_iterator(&mut self, x: W) -> R<W> {
+        self.from_slice(SET_ITER, &[x, W(self.len(x) as u32), W(0)])
+    }
+    pub(super) fn set_next(&mut self, it: W) -> R<Option<W>> {
+        let b = self.base(it);
+        let x = self.mem[b];
+        if self.len(x) != self.mem[b + 1].0 as usize {
+            return Err("RuntimeError: Set changed size during iteration".into());
+        }
+        while (self.mem[b + 2].0 as usize) < self.cap(x) {
+            let word = self.slots(x)[self.mem[b + 2].0 as usize];
+            self.mem[b + 2].0 += 1;
+            if word.0 != 0 {
+                return Ok(Some(self.items(x)[word.0 as usize - 1]));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn set_from(&mut self, src: W, vm: &mut Vm<'_>) -> R<W> {
+        let x = self.make(SET, 0)?;
+        if matches!(src.kind(), SET | MAP) {
+            let n = self.len(src);
+            if sets::full(n, sets::MIN) {
+                self.reset_slots(x, sets::capacity(n * 2))?;
+            }
+            if src.kind() == SET && self.cap(x) == self.cap(src) {
+                let start = self.base(src);
+                let end = start + x.size(self.cap(x));
+                let dst = self.base(x);
+                self.mem.copy_within(start..end, dst);
+                self.mem[x.at()] = W(n as u32);
+                return Ok(x);
+            }
+        }
+        let seq = self.sequence(TUPLE, src)?;
+        for i in 0..self.len(seq) {
+            if i & 1023 == 0 {
+                vm.checkpoint()?
+            }
+            self.set_insert(x, self.items(seq)[i])?;
+        }
+        Ok(x)
     }
 }

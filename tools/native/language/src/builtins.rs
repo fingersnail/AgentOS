@@ -139,6 +139,7 @@ fn typename(vm: &Vm, x: &V) -> String {
         Obj(i) => match &vm.arena[*i] {
             Vacant => unreachable!("released arena slot"),
             CsvWriter(..) => "writer",
+            SetIter(..) => "set_iterator",
             RangeIter(..) => "range_iterator",
             Iter(..) | Until(..) => "iterator",
             Enumerate(..) => "enumerate",
@@ -263,8 +264,8 @@ impl Vm<'_> {
             (Obj(a), Obj(b)) => match (&self.arena[*a], &self.arena[*b]) {
                 (TermValue(u), TermValue(v)) => u == v,
                 (Set(u), Set(v)) if u.len() == v.len() => {
-                    for item in u {
-                        if v.search(self, item, depth + 1)?.found().is_none() {
+                    for item in u.iter() {
+                        if !v.contains(self, item, depth + 1)? {
                             return Ok(false);
                         }
                     }
@@ -596,6 +597,16 @@ impl Vm<'_> {
                     pos.set(contents.len());
                     return Ok(lines);
                 }
+                SetIter(id, n, pos) => {
+                    let Set(s) = &self.arena[*id] else {
+                        unreachable!()
+                    };
+                    let mut out = vec![];
+                    while let Some(x) = s.advance(*n, pos)? {
+                        out.push(x)
+                    }
+                    return Ok(out);
+                }
                 Iter(xs, pos) => return Ok(xs[pos.replace(xs.len())..].to_vec()),
                 Data(t) => return t.values(),
                 Grid(g) => return g.items(),
@@ -603,7 +614,7 @@ impl Vm<'_> {
                 Seq(_, a) => return Ok(a.clone()),
                 Set(set) => {
                     self.unpack_set(v);
-                    return Ok(set.entries.clone());
+                    return Ok(set.iter().cloned().collect());
                 }
                 Deque(a) => return Ok(a.iter().cloned().collect()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
@@ -637,12 +648,7 @@ impl Vm<'_> {
             }
             Ok(d)
         } else if k == 's' {
-            let set = self.alloc(Set(Table::new(vec![])))?;
-            let id = set.id()?;
-            for value in v {
-                self.add_to_set(id, value)?;
-            }
-            Ok(set)
+            self.build_set(v, false)
         } else {
             self.alloc(Seq(k, v))
         }
@@ -865,14 +871,10 @@ impl Vm<'_> {
         }
         if op == "|"
             && let (Obj(i), Obj(j)) = (&x, &y)
-            && let (Set(a), Set(b)) = (&self.arena[*i], &self.arena[*j])
+            && matches!((&self.arena[*i], &self.arena[*j]), (Set(_), Set(_)))
         {
-            let (a, b) = (a.entries.clone(), b.entries.clone());
-            let out = self.alloc(Set(Table::new(a)))?;
-            for v in b {
-                self.tick()?;
-                self.add_to_set(out.id()?, v)?;
-            }
+            let out = self.copy_set(*i)?;
+            self.update_set(out.id()?, &y, true)?;
             return Ok(out);
         }
         if self.symbolic(&x) || self.symbolic(&y) {
@@ -963,7 +965,12 @@ impl Vm<'_> {
             } else if let Obj(id) = y
                 && matches!(
                     self.arena[id],
-                    Generator(..) | Iter(..) | RangeIter(..) | Until(_) | Enumerate(..)
+                    Generator(..)
+                        | Iter(..)
+                        | SetIter(..)
+                        | RangeIter(..)
+                        | Until(_)
+                        | Enumerate(..)
                 )
             {
                 let mut values = self.iter_values(&y)?;
@@ -982,7 +989,7 @@ impl Vm<'_> {
             } else if let Obj(id) = &y
                 && let Set(s) = &self.arena[*id]
             {
-                s.locate(self, &x)?.found().is_some()
+                s.contains(self, &x, 0)?
             } else if let S(s) = y {
                 s.contains(x.string()?)
             } else {
@@ -1680,25 +1687,23 @@ impl Vm<'_> {
                     }
                     return Ok(ret);
                 }
-                Set(s) => match n {
-                    "add" if a.len() == 1 && kw.is_empty() => {
-                        self.add_to_set(*i, a[0].clone())?;
+                Set(_) if kw.is_empty() => match (n, a.as_slice()) {
+                    ("add", [x]) => {
+                        self.add_to_set(*i, x.clone())?;
                         return Ok(Nil);
                     }
-                    "copy" if a.is_empty() && kw.is_empty() => {
-                        return self.alloc(Set(Table::new(s.entries.clone())));
+                    ("copy", []) => return self.copy_set(*i),
+                    ("remove" | "discard", [_]) | ("pop" | "clear", []) => {
+                        return self.set_method(*i, n, a.first());
                     }
-                    "update" | "union" if kw.is_empty() => {
+                    ("update" | "union", _) => {
                         let out = if n == "union" {
-                            self.alloc(Set(Table::new(s.entries.clone())))?
+                            self.copy_set(*i)?
                         } else {
                             v.clone()
                         };
-                        let id = out.id()?;
                         for q in &a {
-                            for item in self.items(q)? {
-                                self.add_to_set(id, item)?;
-                            }
+                            self.update_set(out.id()?, q, false)?;
                         }
                         return Ok(if n == "union" { out } else { Nil });
                     }
@@ -2036,10 +2041,20 @@ impl Vm<'_> {
                 if let Obj(i) = x()?
                     && matches!(
                         self.arena[*i],
-                        Until(_) | Iter(..) | RangeIter(..) | Generator(..) | Enumerate(..)
+                        Until(_)
+                            | Iter(..)
+                            | SetIter(..)
+                            | RangeIter(..)
+                            | Generator(..)
+                            | Enumerate(..)
                     )
                 {
                     return Ok(x()?.clone());
+                }
+                if let Obj(id) = x()?
+                    && let Set(s) = &self.arena[*id]
+                {
+                    return self.alloc(SetIter(*id, s.len(), 0.into()));
                 }
                 self.alloc(Iter(self.items(x()?)?, core::cell::Cell::new(0)))?
             }
@@ -2047,7 +2062,7 @@ impl Vm<'_> {
                 let id = x()?.id()?;
                 if matches!(
                     self.arena[id],
-                    Generator(..) | RangeIter(..) | Enumerate(..)
+                    Generator(..) | SetIter(..) | RangeIter(..) | Enumerate(..)
                 ) {
                     return self
                         .iter_values(x()?)?
@@ -2218,6 +2233,14 @@ impl Vm<'_> {
                 Builtin(t) => typename(self, x()?) == *t,
                 _ => self.items(y()?)?.contains(&Builtin(typename(self, x()?))),
             }),
+            "set" if a.len() > 1 || !kw.is_empty() => {
+                return Err("TypeError: invalid set arguments".into());
+            }
+            "set" if matches!(a.first(),Some(Obj(i)) if matches!(self.arena[*i],Set(_)|Map(_))) => {
+                let out = self.build_set(vec![], false)?;
+                self.update_set(out.id()?, &a[0], false)?;
+                out
+            }
             "list" | "tuple" | "set" => {
                 let mut v = vec![];
                 if let Some(x) = a.first() {

@@ -126,6 +126,9 @@ impl Code {
         use Op::*;
         if self.defaults.is_empty()
             || self.ops.len() > 1024
+            // A thawed set is replayed from its dense insertion sequence.
+            // Pre-sized or constant-folded tables also depend on slot history.
+            || self.ops.iter().any(|op| matches!(op, Op::Build(_,FOLDED,..)|Op::Invoke(_,Call::Library(Native::Set),_,1)))
             || !self.ops.iter().any(|op| matches!(op, Op::Next(..)))
         {
             return;

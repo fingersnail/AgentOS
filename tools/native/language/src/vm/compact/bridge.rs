@@ -77,9 +77,17 @@ impl Machine {
                     }
                     Set(entries) => {
                         let m = self.heap.make(SET, 0).ok()?;
-                        for k in entries {
+                        // Removal and pop use the full VM. An existing deletion
+                        // marker or pop cursor must survive crossing a region.
+                        if entries.fill != entries.len() || entries.finger != 0 {
+                            return None;
+                        }
+                        for (_, k) in &entries.entries {
                             let k = self.import(vm, k, depth + 1)?;
-                            self.heap.insert(m, k, NIL).ok()?
+                            self.heap.insert(m, k, NIL).ok()?;
+                        }
+                        if !entries.slots.is_empty() {
+                            self.heap.install_slots(m, &entries.slots).ok()?;
                         }
                         m
                     }
@@ -206,12 +214,20 @@ impl Machine {
                 }
                 Map(Table::new(pairs))
             }
-            SET => Set(Table::new(
-                items
+            SET => Set(Members {
+                entries: items
                     .iter()
-                    .map(|x| self.export_one(vm, *x, seen, depth + 1))
+                    .map(|x| {
+                        Ok((
+                            self.heap.set_hash(*x, 0)?,
+                            self.export_one(vm, *x, seen, depth + 1)?,
+                        ))
+                    })
                     .collect::<R<Vec<_>>>()?,
-            )),
+                slots: self.heap.slots(v).iter().map(|w| w.0).collect(),
+                fill: items.len(),
+                finger: 0,
+            }),
             _ => return Err("TypeError: unsupported result".into()),
         })
     }

@@ -95,6 +95,7 @@ impl Mark {
             Values::Observed(_, inner) => self.iterator(inner),
             Values::Snapshot(items) => self.values(items.as_slice()),
             Values::RangeIter(i)
+            | Values::Set(i, ..)
             | Values::Sequence(i, _)
             | Values::Until(i)
             | Values::Suspended(i)
@@ -107,7 +108,8 @@ impl Mark {
         match object {
             Seq(_, items) | Groups(items) | Iter(items, _) => self.values(items),
             Deque(items) => self.values(items),
-            Set(items) => self.values(items),
+            SetIter(id, ..) => self.id(*id),
+            Set(items) => self.values(items.iter()),
             Future(Some(Ok(value))) => self.value(value),
             Map(items) => {
                 for (k, v) in items {
@@ -165,6 +167,7 @@ impl Vm<'_> {
                     | File { .. }
                     | Groups(_)
                     | Iter(..)
+                    | SetIter(..)
                     | RangeIter(..)
                     | Until(_)
                     | Enumerate(..)

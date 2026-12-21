@@ -1207,3 +1207,29 @@ while i<1:
         "abcd abc!\n世界 世!\n123456789 12345678!\nx !\n".as_bytes()
     );
 }
+#[test]
+fn set_iteration_and_export_are_consistent() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let r = run(
+        &c,
+        r#"def collect_keys(s):
+ n=0
+ seen={8,0,16,32,24,40}
+ while n<2:
+  for a in s:
+   seen.add(a*2+n)
+  n+=1
+ out=[]
+ for x in seen:
+  out.append(x)
+ return out,seen
+s={-1,-2,6,14,-10}
+out,t=collect_keys(s)
+print(out,list(t),list(s))
+"#,
+        &|| false,
+    );
+    assert_eq!(r.stdout,br#"[0, 8, 12, 13, 16, 24, 28, 29, 32, 40, -20, -19, -1, -4, -3, -2] [0, 8, 12, 13, 16, 24, 28, 29, 32, 40, -20, -19, -1, -4, -3, -2] [6, -10, -2, -1, 14]
+"#, "{:?}",String::from_utf8_lossy(&r.stderr));
+}

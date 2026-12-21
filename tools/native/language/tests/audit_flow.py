@@ -80,8 +80,16 @@ def lineage(rows, source):
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Set):
             target, = node.targets
             require(isinstance(target, ast.Name), "set binding")
+            members = list(map(ast.literal_eval, node.value.elts))
+            # The compiler can fold a constant display into a frozenset,
+            # followed by SET_UPDATE. Inspect its constants without running
+            # user code. Retain both the operand order and the slot order.
+            constants = compile(ast.Expression(node.value), "<literal>", "eval").co_consts
+            folded = [x for x in constants if type(x) is frozenset]
+            require(len(folded) <= 1, "ambiguous constant display")
+            slot_order = list(set(folded[0] if folded else members))
             literal[node.value.lineno, node.value.col_offset] = (
-                target.id, Counter(map(ast.literal_eval, node.value.elts)))
+                target.id, members, slot_order)
     created, values, loaded, bound, returned = {}, {}, {}, set(), {}
     loops, active, groups, output = {}, [], [], []
     slots = defaultdict(list)
@@ -106,7 +114,12 @@ def lineage(rows, source):
                 bound.add(oid)
         elif kind == "materialize":
             _, oid, items = data
-            require(oid in bound and oid not in loaded and items == values[oid], "set snapshot")
+            require(oid in bound and oid not in loaded, "set snapshot")
+            _, _, members, slot_order = created[oid]
+            require(list(map(immutable, values[oid])) == members, "set insert order")
+            keyed = {immutable(item): item for item in values[oid]}
+            require(len(keyed) == len(values[oid]) == len(slot_order), "set cardinality")
+            require(items == [keyed[key] for key in slot_order], "set slot order")
             loaded[oid] = items
         elif kind == "iter":
             tag, oid, items = data
@@ -114,8 +127,8 @@ def lineage(rows, source):
             group = None
             if tag == "set":
                 require(oid in loaded and loaded[oid] == items, "unbound iteration")
-                definition, name, members = created[oid]
-                require(Counter(map(immutable, items)) == members, "set membership")
+                definition, name, members, _ = created[oid]
+                require(Counter(map(immutable, items)) == Counter(members), "set membership")
                 call = rows[parent-1]
                 require(call[3] == "call" and data in call[4][1], "set argument")
                 group = dict(name=name, object=oid, definition=definition, loop=site,

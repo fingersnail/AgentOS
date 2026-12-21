@@ -11,10 +11,11 @@ impl Store {
             _ => true,
         }
     }
-    fn read_at(&self, s: W, index: usize) -> R<Option<W>> {
+    fn read_at(&mut self, s: W, index: usize) -> R<Option<W>> {
         match s.kind() {
             LIST | TUPLE | DEQUE => Ok(self.items(s).get(index).copied()),
-            SET | MAP => Ok(self.items(s).get(index * s.stride()).copied()),
+            SET_ITER => self.set_next(s),
+            MAP => Ok(self.items(s).get(index * s.stride()).copied()),
             RANGE => Ok((index < s.at()).then(|| W((1 << 30) + index as u32))),
             TEXT => {
                 let t = self.strings.get(s);
@@ -152,7 +153,7 @@ impl Store {
             }
         })
     }
-    fn sequence(&mut self, tag: u8, s: W) -> R<W> {
+    pub(super) fn sequence(&mut self, tag: u8, s: W) -> R<W> {
         match s.kind() {
             LIST | TUPLE | DEQUE => self.copy(tag, s, 0, self.len(s)),
             TEXT if self.strings.get(s).is_ascii() => {
@@ -174,6 +175,11 @@ impl Store {
             }
             _ => {
                 let out = self.make(tag, 0)?;
+                let s = if s.kind() == SET {
+                    self.set_iterator(s)?
+                } else {
+                    s
+                };
                 while let Some(v) = self.read_at(s, self.len(out))? {
                     self.push(out, v)?
                 }
@@ -301,11 +307,14 @@ impl Machine {
                 Build(d, tag, i, n) => {
                     let pos = base + i as usize;
                     let values = &self.regs[pos..pos + n as usize];
-                    reg!(d) = if tag == MAP || tag == SET {
-                        let x = self.heap.make(tag, 0)?;
+                    reg!(d) = if matches!(tag, MAP | SET | FOLDED) {
+                        let x = self.heap.make(if tag == FOLDED { SET } else { tag }, 0)?;
                         for row in values.chunks_exact(x.stride()) {
                             self.heap
                                 .insert(x, row[0], row.get(1).copied().unwrap_or(NIL))?
+                        }
+                        if tag == FOLDED {
+                            self.heap.fold_set(x)?;
                         }
                         x
                     } else {
@@ -459,8 +468,9 @@ impl Machine {
                         probe = None
                     }
                     let source = value!(s);
-                    reg!(d) = if source.kind() == TEXT && !self.heap.strings.get(source).is_ascii()
-                    {
+                    reg!(d) = if source.kind() == SET {
+                        self.heap.set_iterator(source)?
+                    } else if source.kind() == TEXT && !self.heap.strings.get(source).is_ascii() {
                         self.heap.sequence(TUPLE, source)?
                     } else {
                         source
@@ -709,6 +719,7 @@ impl Machine {
                     }
                     (List, []) => self.heap.make(LIST, 0)?,
                     (Set, []) => self.heap.make(SET, 0)?,
+                    (Set, [src]) => self.heap.set_from(*src, vm)?,
                     (Queue, []) => self.heap.make(DEQUE, 0)?,
                     (List, [s]) => self.heap.sequence(LIST, *s)?,
                     (Tuple, [s]) => self.heap.sequence(TUPLE, *s)?,

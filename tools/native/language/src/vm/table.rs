@@ -1,37 +1,23 @@
-//! Insertion order belongs to the entries. The ordered index only contains
+//! Dictionary insertion order belongs to the entries. The ordered index only contains
 //! offsets, so growing it never copies a string or retains an arena object.
 use super::*;
 use core::cmp::Ordering;
 
 const SMALL: usize = 16;
 
-pub(crate) trait Entry {
-    fn key(&self) -> &V;
-}
-impl Entry for V {
-    fn key(&self) -> &V {
-        self
-    }
-}
-impl Entry for (V, V) {
-    fn key(&self) -> &V {
-        &self.0
-    }
-}
-
-pub(crate) struct Table<T> {
-    pub entries: Vec<T>,
+pub(crate) struct Table {
+    pub entries: Vec<(V, V)>,
     pub(super) order: Vec<u32>,
 }
-impl<T> core::ops::Deref for Table<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
+impl core::ops::Deref for Table {
+    type Target = [(V, V)];
+    fn deref(&self) -> &[(V, V)] {
         &self.entries
     }
 }
-impl<'a, T> IntoIterator for &'a Table<T> {
-    type Item = &'a T;
-    type IntoIter = core::slice::Iter<'a, T>;
+impl<'a> IntoIterator for &'a Table {
+    type Item = &'a (V, V);
+    type IntoIter = core::slice::Iter<'a, (V, V)>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
@@ -88,8 +74,8 @@ impl Slot {
     }
 }
 
-impl<T: Entry> Table<T> {
-    pub fn new(entries: Vec<T>) -> Self {
+impl Table {
+    pub fn new(entries: Vec<(V, V)>) -> Self {
         Self {
             entries,
             order: Vec::new(),
@@ -105,7 +91,7 @@ impl<T: Entry> Table<T> {
             return Ok(
                 match self
                     .order
-                    .binary_search_by(|&i| Key::of(vm, self[i as usize].key()).unwrap().cmp(&key))
+                    .binary_search_by(|&i| Key::of(vm, &self[i as usize].0).unwrap().cmp(&key))
                 {
                     Ok(j) => Slot::Found(self.order[j] as usize),
                     Err(j) => Slot::Vacant(Some(j)),
@@ -113,7 +99,7 @@ impl<T: Entry> Table<T> {
             );
         }
         for (i, v) in self.iter().enumerate() {
-            if vm.equal(v.key(), k, depth)? {
+            if vm.equal(&v.0, k, depth)? {
                 return Ok(Slot::Found(i));
             }
         }
@@ -121,10 +107,10 @@ impl<T: Entry> Table<T> {
     }
     // Bulk-loaded records and incremental inserts share the same index.
     pub(super) fn initial_order(&self, vm: &Vm<'_>) -> Vec<u32> {
-        if self.len() < SMALL || !self.iter().all(|v| Key::of(vm, v.key()).is_some()) {
+        if self.len() < SMALL || !self.iter().all(|v| Key::of(vm, &v.0).is_some()) {
             return Vec::new();
         }
-        let key = |i: u32| Key::of(vm, self.entries[i as usize].key()).unwrap();
+        let key = |i: u32| Key::of(vm, &self.entries[i as usize].0).unwrap();
         let mut order: Vec<_> = (0..self.len() as u32).collect();
         order.sort_unstable_by(|&i, &j| key(i).cmp(&key(j)));
         // A bulk decoder may have supplied duplicate fields. Keep its
@@ -135,7 +121,7 @@ impl<T: Entry> Table<T> {
             Vec::new()
         }
     }
-    pub fn append(&mut self, pos: Option<usize>, value: T) {
+    pub fn append(&mut self, pos: Option<usize>, value: (V, V)) {
         if let Some(pos) = pos {
             self.order.insert(pos, self.entries.len() as u32);
         } else {
@@ -149,38 +135,14 @@ impl Vm<'_> {
     pub fn map(&mut self, entries: Vec<(V, V)>) -> R<V> {
         self.alloc(Map(Table::new(entries)))
     }
-    pub fn add_to_set(&mut self, id: usize, value: V) -> R<()> {
-        let Set(set) = &self.arena[id] else {
-            unreachable!()
-        };
-        let Slot::Vacant(pos) = set.locate(self, &value)? else {
-            self.inserted(id, &value, false);
-            return Ok(());
-        };
-        limited(set.len() + 1, ITEMS)?;
-        self.charge(64)?;
-        let Set(set) = &mut self.arena[id] else {
-            unreachable!()
-        };
-        set.append(pos, value);
-        self.promote_table(id);
-        if self.audit.is_some()
-            && let Set(set) = &self.arena[id]
-        {
-            self.inserted(id, set.last().unwrap(), true);
-        }
-        Ok(())
-    }
     pub(crate) fn promote_table(&mut self, id: usize) {
-        let order = match &self.arena[id] {
-            Set(s) if s.len() == SMALL => s.initial_order(self),
-            Map(m) if m.len() == SMALL => m.initial_order(self),
-            _ => return,
-        };
-        match &mut self.arena[id] {
-            Set(s) => s.order = order,
-            Map(m) => m.order = order,
-            _ => unreachable!(),
+        if let Map(m) = &self.arena[id]
+            && m.len() == SMALL
+        {
+            let order = m.initial_order(self);
+            if let Map(m) = &mut self.arena[id] {
+                m.order = order;
+            }
         }
     }
 }

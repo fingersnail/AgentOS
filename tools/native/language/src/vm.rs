@@ -7,6 +7,8 @@ pub(crate) mod observe;
 const STEPS: usize = 1_000_000_000;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
+mod sets;
+use sets::Members;
 mod table;
 use syntax::{Block, E, Ex, Stmt};
 pub(crate) use table::{Slot, Table};
@@ -87,6 +89,7 @@ pub(crate) enum Object {
     Vacant,
     CsvWriter(V, char),
     Until(Option<Box<(V, V)>>),
+    SetIter(usize, usize, core::cell::Cell<usize>),
     RangeIter(span::Span, core::cell::Cell<usize>),
     Iter(Vec<V>, core::cell::Cell<usize>),
     Enumerate(Option<tasks::Values>, Option<i64>),
@@ -108,8 +111,8 @@ pub(crate) enum Object {
     Data(crate::data::Data),
 
     Seq(char, Vec<V>),
-    Map(Table<(V, V)>),
-    Set(Table<V>),
+    Map(Table),
+    Set(Members),
     Function(Func),
     Class(String, usize),
     Instance(usize, Kw),
@@ -292,16 +295,15 @@ impl<'a> Vm<'a> {
         let size = match &*o {
             Seq(_, v) | Iter(v, _) => v.len(),
             Map(v) => v.len() * 2,
-            Set(v) => v.len(),
+            Set(v) => {
+                limited(v.len(), ITEMS)?;
+                return Ok(128 + v.cost());
+            }
             _ => 2,
         };
         limited(size, ITEMS * 2)?;
         let extra = match o {
             Map(v) => {
-                v.order = v.initial_order(self);
-                v.order.len()
-            }
-            Set(v) => {
                 v.order = v.initial_order(self);
                 v.order.len()
             }
@@ -987,7 +989,11 @@ impl<'a> Vm<'a> {
                 for x in items {
                     v.push(self.eval(x)?)
                 }
-                self.collect(*k, v)
+                if *k == 's' {
+                    self.build_set(v, sets::folded(items))
+                } else {
+                    self.collect(*k, v)
+                }
             }
             E::Generator(body) => {
                 let Stmt::For(_, first, _, _) = &body[0] else {

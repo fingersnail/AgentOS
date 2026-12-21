@@ -530,3 +530,22 @@ comparisons, iteration and dictionary keys.
 
 Run tests/console.py for prompt streams, continuation lines, expressions,
 script state, errors, writes and exit status in interactive mode.
+
+### Native set iteration
+
+Both execution engines traverse occupied set slots. Dictionaries retain
+insertion order. For 64-bit CPython 3.12 numeric and immutable tuple keys,
+the set index follows numeric hashing, tuple mixing, bounded linear probes,
+perturbation and growth in slot order. Constant displays with at least
+three members go through the frozen constant layout before the mutable
+set merge. Computed displays, comprehensions and iterable constructors
+insert at runtime. Deletion leaves a probe marker. A set iterator observes
+size changes and reports them before yielding another member.
+
+Set order is not a Python language guarantee. Text and byte strings use a
+local content hash, so their order need not match a salted host interpreter.
+The subset does not emulate arbitrary user-defined hash/equality callbacks,
+NaN identity, or compiler-wide pooling across separate constant displays.
+The source observer records source inserts separately from the physical
+snapshot and each subsequent visit. The independent literal review checks
+both sequences against the parsed operands and CPython constant layout.
