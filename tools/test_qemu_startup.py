@@ -125,8 +125,12 @@ class QmpStartup(unittest.TestCase):
         self.socket = self.directory / "qmp"
 
     def spawn(self, args):
+        self.journal = self.directory / "startup.jsonl"
+        self.journal.touch()
         proc = subprocess.Popen(args, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=os.environ | {"AGENT_OS_DIAGNOSTICS": str(self.directory)})
+                                env=os.environ | {"AGENT_OS_DIAGNOSTICS": str(self.directory),
+                                                  "AGENT_OS_BOOT_ID": "ab" * 16,
+                                                  "AGENT_OS_BOOT_TRACE": str(self.journal)})
 
         def cleanup():
             try:
@@ -155,6 +159,18 @@ class QmpStartup(unittest.TestCase):
         record, = self.directory.glob("qemu-*.json")
         return json.loads(record.read_bytes())
 
+    def events(self):
+        rows = [json.loads(line) for line in self.journal.read_bytes().splitlines()]
+        self.assertEqual({row["session"] for row in rows}, {"ab" * 16})
+        self.assertEqual({row["source"] for row in rows}, {"launcher"})
+        times = [int(row["ns"]) for row in rows]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(rows[-1]["event"], "emulator-exit")
+        fault, = [row for row in rows if row["event"] == "failure"]
+        self.assertLess(rows.index(fault), next(i for i,row in enumerate(rows) if row["event"] == "cleanup"))
+        self.assertEqual(fault["kind"], self.exit_record()["first_failure"]["kind"])
+        return rows
+
     def test_listener_has_a_connection_deadline(self):
         proc = self.spawn([sys.executable, "-c", "import signal; signal.pause()"])
         with patch.object(placement, "QMP_CONNECT_TIMEOUT", .05):
@@ -176,12 +192,16 @@ class QmpStartup(unittest.TestCase):
         _, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 42, err)
         self.assertEqual(self.exit_record()["exit_code"], 42)
+        self.assertNotIn("qmp-cont", [row["event"] for row in self.events()])
+        self.assertEqual(self.exit_record()["first_failure"]["phase"], "qmp-handshake")
 
     def test_guest_exits_as_it_resumes(self):
         proc = self.launch("shutdown")
         _, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(self.exit_record()["exit_code"], 0)
+        self.assertEqual(self.exit_record()["first_failure"]["phase"], "qmp-cont")
+        self.assertIn("qmp-negotiated", [row["event"] for row in self.events()])
 
     def test_eof_with_live_emulator(self):
         proc = self.launch("eof")
@@ -189,6 +209,8 @@ class QmpStartup(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, err)
         self.assertIn(b"QMP socket closed", err)
         self.assertIsNone(self.exit_record()["launcher_signal"])
+        self.assertEqual(self.exit_record()["first_failure"]["kind"], "eof")
+        self.assertEqual([e["signal"] for e in self.events() if e["event"] == "cleanup-send"], [signal.SIGTERM])
 
     def test_cancel_while_waiting_for_reply(self):
         proc = self.launch("hold")
@@ -200,6 +222,20 @@ class QmpStartup(unittest.TestCase):
         record = self.exit_record()
         self.assertEqual(record["launcher_signal"], signal.SIGTERM)
         self.assertEqual(record["signal"], signal.SIGKILL)
+        rows = self.events()
+        self.assertEqual(record["first_failure"], dict(phase="qmp-handshake", kind="signal", signal=15, origin="unknown"))
+        self.assertEqual([e["signal"] for e in rows if e["event"] == "signal-received"], [signal.SIGTERM])
+        self.assertEqual([e["signal"] for e in rows if e["event"] == "cleanup-send"], [signal.SIGTERM, signal.SIGKILL])
+
+    def test_private_failure_does_not_include_message_or_change_during_cleanup(self):
+        with patch.dict(os.environ, {"AGENT_OS_DIAGNOSTICS": str(self.directory)}):
+            record = placement.ExitRecord("qemu")
+            record.exception("qmp-connect", TimeoutError("private endpoint"))
+            record.fail("cleanup", "signal")
+            record.finish(-15, None)
+        entry = self.exit_record()
+        self.assertNotIn("private", json.dumps(entry))
+        self.assertEqual(entry["first_failure"], dict(phase="qmp-connect", kind="timeout", errno=None))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { guestModelPort } from './guest-model.mjs';
+import { beginBoot } from './boot-trace.mjs';
 import { checkWaitKernel, checkWaitLine } from './m8/waits.mjs';
 
 const netLauncher = fileURLToPath(new URL('./fixtures/scenario-net/qemu-system-x86_64', import.meta.url));
@@ -52,6 +53,20 @@ async function scenarioKernel(scenario, { cwd, signal, kernelBuilds }) {
 }
 
 export async function runScenario(name, scenario, options) {
+  const path = process.env.AGENT_OS_BOOT_TRACE;
+  if (!path || scenario.runHost) return execute(name, scenario, options);
+  const trace = beginBoot(path, options.timeoutMs);
+  try {
+    return await execute(name, scenario, { ...options, trace });
+  } catch (error) {
+    trace.fail('scenario', options.signal?.aborted ? 'cancelled' : 'scenario-error');
+    throw error;
+  } finally {
+    trace.finish();
+  }
+}
+
+async function execute(name, scenario, options) {
   if (scenario.runHost) {
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -69,8 +84,10 @@ export async function runScenario(name, scenario, options) {
   const directory = await mkdtemp(join(tmpdir(), 'agent-os-scenario-'));
   const lifetime = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
-  const timer = setTimeout(() => lifetime.abort(new Error(`timeout after ${options.timeoutMs} ms in ${name}`)),
-    Math.max(0, deadline - performance.now()));
+  const timer = setTimeout(() => {
+    options.trace?.fail('host', 'scenario-deadline');
+    lifetime.abort(new Error(`timeout after ${options.timeoutMs} ms in ${name}`));
+  }, Math.max(0, deadline - performance.now()));
   let active;
   let onAbort;
   let imageDirectory;
@@ -181,7 +198,7 @@ export async function runScenario(name, scenario, options) {
 
 // Run one foreground launcher in its own Linux process group. The deadline
 // includes boot, host/guest interaction, and the launcher's successful exit.
-async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPort, signal, disk, scratchDisk, config, publicMock, files, env, gatewaySocket, onEvidence, onGuestStats, onUart }) {
+async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPort, signal, disk, scratchDisk, config, publicMock, files, env, gatewaySocket, onEvidence, onGuestStats, onUart, trace }) {
   signal?.throwIfAborted();
   const waitReceipt = process.env.AGENT_OS_M8_WAITS;
   if (waitReceipt) await checkWaitKernel(kernel ?? process.env.AGENT_OS_KERNEL, waitReceipt);
@@ -196,20 +213,25 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
   if (scenario.memoryMiB) args.push('--memory-mib', String(scenario.memoryMiB));
   if (scenario.network) args.push('--host-port', String(hostPort ?? 1)); // shim lets SLIRP bind port zero
   else args.push('--no-forward');
+  if (trace) {
+    trace.event('launch', { timeout_ms: timeoutMs, launcher_timeout_s: Math.ceil(timeoutMs / 1000) });
+    env = { ...env, AGENT_OS_BOOT_ID: trace.session, AGENT_OS_BOOT_TRACE: process.env.AGENT_OS_BOOT_TRACE };
+  }
   const child = spawn(runner, args, { cwd, env: env && { ...process.env, ...env }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
   onEvidence?.(name, 'launch', '');
   const stop = new AbortController();
   let interruption;
-  function abort(error, observed) {
+  function abort(error, observed, kind = 'host-error') {
     if (stop.signal.aborted) return;
+    trace?.fail(kind === 'kernel-panic' ? 'guest' : 'host', kind);
     interruption = observed;
     stop.abort(error);
   }
-  const cancelled = () => abort(signal.reason, 'host cancellation');
+  const cancelled = () => abort(signal.reason, 'host cancellation', 'cancelled');
   signal?.addEventListener('abort', cancelled, { once: true });
   let waiting = 'kernel boot';
   const timer = setTimeout(() => {
-    abort(new Error(`timeout after ${timeoutMs} ms waiting for ${waiting}`), 'deadline expired');
+    abort(new Error(`timeout after ${timeoutMs} ms waiting for ${waiting}`), 'deadline expired', 'boot-deadline');
   }, timeoutMs);
   const failure = new Promise((_, reject) => {
     stop.signal.addEventListener('abort', () => reject(stop.signal.reason), { once: true });
@@ -217,12 +239,13 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
   let closed = false;
   let qemuStatus;
   const exited = new Promise(resolve => child.once('close', (code, termSignal) => {
+    trace?.event('launcher-exit', { code, signal: termSignal, ...(termSignal && { origin: 'unknown' }) });
     closed = true;
     if (code !== 0) abort(new Error(`launcher exited with ${termSignal ?? code}, QEMU status ${qemuStatus}`),
-      `launcher exited with ${termSignal ?? code}`);
+      `launcher exited with ${termSignal ?? code}`, 'launcher-exit');
     resolve();
   }));
-  child.once('error', error => abort(error, 'launcher process error'));
+  child.once('error', error => abort(error, 'launcher process error', 'spawn-error'));
   child.stdin.on('error', error => abort(error, 'launcher input pipe error'));
   let serialTail = '';
   let stderrTail = '';
@@ -243,7 +266,13 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
   if (onUart) child.stdout.on('data', onUart);
   const serial = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let pendingPanic;
+  let firstSerial = true;
   serial.on('line', line => {
+    if (trace && firstSerial) {
+      trace.event('serial-first');
+      firstSerial = false;
+    }
+    if (trace && line === 'webgw: ready') trace.event('webgw-ready');
     if (waitReceipt) {
       try { checkWaitLine(line); } catch (error) { abort(error, 'invalid wait receipt'); }
     }
@@ -254,12 +283,12 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
         abort(new ScenarioSkipped('kernel entry unavailable: ' + name));
       else if (pendingPanic.config && line === 'invalid boot configuration')
         abort(new ScenarioSkipped('前提未满足，所选 ELF 拒绝启动配置 ' + scenario.singleBootSetting));
-      else abort(new Error('kernel panic: ' + pendingPanic.line + ' ' + line), 'kernel panic');
+      else abort(new Error('kernel panic: ' + pendingPanic.line + ' ' + line), 'kernel panic', 'kernel-panic');
     } else if (scenario.optionalEntry && /^panic: panicked at (?:.*\/)?base\/assembly\/src\/lib\.rs:\d+:\d+:$/.test(line)) {
       pendingPanic = { line, registry: true };
     } else if (scenario.singleBootSetting && /^panic: panicked at (?:.*\/)?base\/src\/fw_cfg\.rs:\d+:\d+:$/.test(line)) {
       pendingPanic = { line, config: true };
-    } else if (/^(?:kernel[ :]+)?panic(?:ked at|[:!\s]|$)/i.test(line)) abort(new Error(`kernel panic: ${line}`), 'kernel panic');
+    } else if (/^(?:kernel[ :]+)?panic(?:ked at|[:!\s]|$)/i.test(line)) abort(new Error(`kernel panic: ${line}`), 'kernel panic', 'kernel-panic');
   });
   const lines = on(serial, 'line', { signal: stop.signal, close: ['close'] });
   const sockets = new Set();
@@ -311,7 +340,10 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
       waiting = `serial line ${expected}`;
       for (;;) {
         const { value, done } = await lines.next();
-        if (done) throw new Error(`serial ended before ${expected}`);
+        if (done) {
+          trace?.fail('host', 'serial-eof');
+          throw new Error(`serial ended before ${expected}`);
+        }
         const [line] = value;
         if (expected instanceof RegExp ? line.match(expected) : line === expected) {
           if (reportMatch) onEvidence?.(name, 'matched', String(expected));
@@ -349,7 +381,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
         socket.addEventListener('close', () => reject(new GatewaySocketClosed(`WebSocket closed on ${path}`)), { once: true });
       });
       return {
-        send: data => socket.send(data),
+        send: data => trace ? trace.send(socket, data) : socket.send(data),
         close: () => socket.close(),
         async receive() {
           waiting = `WebSocket message on ${path}`;
@@ -370,6 +402,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
   };
   function killGroup(sig) {
     if (!child.pid) return;
+    trace?.event('cleanup-send', { signal: sig, grace_ms: 250 });
     try { process.kill(-child.pid, sig); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
@@ -382,6 +415,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
       return result;
     })()]);
   } catch (error) {
+    trace?.fail('host', error instanceof GatewaySocketClosed ? 'gateway-closed' : 'scenario-error');
     if (error instanceof ScenarioSkipped) throw error;
     if (config && !publicMock && !scenario.programFiles) {
       // Publish only the host's expected step and its observation of the launcher.
@@ -410,6 +444,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
     throw new Error([error.message, serialTail && 'serial:\n' + serialTail.trimEnd(),
       stderrTail && 'launcher stderr:\n' + stderrTail.trimEnd()].filter(Boolean).join('\n'));
   } finally {
+    trace?.event('cleanup');
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancelled);
     stop.abort();

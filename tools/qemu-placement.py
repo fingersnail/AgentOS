@@ -102,8 +102,10 @@ def lease_cores(count, before, ordered=False, fixed=None):
     return [], []
 
 
-def connect(proc, path):
+def connect(proc, path, record=None):
     end = time.monotonic() + QMP_CONNECT_TIMEOUT
+    if record is not None:
+        record.event("qmp-connect", timeout_s=QMP_CONNECT_TIMEOUT, deadline_ns=str(int(end * 1e9)))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         while proc.poll() is None:
@@ -224,11 +226,14 @@ def run(args):
     supervising = False
     resuming = False
     record = ExitRecord(args.scenario)
+    phase = "spawn"
     usage_start = resource.getrusage(resource.RUSAGE_CHILDREN)
 
     def cancel(sig, _):
         nonlocal interrupted
-        interrupted = sig
+        interrupted = interrupted or sig
+        record.event("signal-received", signal=sig, origin="unknown")
+        record.fail(phase, "signal", signal=sig, origin="unknown")
         if supervising:
             # Wake a blocking QMP read even when the emulator ignores signals.
             # The finally block forwards the signal and reaps the child.
@@ -238,12 +243,20 @@ def run(args):
         signal.signal(sig, cancel)
     try:
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, env=launch_environment())
+        record.event("emulator-start", pid=proc.pid)
         record.observe(record.serial, proc.stdout)
         supervising = True
         if interrupted:
             return -interrupted
-        with Monitor(connect(proc, args.socket)) as monitor:
+        phase = "qmp-connect"
+        connection = connect(proc, args.socket, record)
+        phase = "qmp-handshake"
+        record.event("qmp-connected")
+        with Monitor(connection) as monitor:
+            record.event("qmp-negotiated")
+            phase = "qmp-query-cpus"
             tids = monitor.vcpu_threads()
+            phase = "placement"
             if len(tids) != args.count:
                 raise RuntimeError("unexpected vCPU topology")
             if pin:
@@ -287,8 +300,12 @@ def run(args):
                                halt_poll_ns=read(Path("/sys/module/kvm/parameters/halt_poll_ns")))
             first = capture(ids)
             last = first.copy()
+            phase = "qmp-cont"
+            record.event("qmp-cont")
             resuming = True
             monitor.call("cont")
+            phase = "running"
+            record.event("qmp-resumed")
             record.observe(record.events, monitor.stream)
             # The event reader owns the buffered stream until QEMU exits.
             monitor.stream = None
@@ -296,8 +313,11 @@ def run(args):
             last.update(capture(ids))
             loads[1] = max(loads[1], os.getloadavg()[0])
             time.sleep(.01)
+        if proc.returncode != 33:
+            record.fail(phase, "emulator-exit", status=proc.returncode)
         return proc.returncode
     except (EOFError, ConnectionError) as error:
+        record.exception(phase, error)
         if interrupted:
             return -interrupted
         if proc is None:
@@ -312,13 +332,20 @@ def run(args):
             print(f"qemu-placement: {error} (QEMU status {status})", file=sys.stderr)
             return status if resuming or status else 1
         raise
+    except BaseException as error:
+        record.exception(phase, error)
+        raise
     finally:
         supervising = False
+        phase = "cleanup"
+        record.event("cleanup")
         if proc and proc.poll() is None:
+            record.event("cleanup-send", signal=int(interrupted or signal.SIGTERM), grace_ms=750)
             proc.send_signal(interrupted or signal.SIGTERM)
             try:
                 proc.wait(timeout=.75)
             except subprocess.TimeoutExpired:
+                record.event("cleanup-send", signal=int(signal.SIGKILL))
                 proc.kill()
                 proc.wait()
         for lease in leases:

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { open, access, mkdtemp, rm, stat } from 'node:fs/promises';
+import { open, access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,62 @@ import * as echo from './scenarios/echo.mjs';
 const cwd = fileURLToPath(new URL('../', import.meta.url));
 const runner = fileURLToPath(new URL('./fixtures/qemu.mjs', import.meta.url));
 const options = { runner, cwd, timeoutMs: 5000 };
+
+async function journal(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'boot-trace-'));
+  const path = join(dir, 'events.jsonl');
+  const saved = process.env.AGENT_OS_BOOT_TRACE;
+  process.env.AGENT_OS_BOOT_TRACE = path;
+  t.after(async () => {
+    if (saved === undefined) delete process.env.AGENT_OS_BOOT_TRACE;
+    else process.env.AGENT_OS_BOOT_TRACE = saved;
+    await rm(dir, { recursive: true, force: true });
+  });
+  return async () => {
+    const data = await readFile(path, 'utf8');
+    assert.doesNotMatch(data, /private|fixture|smoke|secret|prompt/);
+    const rows = data.trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.equal(new Set(rows.map(r => r.session)).size, 1);
+    assert.ok(rows.every((r, i) => !i || BigInt(r.ns) >= BigInt(rows[i - 1].ns)));
+    return rows;
+  };
+}
+
+test('exit before gateway readiness records no submission or private streams', async t => {
+  const read = await journal(t);
+  await assert.rejects(runScenario('model-real', { async run(guest) {
+    await guest.expectLine('webgw: ready');
+    assert.fail('submitted without readiness');
+  } }, { ...options, config: 'private' }), /expected serial line/);
+  const rows = await read();
+  assert.equal(rows.filter(r => r.event === 'failure').length, 1);
+  assert.ok(rows.findIndex(r => r.event === 'failure') < rows.findIndex(r => r.event === 'cleanup'));
+  assert.ok(!rows.some(r => r.event === 'webgw-ready' || r.event.startsWith('submit')));
+  assert.ok(rows.some(r => r.event === 'launcher-exit'));
+});
+
+test('guest panic precedes cleanup and stays distinct from a host deadline', async t => {
+  const read = await journal(t);
+  await assert.rejects(runScenario('panic', echo, { ...options, config: 'fixture' }), /kernel panic/);
+  const faults = (await read()).filter(r => r.event === 'failure');
+  assert.deepEqual(faults.map(r => [r.phase, r.kind]), [['guest', 'kernel-panic']]);
+});
+
+test('failed post-send check cannot reuse a boot journal or send a second time', async t => {
+  const read = await journal(t);
+  const hostPort = await availablePort();
+  const scenario = { network: true, async run(guest) {
+    await guest.expectLine('ready');
+    const endpoint = (await (await guest.http('/json/list')).json())[0].webSocketDebuggerUrl;
+    const socket = await guest.websocket(new URL(endpoint).pathname);
+    socket.send(JSON.stringify({request: 1, command: {type: 'message', text: 'secret prompt'}}));
+    throw new Error('post-send failure');
+  } };
+  await assert.rejects(runScenario('duplex', scenario, { ...options, hostPort }), /post-send failure/);
+  await assert.rejects(runScenario('duplex', scenario, { ...options, hostPort }), { code: 'EEXIST' });
+  assert.deepEqual((await read()).filter(r => r.event.startsWith('submit')).map(r => r.event),
+    ['submit-begin', 'submit-sent']);
+});
 
 async function availablePort(port = 0) {
   const server = createServer();
@@ -83,13 +139,17 @@ for (const [name, error] of [
   });
 }
 
-test('a timeout terminates the launcher and its unresponsive descendant', async () => {
+test('a timeout terminates the launcher and its unresponsive descendant', async t => {
+  const read = await journal(t);
   const hostPort = await availablePort();
   await assert.rejects(runScenario('hang', { network: true, async run(guest) {
     await guest.expectLine('ready');
     await guest.expectLine('missing');
   } }, { ...options, hostPort, timeoutMs: 1200 }), /timeout .* waiting for serial line missing/);
   assert.equal(await availablePort(hostPort), hostPort, 'descendant must release the listening port');
+  const rows = await read();
+  assert.deepEqual(rows.filter(r => r.event === 'failure').map(r => r.kind), ['boot-deadline']);
+  assert.deepEqual(rows.filter(r => r.event === 'cleanup-send').map(r => r.signal), ['SIGTERM', 'SIGKILL']);
 });
 
 test('configured guests distinguish a panic from launcher exit without publishing serial text', async () => {
