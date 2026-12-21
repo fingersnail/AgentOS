@@ -393,6 +393,8 @@ own binary or correlate a later tool delivery.
   exhaust an iterator. `exhaust` and `iter_error` are distinct.
   `in` and `not in` identify the tested operand, container and decision.
   Each entry of `branches` has its own line, column, operation and outcome.
+  A `suite` decision is the compiler-generated guard around an if group.
+  Each `if` decision uses the actual if or elif location.
   `append` ties the mutated list generation and slot to the inserted value.
   A returned list can be matched to its next traversal and consumed slots.
 * Stream events give byte offset, length and SHA-256. Final response

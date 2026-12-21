@@ -306,13 +306,15 @@ impl Vm<'_> {
             syntax::interactive(cell, eof, suite, None)
         }
     }
-    pub(super) fn position<T>(&self, node: &T) -> [u32; 3] {
+    pub(super) fn position<T>(&self, node: &T) -> ([u32; 3], bool) {
         self.observe(|a| {
-            let old = a.site;
-            if let Some(&site) = a.sites.locations.get(&core::ptr::from_ref(node).addr()) {
-                a.site = site
-            }
-            old
+            let (site, guard) = a
+                .sites
+                .locations
+                .get(&core::ptr::from_ref(node).addr())
+                .copied()
+                .unwrap_or((a.site, false));
+            (core::mem::replace(&mut a.site, site), guard)
         })
     }
     pub(super) fn current_site(&self) -> [u32; 3] {

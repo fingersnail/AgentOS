@@ -548,7 +548,7 @@ impl<'a> Vm<'a> {
     fn statements(&mut self, body: &[Stmt], terminal: bool) -> R<Flow> {
         use Stmt as T;
         for (i, st) in body.iter().enumerate() {
-            self.position(st);
+            let (_, guard) = self.position(st);
             if self.depth == 1
                 && self.at == 0
                 && matches!(st, T::While(..))
@@ -627,11 +627,13 @@ impl<'a> Vm<'a> {
                 }
                 T::If(c, b, no) => {
                     let v = self.eval(c)?;
-                    self.run(if self.branch("if", self.truth(&v)) {
-                        b
-                    } else {
-                        no
-                    })?
+                    self.run(
+                        if self.branch(if guard { "suite" } else { "if" }, self.truth(&v)) {
+                            b
+                        } else {
+                            no
+                        },
+                    )?
                 }
                 T::Yield(_) => return Err("SyntaxError: unexpected yield".into()),
                 T::Return(x) => return Ok(Return(self.eval(x)?)),
@@ -818,7 +820,7 @@ impl<'a> Vm<'a> {
             return Err("RecursionError: expression depth".into());
         }
         self.depth += 1;
-        let site = self.position(e.as_ref());
+        let (site, _) = self.position(e.as_ref());
         let res = self.expr(e);
         self.restore(site);
         self.depth -= 1;

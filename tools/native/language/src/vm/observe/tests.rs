@@ -295,3 +295,27 @@ fn exceeding_diagnostic_capacity_cannot_truncate_the_program() {
     assert_eq!(seal[0], "seal");
     assert_eq!(seal[4], "limit");
 }
+
+#[test]
+fn generated_guards_and_elif_sites_do_not_impersonate_conditions() {
+    let (r, e) = observed(request(
+        "a=3\nif a==2:\n print(7)\nelif a==3:\n if True: print(8)\n",
+    ));
+    assert_eq!(r.stdout, b"8\n");
+    let branches = e
+        .iter()
+        .filter(|x| x[3] == "branches")
+        .flat_map(|x| x[4].as_array().unwrap())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        Json::Array(branches),
+        json!([
+            [2, 0, "suite", true],
+            [2, 0, "if", false],
+            [4, 0, "if", true],
+            [5, 1, "suite", true],
+            [5, 1, "if", true]
+        ])
+    );
+}

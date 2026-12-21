@@ -97,7 +97,9 @@ fn atom(x: &str) -> Ex {
 /// coordinates. Nothing is written to bytecode or retained by normal VMs.
 #[derive(Default)]
 pub(crate) struct Sites {
-    pub locations: BTreeMap<usize, [u32; 3]>,
+    // The extra flag identifies the generated suite guard. It is a real
+    // VM decision but is not the outcome of the user's if condition.
+    pub locations: BTreeMap<usize, ([u32; 3], bool)>,
     pub source: u32,
     pub full: bool,
 }
@@ -494,7 +496,7 @@ fn parse_tokens(
     Ok(block)
 }
 impl P<'_> {
-    fn mark<T>(&mut self, x: &T, start: usize) {
+    fn mark<T>(&mut self, x: &T, start: usize, guard: bool) {
         let Some(sites) = &mut self.sites else { return };
         let Some(&[line, col]) = self.positions.get(start) else {
             sites.full = true;
@@ -504,16 +506,17 @@ impl P<'_> {
             sites.full = true;
             return;
         }
-        sites
-            .locations
-            .insert(core::ptr::from_ref(x).addr(), [sites.source, line, col]);
+        sites.locations.insert(
+            core::ptr::from_ref(x).addr(),
+            ([sites.source, line, col], guard),
+        );
     }
     fn finish_block(&mut self, out: Vec<Stmt>, heads: Vec<(usize, usize)>) -> Block {
         let body: Block = out.into();
         if self.sites.is_some() {
             for (start, head) in heads {
                 if let Some(st) = body.get(start) {
-                    self.mark(st, head)
+                    self.mark(st, head, matches!(st, Stmt::If(..)))
                 }
             }
         }
@@ -598,7 +601,7 @@ impl P<'_> {
                         | E::Choice(..)
                 )
             {
-                self.mark(a.as_ref(), head);
+                self.mark(a.as_ref(), head, false);
             }
             chain += 1;
             limited(chain, 50)?;
@@ -673,6 +676,7 @@ impl P<'_> {
                 let c = self.expr(1)?;
                 self.need("else")?;
                 a = Rc::new(E::Choice(c, a, self.expr(0)?));
+                self.mark(a.as_ref(), head, false);
                 break;
             }
             let prec = match self.cur() {
@@ -1027,14 +1031,15 @@ impl P<'_> {
                 }
                 Stmt::Fn(Rc::new(decl), args, body, async_)
             } else if self.take("if") {
-                let mut arms = vec![(self.expr(0)?, self.suite()?)];
+                let mut arms = vec![(head, self.expr(0)?, self.suite()?)];
                 while self.take("elif") {
                     limited(arms.len(), 20)?;
-                    arms.push((self.expr(0)?, self.suite()?))
+                    arms.push((self.i - 1, self.expr(0)?, self.suite()?))
                 }
                 let mut other = self.otherwise()?;
-                for (e, b) in arms.into_iter().rev() {
-                    other = vec![Stmt::If(e, b, other)].into()
+                for (at, e, b) in arms.into_iter().rev() {
+                    other = vec![Stmt::If(e, b, other)].into();
+                    self.mark(&other[0], at, false);
                 }
                 out.push(Stmt::If(atom("True"), other, Rc::from([])));
                 continue;
