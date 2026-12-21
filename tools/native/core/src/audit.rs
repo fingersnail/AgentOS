@@ -12,6 +12,9 @@ const MAX_CALLS: usize = 256;
 #[cfg(feature = "observation")]
 pub trait Recorder: Send + Sync {
     fn record(&self, call: usize, kind: &'static str, data: Value);
+    /// Preserve the producer's exact JSON line including its LF. Refusal
+    /// invalidates the observation, never the interpreter's result.
+    fn language_frame(&self, call: usize, pid: u32, raw: &[u8]) -> bool;
     fn finish(&self) -> Value;
 }
 
@@ -26,6 +29,9 @@ pub struct Observation {
 impl Observation {
     pub fn record(&self, kind: &'static str, data: Value) {
         self.sink.record(self.call, kind, data);
+    }
+    pub(super) fn language_frame(&self, pid: u32, raw: &[u8]) -> bool {
+        self.sink.language_frame(self.call, pid, raw)
     }
     pub fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
@@ -472,6 +478,14 @@ mod observation_tests {
     #[derive(Default)]
     struct Records(std::sync::Mutex<Vec<Value>>);
     impl Recorder for Records {
+        fn language_frame(&self, call: usize, pid: u32, raw: &[u8]) -> bool {
+            self.record(
+                call,
+                "language",
+                json!({"pid":pid, "frame":core::str::from_utf8(raw).unwrap()}),
+            );
+            true
+        }
         fn record(&self, call: usize, kind: &'static str, data: Value) {
             self.0
                 .lock()
@@ -487,6 +501,7 @@ mod observation_tests {
             log: Some(DispatchLog::new(s).observe(Arc::new(Records::default()))),
             ..Default::default()
         };
+        fs.caps.pid = core::num::NonZeroU32::new(31);
         fs.dirs.insert("/".into(), 0o755);
         fs.write("/blocked", b"echo no", 0o644).unwrap();
         let mut session = Session::new("/").unwrap();
@@ -504,6 +519,55 @@ mod observation_tests {
         assert_eq!(report["observation"]["complete"], true);
         (out, report)
     }
+    #[test]
+    fn interpreter_frames_belong_only_to_the_executed_call() {
+        let (out, report) = capture(
+            "false && python3 -c 'print(0)'; python3 -c 'print(7)'",
+            true,
+        );
+        assert_eq!(out.status, 0);
+        assert_eq!(out.stdout, b"7\n");
+        let calls = report["events"].as_array().unwrap();
+        let python = calls.iter().find(|e| e["tool"] == "python3").unwrap();
+        let mut bytes = Vec::new();
+        let mut count = 0;
+        let mut sealed = false;
+        for item in report["observation"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "language")
+        {
+            assert!(!sealed);
+            assert_eq!(item["call"], python["id"]);
+            assert_eq!(item["data"]["pid"], 31);
+            let raw = item["data"]["frame"].as_str().unwrap().as_bytes();
+            assert_eq!(raw.last(), Some(&b'\n'));
+            let row: Value = serde_json::from_slice(raw).unwrap();
+            if row[0] == "seal" {
+                assert_eq!(
+                    row,
+                    json!([
+                        "seal",
+                        count,
+                        bytes.len(),
+                        Observation::digest(&bytes),
+                        null
+                    ])
+                );
+                sealed = true;
+            } else {
+                if count == 0 {
+                    assert_eq!(row[3], "begin");
+                    assert_eq!(row[4][1], 31);
+                }
+                count += 1;
+                bytes.extend_from_slice(raw);
+            }
+        }
+        assert!(sealed && count > 0);
+    }
+
     #[test]
     fn virtual_group_and_plain_keep_command_bytes_and_real_positions() {
         for (prefix, raw) in [

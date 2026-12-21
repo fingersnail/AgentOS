@@ -488,7 +488,20 @@ impl Context<'_> {
                 None => wagent_native_build::invoke_native(call.req, capabilities),
             },
             Program::Data(plan) => Some(invoke_data(plan, call.req, capabilities)),
-            Program::Language(command) => Some(command.invoke(call.req, capabilities)),
+            Program::Language(command) => {
+                #[cfg(feature = "observation")]
+                let response = if let Some(log) = self.fs.observation() {
+                    let pid = capabilities.pid.map_or(0, core::num::NonZeroU32::get);
+                    command.invoke_with_audit(call.req, capabilities, &mut |frame| {
+                        log.language_frame(pid, frame)
+                    })
+                } else {
+                    command.invoke(call.req, capabilities)
+                };
+                #[cfg(not(feature = "observation"))]
+                let response = command.invoke(call.req, capabilities);
+                Some(response)
+            }
             #[cfg(test)]
             Program::Test(invoke) => Some(invoke(call.req)),
         };

@@ -482,3 +482,13 @@ Reject gaps, truncated or detached streams and mismatched counts.
 The workspace stream permits 1024 events and 128 KiB of encoded events
 per job. Check the enclosing dispatch and complete serial transport
 independently. Keep these builds out of timing measurements.
+
+Each executed interpreter call supplies its own `{call,pid,jsonl}` in
+`observation.language`. Encode the decoded `jsonl` string as UTF-8,
+retaining every LF. Join by activity and dispatch call ID, verify PID
+against the workspace and check the producer's frame sequence, nesting,
+end and seal independently. Workspace events include the cumulative
+`language_bytes` across all streams when nonzero. The observer shares
+8 MiB plus 1 KiB for framing across the job. Loss marks the observation
+incomplete. A complete transport can still contain a producer-reported
+failure. Require a valid seal with null loss for each executed call.
