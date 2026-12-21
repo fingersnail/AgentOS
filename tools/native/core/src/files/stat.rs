@@ -51,7 +51,7 @@ impl Context<'_> {
                 }
             };
             // Directory size follows the same single-block convention as ls.
-            let size = if st.dir { 4096 } else { st.len }.to_string();
+            let size = st.size().to_string();
             let mode = format!("{:o}", st.mode & 0o7777);
             let kind = if st.dir {
                 "directory"

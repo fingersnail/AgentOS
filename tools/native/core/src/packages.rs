@@ -297,7 +297,7 @@ impl Context<'_> {
                     if req.dirs.len() >= 4096 {
                         return Err("directory limit".into());
                     }
-                    let d = self.info(dir)?;
+                    let d = self.ancestor(dir)?;
                     if !d.dir || d.mode & 0o100 == 0 {
                         return Err(format!("{dir}: not searchable"));
                     }
@@ -560,18 +560,28 @@ impl Context<'_> {
                 let mode = match r.mkdirs.get(dir) {
                     Some(m) => *m,
                     None => {
-                        let d = self.info(dir)?;
+                        let d = self.ancestor(dir)?;
                         if !d.dir {
                             return Err("not a directory".into());
                         }
                         d.mode
                     }
                 };
-                if mode & 0o100 == 0
-                    || (dir == parent(p)
-                        && mode & 0o200 == 0
-                        && (!r.writes.contains_key(p) || self.fs.stat(p)?.is_none()))
-                {
+                let direct = dir == parent(p);
+                let allowed = mode & 0o100 != 0
+                    && (!direct
+                        || mode & 0o200 != 0
+                        || (r.writes.contains_key(p) && self.fs.stat(p)?.is_some()));
+                #[cfg(feature = "observation")]
+                if let Some(log) = self.fs.observation() {
+                    log.record(
+                        "parent",
+                        serde_json::json!({"path":dir, "child":p,
+                        "direct":direct,"planned":r.mkdirs.contains_key(dir),
+                        "mode":mode, "allowed":allowed}),
+                    );
+                }
+                if !allowed {
                     return Err(format!("{p}: Permission denied"));
                 }
                 if dir == "/" {

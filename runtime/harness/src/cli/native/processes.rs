@@ -307,7 +307,11 @@ impl Group {
             None => observer
                 .as_ref()
                 .and_then(|_| DispatchLog::child(pid))
-                .map(Box::new),
+                .map(|log| {
+                    #[cfg(feature = "native-observation")]
+                    let log = observation::attach(log);
+                    Box::new(log)
+                }),
         };
         let mut view = View {
             output: RefCell::new(None),

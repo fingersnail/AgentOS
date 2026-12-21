@@ -3,6 +3,8 @@
 use super::*;
 use core::cell::RefCell;
 mod jobs;
+#[cfg(feature = "native-observation")]
+mod observation;
 mod output;
 mod processes;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +53,8 @@ struct View<'a> {
 // A pager must not re-resolve the path on every page. A concurrent
 // replacement publishes a different revision for the next invocation.
 struct Revision {
+    #[cfg(feature = "native-observation")]
+    reader: Option<(wagent_native_core::Observation, String)>,
     slice: iface_harness::FileSlice,
     clock: Arc<dyn iface_platform::Clock>,
     deadline: u64,
@@ -62,6 +66,17 @@ impl wagent_native_core::Pages for Revision {
         self.slice.length as u64
     }
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> CmdResult<()> {
+        let result = self.read_page(offset, dst);
+        #[cfg(feature = "native-observation")]
+        if let Some((log, path)) = &self.reader {
+            observation::read(Some(log), path, offset, dst, &result);
+        }
+        result
+    }
+}
+impl Revision {
+    fn read_page(&self, offset: u64, dst: &mut [u8]) -> CmdResult<()> {
+        use wagent_native_core::Pages;
         if self.stop.load(Ordering::Acquire)
             || self
                 .signal
@@ -95,17 +110,87 @@ impl View<'_> {
         &self.start.environment
     }
     fn file(&self, path: &str, op: FileOperation) -> CmdResult<FileResult> {
-        self.check()?;
-        self.cli
-            .execute_bound(
-                self.caller,
-                self.start,
-                &FileCommand {
-                    path: path.into(),
-                    operation: op,
+        #[cfg(feature="native-observation")]
+        let operation = self.observation().map(|_| {
+            use wagent_native_core::Observation;
+            match &op {
+                FileOperation::Read=>json!({"op":"open"}),
+                FileOperation::WriteWithMode{bytes,create_mode} | FileOperation::Append{bytes,create_mode,..} =>
+                    json!({"op":if matches!(op,FileOperation::Append{..}){"append"}else{"write"},
+                           "create_mode":create_mode,"bytes":bytes.len(),"sha256":Observation::digest(bytes)}),
+                _=>json!({"op":"unknown"}),
+            }
+        });
+        let outcome = self.check().and_then(|_| {
+            self.cli
+                .execute_bound(
+                    self.caller,
+                    self.start,
+                    &FileCommand {
+                        path: path.into(),
+                        operation: op,
+                    },
+                )
+                .map_err(reason)
+        });
+        #[cfg(feature = "native-observation")]
+        if let Some(op) = operation {
+            self.opened(path, op, &outcome);
+        }
+        outcome
+    }
+    fn inspect_path(&self, p: &str) -> CmdResult<Option<(Stat, Option<Region>)>> {
+        let env = self.cli.s.env.as_ref();
+        let files = self.cli.files.get().ok_or("unbound file service")?;
+        let region = if p == "/" {
+            None
+        } else {
+            match env.observe_native_file(self.env(), p).map_err(reason)? {
+                FileEntry::Directory => None,
+                FileEntry::File(b) => match b.target {
+                    Target::Region(r) => Some(r),
+                    Target::Open(_) => return Ok(None),
+                    _ => return Err("not a region".into()),
                 },
-            )
-            .map_err(reason)
+                FileEntry::Absent => return Ok(None),
+            }
+        };
+        let mode = env
+            .file_mode(self.env(), p)
+            .map_err(reason)?
+            .unwrap_or_else(|| files.default_mode(region.as_ref()));
+        let len = region
+            .as_ref()
+            .map_or(0, |r| files.logical_size(r) as usize);
+        Ok(Some((
+            Stat {
+                dir: region.is_none(),
+                mode,
+                len,
+            },
+            region,
+        )))
+    }
+    fn stat_at(&self, path: &str, _op: &'static str) -> CmdResult<Option<Stat>> {
+        let r = self.inspect_path(path);
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            let (status, entry) = match &r {
+                Ok(Some((st, region))) => (
+                    0,
+                    json!({"directory":st.dir,"mode":st.mode,"size":st.size(),
+                    "owner_bits":(st.mode >> 6)&7,"links":Stat::LINKS,
+                    "backing":region.as_ref().map(observation::backing)}),
+                ),
+                Ok(None) => (2, Json::Null),
+                Err(_) => (1, Json::Null),
+            };
+            log.record(
+                _op,
+                json!({"path":path,"status":status,"entry":entry,"error":r.as_ref().err()}),
+            );
+        }
+        r.map(|entry| entry.map(|(st, _)| st))
     }
     fn check(&self) -> CmdResult<()> {
         if self.cancelled() || self.interrupted() {
@@ -154,7 +239,10 @@ impl View<'_> {
             }
             left = left.checked_sub(slice.length).ok_or("shell input limit")?;
             let mut data = vec![0; slice.length];
-            slice.source.read(0, &mut data).map_err(reason)?;
+            let result = slice.source.read(0, &mut data).map_err(reason);
+            #[cfg(feature = "native-observation")]
+            observation::read(self.observation().as_ref(), &input.path, 0, &data, &result);
+            result?;
             while data.last() == Some(&b'\n') {
                 data.pop();
             }
@@ -206,7 +294,15 @@ impl wagent_native_core::Timer for View<'_> {
     }
 }
 impl Workspace for View<'_> {
-    fn commit_files(&mut self, delta: wagent_native_core::NativeResponse, fresh: bool) -> CmdResult<()> {
+    #[cfg(feature = "native-observation")]
+    fn observation(&self) -> Option<wagent_native_core::Observation> {
+        self.audit.borrow().as_deref()?.observation()
+    }
+    fn commit_files(
+        &mut self,
+        delta: wagent_native_core::NativeResponse,
+        fresh: bool,
+    ) -> CmdResult<()> {
         use wagent_native_core::PendingFiles;
         self.check()?;
         if fresh && let Some(batch) = self.begin_output() {
@@ -220,7 +316,9 @@ impl Workspace for View<'_> {
         }
         wagent_native_core::apply_files(self, delta)
     }
-    fn take_pending_files(&mut self) -> CmdResult<Option<Box<dyn wagent_native_core::PendingFiles>>> {
+    fn take_pending_files(
+        &mut self,
+    ) -> CmdResult<Option<Box<dyn wagent_native_core::PendingFiles>>> {
         self.detach_output()
     }
     fn dispatch_log(&mut self) -> Option<&mut wagent_native_core::DispatchLog> {
@@ -270,48 +368,34 @@ impl Workspace for View<'_> {
         Some(unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base)) / 1_000_000_000)
     }
     fn modified(&self, p: &str) -> CmdResult<u64> {
-        self.check()?;
-        let times = self
-            .cli
-            .s
-            .env
-            .file_times(self.env(), iface_environment::FileTimeTarget::Path(p))
-            .map_err(reason)?;
-        u64::try_from(times.modified.seconds).map_err(|_| "negative file time".into())
+        let r: CmdResult<u64> = (|| {
+            self.check()?;
+            let times = self
+                .cli
+                .s
+                .env
+                .file_times(self.env(), iface_environment::FileTimeTarget::Path(p))
+                .map_err(reason)?;
+            u64::try_from(times.modified.seconds).map_err(|_| "negative file time".into())
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record("mtime",json!({"path":p,"status":u8::from(r.is_err()),"error":r.as_ref().err(),"seconds":r.as_ref().ok()}));
+        }
+        r
     }
     fn stat(&self, p: &str) -> CmdResult<Option<Stat>> {
-        let env = self.cli.s.env.as_ref();
-        let files = self.cli.files.get().ok_or("unbound file service")?;
-        let region = if p == "/" {
-            None
-        } else {
-            match env.observe_native_file(self.env(), p).map_err(reason)? {
-                FileEntry::Directory => None,
-                FileEntry::File(b) => match b.target {
-                    Target::Region(r) => Some(r),
-                    Target::Open(_) => return Ok(None),
-                    _ => return Err("not a region".into()),
-                },
-                FileEntry::Absent => return Ok(None),
-            }
-        };
-        let mode = env
-            .file_mode(self.env(), p)
-            .map_err(reason)?
-            .unwrap_or_else(|| files.default_mode(region.as_ref()));
-        let len = region
-            .as_ref()
-            .map_or(0, |r| files.logical_size(r) as usize);
-        Ok(Some(Stat {
-            dir: region.is_none(),
-            mode,
-            len,
-        }))
+        self.stat_at(p, "stat")
+    }
+    fn traverse(&self, p: &str) -> CmdResult<Option<Stat>> {
+        self.stat_at(p, "traverse")
     }
     fn snapshot(&self, p: &str) -> CmdResult<Option<alloc::rc::Rc<dyn wagent_native_core::Pages>>> {
         match self.file(p, FileOperation::Read)? {
             FileResult::Read(slice) if slice.length as u64 <= slice.region.length => {
                 Ok(Some(alloc::rc::Rc::new(Revision {
+                    #[cfg(feature = "native-observation")]
+                    reader: self.observation().map(|log| (log, p.into())),
                     slice,
                     clock: self.cli.s.clock.clone(),
                     deadline: self.deadline,
@@ -329,10 +413,13 @@ impl Workspace for View<'_> {
                 if slice.length <= MAX_BYTES && slice.length as u64 <= slice.region.length =>
             {
                 let mut bytes = vec![0; slice.length];
-                slice
+                let result = slice
                     .source
                     .read(slice.region.offset as usize, &mut bytes)
-                    .map_err(reason)?;
+                    .map_err(reason);
+                #[cfg(feature = "native-observation")]
+                observation::read(self.observation().as_ref(), p, 0, &bytes, &result);
+                result?;
                 Ok(bytes)
             }
             FileResult::Completed { text, .. } => Err(text),
@@ -340,21 +427,34 @@ impl Workspace for View<'_> {
         }
     }
     fn list(&self, p: &str) -> CmdResult<Vec<String>> {
-        self.check()?;
-        let mut names = vec![];
-        let prefix = format!("{}/", p.trim_end_matches('/'));
-        self.cli
-            .s
-            .env
-            .visit_directory_children(self.env(), &prefix, &mut |name, _| {
-                if names.len() >= 4096 {
-                    return Err(iface_environment::EnvironmentError::Exhausted);
-                }
-                names.push(name.into());
-                Ok(())
-            })
-            .map_err(reason)?;
-        Ok(names)
+        let r: CmdResult<Vec<String>> = (|| {
+            self.check()?;
+            let mut names = vec![];
+            let prefix = format!("{}/", p.trim_end_matches('/'));
+            self.cli
+                .s
+                .env
+                .visit_directory_children(self.env(), &prefix, &mut |name, _| {
+                    if names.len() >= 4096 {
+                        return Err(iface_environment::EnvironmentError::Exhausted);
+                    }
+                    names.push(name.into());
+                    Ok(())
+                })
+                .map_err(reason)?;
+            Ok(names)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            if r.as_ref()
+                .is_ok_and(|names| names.iter().map(String::len).sum::<usize>() > 16 * 1024)
+            {
+                log.record("gap", json!({"path":p,"reason":"enumeration size"}));
+            } else {
+                log.record("enumerate",json!({"path":p,"status":u8::from(r.is_err()),"error":r.as_ref().err(),"names":r.as_ref().ok()}));
+            }
+        }
+        r
     }
     fn write(&mut self, p: &str, data: &[u8], mode: u16) -> CmdResult<()> {
         self.write_owned(p, data.to_vec(), mode)
@@ -404,57 +504,101 @@ impl Workspace for View<'_> {
         }
     }
     fn mkdir(&mut self, p: &str, mode: u16) -> CmdResult<()> {
-        self.check()?;
-        self.cli.s.env.mkdir(self.env(), p, mode).map_err(reason)
+        let r: CmdResult<()> = (|| {
+            self.check()?;
+            self.cli.s.env.mkdir(self.env(), p, mode).map_err(reason)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record("mkdir",json!({"path":p,"status":u8::from(r.is_err()),"error":r.as_ref().err(),"mode":mode}));
+        }
+        r
     }
     fn chmod(&mut self, p: &str, mode: u16) -> CmdResult<()> {
-        self.check()?;
-        self.cli.s.env.chmod(self.env(), p, mode).map_err(reason)
+        let r: CmdResult<()> = (|| {
+            self.check()?;
+            self.cli.s.env.chmod(self.env(), p, mode).map_err(reason)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record("chmod",json!({"path":p,"status":u8::from(r.is_err()),"error":r.as_ref().err(),"mode":mode}));
+        }
+        r
     }
     fn rename(&mut self, from: &str, to: &str) -> CmdResult<()> {
-        self.check()?;
-        self.cli
-            .s
-            .env
-            .rename_path(self.env(), from, to)
-            .map_err(reason)
+        let r: CmdResult<()> = (|| {
+            self.check()?;
+            self.cli
+                .s
+                .env
+                .rename_path(self.env(), from, to)
+                .map_err(reason)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record(
+                "rename",
+                json!({"path":from,"status":u8::from(r.is_err()),"error":r.as_ref().err(),"to":to}),
+            );
+        }
+        r
     }
     fn touch(&mut self, path: &str) -> CmdResult<()> {
-        self.check()?;
-        use iface_environment::{FileTime, FileTimeEdit, FileTimeTarget};
-        let (unix, base) = self
-            .cli
-            .s
-            .env
-            .file_time_origin()
-            .ok_or("clock unavailable")?;
-        let ns = unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base));
-        let now = FileTime {
-            seconds: (ns / 1_000_000_000) as _,
-            nanoseconds: (ns % 1_000_000_000) as u32,
-        };
-        self.cli
-            .s
-            .env
-            .set_file_times(
-                self.env(),
-                FileTimeTarget::Path(path),
-                FileTimeEdit {
-                    accessed: Some(now),
-                    modified: Some(now),
-                    changed: now,
-                },
-            )
-            .map_err(reason)
+        let r: CmdResult<()> = (|| {
+            self.check()?;
+            use iface_environment::{FileTime, FileTimeEdit, FileTimeTarget};
+            let (unix, base) = self
+                .cli
+                .s
+                .env
+                .file_time_origin()
+                .ok_or("clock unavailable")?;
+            let ns = unix.saturating_add(self.cli.s.clock.now_ns().saturating_sub(base));
+            let now = FileTime {
+                seconds: (ns / 1_000_000_000) as _,
+                nanoseconds: (ns % 1_000_000_000) as u32,
+            };
+            self.cli
+                .s
+                .env
+                .set_file_times(
+                    self.env(),
+                    FileTimeTarget::Path(path),
+                    FileTimeEdit {
+                        accessed: Some(now),
+                        modified: Some(now),
+                        changed: now,
+                    },
+                )
+                .map_err(reason)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record(
+                "touch",
+                json!({"path":path,"status":u8::from(r.is_err()),"error":r.as_ref().err()}),
+            );
+        }
+        r
     }
     fn remove(&mut self, p: &str) -> CmdResult<()> {
-        self.check()?;
-        if self.stat(p)?.is_some_and(|s| s.dir) {
-            self.cli.s.env.rmdir(self.env(), p)
-        } else {
-            self.cli.s.env.unlink_file(self.env(), p)
+        let r: CmdResult<()> = (|| {
+            self.check()?;
+            if self.stat(p)?.is_some_and(|s| s.dir) {
+                self.cli.s.env.rmdir(self.env(), p)
+            } else {
+                self.cli.s.env.unlink_file(self.env(), p)
+            }
+            .map_err(reason)
+        })();
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = self.observation() {
+            log.record(
+                "remove",
+                json!({"path":p,"status":u8::from(r.is_err()),"error":r.as_ref().err()}),
+            );
         }
-        .map_err(reason)
+        r
     }
 }
 
@@ -476,11 +620,17 @@ impl CommandLine {
         use core::ops::ControlFlow;
         use wagent_native_core::{Output, Script};
         let c = view.caller;
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = view.observation() {
+            log.record("workspace",json!({"mode":mode,"cwd":cwd,"pid":view.pid.get(),
+                "view":wagent_native_core::Observation::digest(view.env().to_string().as_bytes()),
+                "principal":wagent_native_core::Observation::digest(c.agent.to_string().as_bytes())}));
+        }
         let mut shell = match mode {
-            "once" | "start" => {
+            "once" | "start" | "plain" => {
                 let mut session = Session::new(cwd).map_err(error)?;
                 if !view
-                    .stat(cwd)
+                    .traverse(cwd)
                     .map_err(error)?
                     .is_some_and(|s| s.dir && s.mode & 0o100 != 0)
                 {
@@ -523,13 +673,24 @@ impl CommandLine {
         };
         let compiled = view
             .import(&mut shell)
-            .and_then(|()| Script::bash_group(shell, src))
+            .and_then(|()| {
+                #[cfg(feature = "native-observation")]
+                if mode == "plain" {
+                    shell.set_bash_name();
+                    return Script::new(shell, src);
+                }
+                Script::bash_group(shell, src)
+            })
             .map(Script::with_combined_output);
         *src = String::new();
         match compiled {
             Ok(program) => Ok(ControlFlow::Continue(Box::new(program))),
             Err(e) => {
-                if mode != "once" {
+                #[cfg(feature = "native-observation")]
+                if let Some(log) = view.observation() {
+                    log.record("prepare-error", json!({"error":e}));
+                }
+                if !matches!(mode, "once" | "plain") {
                     self.native_sessions.with(|all| all.remove(&c.activity));
                 }
                 return Ok(ControlFlow::Break(Output::error(2, e)));
@@ -579,7 +740,7 @@ impl CommandLine {
             } => return Ok(Turn::Sleep(script, nanoseconds)),
         };
         let cancelled = view.cancelled();
-        if mode != "once" {
+        if !matches!(mode, "once" | "plain") {
             self.native_sessions.with(|all| {
                 if cancelled || mode == "end" {
                     all.remove(&c.activity);

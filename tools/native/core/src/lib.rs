@@ -14,6 +14,8 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use wagent_native_protocol::{self as protocol, File, Request, Response};
 mod audit;
 pub use audit::DispatchLog;
+#[cfg(feature = "observation")]
+pub use audit::{Observation, Recorder};
 mod clock;
 mod commands;
 mod files;
@@ -44,6 +46,18 @@ pub struct Stat {
     pub dir: bool,
     pub len: usize,
 }
+impl Stat {
+    // The native file view reports one name and one 4 KiB block per
+    // directory. It has no host inode or host allocation metadata.
+    pub fn size(self) -> usize {
+        if self.dir { 4096 } else { self.len }
+    }
+    pub fn blocks(self) -> u128 {
+        (self.size() as u128).div_ceil(512)
+    }
+    pub const LINKS: u32 = 1;
+    pub const OWNER: &'static str = "agent";
+}
 /// Optional, assignment-local terminal. A partial line at EOF is followed
 /// by None. An implementation must wake input waiters on cancellation.
 pub trait Terminal {
@@ -57,6 +71,10 @@ pub trait PendingFiles {
     -> Result<()>;
 }
 pub trait Workspace {
+    #[cfg(feature = "observation")]
+    fn observation(&self) -> Option<Observation> {
+        None
+    }
     /// Optional execution evidence owned by this job. No arguments or file
     /// contents are recorded, and the CLI never returns this to the program.
     fn dispatch_log(&mut self) -> Option<&mut DispatchLog> {
@@ -104,6 +122,10 @@ pub trait Workspace {
         false
     }
     fn stat(&self, path: &str) -> Result<Option<Stat>>;
+    /// A directory lookup used to pass through a path component.
+    fn traverse(&self, path: &str) -> Result<Option<Stat>> {
+        self.stat(path)
+    }
     fn read(&self, path: &str) -> Result<Vec<u8>>;
     /// A single authorized immutable revision, bounded by logical EOF.
     /// The no_std pager and all of its handles stay on this activity.
@@ -198,11 +220,15 @@ pub struct Session {
     // An explicit exit crosses sourced files and loops, but a forked
     // pipeline stage or command substitution owns a copy of this state.
     exiting: bool,
-    line: u32,
+    position: shell::Position,
     // Zero is the script name. Positional arguments are never environment keys.
     positional: Vec<String>,
 }
 impl Session {
+    /// Use the worker's argv[0] also for an ungrouped diagnostic command.
+    pub fn set_bash_name(&mut self) {
+        self.positional[0] = "/bin/bash".into();
+    }
     pub fn new(cwd: &str) -> Result<Self> {
         check_path(cwd)?;
         Ok(Self {
@@ -218,7 +244,7 @@ impl Session {
             nounset: false,
             last_pid: None,
             exiting: false,
-            line: 0,
+            position: shell::Position::default(),
             positional: vec!["sh".into()],
         })
     }
@@ -344,14 +370,33 @@ impl Context<'_> {
         })
     }
     fn checked_path(&self, s: &str) -> core::result::Result<String, PathError> {
+        let result = self.walk_checked(s);
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record("resolve",serde_json::json!({"operand":s,"cwd":self.session.cwd,
+                "path":result.as_ref().ok(), "status":match &result {
+                    Ok(_)=>0, Err(PathError::Missing(_))=>2, Err(PathError::Denied(_))=>13, Err(PathError::Workspace(_))=>1
+                }}));
+        }
+        result
+    }
+    fn walk_checked(&self, s: &str) -> core::result::Result<String, PathError> {
         let info = |dir: &str| {
             self.fs
-                .stat(dir)
+                .traverse(dir)
                 .map_err(PathError::Workspace)?
                 .ok_or_else(|| PathError::Missing(format!("{dir}: No such file or directory")))
         };
         let p = walk_path(&self.session.cwd, s, |dir, _| {
             let parent = info(dir)?;
+            #[cfg(feature = "observation")]
+            if let Some(log) = self.fs.observation() {
+                log.record(
+                    "search",
+                    serde_json::json!({"path":dir,"mode":parent.mode,
+                    "allowed":parent.dir && parent.mode & 0o100 != 0}),
+                );
+            }
             if !parent.dir {
                 return Err(PathError::Missing(format!("{dir}: Not a directory")));
             }
@@ -365,6 +410,11 @@ impl Context<'_> {
         }
         Ok(p)
     }
+    fn ancestor(&self, p: &str) -> Result<Stat> {
+        self.fs
+            .traverse(p)?
+            .ok_or_else(|| format!("{p}: No such file or directory"))
+    }
     fn info(&self, p: &str) -> Result<Stat> {
         self.fs
             .stat(p)?
@@ -374,7 +424,15 @@ impl Context<'_> {
         self.read_known(p, self.info(p)?)
     }
     fn read_known(&self, p: &str, s: Stat) -> Result<Vec<u8>> {
-        if s.dir || s.mode & 0o400 == 0 {
+        let allowed = !s.dir && s.mode & 0o400 != 0;
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "access",
+                serde_json::json!({"op":"read","path":p,"mode":s.mode,"allowed":allowed}),
+            );
+        }
+        if !allowed {
             return Err(format!("{p}: Permission denied"));
         }
         if s.len > MAX_BYTES {
@@ -383,13 +441,34 @@ impl Context<'_> {
         self.fs.read(p)
     }
     fn writable(&self, p: &str) -> Result<()> {
-        if self.info(parent(p))?.mode & 0o300 != 0o300 {
+        let dir = self.ancestor(parent(p))?;
+        let allowed = dir.mode & 0o300 == 0o300;
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "parent",
+                serde_json::json!({"path":parent(p),"child":p,"mode":dir.mode,
+                "umask":self.session.umask,"allowed":allowed}),
+            );
+        }
+        if !allowed {
             return Err(format!("{p}: Permission denied"));
         }
         Ok(())
     }
     fn write(&mut self, p: &str, data: impl Into<Vec<u8>>, append: bool) -> Result<()> {
-        let mode = match self.fs.stat(p)? {
+        let existing = self.fs.stat(p)?;
+        #[cfg(feature = "observation")]
+        if let Some(s) = existing
+            && let Some(log) = self.fs.observation()
+        {
+            log.record(
+                "access",
+                serde_json::json!({"op":"write","path":p,"mode":s.mode,
+                "allowed":!s.dir && s.mode & 0o200 != 0}),
+            );
+        }
+        let mode = match existing {
             Some(s) if !s.dir && s.mode & 0o200 != 0 => s.mode,
             Some(_) => return Err(format!("{p}: Permission denied")),
             None => {
@@ -424,6 +503,14 @@ impl Context<'_> {
         self.depth += 1;
         if let Some(log) = self.fs.dispatch_log() {
             log.command(argv);
+        }
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "invoke",
+                serde_json::json!({"position":self.session.position.fields(),
+                "cwd":self.session.cwd,"umask":self.session.umask}),
+            );
         }
         let result = self
             .command(argv, stdin, redirect)
@@ -481,6 +568,10 @@ struct Memory<'a> {
     removed_dirs: alloc::collections::BTreeSet<String>,
 }
 impl Workspace for Memory<'_> {
+    #[cfg(all(test, feature = "observation"))]
+    fn observation(&self) -> Option<Observation> {
+        self.log.as_ref()?.observation()
+    }
     fn commit_files(&mut self, delta: NativeResponse, _fresh: bool) -> Result<()> {
         // Nothing can race this sparse view. Count the final map, not
         // transient growth in lexical order during a rename or replacement.

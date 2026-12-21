@@ -29,4 +29,5 @@ iface-serial.workspace = true
 
 [features]
 native-tools = ["dep:wagent-native-core", "agent-base/native-tool-stacks"]
+native-observation = ["native-tools", "wagent-native-core/observation"]
 observations = []

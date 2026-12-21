@@ -226,6 +226,10 @@ impl CommandLine {
                 )
             }
             None if matches!(mode, "start" | "resume" | "end" | "once") => (mode, None),
+            #[cfg(feature = "native-observation")]
+            None if mode == "plain" && self.dispatch_observer.with(|slot| slot.is_some()) => {
+                (mode, None)
+            }
             _ => return Err(CallError::InvalidArguments),
         };
         let control = label.is_some() && op != "open";
@@ -351,10 +355,12 @@ impl CommandLine {
                 return Err(e);
             }
         };
-        let audit = self
-            .dispatch_observer
-            .with(|slot| slot.is_some())
-            .then(|| Box::new(wagent_native_core::DispatchLog::new(src)));
+        let audit = self.dispatch_observer.with(|slot| slot.is_some()).then(|| {
+            let log = wagent_native_core::DispatchLog::new(src);
+            #[cfg(feature = "native-observation")]
+            let log = observation::attach(log);
+            Box::new(log)
+        });
         let job = Job {
             command: Some(Command {
                 audit,

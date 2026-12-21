@@ -8,6 +8,8 @@ use wagent_native_core::{FileOutput, MAX_ARGS, NativeFile, Pages, PendingFiles, 
 mod tests;
 
 pub(super) struct Batch {
+    #[cfg(feature = "native-observation")]
+    observer: Option<wagent_native_core::Observation>,
     cli: Arc<CommandLine>,
     start: Start,
     writer: ObjectId,
@@ -21,6 +23,8 @@ pub(super) struct Batch {
 
 struct Sink(LocalWeak<RefCell<Batch>>);
 struct PrivateFile {
+    #[cfg(feature = "native-observation")]
+    observer: Option<wagent_native_core::Observation>,
     owner: LocalWeak<RefCell<Batch>>,
     path: String,
     revision: ObjectVersion,
@@ -56,6 +60,8 @@ impl View<'_> {
     pub(super) fn begin_output(&self) -> Option<Batch> {
         self.output_limit()?;
         Some(Batch {
+            #[cfg(feature = "native-observation")]
+            observer: self.observation(),
             cli: self.cli.this.upgrade()?,
             start: self.start.clone(),
             writer: self.group.job.clone(),
@@ -111,6 +117,25 @@ impl Batch {
     }
 
     fn insert(&mut self, path: &str, mode: u16, bytes: Vec<u8>) -> CmdResult<ObjectVersion> {
+        #[cfg(feature = "native-observation")]
+        let fingerprint = self
+            .observer
+            .as_ref()
+            .map(|_| (bytes.len(), wagent_native_core::Observation::digest(&bytes)));
+        let result = self.reserve(path, mode, bytes);
+        #[cfg(feature = "native-observation")]
+        if let (Some(log), Some((len, hash))) = (&self.observer, fingerprint) {
+            log.record(
+                "stage",
+                json!({"path":path,"mode":mode,"bytes":len,"sha256":hash,
+                "status":u8::from(result.is_err()),"error":result.as_ref().err(),
+                "file":self.files.get(path).map(|(_,region)|observation::backing(region))}),
+            );
+        }
+        result
+    }
+
+    fn reserve(&mut self, path: &str, mode: u16, bytes: Vec<u8>) -> CmdResult<ObjectVersion> {
         self.check()?;
         if !valid_path(path) || path == "/" || mode > 0o777 || self.files.contains_key(path) {
             return Err("invalid or duplicate output".into());
@@ -176,6 +201,8 @@ impl FileOutput for Sink {
             .insert(path, mode, data)
             .inspect_err(|_| batch.failed = true)?;
         Ok(Rc::new(PrivateFile {
+            #[cfg(feature = "native-observation")]
+            observer: batch.observer.clone(),
             owner: self.0.clone(),
             path: path.into(),
             revision,
@@ -187,7 +214,15 @@ impl FileOutput for Sink {
         let owner = self.0.upgrade().ok_or("file output expired")?;
         let mut batch = owner.borrow_mut();
         batch.used = true;
-        batch.withdraw(path).inspect_err(|_| batch.failed = true)
+        let result = batch.withdraw(path).inspect_err(|_| batch.failed = true);
+        #[cfg(feature = "native-observation")]
+        if let Some(log) = &batch.observer {
+            log.record(
+                "discard",
+                json!({"path":path,"status":u8::from(result.is_err())}),
+            );
+        }
+        result
     }
 }
 
@@ -196,6 +231,14 @@ impl Pages for PrivateFile {
         self.len
     }
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> CmdResult<()> {
+        let result = self.read_private(offset, dst);
+        #[cfg(feature = "native-observation")]
+        observation::read(self.observer.as_ref(), &self.path, offset, dst, &result);
+        result
+    }
+}
+impl PrivateFile {
+    fn read_private(&self, offset: u64, dst: &mut [u8]) -> CmdResult<()> {
         let owner = self.owner.upgrade().ok_or("file output expired")?;
         let batch = owner.borrow();
         batch.check()?;
@@ -229,13 +272,26 @@ impl PendingFiles for Batch {
         }
         self.check()?;
         if !self.files.is_empty() {
-            self.cli
+            let publish = self
+                .cli
                 .s
                 .env
                 .publish_local_outputs(&self.start.environment, &self.writer, &self.files, &|| {
                     self.stopped()
                 })
-                .map_err(reason)?;
+                .map_err(reason);
+            #[cfg(feature = "native-observation")]
+            if let Some(log) = &self.observer {
+                for (path, (mode, region)) in &self.files {
+                    log.record(
+                        "publish",
+                        json!({"path":path,"mode":mode,
+                        "file":observation::backing(region),"status":u8::from(publish.is_err()),
+                        "error":publish.as_ref().err()}),
+                    );
+                }
+            }
+            publish?;
             self.files.clear();
         }
         self.used = false;
@@ -246,6 +302,10 @@ impl PendingFiles for Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         if self.used {
+            #[cfg(feature = "native-observation")]
+            if let Some(log) = &self.observer {
+                log.record("abort", json!({"remaining":self.files.len()}));
+            }
             self.cli
                 .s
                 .env

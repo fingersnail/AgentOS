@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+observation = []
+
 [dependencies]
 wagent-native-protocol.workspace = true
 wagent-native-language.workspace = true

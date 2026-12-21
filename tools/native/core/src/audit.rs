@@ -7,6 +7,31 @@ use sha2::{Digest, Sha256};
 
 const MAX_CALLS: usize = 256;
 
+/// Optional diagnostics stay out of the dispatch tree and tool response.
+/// Pinned readers retain the opening call id, even across a nested command.
+#[cfg(feature = "observation")]
+pub trait Recorder: Send + Sync {
+    fn record(&self, call: usize, kind: &'static str, data: Value);
+    fn finish(&self) -> Value;
+}
+
+#[cfg(feature = "observation")]
+#[derive(Clone)]
+pub struct Observation {
+    sink: alloc::sync::Arc<dyn Recorder>,
+    call: usize,
+}
+
+#[cfg(feature = "observation")]
+impl Observation {
+    pub fn record(&self, kind: &'static str, data: Value) {
+        self.sink.record(self.call, kind, data);
+    }
+    pub fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+}
+
 // The worker's timer and cancellation predicate borrow the workspace
 // throughout make. Buffer just the ordered events until those borrows end.
 #[derive(Default)]
@@ -52,6 +77,8 @@ struct Call {
 }
 
 pub struct DispatchLog {
+    #[cfg(feature = "observation")]
+    recorder: Option<alloc::sync::Arc<dyn Recorder>>,
     source: Option<String>,
     children: Vec<u32>,
     calls: Vec<Call>,
@@ -63,6 +90,18 @@ pub struct DispatchLog {
 }
 
 impl DispatchLog {
+    #[cfg(feature = "observation")]
+    pub fn observe(mut self, recorder: alloc::sync::Arc<dyn Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+    #[cfg(feature = "observation")]
+    pub fn observation(&self) -> Option<Observation> {
+        Some(Observation {
+            sink: self.recorder.clone()?,
+            call: *self.stack.last()?,
+        })
+    }
     pub fn new(source: &str) -> Self {
         Self::root(Some(source), "bash", "core")
     }
@@ -105,6 +144,8 @@ impl DispatchLog {
     }
     fn root(source: Option<&str>, name: &str, route: &'static str) -> Self {
         let mut log = Self {
+            #[cfg(feature = "observation")]
+            recorder: None,
             source: source.map(|s| format!("{:x}", Sha256::digest(s.as_bytes()))),
             children: Vec::new(),
             calls: Vec::new(),
@@ -215,6 +256,17 @@ impl DispatchLog {
         }
         if !self.children.is_empty() {
             result["child_pids"] = json!(self.children);
+        }
+        #[cfg(feature = "observation")]
+        if let Some(recorder) = self.recorder {
+            let mut observation = recorder.finish();
+            if !self.complete
+                || !self.stack.is_empty()
+                || alloc::sync::Arc::strong_count(&recorder) != 1
+            {
+                observation["complete"] = false.into();
+            }
+            result["observation"] = observation;
         }
         result
     }
@@ -408,5 +460,125 @@ mod tests {
         let full = capture(&"true;".repeat(MAX_CALLS + 1));
         assert_eq!(full["complete"], false);
         assert!(full["events"].as_array().unwrap().len() <= MAX_CALLS * 2);
+    }
+}
+
+#[cfg(all(test, feature = "observation"))]
+mod observation_tests {
+    extern crate std;
+    use super::*;
+    use alloc::sync::Arc;
+
+    #[derive(Default)]
+    struct Records(std::sync::Mutex<Vec<Value>>);
+    impl Recorder for Records {
+        fn record(&self, call: usize, kind: &'static str, data: Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(json!({"call":call,"kind":kind,"data":data}));
+        }
+        fn finish(&self) -> Value {
+            json!({"complete":true,"events":*self.0.lock().unwrap()})
+        }
+    }
+    fn capture(s: &str, grouped: bool) -> (Output, Value) {
+        let mut fs = Memory {
+            log: Some(DispatchLog::new(s).observe(Arc::new(Records::default()))),
+            ..Default::default()
+        };
+        fs.dirs.insert("/".into(), 0o755);
+        fs.write("/blocked", b"echo no", 0o644).unwrap();
+        let mut session = Session::new("/").unwrap();
+        session.set_bash_name();
+        let parsed = if grouped {
+            Script::bash_group(session, s)
+        } else {
+            Script::new(session, s)
+        }
+        .unwrap();
+        let Step::Done(_, out) = parsed.advance(&mut fs) else {
+            panic!()
+        };
+        let report = fs.log.take().unwrap().close(out.status);
+        assert_eq!(report["observation"]["complete"], true);
+        (out, report)
+    }
+    #[test]
+    fn virtual_group_and_plain_keep_command_bytes_and_real_positions() {
+        for (prefix, raw) in [
+            ("", 1),
+            ("\n", 2),
+            ("echo 'é'\n# note\n", 3),
+            ("cat <<'Q'\na\nQ\n", 4),
+            ("echo x && ", 1),
+        ] {
+            for (cmd, code) in [("missing_command", 127), ("/blocked", 126)] {
+                let s = format!("{prefix}{cmd}");
+                let mut first = None;
+                for (grouped, base) in [(false, 1), (true, 2)] {
+                    let (out, r) = capture(&s, grouped);
+                    assert_eq!(out.status, code);
+                    assert_eq!(r["command_sha256"], Observation::digest(s.as_bytes()));
+                    let items = r["observation"]["events"].as_array().unwrap();
+                    let src = &items[0]["data"];
+                    assert_eq!(
+                        src["entry"],
+                        if grouped {
+                            "Script::bash_group"
+                        } else {
+                            "Script::new"
+                        }
+                    );
+                    assert_eq!(src["sha256"], r["command_sha256"]);
+                    assert_eq!(src["first_line"], base);
+                    let diagnostic = items.iter().find(|e| e["kind"] == "diagnostic").unwrap();
+                    let pos = &diagnostic["data"]["position"];
+                    assert_eq!(pos["byte"], prefix.len());
+                    assert_eq!(pos["raw_line"], raw);
+                    assert_eq!(pos["line"], raw + base - 1);
+                    assert_eq!(
+                        diagnostic["data"]["stderr_sha256"],
+                        Observation::digest(&out.stderr)
+                    );
+                    assert!(
+                        r["events"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|e| e["kind"] == "return"
+                                && e["id"] == diagnostic["call"]
+                                && e["status"] == code)
+                    );
+                    if let Some(events) = first {
+                        assert_eq!(events, r["events"]);
+                    }
+                    first = Some(r["events"].clone());
+                }
+            }
+        }
+    }
+    #[test]
+    fn nested_lookup_and_recovery_do_not_rewrite_outer_position() {
+        let (out, r) = capture("bash -c 'missing_inner'; echo $?\n/blocked; echo $?", true);
+        assert_eq!(out.status, 0);
+        assert_eq!(out.stdout, b"127\n126\n");
+        let rows = r["observation"]["events"].as_array().unwrap();
+        let lines: Vec<_> = rows
+            .iter()
+            .filter(|e| e["kind"] == "diagnostic")
+            .map(|e| e["data"]["position"]["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [1, 3]);
+        assert_eq!(rows.iter().filter(|e| e["kind"] == "parse").count(), 2);
+        let (out, r) = capture("true || missing_skipped", true);
+        assert_eq!(out.status, 0);
+        assert!(
+            r["observation"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["kind"] != "diagnostic")
+        );
     }
 }

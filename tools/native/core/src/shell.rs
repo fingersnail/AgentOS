@@ -6,9 +6,45 @@ mod redirects;
 use redirects::{Redirect, Redirects};
 pub(crate) mod input;
 use expand::Expansion;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Position {
+    pub line: u32,
+    #[cfg(feature = "observation")]
+    raw_line: u32,
+    #[cfg(feature = "observation")]
+    byte: usize,
+}
+
+#[cfg(feature = "observation")]
+impl Position {
+    pub fn fields(self) -> serde_json::Value {
+        serde_json::json!({"line":self.line,"raw_line":self.raw_line,"byte":self.byte})
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Plain,
+    BashGroup,
+}
+impl Entry {
+    // The virtual opener consumes one logical line, no source bytes.
+    // Lexing, diagnostics and the observer share this origin.
+    fn first(self) -> u32 {
+        1 + u32::from(matches!(self, Self::BashGroup))
+    }
+    #[cfg(feature = "observation")]
+    fn source(self, src: &str, entry: &'static str) -> serde_json::Value {
+        serde_json::json!({
+            "entry":entry,"group":match self { Self::Plain => "plain", Self::BashGroup => "virtual" },
+            "first_line":self.first(), "offset":0, "bytes":src.len(),
+            "sha256":Observation::digest(src.as_bytes())
+        })
+    }
+}
 #[derive(PartialEq, Debug, Clone)]
 enum Token {
-    Word(String, u32),
+    Word(String, Position),
     Op(&'static str),
     Here(String, bool),
 }
@@ -17,6 +53,8 @@ use Token::*;
 /// A saved shell turn owns the parsed input, command budget and output.
 /// Suspending never replays side effects or borrows a worker's stack.
 pub struct Script {
+    #[cfg(feature = "observation")]
+    parsed: Option<serde_json::Value>,
     session: Session,
     tokens: Vec<Token>,
     cursor: Cursor,
@@ -217,23 +255,31 @@ impl Default for Cursor {
 }
 impl Script {
     pub fn new(session: Session, source: &str) -> Result<Self> {
-        Self::parse(session, source, 1)
+        Self::parse(session, source, Entry::Plain)
     }
     /// The worker supplies a whole stdin group to the native Bash frontend.
     /// Its opening brace occupies line one. Keep the caller's bytes intact
     /// and allow input commands to consume the terminal independently.
     pub fn bash_group(mut session: Session, source: &str) -> Result<Self> {
-        session.positional[0] = "/bin/bash".into();
-        Self::parse(session, source, 2)
+        session.set_bash_name();
+        Self::parse(session, source, Entry::BashGroup)
     }
-    fn parse(mut session: Session, source: &str, first: u32) -> Result<Self> {
+    fn parse(mut session: Session, source: &str, entry: Entry) -> Result<Self> {
         if source.len() > MAX_BYTES || source.contains('\0') {
             return Err("invalid shell input".into());
         }
         session.exiting = false;
         Ok(Self {
             session,
-            tokens: lex(source, first)?,
+            tokens: lex(source, entry.first())?,
+            #[cfg(feature = "observation")]
+            parsed: Some(entry.source(
+                source,
+                match entry {
+                    Entry::Plain => "Script::new",
+                    Entry::BashGroup => "Script::bash_group",
+                },
+            )),
             cursor: Cursor::default(),
             fuel: 4096,
             combined: false,
@@ -287,6 +333,12 @@ impl Script {
     }
 
     fn poll(&mut self, fs: &mut dyn Workspace) -> core::ops::ControlFlow<Output, u64> {
+        #[cfg(feature = "observation")]
+        if let Some(source) = self.parsed.take()
+            && let Some(log) = fs.observation()
+        {
+            log.record("parse", source);
+        }
         // A final sleep can be interrupted even when no tokens remain.
         // Child waits finish after reap; their redirected output is still live.
         if self.cursor.index != 0 || self.cursor.waiting.is_some() {
@@ -432,20 +484,27 @@ fn documents<'a>(mut rest: &'a str, tokens: &mut [Token]) -> Result<&'a str> {
     }
     Ok(rest)
 }
-fn lex(src: &str, mut physical: u32) -> Result<Vec<Token>> {
+fn lex(src: &str, first: u32) -> Result<Vec<Token>> {
+    let mut physical = 1;
     let mut rest = src;
     let mut quote = None;
     let mut word = String::new();
     let mut tokens = vec![];
     let mut line = 0;
-    let mut start = physical;
+    let mut start = Position::default();
     while !rest.is_empty() {
         if tokens.len() > 4096 {
             return Err("too many tokens".into());
         }
         let ch = rest.chars().next().unwrap();
         if word.is_empty() {
-            start = physical;
+            start = Position {
+                line: physical + (first - 1),
+                #[cfg(feature = "observation")]
+                raw_line: physical,
+                #[cfg(feature = "observation")]
+                byte: src.len() - rest.len(),
+            };
         }
         physical += u32::from(ch == '\n');
         if ch == '\\' && quote != Some('\'') {
@@ -606,7 +665,7 @@ impl Context<'_> {
         let mut args = vec![];
         let mut expansion = Expansion::default();
         let mut assignments = vec![];
-        let mut source_line = 0;
+        let mut position = Position::default();
         let mut io = Redirects::default();
         let mut redirects = Vec::new();
         let mut it = t.iter();
@@ -636,8 +695,8 @@ impl Context<'_> {
                     {
                         return Err("argument limit".into());
                     }
-                    if source_line == 0 && args.is_empty() && !values.is_empty() {
-                        source_line = *line;
+                    if position.line == 0 && args.is_empty() && !values.is_empty() {
+                        position = *line;
                     }
                     args.extend(values)
                 }
@@ -709,14 +768,14 @@ impl Context<'_> {
         // to the same destination. In particular, a pipe takes stdout alone.
         let combined = self.combined;
         self.combined = io.combined(combined, piped);
-        let old_line = core::mem::replace(&mut self.session.line, source_line);
+        let saved_position = core::mem::replace(&mut self.session.position, position);
         let mut redirected = io.input.take().map(|bytes| Input::new(Cow::Owned(bytes)));
         let output = self.run(
             &args,
             redirected.as_mut().unwrap_or(stdin),
             io.destination(),
         );
-        self.session.line = old_line;
+        self.session.position = saved_position;
         self.combined = combined;
         self.session.restore_env(saved);
         if let Some(Delay::Child(pid, _)) = self.delay
@@ -728,7 +787,19 @@ impl Context<'_> {
         io.finish(self, output, expansion, piped)
     }
     pub(super) fn script(&mut self, src: &str, stdin: &mut Input<'_>) -> Result<Output> {
-        self.block(&lex(src, 1)?, stdin)
+        let tokens = lex(src, Entry::Plain.first())?;
+        #[cfg(feature = "observation")]
+        let observer = self.fs.observation();
+        #[cfg(feature = "observation")]
+        if let Some(log) = &observer {
+            log.record("parse", Entry::Plain.source(src, "Context::script"));
+        }
+        let result = self.block(&tokens, stdin);
+        #[cfg(feature = "observation")]
+        if let Some(log) = observer {
+            log.record("leave-source", serde_json::Value::Null);
+        }
+        result
     }
     // Loop bodies reuse the parsed tokens and share the same fuel and output
     // limits as their parent. An empty body must consume fuel too.
@@ -951,6 +1022,8 @@ impl Context<'_> {
                         _ => "bash",
                     };
                     let child = Script {
+                        #[cfg(feature = "observation")]
+                        parsed: None,
                         session: self.session.clone(),
                         tokens: tokens[i..i + len].to_vec(),
                         cursor: Cursor::default(),

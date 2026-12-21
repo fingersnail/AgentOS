@@ -124,16 +124,16 @@ impl Context<'_> {
                     out.extend(format!("{root}:\n").bytes());
                 }
                 if long {
-                    let blocks: u128 = entries
-                        .iter()
-                        .map(|(_, _, s)| {
-                            if s.dir {
-                                8
-                            } else {
-                                (s.len as u128).div_ceil(512)
-                            }
-                        })
-                        .sum();
+                    let blocks: u128 = entries.iter().map(|(_, _, s)| s.blocks()).sum();
+                    #[cfg(feature = "observation")]
+                    if let Some(log) = self.fs.observation() {
+                        log.record(
+                            "total",
+                            serde_json::json!({"operand":root,"entries":entries.len(),
+                            "blocks":blocks as u64,"block_bytes":512,"unit_bytes":1024,
+                            "total":blocks.div_ceil(2) as u64}),
+                        );
+                    }
                     out.extend(format!("total {}\n", blocks.div_ceil(2)).bytes());
                 }
             }
@@ -178,9 +178,24 @@ impl Context<'_> {
                     }
                     // As in the guest stat interface, a private directory has
                     // one 4096-byte block and the guest account owns the view.
-                    let size = if st.dir { 4096 } else { st.len };
-                    let time = clock::listing(self.fs.modified(&path)?, now)?;
-                    out.extend(format!("    1 agent    agent    {size:>9} {time} ").bytes());
+                    let size = st.size();
+                    let modified = self.fs.modified(&path)?;
+                    let time = clock::listing(modified, now)?;
+                    let links = Stat::LINKS;
+                    let owner = Stat::OWNER;
+                    #[cfg(feature = "observation")]
+                    if let Some(log) = self.fs.observation() {
+                        log.record(
+                            "listing",
+                            serde_json::json!({"name":name,"path":path,
+                            "modified":modified,"now":now,"display_time":time,"owner":owner,
+                            "group":owner,"links":links,"mode":st.mode,"size":size,
+                            "blocks":st.blocks() as u64,"directory":st.dir}),
+                        );
+                    }
+                    out.extend(
+                        format!("    {links} {owner}    {owner}    {size:>9} {time} ").bytes(),
+                    );
                 }
                 out.extend(name.bytes());
                 out.push(b'\n');

@@ -446,3 +446,39 @@ timer and the job deadline. A signal wakes the selected timer. Closing
 the group wakes every remaining child and discards its continuation.
 Nested commands that cannot suspend the script still use the carrier
 event and recheck the stop condition on wakeup.
+
+### Untimed workspace observations
+
+Build the harness with `model-harness/native-observation` and install a
+trusted dispatch observer. The private serial record gains an
+`observation` object (v1). Keep the original line, activity, command
+digest and dispatch tree together. Each event has a zero-based `seq`,
+a dispatch `call`, a `kind` and `data`. Shell work outside a command,
+including opening a redirection, belongs to its enclosing call.
+No observation is returned in a tool's output.
+
+`native_run` in `once` mode uses `Script::bash_group`. Its virtual opener
+advances the parser's first line without prepending any bytes. In this
+diagnostic build only, a trusted observer can also request `plain`
+for an independent `Script::new` run with the same shell name.
+`parse` binds the entry, first line, offset, length and SHA-256 of the
+input. Use `invoke` and `diagnostic` to locate the command word by byte
+offset, physical line and logical line in that source. Nested shell
+sources end at `leave-source`. Failure before the root parse leaves
+the observation incomplete.
+
+Check `resolve` and `traverse` alongside the actual `stat`, `enumerate`,
+`file` and `read` outcomes, including misses. Match aliases by the
+resolved path and backing object, offset and range when present.
+Listing sizes and links follow the native stat model. The effective
+owner class, caller and view digests, access decisions, umask and
+published modes describe the native view. They cannot establish the
+identity, inherited group or allocation of a different filesystem.
+Staging alone does not publish a file. Check publication or rollback.
+This stream covers the native workspace boundary. Calls inside an
+interpreter on its private values need separate evidence.
+
+Reject gaps, truncated or detached streams and mismatched counts.
+The workspace stream permits 1024 events and 128 KiB of encoded events
+per job. Check the enclosing dispatch and complete serial transport
+independently. Keep these builds out of timing measurements.

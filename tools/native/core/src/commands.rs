@@ -109,7 +109,7 @@ impl Context<'_> {
                 let Some(f) = self.fs.stat(&path)? else {
                     return Ok(false);
                 };
-                match flag.as_str() {
+                let passes = match flag.as_str() {
                     "-d" => f.dir,
                     "-f" => !f.dir,
                     "-e" => true,
@@ -118,7 +118,15 @@ impl Context<'_> {
                     "-w" => f.mode & 0o200 != 0,
                     "-r" => f.mode & 0o400 != 0,
                     _ => return Err("invalid file test".into()),
+                };
+                #[cfg(feature = "observation")]
+                if let Some(log) = self.fs.observation() {
+                    log.record(
+                        "predicate",
+                        serde_json::json!({"path":path,"test":flag,"passes":passes,"mode":f.mode}),
+                    );
                 }
+                passes
             }
             [a, op, b] => match op.as_str() {
                 "=" | "==" => a == b,
@@ -141,14 +149,35 @@ impl Context<'_> {
         })
     }
     fn launch_error(&self, status: i32, name: &str, reason: &str) -> Output {
-        let line = self.session.line;
-        if line == 0 {
-            return Output::error(status, format!("{name}: {reason}"));
+        let line = self.session.position.line;
+        let out = if line == 0 {
+            Output::error(status, format!("{name}: {reason}"))
+        } else {
+            let shell = &self.session.positional[0];
+            Output::error(status, format!("{shell}: line {line}: {name}: {reason}"))
+        };
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "diagnostic",
+                serde_json::json!({
+                    "position":self.session.position.fields(), "status":status, "reason":reason,
+                    "stderr_sha256":Observation::digest(&out.stderr),
+                }),
+            );
         }
-        let shell = &self.session.positional[0];
-        Output::error(status, format!("{shell}: line {line}: {name}: {reason}"))
+        out
     }
     fn file_target(&self, name: &str, mode: Open) -> Result<FileTarget> {
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "probe",
+                serde_json::json!({"operand":name,"lookup":match mode {
+                    Open::Execute=>"execute", Open::Read=>"read", Open::Search=>"path"
+                }}),
+            );
+        }
         let path = match self.checked_path(name) {
             Ok(path) => path,
             Err(PathError::Workspace(error)) => return Err(error),
@@ -157,7 +186,16 @@ impl Context<'_> {
             }
             Err(_) => return Ok(FileTarget::Missing),
         };
-        Ok(match self.fs.stat(&path)? {
+        let info = self.fs.stat(&path)?;
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "candidate",
+                serde_json::json!({"path":path,"mode":info.map(|st|st.mode),
+                "directory":info.map(|st|st.dir)}),
+            );
+        }
+        Ok(match info {
             None => FileTarget::Missing,
             Some(info) if info.dir => FileTarget::Directory,
             Some(info) if !matches!(mode, Open::Read) && info.mode & 0o100 == 0 => {
@@ -306,6 +344,19 @@ impl Context<'_> {
         let a = &argv[1..];
         let name = cmd.rsplit('/').next().unwrap();
         let (path, target) = self.lookup(cmd, true)?;
+        #[cfg(feature = "observation")]
+        if let Some(log) = self.fs.observation() {
+            log.record(
+                "lookup",
+                serde_json::json!({
+                    "selected":match &target {
+                        Target::Workspace(FileTarget::Missing)=>None,
+                        _=>Some(path.as_ref()),
+                    },
+                    "workspace":matches!(&target,Target::Workspace(_))
+                }),
+            );
+        }
         if let Some(log) = self.fs.dispatch_log() {
             match &target {
                 Target::Core => log.resolve(name, "core"),
