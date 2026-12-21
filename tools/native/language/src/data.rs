@@ -311,11 +311,10 @@ impl Frame {
         if self.rows.len() > 60 {
             return Err("NotImplementedError: truncated DataFrame display".into());
         }
-        let mut widths = self
-            .cols
-            .iter()
-            .map(|s| s.chars().count())
-            .collect::<Vec<_>>();
+        // Separate the inter-column space from padding inside a field.
+        // Numeric labels reserve a sign position. Text labels do not, even
+        // when wider than every value in the displayed slice.
+        let mut columns = vec![(0usize, true); self.cols.len()];
         let mut rendered = Vec::with_capacity(self.rows.len());
         let mut total = 0;
         for row in &self.rows {
@@ -329,22 +328,37 @@ impl Frame {
                 };
                 total += val.len();
                 limited(total, MAX)?;
-                widths[j] = widths[j].max(val.chars().count());
+                let (width, numeric) = &mut columns[j];
+                *numeric &= matches!(v, I(_) | F(_) | B(_));
+                let pad = match v {
+                    I(n) => *n >= 0,
+                    F(n) => !n.is_sign_negative(),
+                    Stamp(_) => false,
+                    _ => true,
+                };
+                *width = (*width).max(val.chars().count() + usize::from(pad));
                 cells.push(val);
             }
             rendered.push(cells)
         }
+        let widths = columns
+            .into_iter()
+            .zip(&self.cols)
+            .map(|((width, numeric), label)| {
+                width.max(label.chars().count() + usize::from(numeric))
+            })
+            .collect::<Vec<_>>();
         let index = (self.rows.len() - 1).to_string().len();
-        let line = widths.iter().sum::<usize>() + widths.len() * 2 + index + 1;
+        let line = widths.iter().sum::<usize>() + widths.len() + index + 1;
         limited(line.saturating_mul(self.rows.len() + 1), MAX)?;
         let mut text = " ".repeat(index);
         for (j, label) in self.cols.iter().enumerate() {
-            text.push_str(&format!("  {label:>width$}", width = widths[j]));
+            text.push_str(&format!(" {label:>width$}", width = widths[j]));
         }
         for (i, row) in rendered.iter().enumerate() {
             text.push_str(&format!("\n{i:<index$}"));
             for (j, value) in row.iter().enumerate() {
-                text.push_str(&format!("  {value:>width$}", width = widths[j]));
+                text.push_str(&format!(" {value:>width$}", width = widths[j]));
             }
         }
         limited(text.len(), MAX)?;

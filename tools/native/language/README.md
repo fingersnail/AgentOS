@@ -333,7 +333,13 @@ is safe Rust with no_std and alloc. No program stream is generated.
   to an ordinary open file in one session is rejected.
 * pathlib.Path, os and shutil operate on the supplied file view. Use
   explicit inputs for directory traversal. rglob supports * and simple
-  extension patterns. The package can create and remove directories, set
+  extension patterns. Files and fixed page snapshots accept only rwx
+  bits. Directories also accept setgid, which propagates to new directories
+  at creation, including install and bytecode directories. A command can
+  change a new directory's rwx bits while preserving setgid. Changing
+  setgid itself cannot be represented by the creation delta and fails
+  explicitly.
+  The package can create and remove directories, set
   permissions on new directories and writable files, read and write UTF-8
   or bytes and remove trees in child-first order. Recreating a removed
   directory in one request retains its original mode. A different mode or

@@ -21,7 +21,7 @@ pub use entry::*;
 pub use wagent_native_protocol::{
     Context, NativeFile, NativeRequest, NativeResponse, Pages, Snapshot, Timer,
 };
-use wagent_native_protocol::{WORKSPACE_BYTES, valid_mode, valid_path as valid};
+use wagent_native_protocol::{WORKSPACE_BYTES, valid_path as valid};
 mod array;
 mod binary;
 mod random;
@@ -64,6 +64,10 @@ type R<T> = Result<T, Exception>;
 // need a resident window of this size. Aggregate usage uses WORKSPACE_BYTES.
 const MAX: usize = 2 * 1024 * 1024;
 const ITEMS: usize = 65536;
+// The workspace exposes rwx and directory setgid. The on-disk directory
+// marker is private to the environment and never a command permission.
+const SETGID: u16 = 0o2000;
+const DIR_BITS: u16 = SETGID | 0o777;
 
 #[derive(Default)]
 struct Fs {
@@ -123,7 +127,7 @@ impl Fs {
         let mut total = self.input.len();
         limited(total, MAX)?;
         for (p, f) in r.files {
-            if !valid(&p) || p == "/" || self.dirs.contains_key(&p) || !valid_mode(f.mode) {
+            if !valid(&p) || p == "/" || self.dirs.contains_key(&p) || f.mode > 0o777 {
                 return Err("invalid file".into());
             }
             let b = f.data;
@@ -131,14 +135,18 @@ impl Fs {
             limited(total, MAX)?;
             self.files.insert(p, (f.mode, Arc::new(b)));
         }
-        if self.dirs.iter().any(|(p, m)| !valid(p) || !valid_mode(*m)) {
+        if self
+            .dirs
+            .iter()
+            .any(|(p, m)| !valid(p) || m & !DIR_BITS != 0)
+        {
             return Err("invalid directory".into());
         }
         self.dirs.entry(self.cwd.clone()).or_insert(0o755);
         self.dirs.entry("/".into()).or_insert(0o755);
         if let Some(s) = &self.snapshot
             && (!valid(&s.path)
-                || !valid_mode(s.mode)
+                || s.mode > 0o777
                 || self.dirs.contains_key(&s.path)
                 || self.files.contains_key(&s.path))
         {

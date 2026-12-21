@@ -155,6 +155,52 @@ fn snapshot(src: &Rc<Source>, mode: u16) -> Snapshot {
     }
 }
 #[test]
+fn workspace_modes_check_snapshot_before_any_page_operation() {
+    struct Unavailable;
+    impl Pages for Unavailable {
+        fn size(&self) -> u64 {
+            panic!("invalid snapshot reached size")
+        }
+        fn read_exact_at(&self, _: u64, _: &mut [u8]) -> Result<(), String> {
+            panic!("invalid snapshot reached read")
+        }
+    }
+    for mode in [0o1644, 0o2644, 0o4644] {
+        let ctx = Context {
+            snapshot: Some(Snapshot {
+                path: "/work/db".into(),
+                mode,
+                pages: Rc::new(Unavailable),
+            }),
+            ..Default::default()
+        };
+        let req = request(&["python3", "-c", "import sqlite3; sqlite3.connect('db')"]);
+        let reply = invoke_native(req, ctx.clone()).unwrap();
+        assert_eq!(reply.status, 1);
+        assert_eq!(reply.stderr, b"invalid snapshot\n");
+        assert!(reply.stdout.is_empty() && reply.writes.is_empty());
+        assert!(
+            matches!(Interpreter::new_native(request(&["python"]),ctx),Err(e) if e=="invalid snapshot")
+        );
+    }
+}
+#[test]
+fn workspace_modes_install_inherits_without_changing_regular_files() {
+    let mut req = request(&["python"]);
+    req.dirs.insert("/work".into(), 0o2775);
+    let mut fs = Fs::default();
+    fs.init(req).unwrap();
+    fs.install(
+        "/work/site",
+        BTreeMap::from([("demo/value.py".into(), b"x=1".to_vec())]),
+    )
+    .unwrap();
+    let reply = fs.finish(Ok(0), false);
+    assert_eq!(reply.mkdirs["/work/site"], 0o2755);
+    assert_eq!(reply.mkdirs["/work/site/demo"], 0o2755);
+    assert_eq!(reply.writes["/work/site/demo/value.py"].mode, 0o644);
+}
+#[test]
 fn fixed_pages_are_sparse_and_never_writable_even_with_write_bit() {
     let src = pages();
     let ctx = Context {
@@ -841,6 +887,19 @@ print(b.description[0][0])
     );
 }
 
+#[test]
+fn frame_preview_uses_displayed_rows_and_type_specific_padding() {
+    let r = ok(run(r#"import pandas as pd
+f=pd.DataFrame({'n':[-12,3,8],'label':['x','yo','pebbles']})
+print(f.head(2))
+print(f)
+print(pd.DataFrame({'key':['a','b'],'longflag':[True,False]}))
+"#));
+    assert_eq!(
+        String::from_utf8(r.stdout).unwrap(),
+        "    n label\n0 -12     x\n1   3    yo\n    n    label\n0 -12        x\n1   3       yo\n2   8  pebbles\n  key  longflag\n0   a      True\n1   b     False\n"
+    );
+}
 #[test]
 fn grouped_series_retains_order_and_calls_real_python_functions() {
     let r = ok(run(r#"import pandas as pd

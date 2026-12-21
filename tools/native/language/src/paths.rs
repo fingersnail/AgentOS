@@ -72,9 +72,11 @@ pub(super) fn attribute(p: &str, key: &str) -> R<Option<V>> {
 pub(super) fn joined(a: &V, b: &V) -> R<V> {
     join(a.filename()?, b.filename()?)
 }
-fn mode(v: &V) -> R<u16> {
+fn mode(v: &V, inherited: u16) -> R<u16> {
     let m = u16::try_from(v.int()?).map_err(|_| "ValueError: mode")?;
-    if m > 0o777 {
+    // A creation delta cannot express a subsequent change to setgid. In
+    // particular, the workspace would re-apply a parent's bit on publish.
+    if m & !0o777 != inherited {
         return Err("NotImplementedError: special permission bits".into());
     }
     Ok(m)
@@ -213,6 +215,17 @@ impl Fs {
         }
         self.unlink(p, true)
     }
+    // Called parent first, after checking the plan. Keep the session's view
+    // and the returned delta consistent with workspace creation.
+    pub(super) fn insert_dir(&mut self, dir: String, permissions: u16) {
+        let mode = permissions | (self.dirs[parent(&dir)] & SETGID);
+        self.dirs.insert(dir.clone(), mode);
+        if self.deleted_dirs.remove(&dir).is_some() {
+            self.removed.remove(&dir);
+        } else {
+            self.new_dirs.insert(dir, mode);
+        }
+    }
     pub(super) fn make_dirs(&mut self, p: &str, mode: u16, recursive: bool, ok: bool) -> R<()> {
         let mut d = p;
         let mut stack = vec![];
@@ -220,20 +233,7 @@ impl Fs {
             if self.is_file(d) {
                 return Err("FileExistsError".into());
             }
-            if self.removed.contains(d) {
-                // The workspace accepts only a final delta. Recreating the same
-                // directory with the same permissions cancels its removal.
-                // A file-to-directory change or a different mode cannot be
-                // represented by this protocol.
-                let requested = if d == p { mode & 0o755 } else { 0o755 };
-                if self.deleted_dirs.get(d) != Some(&requested) {
-                    return Err(
-                        "NotImplementedError: change of workspace entry type or directory mode"
-                            .into(),
-                    );
-                }
-            }
-            stack.push(d);
+            stack.push((d, if d == p { mode & 0o755 } else { 0o755 }));
             d = parent(d)
         }
         if stack.is_empty() && !ok {
@@ -242,18 +242,24 @@ impl Fs {
         if stack.len() > 1 && !recursive {
             return Err("FileNotFoundError".into());
         }
-        for dir in stack.into_iter().rev() {
+        // Every missing ancestor inherits the same bit. Recreating a removed
+        // directory can only cancel its removal if the effective mode matches.
+        let inherited = self.dirs[d] & SETGID;
+        for &(dir, permissions) in &stack {
+            if self.removed.contains(dir)
+                && self.deleted_dirs.get(dir) != Some(&(permissions | inherited))
+            {
+                return Err(
+                    "NotImplementedError: change of workspace entry type or directory mode".into(),
+                );
+            }
+        }
+        for (dir, permissions) in stack.into_iter().rev() {
             if self.dirs[parent(dir)] & 0o300 != 0o300 {
                 return Err("PermissionError".into());
             }
             limited(self.dirs.len() + 1, 4096)?;
-            let m = if dir == p { mode & 0o755 } else { 0o755 };
-            self.dirs.insert(dir.into(), m);
-            if self.deleted_dirs.remove(dir).is_some() {
-                self.removed.remove(dir);
-            } else {
-                self.new_dirs.insert(dir.into(), m);
-            }
+            self.insert_dir(dir.into(), permissions);
         }
         Ok(())
     }
@@ -311,7 +317,8 @@ impl Vm<'_> {
                 if self.fs.pinned(&p) {
                     return Err("PermissionError: immutable snapshot".into());
                 }
-                let m = mode(&a[1])?;
+                let inherited = self.fs.dirs.get(&p).copied().unwrap_or(0) & SETGID;
+                let m = mode(&a[1], inherited)?;
                 self.fs.restore(&p)?;
                 if let Some(f) = self.fs.files.get_mut(&p) {
                     if f.0 & 0o200 == 0 && !self.fs.created.contains(&p) {
@@ -341,7 +348,7 @@ impl Vm<'_> {
                 };
                 let m = positional(1, "mode", &mut kw)
                     .as_ref()
-                    .map(mode)
+                    .map(|v| mode(v, 0))
                     .transpose()?
                     .unwrap_or(0o777);
                 let parents = if n == "mkdir" {

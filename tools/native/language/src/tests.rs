@@ -79,6 +79,83 @@ fn permissions_and_limits() {
     }
 }
 #[test]
+fn workspace_modes_check_entry_type_before_running_code() {
+    for (file, dir, diagnostic) in [
+        (0o1644, 0o755, "invalid file"),
+        (0o2644, 0o755, "invalid file"),
+        (0o4644, 0o755, "invalid file"),
+        (0o644, 0o1775, "invalid directory"),
+        (0o644, 0o3775, "invalid directory"),
+        (0o644, 0o4775, "invalid directory"),
+    ] {
+        let mut r = request(&[
+            "python",
+            "-c",
+            "print(open('in').read()); open('out','w').close()",
+        ]);
+        r["dirs"] = json!({"/app":dir});
+        r["files"] = json!({"/app/in":{"mode":file,"data_b64":"YQ=="}});
+        let reply = wire(r);
+        assert_eq!(reply["status"], 1, "{file:o}/{dir:o} {reply}");
+        assert_eq!(stream(&reply, "stderr_b64").trim(), diagnostic);
+        assert_eq!(reply["stdout_b64"], "");
+        assert_eq!(reply["writes"], json!({}));
+        assert_eq!(reply["mkdirs"], json!({}));
+        assert_eq!(reply["removes"], json!([]));
+    }
+}
+#[test]
+fn workspace_modes_inherit_only_on_new_directories() {
+    let mut r = request(&[
+        "python",
+        "-c",
+        "import os\nos.makedirs('pkg/sub',0o700)\nopen('pkg/sub/data','w').close()\nos.mkdir('existing/leaf')",
+    ]);
+    r["dirs"] = json!({"/app":0o2775, "/app/existing":0o755});
+    let reply = wire(r.clone());
+    assert_eq!(reply["status"], 0, "{reply}");
+    assert_eq!(
+        reply["mkdirs"],
+        json!({"/app/pkg":0o2755, "/app/pkg/sub":0o2700, "/app/existing/leaf":0o755})
+    );
+    assert_eq!(reply["writes"]["/app/pkg/sub/data"]["mode"], 0o644);
+    for parent in [0o2577, 0o2677] {
+        r["dirs"]["/app"] = parent.into();
+        let reply = wire(r.clone());
+        assert!(stream(&reply, "stderr_b64").starts_with("PermissionError"));
+        assert_eq!(reply["writes"], json!({}));
+        assert_eq!(reply["mkdirs"], json!({}));
+    }
+}
+#[test]
+fn workspace_modes_reject_unrepresentable_chmod() {
+    let mut r = request(&[
+        "python",
+        "-c",
+        "import os\nos.mkdir('tmp')\nos.chmod('tmp',0o2750)\nos.chmod('tmp',0o700)",
+    ]);
+    r["dirs"] = json!({"/app":0o2775});
+    let reply = wire(r);
+    assert_eq!(reply["status"], 1);
+    assert!(stream(&reply, "stderr_b64").starts_with("NotImplementedError"));
+    assert_eq!(reply["mkdirs"], json!({"/app/tmp":0o2750}));
+}
+#[test]
+fn workspace_modes_recreate_with_effective_permissions() {
+    let mut r = request(&[
+        "python3",
+        "-c",
+        "import os\nos.rmdir('old/sub')\nos.rmdir('old')\nos.makedirs('old/sub',0o750)",
+    ]);
+    r["dirs"] = json!({"/app":0o2775, "/app/old":0o2755, "/app/old/sub":0o2750});
+    let reply = wire(r.clone());
+    assert_eq!(reply["status"], 0, "{reply}");
+    assert_eq!(reply["removes"], json!([]));
+    assert_eq!(reply["mkdirs"], json!({}));
+    r["dirs"]["/app/old/sub"] = 0o750.into();
+    assert!(stream(&wire(r), "stderr_b64").starts_with("NotImplementedError"));
+}
+#[test]
 fn cooperative_cancel() {
     let r = request(&["python3", "-c", "print('go')\nwhile True:\n pass"]);
     let ticks = core::cell::Cell::new(0);

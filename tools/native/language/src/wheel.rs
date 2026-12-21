@@ -249,8 +249,7 @@ impl Fs {
             writes.insert(path, data);
         }
         for d in dirs {
-            self.dirs.insert(d.clone(), 0o755);
-            self.new_dirs.insert(d, 0o755);
+            self.insert_dir(d, 0o755);
         }
         for (path, bytes) in writes {
             self.files.insert(path.clone(), (0o644, Arc::new(bytes)));
