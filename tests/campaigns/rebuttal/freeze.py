@@ -17,7 +17,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def freeze(destination, *, native_tools=False):
+def freeze(destination, *, native_tools=False, with_observation=False):
     if socket.gethostname().split(".")[0] != "gpusrv62":
         raise ValueError("freeze requires the gpusrv62 build worker")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -35,7 +35,13 @@ def freeze(destination, *, native_tools=False):
     # Direct launchers can still export a target in an old control directory.
     # Publish both images outside this per-freeze build before releasing it.
     with TemporaryDirectory(prefix="freeze-", dir=parent()) as work:
-        build_images(destination, commit, build_env(Path(work)), native_tools=native_tools)
+        if with_observation:
+            if not native_tools:
+                raise ValueError("observation requires a native build")
+            from paired_images import build
+            build(destination, commit, build_env(Path(work)))
+        else:
+            build_images(destination, commit, build_env(Path(work)), native_tools=native_tools)
 
 
 def build_commands(native_tools):
@@ -90,6 +96,9 @@ def verify(record):
 def identify(stock, probe, manifest, *, native_tools=False):
     record = json.loads(manifest.read_bytes())
     identity = verify(record)
+    if any(k.startswith("observation_") or k == "pair_sha256" for k in record):
+        from paired_images import validate
+        validate(record, identity["kernel_commit"])
     if ("execution" in identity) != native_tools:
         raise ValueError("kernel execution mode does not match campaign")
     if native_tools or "stock_command" in record or "probe_command" in record:
@@ -122,5 +131,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--native-tools", action="store_true")
+    p.add_argument("--with-observation", action="store_true")
     args = p.parse_args()
-    freeze(args.out, native_tools=args.native_tools)
+    freeze(args.out, native_tools=args.native_tools, with_observation=args.with_observation)
