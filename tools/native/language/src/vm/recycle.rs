@@ -89,8 +89,21 @@ impl Mark {
             self.value(v);
         }
     }
-    fn edges(&mut self, object: &Object) {
+    fn iterator(&mut self, values: &tasks::Values) {
         use tasks::Values;
+        match values {
+            Values::Observed(_, inner) => self.iterator(inner),
+            Values::Snapshot(items) => self.values(items.as_slice()),
+            Values::RangeIter(i)
+            | Values::Sequence(i, _)
+            | Values::Until(i)
+            | Values::Suspended(i)
+            | Values::Enumerate(i)
+            | Values::Iter(i) => self.id(*i),
+            Values::Span(..) => {}
+        }
+    }
+    fn edges(&mut self, object: &Object) {
         match object {
             Seq(_, items) | Groups(items) | Iter(items, _) => self.values(items),
             Deque(items) => self.values(items),
@@ -112,16 +125,7 @@ impl Mark {
                 self.value(&pair.0);
                 self.value(&pair.1);
             }
-            Enumerate(Some(values), _) => match values {
-                Values::Snapshot(items) => self.values(items.as_slice()),
-                Values::RangeIter(i)
-                | Values::Sequence(i, _)
-                | Values::Until(i)
-                | Values::Suspended(i)
-                | Values::Enumerate(i)
-                | Values::Iter(i) => self.id(*i),
-                Values::Span(..) => {}
-            },
+            Enumerate(Some(values), _) => self.iterator(values),
             // All scopes are roots, including function and class scopes.
             Class(..)
             | File { .. }

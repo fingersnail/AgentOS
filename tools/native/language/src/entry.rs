@@ -310,21 +310,24 @@ impl<'a> Vm<'a> {
 
 // Decide ownership before touching a wire payload. Native children already
 // own their bytes, so their path has no wire round trip.
+fn selected(argv: &[String]) -> Option<R<Command<'_>>> {
+    if argv.is_empty() || argv.len() > 1024 {
+        return (argv.is_empty() || owns(&argv[0])).then(|| Err("invalid v1 request".into()));
+    }
+    command(argv).map(Ok)
+}
 fn dispatch(
     argv: Vec<String>,
     request: impl FnOnce() -> R<NativeRequest>,
     ctx: Context<'_>,
     native: bool,
 ) -> Option<NativeResponse> {
-    if argv.is_empty() {
-        return Some(failure("invalid v1 request".into()));
-    }
-    if argv.len() > 1024 {
-        return owns(&argv[0]).then(|| failure("invalid v1 request".into()));
-    }
-    let cmd = command(&argv)?;
+    let cmd = match selected(&argv)? {
+        Ok(c) => c,
+        Err(err) => return Some(failure(err)),
+    };
     Some(match request() {
-        Ok(workspace) => cmd.execute(workspace, ctx, native),
+        Ok(workspace) => cmd.execute(workspace, ctx, native, None),
         Err(error) => failure(error),
     })
 }
@@ -334,16 +337,43 @@ impl Command<'_> {
     /// only data and capabilities. Never substitute another argv after
     /// discovery or reinterpret a script argument as a new switch.
     pub fn invoke(self, workspace: NativeRequest, ctx: Context<'_>) -> NativeResponse {
-        self.execute(workspace, ctx, true)
+        self.execute(workspace, ctx, true, None)
     }
-    fn execute(self, workspace: NativeRequest, ctx: Context<'_>, native: bool) -> NativeResponse {
-        if !workspace.argv.is_empty() {
-            return failure("unexpected argv after command selection".into());
-        }
-        let mut vm = match Vm::start(workspace, ctx) {
-            Ok(vm) => vm,
-            Err(error) => return failure(error),
+    /// Diagnostic execution only. The trusted caller binds this stream to the
+    /// activity, resolved command and kernel. Each frame includes its LF.
+    /// Require a valid final seal even if the command succeeds.
+    pub fn invoke_with_audit(
+        self,
+        workspace: NativeRequest,
+        ctx: Context<'_>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> NativeResponse {
+        let audit = vm::observe::Audit::begin(emit, ctx.pid, &workspace);
+        self.execute(workspace, ctx, true, Some(audit))
+    }
+    fn execute<'a>(
+        self,
+        workspace: NativeRequest,
+        ctx: Context<'a>,
+        native: bool,
+        audit: Option<vm::observe::Observer<'a>>,
+    ) -> NativeResponse {
+        let start = if workspace.argv.is_empty() {
+            Vm::start(workspace, ctx)
+        } else {
+            Err("unexpected argv after command selection".into())
         };
+        let mut vm = match start {
+            Ok(vm) => vm,
+            Err(err) => {
+                let response = failure(err);
+                if let Some(audit) = audit {
+                    audit.borrow_mut().end(&response, None)
+                }
+                return response;
+            }
+        };
+        vm.audit = audit;
         if native {
             vm.schedule();
         }
@@ -358,7 +388,14 @@ impl Command<'_> {
         {
             result = Err(err)
         }
-        vm.complete(result, false).0
+        if let Err(error) = &result {
+            vm.observed_exit(error);
+        }
+        let response = vm.complete(result, false).0;
+        if let Some(audit) = vm.audit.take() {
+            audit.borrow_mut().end(&response, Some(vm.left))
+        }
+        response
     }
 }
 
@@ -368,6 +405,26 @@ fn failure(err: Exception) -> NativeResponse {
 
 pub fn invoke_native(mut req: NativeRequest, ctx: Context<'_>) -> Option<NativeResponse> {
     dispatch(core::mem::take(&mut req.argv), || Ok(req), ctx, true)
+}
+/// Same selection rules as invoke_native. No VM is started for unknown
+/// commands. A caller must reject a missing stream on a selected invocation.
+pub fn invoke_native_with_audit(
+    mut req: NativeRequest,
+    ctx: Context<'_>,
+    emit: &mut dyn FnMut(&[u8]) -> bool,
+) -> Option<NativeResponse> {
+    let argv = core::mem::take(&mut req.argv);
+    let cmd = match selected(&argv)? {
+        Ok(c) => c,
+        Err(err) => {
+            let r = failure(err);
+            vm::observe::Audit::begin(emit, ctx.pid, &req)
+                .borrow_mut()
+                .end(&r, None);
+            return Some(r);
+        }
+    };
+    Some(cmd.invoke_with_audit(req, ctx, emit))
 }
 pub fn invoke(request: &[u8]) -> Option<Vec<u8>> {
     invoke_with_cancel(request, &|| false)

@@ -26,7 +26,7 @@ enum Reduction {
     Axis(Vec<V>),
 }
 impl Tensor {
-    fn shape(&self) -> R<Vec<usize>> {
+    pub(crate) fn shape(&self) -> R<Vec<usize>> {
         Ok(match self {
             Pixels(p) if p.mode == "L" => vec![p.height, p.width],
             Pixels(p) => vec![p.height, p.width, p.mode.len()],

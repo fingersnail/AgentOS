@@ -4,6 +4,13 @@ use V::*;
 use core::cmp::Ordering;
 // Module lookup must fail at import/attribute access, including probes
 // which check for an optional dependency without ever calling it.
+pub(crate) fn native_release(module: &str) -> Option<&'static str> {
+    match module {
+        "duckdb" => Some("native-subset-graphitesql"),
+        "jsonschema" | "rdflib" | "cvxpy" | "pandas" | "pyarrow" | "numpy" => Some("native-subset"),
+        _ => None,
+    }
+}
 fn exported(module: &str, name: &str) -> bool {
     let names = match module {
         "base64" => "b64encode b64decode",
@@ -583,7 +590,10 @@ impl Vm<'_> {
                 Grid(g) => return g.items(),
 
                 Seq(_, a) => return Ok(a.clone()),
-                Set(v) => return Ok(v.entries.clone()),
+                Set(set) => {
+                    self.unpack_set(v);
+                    return Ok(set.entries.clone());
+                }
                 Deque(a) => return Ok(a.iter().cloned().collect()),
                 Map(a) => return Ok(a.iter().map(|(k, _)| k.clone()).collect()),
                 _ => {}
@@ -1101,6 +1111,11 @@ impl Vm<'_> {
             "_wagent_pandas" => "pandas",
             _ => m,
         };
+        if name == "__version__"
+            && let Some(version) = native_release(m)
+        {
+            return Ok(Some(V::text(version)));
+        }
         let n = format!("{m}.{name}");
         Ok(Some(match n.as_str() {
             "datetime.UTC" => Builtin("datetime.timezone.utc".into()),
@@ -1113,13 +1128,7 @@ impl Vm<'_> {
             "sqlite3.sqlite_version" => V::text(database::SQLITE_VERSION),
             "PIL.Image" | "numpy.linalg" | "pyarrow.parquet" | "collections.abc"
             | "concurrent.futures" => Module(n),
-            "duckdb.__version__" => V::text("native-subset-graphitesql"),
-            "jsonschema.__version__"
-            | "rdflib.__version__"
-            | "cvxpy.__version__"
-            | "pandas.__version__"
-            | "pyarrow.__version__"
-            | "numpy.__version__" => V::text("native-subset"),
+
             "numpy.inf" => F(f64::INFINITY),
             "numpy.float64" | "numpy.ndarray" => Builtin(n),
             "math.pi" => F(core::f64::consts::PI),
@@ -1141,6 +1150,15 @@ impl Vm<'_> {
         }))
     }
     pub fn getattr(&mut self, v: V, name: &str) -> R<V> {
+        if self.audit.is_none() {
+            return self.attribute(v, name);
+        }
+        let target = self.typed(&v);
+        let result = self.attribute(v, name);
+        self.observed_attr(target, name, &result);
+        result
+    }
+    fn attribute(&mut self, v: V, name: &str) -> R<V> {
         if name == "code"
             && let Exc(Exception::SystemExit(code)) = &v
         {
@@ -1641,7 +1659,8 @@ impl Vm<'_> {
                         } else {
                             vec![x()?.clone()]
                         };
-                        limited(s.len() + vals.len(), ITEMS)?;
+                        let start = s.len();
+                        limited(start + vals.len(), ITEMS)?;
                         self.charge(64 * vals.len())?;
                         if let Seq(k, b) = &mut self.arena[*i] {
                             match (*k, n) {
@@ -1649,6 +1668,7 @@ impl Vm<'_> {
                                 _ => return Err("AttributeError: immutable sequence".into()),
                             }
                         }
+                        self.extended(*i, start);
                         return Ok(Nil);
                     }
                     "pop" | "remove" | "index" => {

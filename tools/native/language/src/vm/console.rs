@@ -67,7 +67,7 @@ impl Vm<'_> {
             scan_left = scan_left
                 .checked_sub(cell.len())
                 .ok_or("MemoryError: console input limit")?;
-            let result = match syntax::interactive(&cell, last.is_none(), &mut suite) {
+            let result = match self.interactive_at(&cell, last.is_none(), &mut suite) {
                 Ok(None) => continue,
                 Ok(Some(body)) => self.run_top(&body),
                 Err(e) => Err(e),

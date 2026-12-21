@@ -139,6 +139,11 @@ impl Vm<'_> {
         }
         let mut machine = Machine::default();
         let linked = machine.lower(self, body)?;
+        // The interpreter cannot claim full source-level visibility into
+        // register code. Keep the actual fast path and reject partial traces.
+        if linked.is_ok() {
+            self.audit_gap("compact")
+        }
         Some(linked.and_then(|_| machine.execute(self, terminal)))
     }
 }

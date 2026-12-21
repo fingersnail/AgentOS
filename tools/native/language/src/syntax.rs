@@ -93,14 +93,23 @@ pub enum Stmt {
 fn atom(x: &str) -> Ex {
     Rc::new(E::Atom(x.into()))
 }
+/// Optional, invocation-local map from live parser nodes to source
+/// coordinates. Nothing is written to bytecode or retained by normal VMs.
+#[derive(Default)]
+pub(crate) struct Sites {
+    pub locations: BTreeMap<usize, [u32; 3]>,
+    pub source: u32,
+    pub full: bool,
+}
 struct Tokens {
+    positions: Vec<[u32; 2]>,
     t: Vec<String>,
     // Index of logical newline token, start and end in normalized source.
     lines: Vec<(usize, usize, usize)>,
     source: Option<Rc<str>>,
 }
 fn lex(s: &str, file: bool) -> R<Tokens> {
-    scan(s, false, file)?.ok_or_else(|| "SyntaxError: incomplete input".into())
+    scan(s, false, file, false)?.ok_or_else(|| "SyntaxError: incomplete input".into())
 }
 // Preserve byte offsets into the normalized source. LF-only scripts can
 // be tokenized directly from the supplied workspace bytes.
@@ -117,7 +126,9 @@ pub(super) fn lines(s: &str) -> alloc::borrow::Cow<'_, str> {
     }
     alloc::borrow::Cow::Owned(text)
 }
-fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
+fn scan(s: &str, partial: bool, file: bool, observed: bool) -> R<Option<Tokens>> {
+    let mut positions = Vec::new();
+    let (mut line, mut first_byte, mut consumed) = (1, 0, 0);
     let mut lines = Vec::new();
     let mut first = 0;
     let mut has_declarations = false;
@@ -253,6 +264,17 @@ fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
             }
         }
         new = false;
+        if observed {
+            for (at, &x) in b[consumed..start].iter().enumerate() {
+                if x == b'\n' {
+                    line += 1;
+                    first_byte = consumed + at + 1;
+                }
+            }
+            consumed = start;
+            positions.resize(t.len(), [0, 0]);
+            positions.push([line, (start - first_byte) as u32]);
+        }
         let token = &s[start..i];
         has_declarations |= token == "def";
         t.push(token.into());
@@ -273,6 +295,7 @@ fn scan(s: &str, partial: bool, file: bool) -> R<Option<Tokens>> {
         t.push("<dedent>".into())
     }
     Ok(Some(Tokens {
+        positions,
         t,
         lines,
         // Only declarations retain source for inspect.getsource.
@@ -331,7 +354,9 @@ fn unquote(token: &str, raw: bool) -> R<String> {
     }
     Ok(out)
 }
-struct P {
+struct P<'a> {
+    sites: Option<&'a mut Sites>,
+    positions: Vec<[u32; 2]>,
     generator: Option<bool>,
     deferred: bool,
     t: Vec<String>,
@@ -341,14 +366,23 @@ struct P {
     depth: usize,
 }
 pub fn parse(s: &str) -> R<Block> {
-    parse_tokens(lex(s, false)?)
+    parse_tokens(lex(s, false)?, None)
 }
 pub(super) fn parse_file(s: &str) -> R<Block> {
-    parse_tokens(lex(s, true)?)
+    parse_tokens(lex(s, true)?, None)
 }
 
-pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Block>> {
-    let Some(tokens) = scan(s, !eof, false)? else {
+pub(super) fn located(s: &str, file: bool, sites: &mut Sites) -> R<Block> {
+    let tokens = scan(s, false, file, true)?.ok_or("SyntaxError: incomplete input")?;
+    parse_tokens(tokens, Some(sites))
+}
+pub(super) fn interactive(
+    s: &str,
+    eof: bool,
+    suite: &mut bool,
+    sites: Option<&mut Sites>,
+) -> R<Option<Block>> {
+    let Some(tokens) = scan(s, !eof, false, sites.is_some())? else {
         return Ok(None);
     };
     // An empty physical line terminates an interactive compound statement.
@@ -363,7 +397,7 @@ pub(super) fn interactive(s: &str, eof: bool, suite: &mut bool) -> R<Option<Bloc
         *suite = true;
         return Ok(None);
     }
-    parse_tokens(tokens).map(Some)
+    parse_tokens(tokens, sites).map(Some)
 }
 
 // Validate source before it can produce any side effect. An externally
@@ -435,8 +469,18 @@ pub(super) fn control(body: &Block, function: bool, in_loop: bool) -> R<()> {
     }
     Ok(())
 }
-fn parse_tokens(Tokens { t, lines, source }: Tokens) -> R<Block> {
+fn parse_tokens(
+    Tokens {
+        t,
+        lines,
+        source,
+        positions,
+    }: Tokens,
+    sites: Option<&mut Sites>,
+) -> R<Block> {
     let block = P {
+        sites,
+        positions,
         generator: None,
         deferred: false,
         lines,
@@ -449,7 +493,32 @@ fn parse_tokens(Tokens { t, lines, source }: Tokens) -> R<Block> {
     control(&block, false, false)?;
     Ok(block)
 }
-impl P {
+impl P<'_> {
+    fn mark<T>(&mut self, x: &T, start: usize) {
+        let Some(sites) = &mut self.sites else { return };
+        let Some(&[line, col]) = self.positions.get(start) else {
+            sites.full = true;
+            return;
+        };
+        if sites.locations.len() >= 32768 {
+            sites.full = true;
+            return;
+        }
+        sites
+            .locations
+            .insert(core::ptr::from_ref(x).addr(), [sites.source, line, col]);
+    }
+    fn finish_block(&mut self, out: Vec<Stmt>, heads: Vec<(usize, usize)>) -> Block {
+        let body: Block = out.into();
+        if self.sites.is_some() {
+            for (start, head) in heads {
+                if let Some(st) = body.get(start) {
+                    self.mark(st, head)
+                }
+            }
+        }
+        body
+    }
     fn at(&self, n: usize) -> &str {
         self.t.get(self.i + n).map_or("", String::as_str)
     }
@@ -513,9 +582,24 @@ impl P {
     fn expr(&mut self, min: u8) -> R<Ex> {
         self.depth += 1;
         limited(self.depth, 44)?;
+        let head = self.i;
         let mut a = self.primary()?;
         let mut chain = 0;
         loop {
+            if self.sites.is_some()
+                && matches!(
+                    &*a,
+                    E::Call(..)
+                        | E::Dot(..)
+                        | E::Index(..)
+                        | E::Collect(..)
+                        | E::Comp(..)
+                        | E::Binary(..)
+                        | E::Choice(..)
+                )
+            {
+                self.mark(a.as_ref(), head);
+            }
             chain += 1;
             limited(chain, 50)?;
             if self.take(".") {
@@ -697,12 +781,19 @@ impl P {
                 } else {
                     (x, self.next()?)
                 };
+                let origin = self.positions.get(self.i - 1).copied();
                 let mut text = unquote(&raw, pre.contains(['r', 'R']))?;
                 while quoted(self.cur()) {
                     text += &unquote(&self.next()?, false)?
                 }
                 if pre.contains(['f', 'F']) {
-                    self.format(&text)?
+                    let origin = origin.and_then(|[line, col]| {
+                        let quotes = raw.len().checked_sub(text.len())? / 2;
+                        (matches!(quotes, 1 | 3)
+                            && raw.get(quotes..raw.len() - quotes) == Some(text.as_str()))
+                        .then_some([line, col + quotes as u32])
+                    });
+                    self.format(&text, origin)?
                 } else if pre == "b" {
                     E::Bytes(
                         text.chars()
@@ -719,12 +810,12 @@ impl P {
             _ => return Err(format!("SyntaxError: invalid syntax at token {}", self.i).into()),
         }))
     }
-    fn format(&self, s: &str) -> R<E> {
+    fn format(&mut self, s: &str, origin: Option<[u32; 2]>) -> R<E> {
         let mut pieces = vec![];
-        let mut it = s.chars().peekable();
+        let mut it = s.char_indices().peekable();
         let mut lit = String::new();
-        while let Some(c) = it.next() {
-            if matches!(c, '{' | '}') && it.peek() == Some(&c) {
+        while let Some((offset, c)) = it.next() {
+            if matches!(c, '{' | '}') && it.peek().is_some_and(|&(_, next)| next == c) {
                 it.next();
                 lit.push(c);
                 continue;
@@ -741,17 +832,40 @@ impl P {
             }
             let mut code = String::new();
             loop {
-                let d = it.next().ok_or("SyntaxError: unmatched {")?;
+                let (_, d) = it.next().ok_or("SyntaxError: unmatched {")?;
                 if d == '}' {
                     break;
                 }
                 code.push(d)
             }
             let (src, fmt) = code.split_once(':').unwrap_or((&code, ""));
+            let expr = src.trim().trim_end_matches("!r");
+            let mut tokens = scan(expr, false, false, self.sites.is_some())?
+                .ok_or("SyntaxError: incomplete input")?;
+            if let Some(sites) = &mut self.sites {
+                if let Some([line, col]) = origin {
+                    let prefix = &s[..offset + 1 + src.len() - src.trim_start().len()];
+                    let line_delta = prefix.bytes().filter(|b| *b == b'\n').count() as u32;
+                    let start = prefix
+                        .rsplit_once('\n')
+                        .map_or(col + prefix.len() as u32, |(_, x)| x.len() as u32);
+                    for [l, c] in &mut tokens.positions {
+                        if *l == 1 {
+                            *c += start
+                        }
+                        *l += line + line_delta - 1;
+                    }
+                } else {
+                    // Escapes and concatenation may change byte offsets.
+                    sites.full = true
+                }
+            }
             let mut p = P {
+                sites: self.sites.as_deref_mut(),
+                positions: tokens.positions,
                 generator: None,
                 deferred: self.deferred,
-                t: lex(src.trim().trim_end_matches("!r"), false)?.t,
+                t: tokens.t,
                 lines: Vec::new(),
                 source: None,
                 i: 0,
@@ -825,8 +939,13 @@ impl P {
             Ok(body)
         } else {
             let mut out = vec![];
+            let head = self.i;
             self.simple(&mut out)?;
-            Ok(out.into())
+            let mut heads = vec![];
+            if self.sites.is_some() {
+                heads.push((0, head));
+            }
+            Ok(self.finish_block(out, heads))
         }
     }
     fn otherwise(&mut self) -> R<Block> {
@@ -837,12 +956,16 @@ impl P {
         }
     }
     fn block(&mut self, nested: bool) -> R<Block> {
+        let mut heads = vec![];
         let mut out = vec![];
         while !self.cur().is_empty() && self.cur() != "<dedent>" {
             if self.take("\n") {
                 continue;
             }
             let head = self.i;
+            if self.sites.is_some() {
+                heads.push((out.len(), head));
+            }
             let async_ = self.take("async");
             let st = if !async_ && self.take("class") {
                 let name = self.id()?;
@@ -981,7 +1104,7 @@ impl P {
         if nested {
             self.need("<dedent>")?
         }
-        Ok(out.into())
+        Ok(self.finish_block(out, heads))
     }
     fn simple(&mut self, out: &mut Vec<Stmt>) -> R<()> {
         loop {

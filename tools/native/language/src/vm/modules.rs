@@ -70,6 +70,7 @@ impl Vm<'_> {
     }
 
     fn run_module(&mut self, name: &str, location: Location, block: &Block) -> R<()> {
+        self.initializing(name, &location.path);
         let caller = self.at;
         let outer = name.rsplit_once('.');
         let package = if location.package {
@@ -155,19 +156,26 @@ impl Vm<'_> {
     // false means the requested module was absent. Preserve errors from
     // permission checks, parsing and module code, including a nested import.
     fn ensure_import(&mut self, m: &str) -> R<bool> {
+        let result = self.resolve_import(m);
+        self.observed_import(m, &result);
+        result
+    }
+    fn resolve_import(&mut self, m: &str) -> R<bool> {
         if self.modules.contains_key(m) {
             return Ok(true);
         }
         if m == "asyncio" {
             let src = include_str!("../runner.py");
             self.charge(src.len() * 8)?;
+            let path = "<native>/asyncio.py";
+            let block = self.parse_at(Source::Bundled(path, src))?;
             self.run_module(
                 m,
                 Location {
-                    path: "<native>/asyncio.py".into(),
+                    path: path.into(),
                     package: false,
                 },
-                &syntax::parse_file(src)?,
+                &block,
             )?;
         } else if !self.native_module(m) {
             // Standalone scripts retain the system operators if no package
@@ -192,6 +200,13 @@ impl Vm<'_> {
 
     pub(super) fn import_member(&mut self, from: &str, member: &str) -> R<V> {
         self.import(from)?;
+        let r = self.resolve_member(from, member);
+        if self.audit.is_some() {
+            self.observed_attr(serde_json::json!(["module", from]), member, &r);
+        }
+        r
+    }
+    fn resolve_member(&mut self, from: &str, member: &str) -> R<V> {
         if let Some(value) = self.module_attr(from, member)? {
             return Ok(value);
         }

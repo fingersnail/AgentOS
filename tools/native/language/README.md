@@ -347,6 +347,74 @@ based in part on the work of the Independent JPEG Group. All of these
 libraries are built without std. The differential tests use external
 Python packages only as references and to generate input data.
 
+## Untimed language observations
+
+A trusted diagnostic caller can use `Command::invoke_with_audit` after
+command selection or `invoke_native_with_audit` on a native request.
+Both take the usual request and context plus
+`&mut dyn FnMut(&[u8]) -> bool`. The callback receives one private UTF-8
+JSON record including its final LF. It must return true only on complete
+delivery. No environment variable or script enables this channel. Keep
+the stream separate from stdout, stderr, files, grading and timing.
+It contains program metadata and typed values. Bind the command, PID,
+activity, input files, executable digest and collector before running.
+A PID can recur in a different job. The process alone cannot attest its
+own binary or correlate a later tool delivery.
+
+* Each record is `[sequence,[line,column],parent,kind,data]`. Sequence
+  starts at one. Locations use physical lines from one and UTF-8 byte
+  columns from zero. `[0,0]` is the command boundary. Parent is the
+  active call sequence or zero. A call snapshots the target (including a
+  bound receiver), positional values and named values before dispatch.
+  `return` and `raise` close that exact call. Argument evaluation in Python
+  precedes entry. A nested function can enter a different source unit.
+* `begin` includes format 1, PID, cwd digest, stdin size and digest.
+  `source` identifies the actual code, stdin, console cell, file or
+  bundled module, its optional path digest, byte count and digest.
+  `unit` selects that record by sequence. `initialize` ties source module
+  execution to its name, source and path. `module` records the resolved
+  origin, error and available native release. `attr` and `index` record
+  input, name or subscript and outcome. `slice` preserves omitted parts
+  before evaluation defaults the step to one.
+* Values carry tags. Integers and booleans are literal. A float carries
+  its exact bits. Text, bytes and paths carry byte count and SHA-256.
+  Containers include their allocation generation and ordered content.
+  Generation numbers are unique within the invocation, even after arena
+  reuse. Image values include mode, dimensions and pixel digest. Arrays
+  include dtype, logical shape, encoding and SHA-256. Integer and float
+  arrays use little-endian C order. An unpacked boolean consumes one byte.
+  A lazy outer sum carries two axis digests instead of a materialized result.
+  A native integer remains an integer even when another implementation
+  would produce a NumPy scalar. An exception records class and message digest.
+* `create`, `insert`, `bind` and `materialize` identify sets, individual
+  insertions (including duplicates), aliases by symbol digest and snapshots.
+  `iter` identifies the actual source, `yield` refers to that iterator
+  sequence, and `body` records completion of a for body. A break need not
+  exhaust an iterator. `exhaust` and `iter_error` are distinct.
+  `in` and `not in` identify the tested operand, container and decision.
+  Each entry of `branches` has its own line, column, operation and outcome.
+  `append` ties the mutated list generation and slot to the inserted value.
+  A returned list can be matched to its next traversal and consumed slots.
+* Stream events give byte offset, length and SHA-256. Final response
+  effects are `write`, `mkdir` and `remove`. Workspace commits, staged files
+  and subsequent delivery require the outer workspace and dispatch log.
+  `end` gives status, remaining VM steps (null before startup) and both
+  output digests. The final record is
+  `["seal",count,bytes,sha256,loss]` over all earlier bytes including LFs.
+  Only a null loss, continuous nesting, matching identity, complete end,
+  exact lengths and valid independent digests permit further checks.
+  A missing seal, unsupported value or execution mode (including register
+  code and bytecode), unresolvable site, failed callback or capacity loss
+  invalidates evidence even if the program succeeded. Limits include
+  65,536 events, 128 KiB per record and 8 MiB per invocation.
+
+Run `cargo test --release --locked -p wagent-native-language --lib vm::observe`.
+For private single-source captures, `tests/audit_flow.py` checks framing
+and independent output bytes and follows literal-set visits through list
+production, return, consumption and output. It deliberately rejects flows
+outside that proof. Separately compare member multisets, decisions, API
+events, downstream effects and delivered bytes to a frozen control.
+
 ## Independent validation
 
 The isolated probe in tests/native-tools can load this package by path

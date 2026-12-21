@@ -778,6 +778,7 @@ pub(super) enum Values {
     Span(span::Span, usize),
     RangeIter(usize),
     Snapshot(alloc::vec::IntoIter<V>),
+    Observed(u32, Box<Values>),
     Sequence(usize, usize),
     Until(usize),
     Suspended(usize),
@@ -808,6 +809,11 @@ impl Values {
 
     pub(super) fn advance(&mut self, vm: &mut Vm<'_>) -> R<Option<V>> {
         match self {
+            Self::Observed(id, inner) => {
+                let r = inner.advance(vm);
+                vm.iter_step(*id, &r);
+                r
+            }
             Self::Snapshot(it) => Ok(it.next()),
             Self::Span(span, pos) => {
                 let next = span.at(*pos);
@@ -888,6 +894,21 @@ impl Vm<'_> {
         Ok(None)
     }
     pub(super) fn iter_values(&mut self, v: &V) -> R<Values> {
+        let iter = self.iterator(v)?;
+        if self.audit.is_some()
+            && matches!(
+                iter,
+                Values::Snapshot(_) | Values::Sequence(..) | Values::Iter(_)
+            )
+        {
+            let id = self.iter_start(v);
+            if id != 0 {
+                return Ok(Values::Observed(id, Box::new(iter)));
+            }
+        }
+        Ok(iter)
+    }
+    fn iterator(&mut self, v: &V) -> R<Values> {
         if let Range(span) = v {
             return Ok(Values::Span(*span, 0));
         }

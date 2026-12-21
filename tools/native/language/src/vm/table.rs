@@ -154,6 +154,7 @@ impl Vm<'_> {
             unreachable!()
         };
         let Slot::Vacant(pos) = set.locate(self, &value)? else {
+            self.inserted(id, &value, false);
             return Ok(());
         };
         limited(set.len() + 1, ITEMS)?;
@@ -163,6 +164,11 @@ impl Vm<'_> {
         };
         set.append(pos, value);
         self.promote_table(id);
+        if self.audit.is_some()
+            && let Set(set) = &self.arena[id]
+        {
+            self.inserted(id, set.last().unwrap(), true);
+        }
         Ok(())
     }
     pub(crate) fn promote_table(&mut self, id: usize) {

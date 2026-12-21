@@ -3,6 +3,7 @@ mod classes;
 mod compact;
 mod console;
 mod modules;
+pub(crate) mod observe;
 const STEPS: usize = 1_000_000_000;
 const VERSION_TEXT: &[u8] = b"Python 3 (AgentOS native subset)\n";
 mod recycle;
@@ -142,6 +143,7 @@ pub(super) enum Echo {
 
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
+    pub(crate) audit: Option<observe::Observer<'a>>,
     pub rng: Option<random::Generator>,
     pub timer: Option<&'a dyn Timer>,
     pub pid: Option<core::num::NonZeroU32>,
@@ -168,6 +170,13 @@ pub(crate) struct Vm<'a> {
     pub cancelled: &'a dyn Fn() -> bool,
 }
 pub type Kw = BTreeMap<String, V>;
+enum Source<'a> {
+    Code(&'a str),
+    File(&'a str, &'a [u8]),
+    Stdin(&'a [u8]),
+    Bundled(&'a str, &'a str),
+}
+
 pub enum Flow {
     Next,
     Return(V),
@@ -181,6 +190,7 @@ impl<'a> Vm<'a> {
         Self {
             fs,
             rng: None,
+            audit: None,
             cancelled,
             interrupted: false,
             echo: Echo::Off,
@@ -318,12 +328,15 @@ impl<'a> Vm<'a> {
         if let Function(f) = &o {
             self.scopes[f.parent].captured = true;
         }
-        Ok(Obj(self.recycler.insert(&mut self.arena, o, charge)))
+        let i = self.recycler.insert(&mut self.arena, o, charge);
+        self.allocated(i);
+        Ok(Obj(i))
     }
     pub fn list(&mut self, v: Vec<V>) -> R<V> {
         self.alloc(Seq('[', v))
     }
     pub fn define(&mut self, name: &str, v: V) {
+        self.binding(name, &v);
         let s = self.scopes[self.at]
             .bindings
             .get(name)
@@ -414,7 +427,7 @@ impl<'a> Vm<'a> {
             Compile => return self.py_compile(opts.compiler),
             Code(text) => {
                 self.start_main(&opts, "-c", None)?;
-                syntax::parse(text)
+                self.parse_at(Source::Code(text))
             }
             Stdin(name) => {
                 self.start_main(&opts, name, None)?;
@@ -422,7 +435,8 @@ impl<'a> Vm<'a> {
                     return self.console(!opts.quiet);
                 }
                 self.define("__file__", V::text("<stdin>"));
-                syntax::parse(source(&core::mem::take(&mut self.fs.input))?)
+                let raw = core::mem::take(&mut self.fs.input);
+                self.parse_at(Source::Stdin(&raw))
             }
             Module(name) => {
                 // A package initializer sees the original argument tail, with
@@ -453,9 +467,12 @@ impl<'a> Vm<'a> {
                     }
                 };
                 if path.ends_with(".pyc") {
-                    bytecode::load(&bytes)
+                    {
+                        self.audit_gap("bytecode");
+                        bytecode::load(&bytes)
+                    }
                 } else {
-                    self.parse_source(&bytes)
+                    self.parse_at(Source::File(&path, &bytes))
                 }
             }
         };
@@ -481,15 +498,9 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn parse_source(&mut self, data: &[u8]) -> R<Block> {
-        let text = source(data)?;
-        self.charge(text.len())?;
-        syntax::parse_file(text)
-    }
-
     fn parse_path(&mut self, path: &str) -> R<Block> {
         let bytes = self.fs.readable(path)?.clone();
-        self.parse_source(&bytes)
+        self.parse_at(Source::File(path, &bytes))
     }
 
     fn absolute_module(&self, name: &str) -> R<String> {
@@ -525,7 +536,9 @@ impl<'a> Vm<'a> {
             return Err("RecursionError: maximum nesting".into());
         }
         self.depth += 1;
+        let site = self.current_site();
         let result = self.statements(body, terminal);
+        self.restore(site);
         self.depth -= 1;
         result
     }
@@ -535,6 +548,7 @@ impl<'a> Vm<'a> {
     fn statements(&mut self, body: &[Stmt], terminal: bool) -> R<Flow> {
         use Stmt as T;
         for (i, st) in body.iter().enumerate() {
+            self.position(st);
             if self.depth == 1
                 && self.at == 0
                 && matches!(st, T::While(..))
@@ -573,10 +587,18 @@ impl<'a> Vm<'a> {
                     let mut values = self.iter_values(&seq)?;
                     let mut normal = true;
                     let boundary = self.recycler.boundary();
-                    while values.advance_into(self, a)? {
+                    loop {
+                        let next = values.advance_into(self, a)?;
+                        if !self.branch("for", next) {
+                            break;
+                        }
                         self.tick()?;
                         self.recycle(boundary)?;
-                        match self.run(b)? {
+                        let flow = self.run(b);
+                        if let tasks::Values::Observed(id, _) = &values {
+                            self.iteration_done(*id, &flow)
+                        }
+                        match flow? {
                             Break => {
                                 normal = false;
                                 break;
@@ -593,7 +615,7 @@ impl<'a> Vm<'a> {
                         self.tick()?;
                         self.recycle(boundary)?;
                         let t = self.eval(c)?;
-                        if !self.truth(&t) {
+                        if !self.branch("while", self.truth(&t)) {
                             break self.run(other)?;
                         }
                         match self.run(b)? {
@@ -605,12 +627,22 @@ impl<'a> Vm<'a> {
                 }
                 T::If(c, b, no) => {
                     let v = self.eval(c)?;
-                    self.run(if self.truth(&v) { b } else { no })?
+                    self.run(if self.branch("if", self.truth(&v)) {
+                        b
+                    } else {
+                        no
+                    })?
                 }
                 T::Yield(_) => return Err("SyntaxError: unexpected yield".into()),
                 T::Return(x) => return Ok(Return(self.eval(x)?)),
-                T::Break => return Ok(Break),
-                T::Continue => return Ok(Continue),
+                T::Break => {
+                    self.branch("break", true);
+                    return Ok(Break);
+                }
+                T::Continue => {
+                    self.branch("continue", true);
+                    return Ok(Continue);
+                }
                 T::Class(name, body) => {
                     self.class_body(name, body)?;
                     Next
@@ -786,7 +818,9 @@ impl<'a> Vm<'a> {
             return Err("RecursionError: expression depth".into());
         }
         self.depth += 1;
+        let site = self.position(e.as_ref());
         let res = self.expr(e);
+        self.restore(site);
         self.depth -= 1;
         res
     }
@@ -882,7 +916,11 @@ impl<'a> Vm<'a> {
             }
             E::Choice(c, a, b) => {
                 let v = self.eval(c)?;
-                self.eval(if self.truth(&v) { a } else { b })
+                self.eval(if self.branch("choice", self.truth(&v)) {
+                    a
+                } else {
+                    b
+                })
             }
             E::Arithmetic(op, a, b) => {
                 let x = self.operand(a)?;
@@ -897,7 +935,7 @@ impl<'a> Vm<'a> {
                     let l = self.eval(left)?;
                     let m = self.eval(middle)?;
                     let lower = self.bin(prev, l, m.clone())?;
-                    if !self.truth(&lower) {
+                    if !self.branch("chain", self.truth(&lower)) {
                         return Ok(lower);
                     }
                     let r = self.eval(b)?;
@@ -905,12 +943,17 @@ impl<'a> Vm<'a> {
                 }
                 let x = self.eval(a)?;
                 if op == "and" || op == "or" {
-                    if self.truth(&x) == (op == "or") {
+                    if self.branch(if op == "or" { "or" } else { "and" }, self.truth(&x))
+                        == (op == "or")
+                    {
                         return Ok(x);
                     }
                     return self.eval(b);
                 }
                 let y = self.eval(b)?;
+                if self.audit.is_some() && matches!(op.as_str(), "in" | "not in") {
+                    return self.observe_op(op, x, y);
+                }
                 self.bin(op, x, y)
             }
             E::Dot(a, n) => {
@@ -920,11 +963,18 @@ impl<'a> Vm<'a> {
             E::Index(a, b) => {
                 let v = self.eval(a)?;
                 let k = self.eval(b)?;
+                if self.audit.is_some()
+                    && (self.tensor(&v).is_some() || matches!(&v, Builtin(_) | Numeric(_)))
+                {
+                    return self.observe_op("index", v, k);
+                }
                 self.get(v, k)
             }
             E::Slice(a, b, c) => {
                 let mut part = |e: &Option<Ex>| e.as_ref().map(|v| self.eval(v)?.int()).transpose();
-                Ok(Slice(part(a)?, part(b)?, part(c)?.unwrap_or(1)))
+                let (start, stop, step) = (part(a)?, part(b)?, part(c)?);
+                self.slice_args(start, stop, step);
+                Ok(Slice(start, stop, step.unwrap_or(1)))
             }
             E::Collect(k, items) => {
                 let mut v = vec![];
@@ -971,7 +1021,7 @@ impl<'a> Vm<'a> {
                         }
                         for cond in &clause.filters {
                             let ok = self.eval(cond)?;
-                            if !self.truth(&ok) {
+                            if !self.branch("filter", self.truth(&ok)) {
                                 continue 'advance;
                             }
                         }
@@ -1035,7 +1085,16 @@ impl<'a> Vm<'a> {
             }
         }
     }
-    pub fn call(&mut self, f: V, args: Vec<V>, mut kw: Kw) -> R<V> {
+    pub fn call(&mut self, f: V, args: Vec<V>, kw: Kw) -> R<V> {
+        if self.audit.is_none() {
+            return self.dispatch_call(f, args, kw);
+        }
+        let frame = self.enter_call(&f, &args, &kw);
+        let result = self.dispatch_call(f, args, kw);
+        self.leave_call(frame, &result);
+        result
+    }
+    fn dispatch_call(&mut self, f: V, args: Vec<V>, mut kw: Kw) -> R<V> {
         self.tick()?;
         match f {
             Builtin(n) => self.builtin(&n, args, kw),
