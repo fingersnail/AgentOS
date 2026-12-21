@@ -1,6 +1,6 @@
 """Native arrays backed by the language runtime's bounded numerical kernels."""
 from _wagent_numpy import array, asarray, copy, dot, empty, exp, eye, isfinite
-from _wagent_numpy import float64, inf, linalg, load, log, max, maximum, mean, min
+from _wagent_numpy import float64, int64, inf, linalg, load, log, max, maximum, mean, min
 from _wagent_numpy import ndarray, ogrid, ones, ones_like, reshape, save, savetxt
 from _wagent_numpy import sqrt, sum, unique, zeros, zeros_like, argsort
 

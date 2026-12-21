@@ -83,8 +83,21 @@ is safe Rust with no_std and alloc. No program stream is generated.
   quoted strings with optional language or datatype. Graphs and joins
   each admit at most 8192 rows. It does not implement remote queries,
   inference, OPTIONAL, sorting or arbitrary filter expressions.
-* Native math and numpy subsets provide dense one- and two-dimensional f64
-  arrays, scalar arithmetic, elementary functions, reductions, vector slice
+* The native NumPy subset infers bool, int64 and float64 for numeric lists.
+  Rectangular arrays have one or two dimensions. Contiguous C-order reshape
+  and row indexing share their original buffer. A shape may infer one
+  dimension with -1. Ragged input, incompatible sizes, zero-width matrices
+  and unsupported layouts fail explicitly. Row-wise unique with counts
+  preserves numeric values, including signed integers outside byte range.
+  Sparse ogrid indexing uses integer slices with up to two axes of at most
+  4096 elements each. A single slice produces a vector. A tuple of slices
+  produces a tuple of axes. Complex steps are outside this subset.
+  Whole-array and masked sums produce native NumPy scalars. Boolean and
+  integer sums use signed 64-bit accumulation, floating sums use float64.
+  Axis reductions retain an array when a dimension remains. Scalar item()
+  and tolist() convert to Python numbers. The installed and built-in
+  modules keep their own release identifiers.
+* Native math provides scalar arithmetic, elementary functions, vector slice
   fills, Euclidean and vector infinity norms, square systems via pivoted
   elimination, vector dot products and least squares with one right side.
   The thin Jacobi SVD handles rank-deficient and wide matrices within
@@ -384,8 +397,11 @@ own binary or correlate a later tool delivery.
   include dtype, logical shape, encoding and SHA-256. Integer and float
   arrays use little-endian C order. An unpacked boolean consumes one byte.
   A lazy outer sum carries two axis digests instead of a materialized result.
-  A native integer remains an integer even when another implementation
-  would produce a NumPy scalar. An exception records class and message digest.
+  A NumPy scalar has a scalar tag, dtype, empty shape and a digest of
+  its little-endian payload. Python numbers have distinct tags. The ogrid
+  receiver has the OGridClass tag. Omitted slice steps remain null in the
+  index arguments, including when the generated range uses a unit stride.
+  An exception records class and message digest.
 * `create`, `insert`, `bind` and `materialize` identify sets, individual
   insertions (including duplicates), aliases by symbol digest and snapshots.
   `iter` identifies the actual source, `yield` refers to that iterator

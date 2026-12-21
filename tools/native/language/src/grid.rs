@@ -85,6 +85,9 @@ impl Tensor {
                 }
                 Ok(Reduction::Axis(sums.into_iter().map(I).collect()))
             }
+            (Axis(v, _), None) => Ok(Reduction::Scalar(
+                v.iter().copied().fold(0, i64::wrapping_add),
+            )),
             (Vector(a), None) => {
                 let mut v = 0i64;
                 for x in a {
@@ -109,45 +112,83 @@ impl Vm<'_> {
             None
         }
     }
-    fn vector(&mut self, v: Vec<V>) -> R<V> {
+    pub fn vector(&mut self, v: Vec<V>) -> R<V> {
         limited(v.len(), ITEMS)?;
         self.charge(v.len() * core::mem::size_of::<V>())?;
         self.alloc(Grid(Vector(v)))
+    }
+    pub fn grid_sum(&mut self, x: &V, axis: Option<i64>) -> R<V> {
+        let g = self.tensor(x).ok_or(BAD)?;
+        let rank = g.shape()?.len() as i64;
+        let axis = match axis {
+            Some(a) if a < -rank || a >= rank => return Err("AxisError: axis out of bounds".into()),
+            Some(a) if rank > 1 => Some(a.rem_euclid(rank)),
+            _ => None,
+        };
+        match g.sum(axis)? {
+            Reduction::Axis(v) => self.vector(v),
+            Reduction::Scalar(x) => Ok(Npi(x)),
+        }
     }
     pub fn grid_attr(&mut self, i: usize, n: &str) -> R<V> {
         let Grid(g) = &self.arena[i] else {
             unreachable!()
         };
         match n {
-            "shape" => self.alloc(Seq(
-                '(',
-                g.shape()?.into_iter().map(|n| I(n as i64)).collect(),
-            )),
+            "shape" => self.array_shape(g.shape()?),
+            "dtype" => Ok(Dtype(match g {
+                Pixels(_) | ByteRows(..) | Row(_) | Channel(..) => array::Kind::Byte,
+                Mask(..) | Selected(..) => array::Kind::Bool,
+                Vector(v) if matches!(v.first(), Some(Obj(_))) => array::Kind::Byte,
+                _ => array::Kind::Int,
+            })),
+            "ndim" => Ok(I(g.shape()?.len() as i64)),
+            "size" => Ok(I(g.shape()?.iter().product::<usize>() as i64)),
             "reshape" | "sum" | "tolist" => Ok(Method(Box::new(Obj(i)), n.into())),
             _ => Err(format!("AttributeError: ndarray.{n}").into()),
         }
     }
     pub fn ogrid(&mut self, key: V) -> R<V> {
-        let mut axes = vec![];
-        let keys = self.items(&key)?;
-        if keys.len() != 2 {
+        let tuple = matches!(key,Obj(i) if matches!(self.arena[i],Seq('(',_)));
+        let keys = if tuple { self.items(&key)? } else { vec![key] };
+        if keys.is_empty() || keys.len() > 2 {
             return Err(BAD.into());
         }
+        let pair = keys.len() == 2;
+        let mut axes = vec![];
         for k in keys {
-            let Slice(start, Some(stop), 1) = k else {
-                return Err(BAD.into());
+            let Slice(start, stop, step) = k else {
+                return Err("AttributeError: expected a slice".into());
             };
-            let start = start.unwrap_or(0);
-            if stop <= start || stop.saturating_sub(start) > 4096 {
-                return Err(BAD.into());
+            let step = step.unwrap_or(1);
+            if step == 0 {
+                return Err("ZeroDivisionError: division by zero".into());
             }
-            self.charge((stop - start) as usize * 8)?;
-            axes.push(self.alloc(Grid(Axis(
-                (start..stop).collect::<Vec<_>>().into(),
-                axes.is_empty(),
-            )))?)
+            let start = start.unwrap_or(0);
+            let stop = stop.ok_or("AttributeError: missing slice stop")?;
+            // Work in i128 until both the requested size and the sign of
+            // the interval have been checked. Never materialize a mesh.
+            let diff = (stop as i128 - start as i128) * (step.signum() as i128);
+            let count = (diff.max(0) as u128).div_ceil(step.unsigned_abs() as u128);
+            if count > 4096 {
+                return Err("MemoryError: grid axis".into());
+            }
+            let n = count as usize;
+            let values = (0..n)
+                .map(|i| (start as i128 + i as i128 * step as i128) as i64)
+                .collect::<Vec<_>>();
+            let axis = if pair {
+                self.charge(n * 8)?;
+                self.alloc(Grid(Axis(values.into(), axes.is_empty())))?
+            } else {
+                self.dense_values(None, array::Values::Int(values))?
+            };
+            if !tuple {
+                return Ok(axis);
+            }
+            axes.push(axis);
         }
-        self.list(axes)
+        self.alloc(Seq('(', axes))
     }
     pub fn grid_get(&mut self, i: usize, key: V) -> R<V> {
         let Grid(g) = &self.arena[i] else {
@@ -156,7 +197,12 @@ impl Vm<'_> {
         match g {
             Pixels(p) => {
                 let keys = self.items(&key)?;
-                let [Slice(None, None, 1), Slice(None, None, 1), ch] = keys.as_slice() else {
+                let [
+                    Slice(None, None, None | Some(1)),
+                    Slice(None, None, None | Some(1)),
+                    ch,
+                ] = keys.as_slice()
+                else {
                     return Err(BAD.into());
                 };
                 if p.mode == "L" {
@@ -177,7 +223,7 @@ impl Vm<'_> {
             }
             Vector(v) => {
                 let n = v.len();
-                if let Slice(a, b, 1) = key {
+                if let Slice(a, b, None | Some(1)) = key {
                     let norm = |i: i64| {
                         if i < 0 {
                             (i + n as i64).max(0) as usize
@@ -202,52 +248,35 @@ impl Vm<'_> {
             _ => Err(BAD.into()),
         }
     }
+    pub fn unique_bytes(&mut self, x: &V) -> R<V> {
+        let g = self.tensor(x).ok_or(BAD)?;
+        let ByteRows(bytes, width) = g else {
+            return Err(BAD.into());
+        };
+        let bytes = bytes.clone();
+        let width = *width;
+        let mut seen = BTreeMap::new();
+        for (i, row) in bytes.chunks_exact(width).enumerate() {
+            if i % 1024 == 0 {
+                self.tick()?
+            }
+            *seen.entry(row).or_insert(0i64) += 1;
+            limited(seen.len(), ITEMS)?
+        }
+        let mut rows = vec![];
+        let mut counts = vec![];
+        for (k, v) in seen {
+            rows.push(self.alloc(Grid(Row(k.to_vec())))?);
+            counts.push(I(v))
+        }
+        let pair = vec![self.vector(rows)?, self.vector(counts)?];
+        self.alloc(Seq('(', pair))
+    }
     pub fn grid_call(&mut self, n: &str, a: &[V], kw: &Kw) -> R<V> {
         let Some(g) = self.tensor(arg(a, 0)?) else {
             return Err(BAD.into());
         };
         match n {
-            "numpy.reshape" if kw.is_empty() && a.len() == 3 => {
-                let Pixels(p) = g else { return Err(BAD.into()) };
-                let w = usize::try_from(a[2].int()?).map_err(|_| BAD)?;
-                let h = a[1].int()?;
-                if w == 0
-                    || w > 32
-                    || p.data.len() % w != 0
-                    || h != -1 && h != (p.data.len() / w) as i64
-                {
-                    return Err(BAD.into());
-                }
-                self.alloc(Grid(ByteRows(p.data.clone(), w)))
-            }
-            "numpy.unique"
-                if a.len() == 1
-                    && kw.len() == 2
-                    && kw.get("axis") == Some(&I(0))
-                    && kw.get("return_counts") == Some(&B(true)) =>
-            {
-                let ByteRows(bytes, width) = g else {
-                    return Err(BAD.into());
-                };
-                let bytes = bytes.clone();
-                let width = *width;
-                let mut seen = BTreeMap::new();
-                for (i, row) in bytes.chunks_exact(width).enumerate() {
-                    if i % 1024 == 0 {
-                        self.tick()?
-                    }
-                    *seen.entry(row).or_insert(0i64) += 1;
-                    limited(seen.len(), ITEMS)?
-                }
-                let mut rows = vec![];
-                let mut counts = vec![];
-                for (k, v) in seen {
-                    rows.push(self.alloc(Grid(Row(k.to_vec())))?);
-                    counts.push(I(v))
-                }
-                let pair = vec![self.vector(rows)?, self.vector(counts)?];
-                self.alloc(Seq('(', pair))
-            }
             "numpy.argsort" if a.len() == 1 && kw.is_empty() => {
                 let Vector(v) = g else { return Err(BAD.into()) };
                 let vals = integers(v)?;
@@ -255,13 +284,20 @@ impl Vm<'_> {
                 order.sort_by_key(|j| vals[*j]);
                 self.vector(order.into_iter().map(|j| I(j as i64)).collect())
             }
-            "numpy.sum" if a.len() == 1 && kw.keys().all(|k| k == "axis") => {
-                match g.sum(kw.get("axis").map(V::int).transpose()?)? {
-                    Reduction::Axis(v) => self.vector(v),
-                    Reduction::Scalar(x) => Ok(I(x)),
+            "numpy.tolist" if a.len() == 1 && kw.is_empty() => {
+                if let Axis(v, vertical) = g {
+                    let v = v.clone();
+                    let rows = if *vertical {
+                        v.iter()
+                            .map(|&x| self.list(vec![I(x)]))
+                            .collect::<R<Vec<_>>>()?
+                    } else {
+                        vec![self.list(v.iter().copied().map(I).collect())?]
+                    };
+                    return self.list(rows);
                 }
+                self.list(g.items()?)
             }
-            "numpy.tolist" if a.len() == 1 && kw.is_empty() => self.list(g.items()?),
             _ => Err(format!("NotImplementedError: {n} on integer grid").into()),
         }
     }

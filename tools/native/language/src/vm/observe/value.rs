@@ -109,6 +109,10 @@ impl Audit<'_> {
             Nil => json!(["NoneType"]),
             B(v) => json!(["bool", v]),
             I(v) => json!(["int", v]),
+            OGrid => json!(["OGridClass"]),
+            Dtype(k) => json!(["dtype", k.name()]),
+            Npi(n) => json!(["scalar", "int64", [], "le", sha(&n.to_le_bytes())]),
+            Npf(n) => json!(["scalar", "float64", [], "le", sha(&n.to_le_bytes())]),
             F(v) => json!(["float64", format!("{:016x}", v.to_bits())]),
             S(v) => json!(["str", v.len(), sha(v.as_bytes())]),
             Path(v) => json!(["path", v.len(), sha(v.as_bytes())]),
@@ -121,16 +125,14 @@ impl Audit<'_> {
             Method(obj, name) => json!(["method", label(name)?, self.typed(vm, obj, depth + 1)?]),
             Exc(e) => exception(e),
             Numeric(buf) => {
-                let a = buf.array.try_borrow().ok()?;
-                let mut shape = vec![a.len()];
-                if let Some(n) = a.cols {
-                    shape.push(n)
-                }
                 let mut hash = Sha256::new();
-                for x in &a.data {
-                    hash.update(x.to_le_bytes())
-                }
-                array("float64", &shape, "le", format!("{:x}", hash.finalize()))
+                buf.chunk_bytes(|p| hash.update(p));
+                array(
+                    buf.kind().name(),
+                    &buf.shape(),
+                    "le",
+                    format!("{:x}", hash.finalize()),
+                )
             }
             Obj(i) => {
                 let id = self.id(*i);

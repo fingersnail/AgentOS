@@ -174,6 +174,10 @@ fn typename(vm: &Vm, x: &V) -> String {
         },
         Exc(e) => e.kind(),
         Numeric(_) => "ndarray",
+        Npi(_) => "numpy.int64",
+        Npf(_) => "numpy.float64",
+        Dtype(_) => "numpy.dtype",
+        OGrid => "numpy.lib._index_tricks_impl.OGridClass",
         Module(_) => "module",
         Builtin(_) => "type",
         Method(..) | Bound(..) => "method",
@@ -209,7 +213,7 @@ pub(crate) fn cmp(a: &V, b: &V) -> R<Ordering> {
         Ok(x.split('/').cmp(y.split('/')))
     } else if let (S(x), S(y)) = (a, b) {
         Ok(x.cmp(y))
-    } else if let (I(x), I(y)) = (a, b) {
+    } else if let (I(x) | Npi(x), I(y) | Npi(y)) = (a, b) {
         Ok(x.cmp(y))
     } else {
         a.num()?
@@ -314,8 +318,11 @@ impl Vm<'_> {
             (Decimal(_), Decimal(_) | I(_)) | (I(_), Decimal(_)) => {
                 decimal::operand(x)?.compare(decimal::operand(y)?).is_eq()
             }
-            (I(_) | B(_), I(_) | B(_)) => x.int()? == y.int()?,
-            (I(_) | F(_) | B(_), I(_) | F(_) | B(_)) => x.num()? == y.num()?,
+            (I(_) | Npi(_) | B(_), I(_) | Npi(_) | B(_)) => x.int()? == y.int()?,
+            (Dtype(k), other) | (other, Dtype(k)) => array::Kind::parse(other).ok() == Some(*k),
+            (I(_) | Npi(_) | F(_) | Npf(_) | B(_), I(_) | Npi(_) | F(_) | Npf(_) | B(_)) => {
+                x.num()? == y.num()?
+            }
             _ => false,
         })
     }
@@ -378,10 +385,10 @@ impl Vm<'_> {
         match v {
             Range(r) => r.len != 0,
             Nil => false,
-            I(x) | Fraction(x, _) => *x != 0,
+            I(x) | Npi(x) | Fraction(x, _) => *x != 0,
             Decimal(x) => x.0 != 0,
             B(b) => *b,
-            F(f) => *f != 0.,
+            F(f) | Npf(f) => *f != 0.,
             S(s) => !s.is_empty(),
             Bytes(b) => !b.is_empty(),
             Obj(i) => match &self.arena[*i] {
@@ -431,8 +438,12 @@ impl Vm<'_> {
             Fraction(a, b) if repr => format!("Fraction({a}, {b})"),
             Fraction(a, 1) => a.to_string(),
             Fraction(a, b) => format!("{a}/{b}"),
-            I(n) => n.to_string(),
-            F(n) => floatstr(*n),
+            Npi(n) if repr => format!("np.int64({n})"),
+            Npf(n) if repr => format!("np.float64({})", floatstr(*n)),
+            Dtype(k) if repr => format!("dtype('{}')", k.name()),
+            Dtype(k) => k.name().into(),
+            Npi(n) | I(n) => n.to_string(),
+            Npf(n) | F(n) => floatstr(*n),
             S(s) if repr => format!(
                 "'{}'",
                 s.replace('\\', "\\\\")
@@ -554,7 +565,7 @@ impl Vm<'_> {
                 .filter_map(|i| r.at(i))
                 .collect());
         }
-        if let Some(a) = self.array(v) {
+        if let Numeric(a) = v {
             return a.values();
         }
         match v {
@@ -638,7 +649,7 @@ impl Vm<'_> {
     }
     pub fn put(&mut self, v: V, k: V, x: V) -> R<()> {
         if let Numeric(b) = &v {
-            return b.array.borrow_mut().set(k, x);
+            return b.set(self, k, x);
         }
         let i = v.id()?;
         match &self.arena[i] {
@@ -677,13 +688,13 @@ impl Vm<'_> {
     pub fn get(&mut self, v: V, k: V) -> R<V> {
         if let Range(r) = v {
             if let Slice(a, b, step) = k {
-                return Ok(Range(r.slice(a, b, step)?));
+                return Ok(Range(r.slice(a, b, step.unwrap_or(1))?));
             }
             return r
                 .at(idx(k.int()?, r.len)?)
                 .ok_or_else(|| "IndexError: range index out of range".into());
         }
-        if matches!(&v,Builtin(s) if s=="numpy.ogrid") {
+        if matches!(v, OGrid) {
             return self.ogrid(k);
         }
         if let Obj(i) = v
@@ -696,8 +707,8 @@ impl Vm<'_> {
         {
             return self.data_get(i, k);
         }
-        if let Some(a) = self.array(&v) {
-            return a.at(k);
+        if let Numeric(a) = &v {
+            return a.at(self, k);
         }
         if let Obj(i) = v
             && let Map(p) = &self.arena[i]
@@ -713,6 +724,7 @@ impl Vm<'_> {
             return Err("KeyError".into());
         }
         if let Slice(a, b, step) = k {
+            let step = step.unwrap_or(1);
             if step == 0 {
                 return Err("ValueError: slice step cannot be zero".into());
             }
@@ -918,7 +930,7 @@ impl Vm<'_> {
         if self.series(&x).is_some() || self.series(&y).is_some() {
             return self.series_bin(op, &x, &y);
         }
-        if self.array(&x).is_some() || self.array(&y).is_some() {
+        if matches!(&x, Numeric(_)) || matches!(&y, Numeric(_)) {
             return self.array_bin(op, &x, &y);
         }
         if (matches!(x, Decimal(_)) || matches!(y, Decimal(_)))
@@ -1053,6 +1065,25 @@ impl Vm<'_> {
                 return self.alloc(Seq(*k, (0..n).flat_map(|_| v.iter().cloned()).collect()));
             }
         }
+        if (matches!(x, Npi(_) | Npf(_)) || matches!(y, Npi(_) | Npf(_)))
+            && x.num().is_ok()
+            && y.num().is_ok()
+        {
+            if let (Ok(a), Ok(b)) = (x.int(), y.int()) {
+                match op {
+                    "+" => return Ok(Npi(a.wrapping_add(b))),
+                    "-" => return Ok(Npi(a.wrapping_sub(b))),
+                    "*" => return Ok(Npi(a.wrapping_mul(b))),
+                    _ => (),
+                }
+            }
+            let val = self.bin(op, x.python_number(), y.python_number())?;
+            return Ok(match val {
+                I(n) => Npi(n),
+                F(x) => Npf(x),
+                x => x,
+            });
+        }
         if let (I(a), I(b)) = (&x, &y)
             && op != "/"
             && !(op == "**" && *b < 0)
@@ -1130,7 +1161,8 @@ impl Vm<'_> {
             | "concurrent.futures" => Module(n),
 
             "numpy.inf" => F(f64::INFINITY),
-            "numpy.float64" | "numpy.ndarray" => Builtin(n),
+            "numpy.ogrid" => OGrid,
+            "numpy.float64" | "numpy.int64" | "numpy.ndarray" => Builtin(n),
             "math.pi" => F(core::f64::consts::PI),
             "math.e" => F(core::f64::consts::E),
             "math.inf" => F(f64::INFINITY),
@@ -1256,10 +1288,41 @@ impl Vm<'_> {
         {
             return Ok(Builtin(format!("{n}.{name}")));
         }
-        if let Some(a) = self.array(&v)
-            && name == "size"
-        {
-            return Ok(I(a.data.len() as i64));
+        if let Numeric(a) = &v {
+            return match name {
+                "size" => Ok(I(a.size() as i64)),
+                "shape" => self.array_shape(a.shape()),
+                "ndim" => Ok(I(if a.cols.is_some() { 2 } else { 1 })),
+                "dtype" => Ok(Dtype(a.kind())),
+                _ => Ok(Method(Box::new(v), name.into())),
+            };
+        }
+        if matches!(v, OGrid) {
+            return match name {
+                "sparse" => Ok(B(true)),
+                _ => Err(format!("AttributeError: OGridClass.{name}").into()),
+            };
+        }
+        if let Dtype(k) = v {
+            return match name {
+                "name" => Ok(V::text(k.name())),
+                "type" => Ok(Builtin(format!("numpy.{}", k.name()))),
+                _ => Err(format!("AttributeError: dtype.{name}").into()),
+            };
+        }
+        if matches!(v, Npi(_) | Npf(_)) {
+            return match name {
+                "dtype" => Ok(Dtype(if matches!(v, Npi(_)) {
+                    array::Kind::Int
+                } else {
+                    array::Kind::Float
+                })),
+                "shape" => self.array_shape(vec![]),
+                "ndim" => Ok(I(0)),
+                "size" => Ok(I(1)),
+                "item" | "tolist" => Ok(Method(Box::new(v), name.into())),
+                _ => Err(format!("AttributeError: scalar.{name}").into()),
+            };
         }
         if let Module(m) = v {
             return self
@@ -1269,7 +1332,11 @@ impl Vm<'_> {
         if let Builtin(k) = &v
             && name == "__name__"
         {
-            return Ok(V::text(k));
+            return Ok(V::text(if k.starts_with("numpy.") {
+                k.rsplit('.').next().unwrap()
+            } else {
+                k
+            }));
         }
         Ok(Method(Box::new(v), name.into()))
     }
@@ -1407,6 +1474,15 @@ impl Vm<'_> {
                 "count" => Ok(I(i64::from(pos.is_some()))),
                 _ => Err("AttributeError: unknown range method".into()),
             };
+        }
+        if matches!(v, Npi(_) | Npf(_)) && matches!(n, "item" | "tolist") {
+            if !a.is_empty() || !kw.is_empty() {
+                return Err("TypeError: scalar conversion takes no arguments".into());
+            }
+            return Ok(v.python_number());
+        }
+        if n == "reshape" && (matches!(v, Numeric(_)) || self.tensor(&v).is_some()) {
+            return self.reshape(&v, &a, &kw);
         }
         if matches!(v, Numeric(_)) {
             let mut args = a;
@@ -2075,7 +2151,7 @@ impl Vm<'_> {
             "len" => I(match x()? {
                 Range(r) => r.len,
                 S(s) => s.chars().count(),
-                Numeric(b) => b.array.borrow().len(),
+                Numeric(b) => b.len(),
                 Bytes(b) => b.len(),
                 Obj(i) => match &self.arena[*i] {
                     Seq(_, v) => v.len(),
@@ -2109,6 +2185,7 @@ impl Vm<'_> {
                     i64::from_str_radix(s.trim(), radix as u32)
                         .map_err(|_| "ValueError: invalid literal for int()")?
                 }
+                Some(I(n) | Npi(n)) => *n,
                 Some(v) => v.num()? as i64,
             }),
             "float" => F(match a.first() {
@@ -2136,6 +2213,8 @@ impl Vm<'_> {
                 {
                     true
                 }
+                Builtin(t) if t == "numpy.ndarray" => typename(self, x()?) == "ndarray",
+                Builtin(t) if t == "float" && matches!(x()?, Npf(_)) => true,
                 Builtin(t) => typename(self, x()?) == *t,
                 _ => self.items(y()?)?.contains(&Builtin(typename(self, x()?))),
             }),

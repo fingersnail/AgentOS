@@ -1154,3 +1154,77 @@ open('complete','w').write(str(len(s)))
     assert_eq!(stream(&value, "stderr_b64"), "KeyboardInterrupt\n");
     assert!(value["writes"].as_object().unwrap().is_empty());
 }
+
+#[test]
+fn numpy_reduction_preserves_class_and_item_conversion() {
+    let code = r#"import numpy as np
+i=np.array([[9007199254740993, -5],[3, 2]])
+print(i.dtype, i.shape, np.sum(i), type(i.sum()).__name__, isinstance(i.sum(), int))
+print(i.sum().dtype, i.sum().shape, type(i.sum().item()).__name__, int(i.sum()))
+print(i.sum(axis=0).tolist(),np.sum(i,axis=-1).tolist())
+f=np.array([1.,2.,3.])
+print(f.mean(), type(np.sum(f)).__name__, f.sum().item(), f.min(), np.max(f))
+a,b=np.ogrid[2:6:2,4:0:-1]
+mask=(a-2)**2+(b-3)**2<=1
+print(type(mask.sum()) is np.int64, mask.sum(), np.sum(mask,axis=-1).tolist())
+print(mask.sum().dtype.name, bool(mask.sum()), mask.sum()+2, mask.sum()==3)
+print(np.array([9223372036854775807,1]).sum())
+"#;
+    assert_eq!(
+        success(code),
+        "int64 (2, 2) 9007199254740993 int64 False\nint64 () int 9007199254740993\n[9007199254740996, -3] [9007199254740988, 5]\n2.0 float64 6.0 1.0 3.0\nTrue 3 [3, 0]\nint64 True 5 True\n-9223372036854775808\n"
+    );
+}
+
+#[test]
+fn numpy_ogrid_is_a_sparse_index_object() {
+    let code = r#"from numpy import ogrid
+g=ogrid
+print(type(g).__name__,g.sparse, type(g[:1,:2]).__name__)
+a,b=g[6:-2:-2,-3:5:3]
+print(a.shape,b.shape,a.tolist(),b.tolist())
+print(g[1:6:2].tolist(),g[3:0].shape)
+print(g[:0,:3][0].shape)
+"#;
+    assert_eq!(
+        success(code),
+        "OGridClass True tuple\n(4, 1) (1, 3) [[6], [4], [2], [0]] [[-3, 0, 3]]\n[1, 3, 5] (0,)\n(0, 1)\n"
+    );
+}
+
+#[test]
+fn numpy_list_reshape_views_and_distinct_rows() {
+    let code = r#"import numpy as np
+x=np.array([[600,-1],[2,6],[600,-1],[2,7],[2,6],[600,-1]])
+y=x.reshape(3,-1)
+z=np.reshape(y,(-1,2))
+u,c=np.unique(z,axis=0,return_counts=True)
+print(u.shape,u.dtype,u.tolist(),c.tolist(),np.argsort(-c).tolist())
+print([int(u[j][1]) for j in np.argsort(-c)])
+y[0,2]=88
+print(int(x[1][0]),int(z[1,0]),x.shape)
+z[0][1]=0
+print(int(y[0,1]),int(u[2,1]),np.reshape([4,5],(2,1)).tolist())
+t=np.array([2.,-3.,4.,5.])
+v=t.reshape((-1,2))
+t[2]=7.
+print(v.tolist(),t.shape,v.sum())
+"#;
+    assert_eq!(
+        success(code),
+        "(3, 2) int64 [[2, 6], [2, 7], [600, -1]] [2, 1, 3] [2, 0, 1]\n[-1, 6, 7]\n88 88 (6, 2)\n0 -1 [[4], [5]]\n[[2.0, -3.0], [7.0, 5.0]] (4,) 11.0\n"
+    );
+    for expr in [
+        "np.array([1,2,3]).reshape(2,-1)",
+        "np.array([1,2,3]).reshape(-1,-1)",
+        "np.array([[1],[1,2]])",
+        "np.array([1,2]).reshape(1,0)",
+        "np.ogrid[1:5:0,:3]",
+        "np.ogrid[:999999999999,:3]",
+        "np.array([1,2]).sum(axis=2)",
+    ] {
+        let output = run(&format!("import numpy as np\n{expr}\nprint(1)"));
+        assert_eq!(output["status"], 1, "{expr}");
+        assert_eq!(stream(&output, "stdout_b64"), "");
+    }
+}

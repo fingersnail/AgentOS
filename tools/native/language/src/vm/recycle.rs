@@ -78,9 +78,9 @@ impl Mark {
                 self.id(*i);
                 self.id(*f);
             }
-            Numeric(_) | Stamp(_) | Delta(_) | Range(_) | Nil | B(_) | I(_) | Fraction(..)
-            | Decimal(_) | F(_) | S(_) | Path(_) | Bytes(_) | Module(_) | Builtin(_) | Exc(_)
-            | Slice(..) | Isolated => {}
+            Numeric(_) | Npi(_) | Npf(_) | Dtype(_) | OGrid | Stamp(_) | Delta(_) | Range(_)
+            | Nil | B(_) | I(_) | Fraction(..) | Decimal(_) | F(_) | S(_) | Path(_) | Bytes(_)
+            | Module(_) | Builtin(_) | Exc(_) | Slice(..) | Isolated => {}
             Method(..) => unreachable!(),
         }
     }

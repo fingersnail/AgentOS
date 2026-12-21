@@ -87,7 +87,7 @@ impl Vm<'_> {
                     {
                         return Err("ValueError: invalid coefficient vector".into());
                     }
-                    let data = a.data.clone();
+                    let data = a.data.to_vec();
                     self.charge(data.len() * 8)?;
                     Multiply(data, i)
                 } else {

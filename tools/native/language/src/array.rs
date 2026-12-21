@@ -1,96 +1,57 @@
-//! Dense one- and two-dimensional float64 arrays. Shape mismatch is an
-//! error. Never widen a request into an unbounded tensor allocation.
+//! Dense one- and two-dimensional arrays. Numeric kernels preserve the input
+//! dtype until the operation requires a floating point projection.
 use super::*;
 use crate::builtins::arg;
 use V::*;
+mod view;
+use view::Floats;
+pub(crate) use view::{Kind, Values, View};
 pub(super) const CELLS: usize = MAX / 8 - 128;
-// Arrays never hold Python references. They can be released at the last
-// alias, even inside a long-running numeric loop. Return the exact original
-// charge to the owning VM on its next allocation.
-use core::cell::{Cell, Ref, RefCell};
-#[derive(Debug)]
-pub(crate) struct Buffer {
-    pub array: RefCell<Array>,
-    cost: usize,
-    released: Rc<Cell<usize>>,
-}
-impl PartialEq for Buffer {
-    fn eq(&self, other: &Self) -> bool {
-        core::ptr::eq(self, other)
-    }
-}
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        self.released.set(self.released.get() + self.cost)
-    }
-}
-#[derive(Debug)]
-pub(crate) struct Array {
+pub(crate) struct Array<'a> {
     pub(crate) cols: Option<usize>,
-    pub data: Vec<f64>,
+    pub(crate) data: Floats<'a>,
+}
+impl V {
+    pub(crate) fn python_number(self) -> V {
+        match self {
+            Npi(i) => I(i),
+            Npf(f) => F(f),
+            x => x,
+        }
+    }
 }
 fn length(n: i64) -> R<usize> {
     let n = usize::try_from(n).map_err(|_| "ValueError: negative dimension")?;
     limited(n, CELLS)?;
     Ok(n)
 }
-impl Array {
+impl Array<'_> {
     pub fn len(&self) -> usize {
         self.cols.map_or(self.data.len(), |n| self.data.len() / n)
     }
-    pub fn values(&self) -> R<Vec<V>> {
-        if self.cols.is_some() {
-            return Err("NotImplementedError: matrix iterator".into());
-        }
-        limited(self.data.len(), ITEMS)?;
-        Ok(self.data.iter().copied().map(F).collect())
-    }
-    fn index(&self, k: V) -> R<usize> {
-        if self.cols.is_some() {
-            return Err("NotImplementedError: matrix indexing".into());
-        }
-        let n = self.data.len() as i64;
-        let i = k.int()?;
-        if i < -n || i >= n {
-            return Err("IndexError".into());
-        }
-        Ok((if i < 0 { i + n } else { i }) as usize)
-    }
-    pub fn at(&self, k: V) -> R<V> {
-        Ok(F(self.data[self.index(k)?]))
-    }
-    pub fn set(&mut self, k: V, value: V) -> R<()> {
-        let x = value.num()?;
-        if let Slice(a, b, 1) = k {
-            let n = self.data.len() as i64;
-            let clamp = |i: i64| (if i < 0 { i + n } else { i }).clamp(0, n) as usize;
-            let l = clamp(a.unwrap_or(0));
-            let r = clamp(b.unwrap_or(n));
-            self.data[l..l.max(r)].fill(x);
-        } else {
-            let i = self.index(k)?;
-            self.data[i] = x
-        }
-        Ok(())
-    }
+}
+impl View {
     fn npy(&self) -> R<Vec<u8>> {
-        let shape = if let Some(n) = self.cols {
-            format!("({}, {n})", self.data.len() / n)
-        } else {
-            format!("({},)", self.data.len())
+        let shape = match self.cols {
+            Some(n) => format!("({}, {n})", self.len()),
+            None => format!("({},)", self.len()),
         };
-        let h = format!("{{'descr': '<f8', 'fortran_order': False, 'shape': {shape}, }}");
+        let (desc, width) = match self.kind() {
+            Kind::Float => ("<f8", 8),
+            Kind::Int => ("<i8", 8),
+            Kind::Bool => ("|b1", 1),
+            Kind::Byte => ("|u1", 1),
+        };
+        let h = format!("{{'descr': '{desc}', 'fortran_order': False, 'shape': {shape}, }}");
         let start = (11 + h.len()).next_multiple_of(64);
-        limited(start + self.data.len() * 8, MAX)?;
-        let mut out = Vec::with_capacity(start + 8 * self.data.len());
+        limited(start + self.size() * width, MAX)?;
+        let mut out = Vec::with_capacity(start + self.size() * width);
         out.extend_from_slice(b"\x93NUMPY\x01\x00");
         out.extend_from_slice(&((start - 10) as u16).to_le_bytes());
         out.extend_from_slice(h.as_bytes());
         out.resize(start - 1, 32);
         out.push(10);
-        for n in &self.data {
-            out.extend_from_slice(&n.to_le_bytes())
-        }
+        self.chunk_bytes(|b| out.extend_from_slice(b));
         Ok(out)
     }
 }
@@ -122,8 +83,8 @@ fn solve(a: &Array, b: &Array) -> R<Vec<f64>> {
         return Err("ValueError: incompatible dimensions".into());
     }
     limited(n, 128)?;
-    let mut mat = a.data.clone();
-    let mut rhs = b.data.clone();
+    let mut mat = a.data.to_vec();
+    let mut rhs = b.data.to_vec();
     for k in 0..n {
         let mut p = k;
         for i in k + 1..n {
@@ -154,26 +115,107 @@ fn solve(a: &Array, b: &Array) -> R<Vec<f64>> {
     }
     Ok(rhs)
 }
+// Infer at most one unknown dimension before constructing a view. No
+// division by zero or implicit partial last row is allowed.
+fn reshape_dims(size: usize, dims: &[V]) -> R<(usize, Option<usize>)> {
+    let bad = "ValueError: cannot reshape array";
+    if dims.is_empty() {
+        return Err("TypeError: shape is required".into());
+    }
+    if dims.len() > 2 {
+        return Err("NotImplementedError: at most two dimensions".into());
+    }
+    let mut result = [1usize; 2];
+    let mut infer = None;
+    for (i, d) in dims.iter().enumerate() {
+        let n = d.int()?;
+        if n == -1 {
+            if infer.replace(i).is_some() {
+                return Err("ValueError: multiple unknown dimensions".into());
+            }
+        } else {
+            result[i] = usize::try_from(n).map_err(|_| bad)?;
+        }
+    }
+    if let Some(i) = infer {
+        result[i] = size.checked_div(result[1 - i]).ok_or(bad)?;
+    }
+    if result[0].checked_mul(result[1]) != Some(size) {
+        return Err(bad.into());
+    }
+    if result[1] == 0 {
+        return Err("NotImplementedError: zero-width matrix".into());
+    }
+    Ok((result[0], (dims.len() == 2).then_some(result[1])))
+}
+
 impl Vm<'_> {
-    pub fn array<'v>(&self, x: &'v V) -> Option<Ref<'v, Array>> {
+    pub fn array<'v>(&self, x: &'v V) -> Option<Array<'v>> {
         if let Numeric(a) = x {
-            Some(a.array.borrow())
+            Some(a.floats())
         } else {
             None
         }
     }
     pub(crate) fn dense(&mut self, cols: Option<usize>, v: Vec<f64>) -> R<V> {
-        limited(v.len(), CELLS)?;
-        let cost = v.capacity() * 8 + 128 + 2 * core::mem::size_of::<V>();
-        self.charge(cost)?;
-        Ok(Numeric(Rc::new(Buffer {
-            array: RefCell::new(Array { cols, data: v }),
-            cost,
-            released: self.reclaimed.clone(),
-        })))
+        self.dense_values(cols, Values::Float(v))
     }
-    fn arr<'v>(&self, x: &'v V) -> R<Ref<'v, Array>> {
+    fn arr<'v>(&self, x: &'v V) -> R<Array<'v>> {
         self.array(x).ok_or("TypeError: expected ndarray".into())
+    }
+    pub fn array_shape(&mut self, dims: Vec<usize>) -> R<V> {
+        self.alloc(Object::Seq(
+            '(',
+            dims.into_iter().map(|n| I(n as i64)).collect(),
+        ))
+    }
+    pub fn reshape(&mut self, x: &V, args: &[V], kw: &Kw) -> R<V> {
+        for (k, v) in kw {
+            if k != "order" || v.string()? != "C" {
+                return Err("NotImplementedError: reshape supports C order".into());
+            }
+        }
+        let values;
+        let dims = if let [v @ Obj(_)] = args {
+            values = self.items(v)?;
+            &values[..]
+        } else {
+            args
+        };
+        let size = match x {
+            Numeric(a) => a.size(),
+            _ => match self.tensor(x) {
+                Some(grid::Tensor::Pixels(p)) => p.data.len(),
+                Some(grid::Tensor::ByteRows(data, _)) => data.len(),
+                _ => return Err("NotImplementedError: reshape storage".into()),
+            },
+        };
+        let (rows, cols) = reshape_dims(size, dims)?;
+        match x {
+            Numeric(a) => Ok(a.reshape(rows, cols)),
+            _ => {
+                let width = cols.ok_or("NotImplementedError: flat image view")?;
+                let data = match self.tensor(x) {
+                    Some(grid::Tensor::Pixels(p)) => p.data.clone(),
+                    Some(grid::Tensor::ByteRows(data, _)) => data.clone(),
+                    _ => unreachable!(),
+                };
+                self.alloc(Object::Grid(grid::Tensor::ByteRows(data, width)))
+            }
+        }
+    }
+    fn to_list(&mut self, a: &View) -> R<V> {
+        limited(a.size(), ITEMS)?;
+        let mut output = Vec::with_capacity(a.len());
+        for i in 0..a.len() {
+            if let Some(w) = a.cols {
+                output
+                    .push(self.list((0..w).map(|j| a.value(i * w + j).python_number()).collect())?)
+            } else {
+                output.push(a.value(i).python_number())
+            }
+        }
+        self.list(output)
     }
     pub fn array_bin(&mut self, op: &str, x: &V, y: &V) -> R<V> {
         let a = self.array(x);
@@ -221,9 +263,7 @@ impl Vm<'_> {
         }
         let scratch = (a.data.len() * 2 + b.data.len() + n.min(b.len()).pow(2)) * 8;
         self.charge(scratch)?;
-        let a = &self.arr(&args[0])?.data.clone();
-        let b = &self.arr(&args[1])?.data.clone();
-        let fit = least_squares::fit(a, n, b, cutoff, || self.tick())?;
+        let fit = least_squares::fit(&a.data, n, &b.data, cutoff, || self.tick())?;
         let x = self.dense(None, fit.x)?;
         let residuals = self.dense(None, fit.residuals)?;
         let s = self.dense(None, fit.singular)?;
@@ -258,46 +298,92 @@ impl Vm<'_> {
         {
             return self.alloc(Object::Grid(crate::grid::Tensor::Pixels(pic.clone())));
         }
+        let operation = matches!(n, "numpy.sum" | "numpy.min" | "numpy.max" | "numpy.mean");
+        if n == "numpy.reshape" || operation {
+            let converted;
+            let target = if matches!(x, Numeric(_)) || self.tensor(x).is_some() {
+                x
+            } else {
+                converted = self.list_array(x, None)?;
+                &converted
+            };
+            if n == "numpy.reshape" {
+                if args.len() != 2 {
+                    return Err("TypeError: reshape requires an array and shape".into());
+                }
+                return self.reshape(target, &args[1..], &kw);
+            }
+            if args.len() > 2 || (args.len() == 2 && kw.contains_key("axis")) {
+                return Err("TypeError: reduction arguments".into());
+            }
+            if kw.keys().any(|k| k != "axis") {
+                return Err("NotImplementedError: reduction keyword".into());
+            }
+            let axis = args
+                .get(1)
+                .or_else(|| kw.get("axis"))
+                .filter(|v| **v != Nil)
+                .map(V::int)
+                .transpose()?;
+            if let Numeric(v) = target {
+                return v.reduce(self, n, axis);
+            }
+            if n == "numpy.sum" {
+                return self.grid_sum(target, axis);
+            }
+            return Err("NotImplementedError: grid reduction".into());
+        }
+        if n == "numpy.unique"
+            && args.len() == 1
+            && kw.len() == 2
+            && kw.get("axis") == Some(&I(0))
+            && kw.get("return_counts") == Some(&B(true))
+        {
+            return match x {
+                Numeric(a) => a.unique_rows(self),
+                _ => self.unique_bytes(x),
+            };
+        }
         if self.tensor(x).is_some() {
             return self.grid_call(n, &args, &kw);
         }
+        if matches!(n, "numpy.array" | "numpy.asarray") {
+            if args.len() != 1 || kw.keys().any(|k| k != "dtype") {
+                return Err("NotImplementedError: array arguments".into());
+            }
+            let dtype = kw
+                .get("dtype")
+                .filter(|v| **v != Nil)
+                .map(Kind::parse)
+                .transpose()?;
+            if n == "numpy.asarray"
+                && let Numeric(a) = x
+                && dtype.is_none_or(|k| k == a.kind())
+            {
+                return Ok(x.clone());
+            }
+            return self.list_array(x, dtype);
+        }
         for (k, v) in &kw {
             match (k.as_str(), n) {
-                ("dtype", "numpy.array" | "numpy.empty" | "numpy.zeros") if matches!(v,Builtin(s)if s=="float"||s=="numpy.float64") =>
-                    {}
+                ("dtype", "numpy.empty" | "numpy.zeros" | "numpy.ones") => {}
                 ("allow_pickle", "numpy.load" | "numpy.save") if *v == B(false) => {}
                 ("ord", "numpy.linalg.norm") | ("rcond", "numpy.linalg.lstsq") => {}
                 _ => return Err(format!("NotImplementedError: {n} keyword {k}").into()),
             }
         }
         match n {
-            "numpy.array" | "numpy.asarray" => {
-                let rows = self.items(x)?;
-                let mut data = Vec::with_capacity(rows.len());
-                let mut cols = None;
-                if matches!(rows.first(), Some(Obj(_))) {
-                    for r in rows {
-                        let vals = self.items(&r)?;
-                        if vals.is_empty() || cols.is_some_and(|c| c != vals.len()) {
-                            return Err("ValueError: ragged matrix".into());
-                        }
-                        cols = Some(vals.len());
-                        limited(data.len() + vals.len(), CELLS)?;
-                        for v in vals {
-                            data.push(v.num()?)
-                        }
-                    }
-                } else {
-                    for v in rows {
-                        data.push(v.num()?)
-                    }
-                }
-                self.dense(cols, data)
+            "numpy.empty" | "numpy.zeros" | "numpy.ones" if args.len() == 1 => {
+                let kind = kw
+                    .get("dtype")
+                    .map(Kind::parse)
+                    .transpose()?
+                    .unwrap_or(Kind::Float);
+                self.dense_values(
+                    None,
+                    Values::filled(kind, length(x.int()?)?, i64::from(n == "numpy.ones"))?,
+                )
             }
-            "numpy.empty" | "numpy.zeros" | "numpy.ones" => self.dense(
-                None,
-                vec![if n == "numpy.ones" { 1. } else { 0. }; length(x.int()?)?],
-            ),
             "numpy.eye" => {
                 let m = length(x.int()?)?;
                 if m == 0 {
@@ -309,18 +395,6 @@ impl Vm<'_> {
                     d[i * m + i] = 1.
                 }
                 self.dense(Some(m), d)
-            }
-            "numpy.sum" => Ok(F(sum(&self.arr(x)?.data))),
-            "numpy.min" | "numpy.max" | "numpy.mean" => {
-                let v = &self.arr(x)?.data;
-                if v.is_empty() {
-                    return Err("ValueError: empty array".into());
-                }
-                Ok(F(match n {
-                    "numpy.mean" => sum(v) / v.len() as f64,
-                    "numpy.min" => v.iter().copied().fold(f64::INFINITY, f64::min),
-                    _ => v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                }))
             }
             "numpy.minimum" | "numpy.maximum" => self.array_bin(
                 if n.ends_with("minimum") { "min" } else { "max" },
@@ -339,7 +413,8 @@ impl Vm<'_> {
                     Ok(F(f(x.num()?)))
                 }
             }
-            "numpy.float64" => Ok(F(x.num()?)),
+            "numpy.float64" => Ok(Npf(x.num()?)),
+            "numpy.int64" => Ok(Npi(x.int()?)),
             "numpy.isfinite" => Ok(B(x.num()?.is_finite())),
             "numpy.linalg.lstsq" => self.least_squares(&args, &kw),
             "numpy.dot" if args.len() == 2 => self.array_dot(x, &args[1]),
@@ -352,28 +427,16 @@ impl Vm<'_> {
             }
             "numpy.copy" if args.len() == 1 => {
                 let a = self.arr(x)?;
-                self.dense(a.cols, a.data.clone())
+                self.dense(a.cols, a.data.to_vec())
             }
             "numpy.tolist" if args.len() == 1 => {
-                let a = self.arr(x)?;
-                limited(a.data.len(), ITEMS)?;
-                if let Some(width) = a.cols {
-                    let rows = a
-                        .data
-                        .chunks_exact(width)
-                        .map(|r| r.iter().copied().map(F).collect::<Vec<_>>())
-                        .collect::<Vec<_>>();
-                    let out = rows
-                        .into_iter()
-                        .map(|r| self.list(r))
-                        .collect::<R<Vec<_>>>()?;
-                    self.list(out)
-                } else {
-                    self.list(a.values()?)
-                }
+                let Numeric(a) = x else {
+                    return Err("TypeError: expected ndarray".into());
+                };
+                self.to_list(a)
             }
             "numpy.linalg.solve" if args.len() == 2 => {
-                self.dense(None, solve(&*self.arr(x)?, &*self.arr(arg(&args, 1)?)?)?)
+                self.dense(None, solve(&self.arr(x)?, &self.arr(arg(&args, 1)?)?)?)
             }
             "numpy.linalg.norm" => {
                 let arr = self.arr(x)?;
@@ -420,7 +483,10 @@ impl Vm<'_> {
                 if !p.ends_with(".npy") {
                     p += ".npy"
                 }
-                let buf = self.arr(arg(&args, 1)?)?.npy()?;
+                let Numeric(v) = arg(&args, 1)? else {
+                    return Err("TypeError: expected ndarray".into());
+                };
+                let buf = v.npy()?;
                 self.fs.write(&p, &buf, 0, true)?;
                 Ok(Nil)
             }

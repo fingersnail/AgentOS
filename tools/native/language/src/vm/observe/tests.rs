@@ -102,6 +102,7 @@ fn nested_source_boundaries_calls_arguments_and_exceptions() {
     assert_eq!(raises[1][2], outer[0]);
     assert_eq!(raises[0][4], raises[1][4]);
     assert_eq!(raises[0][4][0], "exception");
+    assert_eq!(raises[0][4][1], "ValueError");
 }
 
 #[test]
@@ -116,11 +117,17 @@ fn typed_arrays_indices_kwargs_and_unmodified_release() {
     );
     let axes = e.iter().find(|x| x[3] == "index").unwrap();
     assert_eq!(axes[1], json!([3, 4]));
+    assert_eq!(axes[4][0], json!(["OGridClass"]));
+    assert_eq!(axes[4][2][0], "tuple");
+    assert!(
+        e.iter()
+            .any(|x| x[3] == "attr" && x[4][1] == "ogrid" && x[4][2] == axes[4][0])
+    );
     assert!(
         e.iter()
             .any(|x| x[3] == "slice" && x[4] == json!([null, 3, null]))
     );
-    assert_eq!(axes[4][1][2][1], json!(["slice", null, 3, 1]));
+    assert_eq!(axes[4][1][2][1], json!(["slice", null, 3, null]));
     let v = &axes[4][2][2][0][2];
     let bytes = [0i64, 1].map(i64::to_le_bytes).concat();
     assert_eq!(*v, json!(["ndarray", "int64", [2, 1], "le", sha(&bytes)]));
@@ -317,5 +324,51 @@ fn generated_guards_and_elif_sites_do_not_impersonate_conditions() {
             [5, 1, "suite", true],
             [5, 1, "if", true]
         ])
+    );
+}
+
+#[test]
+fn arrays_retain_result_types_and_index_inputs_in_the_stream() {
+    let (r, e) = observed(request(
+        r#"import numpy as n
+s,t=n.ogrid[1:4:1,7:3:-1]
+a=(s-2)**2+(t-5)**2<=1
+b=n.array([1,2,3,4]).reshape(2,2)
+print(n.sum(a),a[a].sum(),b.sum(),n.array([2.,-0.5]).sum())
+"#,
+    ));
+    assert_eq!(r.stdout, b"5 5 10 1.5\n");
+    let grid = e
+        .iter()
+        .find(|f| f[3] == "index" && f[4][0][0] == "OGridClass")
+        .unwrap();
+    assert_eq!(
+        grid[4][1][2],
+        json!([["slice", 1, 4, 1], ["slice", 7, 3, -1]])
+    );
+    let scalars = e
+        .iter()
+        .filter(|f| f[3] == "return" && f[4][0] == "scalar")
+        .map(|f| &f[4])
+        .collect::<Vec<_>>();
+    assert_eq!(scalars.len(), 4);
+    for (s, v) in scalars.iter().zip([5i64, 5, 10]) {
+        assert_eq!(
+            **s,
+            json!(["scalar", "int64", [], "le", sha(&v.to_le_bytes())])
+        );
+    }
+    assert_eq!(
+        *scalars[3],
+        json!(["scalar", "float64", [], "le", sha(&1.5f64.to_le_bytes())])
+    );
+    let matrix = e
+        .iter()
+        .find(|f| f[3] == "return" && f[4][0] == "ndarray" && f[4][2] == json!([2, 2]))
+        .unwrap();
+    assert_eq!(matrix[4][1], "int64");
+    assert_eq!(
+        matrix[4][4],
+        sha(&[1i64, 2, 3, 4].map(i64::to_le_bytes).concat())
     );
 }

@@ -708,7 +708,7 @@ print(n.arange(3,11,2).sum(),p.DataFrame({'x':[7,15]})['x'].mean())"#,
     assert_eq!(
         String::from_utf8_lossy(&ok.stdout),
         format!(
-            "{site}/pandas/__init__.py {site}/numpy/__init__.py\n0.1.0+wagent.1 0.1.0+wagent.1\n24.0 11.0\n"
+            "{site}/pandas/__init__.py {site}/numpy/__init__.py\n0.1.0+wagent.1 0.1.0+wagent.1\n24 11.0\n"
         )
     );
     let dep = format!("{site}/numpy/__init__.py");

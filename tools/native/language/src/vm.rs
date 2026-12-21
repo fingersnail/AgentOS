@@ -14,7 +14,11 @@ pub(crate) use table::{Slot, Table};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum V {
     Isolated,
-    Numeric(Rc<array::Buffer>),
+    Numeric(Rc<array::View>),
+    Npi(i64),
+    Npf(f64),
+    Dtype(array::Kind),
+    OGrid,
     Stamp(crate::data::Date),
     Delta(i64),
     Range(span::Span),
@@ -33,7 +37,7 @@ pub(crate) enum V {
     Builtin(String),
     Method(Box<V>, String),
     Exc(Exception),
-    Slice(Option<i64>, Option<i64>, i64),
+    Slice(Option<i64>, Option<i64>, Option<i64>),
 }
 use V::*;
 impl V {
@@ -48,7 +52,7 @@ impl V {
     }
     pub fn int(&self) -> R<i64> {
         match self {
-            I(n) => Ok(*n),
+            I(n) | Npi(n) => Ok(*n),
             B(b) => Ok(*b as i64),
             _ => Err("TypeError: expected int".into()),
         }
@@ -60,7 +64,7 @@ impl V {
                 .decimal_string()
                 .parse()
                 .map_err(|_| "ValueError: decimal conversion".into()),
-            F(f) => Ok(*f),
+            F(f) | Npf(f) => Ok(*f),
             _ => self.int().map(|n| n as f64),
         }
     }
@@ -966,7 +970,7 @@ impl<'a> Vm<'a> {
                 let v = self.eval(a)?;
                 let k = self.eval(b)?;
                 if self.audit.is_some()
-                    && (self.tensor(&v).is_some() || matches!(&v, Builtin(_) | Numeric(_)))
+                    && (self.tensor(&v).is_some() || matches!(&v, Builtin(_) | Numeric(_) | OGrid))
                 {
                     return self.observe_op("index", v, k);
                 }
@@ -976,7 +980,7 @@ impl<'a> Vm<'a> {
                 let mut part = |e: &Option<Ex>| e.as_ref().map(|v| self.eval(v)?.int()).transpose();
                 let (start, stop, step) = (part(a)?, part(b)?, part(c)?);
                 self.slice_args(start, stop, step);
-                Ok(Slice(start, stop, step.unwrap_or(1)))
+                Ok(Slice(start, stop, step))
             }
             E::Collect(k, items) => {
                 let mut v = vec![];
