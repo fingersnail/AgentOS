@@ -33,6 +33,7 @@ use shell::input::Input;
 pub use shell::{Script, Step};
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_ARGS: usize = 1024;
+const SETGID: u16 = 0o2000;
 fn workspace_limit(timer: Option<&dyn Timer>) -> usize {
     timer
         .and_then(Timer::workspace_bytes)
@@ -628,8 +629,7 @@ impl Workspace for Memory<'_> {
             self.dirty.insert(p);
         }
         for (p, mode) in delta.mkdirs {
-            self.dirty.insert(p.clone());
-            self.dirs.insert(p, mode);
+            self.insert_directory(p, mode);
         }
         for (p, file) in delta.writes {
             self.dirty.insert(p.clone());
@@ -762,8 +762,7 @@ impl Workspace for Memory<'_> {
         if self.dirty.len() >= 4096 {
             return Err("directory limit".into());
         }
-        self.dirs.insert(p.into(), m);
-        self.dirty.insert(p.into());
+        self.insert_directory(p.into(), m);
         Ok(())
     }
     fn chmod(&mut self, p: &str, m: u16) -> Result<()> {
@@ -833,6 +832,13 @@ fn decode(s: &str) -> Result<Vec<u8>> {
 impl Memory<'_> {
     fn pinned(&self, path: &str) -> Option<&protocol::Snapshot> {
         self.caps.snapshot.as_ref().filter(|s| s.path == path)
+    }
+    // Package deltas and shell mkdir share the same creation rule.
+    // BTreeMap visits each new parent before its children.
+    fn insert_directory(&mut self, path: String, mode: u16) {
+        let inherited = self.dirs.get(parent(&path)).copied().unwrap_or(0) & SETGID;
+        self.dirty.insert(path.clone());
+        self.dirs.insert(path, mode | inherited);
     }
     fn mutable(&self, path: &str) -> Result<()> {
         if self.pinned(path).is_some() {

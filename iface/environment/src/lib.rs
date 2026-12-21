@@ -1046,7 +1046,9 @@ pub trait Environments: Send + Sync {
         self.probe_open_path(env, path, &alloc::format!("linux.path{path}"), create_mode)
     }
 
-    /// Ordinary Unix mode bits on a path in this view. None selects its default mode.
+    /// Unix rwx bits and, on directories, setgid. None selects the default.
+    /// The private view has one owning group. A child directory inherits
+    /// setgid at creation. No executable privilege transition is supported.
     fn file_mode(&self, _env: &ObjectId, _path: &str) -> Result<Option<u16>, EnvironmentError> {
         Ok(None)
     }

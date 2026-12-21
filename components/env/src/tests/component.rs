@@ -349,6 +349,35 @@ fn conditional_fills_preserve_published_and_queued_targets() {
 }
 
 #[test]
+fn directory_setgid_is_inherited_in_the_live_table_and_survives_snapshot() {
+    let f = Fixture::new();
+    let env = f.env.create().unwrap();
+    f.env.mkdir(&env, "/work", 0o755).unwrap();
+    f.env.chmod(&env, "/work", 0o2775).unwrap();
+    f.env.mkdir(&env, "/work/first", 0o750).unwrap();
+    f.env.chmod(&env, "/work", 0o755).unwrap();
+    f.env.mkdir(&env, "/work/plain", 0o750).unwrap();
+    f.env.mkdir(&env, "/work/first/nested", 0o700).unwrap();
+    f.env.declare(&env, "leaf", TargetKind::Region, Some("/work/leaf")).unwrap();
+    assert!(f.env.chmod(&env, "/work/leaf", 0o2775).is_err());
+    for mode in [0o1775, 0o4775, 0o7777, u16::MAX] {
+        assert!(f.env.chmod(&env, "/work", mode).is_err());
+        assert!(f.env.mkdir(&env, "/work/invalid", mode).is_err());
+    }
+    let saved = f.env.save(&env).unwrap();
+    let data = f.objects.read(&env, Some(saved.version)).unwrap().data;
+    let snapshot = BindingSnapshot::decode(&data).unwrap();
+    assert_eq!(snapshot, BindingSnapshot::decode(&snapshot.encode().unwrap()).unwrap());
+    let child = f.env.fork(&env, ForkMode::Shared).unwrap();
+    for (path, expected) in [
+        ("/work", 0o755), ("/work/first", 0o2750),
+        ("/work/first/nested", 0o2700), ("/work/plain", 0o750),
+    ] {
+        assert_eq!(f.env.file_mode(&child, path).unwrap(), Some(expected));
+    }
+}
+
+#[test]
 fn file_modes_and_empty_directories_survive_snapshot_fork_and_slot_removal() {
     let f = Fixture::new();
     let env = f.env.create().unwrap();

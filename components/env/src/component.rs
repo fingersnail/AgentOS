@@ -2577,7 +2577,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
     }
 
     fn file_mode(&self, env: &ObjectId, path: &str) -> Result<Option<u16>, EnvironmentError> {
-        self.with_table(env, |t, _| Ok(t.modes.get(path).map(|m| m & 0o777)))
+        self.with_table(env, |t, _| Ok(t.modes.get(path).map(|m| m & !crate::table::DIRECTORY)))
     }
     fn parents_searchable(&self, env: &ObjectId, path: &str) -> Result<bool, EnvironmentError> {
         self.with_table(env, |table, _| {
@@ -2588,10 +2588,11 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
     fn chmod(&self, env: &ObjectId, path: &str, mode: u16) -> Result<(), EnvironmentError> {
         use iface_environment::FileEntry;
         self.with_table(env, |t, _| {
-            if mode > 0o777 {
+            let entry = t.lookup_path(path);
+            if !crate::table::valid_mode(mode, matches!(entry, FileEntry::Directory)) {
                 return Err(EnvironmentError::OutOfBounds);
             }
-            let tag = match t.lookup_path(path) {
+            let tag = match entry {
                 FileEntry::Directory => crate::table::DIRECTORY,
                 FileEntry::File(b) => {
                     if let Target::Region(region) = &b.target {
@@ -2611,7 +2612,7 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
     fn mkdir(&self, env: &ObjectId, path: &str, mode: u16) -> Result<(), EnvironmentError> {
         use iface_environment::FileEntry;
         self.with_table(env, |t, _| {
-            if mode > 0o777
+            if !crate::table::valid_mode(mode, true)
                 || !path.starts_with('/')
                 || path[1..]
                     .split('/')
@@ -2623,14 +2624,17 @@ impl<L: Locked<EnvironmentState> + Send + Sync + 'static> Environments for Envir
                 return Err(EnvironmentError::Busy);
             }
             let (parent, _) = path.rsplit_once('/').ok_or(EnvironmentError::InvalidPath)?;
-            match t.lookup_path(if parent.is_empty() { "/" } else { parent }) {
+            let parent = if parent.is_empty() { "/" } else { parent };
+            match t.lookup_path(parent) {
                 FileEntry::Directory => (),
                 FileEntry::Absent => return Err(EnvironmentError::Unknown),
                 FileEntry::File(_) => return Err(EnvironmentError::TypeMismatch),
             }
             t.nodes.introduce(path, true)?;
             t.claim_file_name(path);
-            t.modes.insert(path.into(), crate::table::DIRECTORY | mode);
+            // Sample inheritance under the same table lock that publishes the child.
+            let inherited = t.modes.get(parent).copied().unwrap_or(0) & crate::table::SETGID;
+            t.modes.insert(path.into(), crate::table::DIRECTORY | inherited | mode);
             if let Some(now) = self.file_now() { t.stamp_created(path, now); }
             Ok(())
         })

@@ -558,7 +558,9 @@ impl BindingSnapshot {
                 let path = reader.text()?;
                 let mode = u16::from_le_bytes(reader.take(2)?.try_into().unwrap());
                 if !path.starts_with('/')
-                    || mode >= crate::table::DIRECTORY * 2
+                    || !crate::table::valid_mode(
+                        mode & !crate::table::DIRECTORY, mode & crate::table::DIRECTORY != 0,
+                    )
                     || modes.insert(path, mode).is_some()
                 {
                     return Err(ObjectError::InvalidData);

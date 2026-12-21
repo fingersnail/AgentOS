@@ -604,7 +604,7 @@ impl Context<'_> {
             }
         }
         for (p, m) in &r.mkdirs {
-            if *m > 0o777 || self.fs.stat(p)?.is_some() {
+            if *m & !(SETGID | 0o777) != 0 || self.fs.stat(p)?.is_some() {
                 return Err("invalid directory creation".into());
             }
         }

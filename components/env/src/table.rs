@@ -83,6 +83,13 @@ struct PendingEdit {
 // Bindings carry file identity. This tag distinguishes explicit (including empty)
 // directories from permission overrides on named file bindings.
 pub(crate) const DIRECTORY: u16 = 0o1000;
+// DIRECTORY is a private snapshot tag, not the sticky bit. This view has
+// one owning group. Setgid propagates to new directories, never to files.
+pub(crate) const SETGID: u16 = 0o2000;
+pub(crate) fn valid_mode(mode: u16, directory: bool) -> bool {
+    let allowed = if directory { SETGID | 0o777 } else { 0o777 };
+    mode & !allowed == 0
+}
 
 /// Kernel-only, pathless slots installed at creation. Their slot numbers are
 /// stable even after the component registers another set of builtins.

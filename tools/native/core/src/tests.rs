@@ -1203,6 +1203,25 @@ fn sh(cmd: &str) -> Value {
     serde_json::from_slice(&dispatch(&serde_json::to_vec(&req).unwrap())).unwrap()
 }
 #[test]
+fn directory_setgid_survives_chmod_and_is_inherited_only_at_creation() {
+    let r = sh("umask 077; mkdir d; chmod 2775 d; mkdir -p d/a/b; touch d/file; \
+                test -g d/a/b && test ! -g d/file && chmod 0755 d && test -g d && \
+                chmod g-s d && mkdir d/c && test ! -g d/c && chmod g+s d/c");
+    assert_eq!(r["status"], 0, "{r}");
+    assert_eq!(r["mkdirs"], json!({"/w/d":0o755, "/w/d/a":0o2700,
+                                  "/w/d/a/b":0o2700, "/w/d/c":0o2700}));
+    assert_eq!(r["writes"]["/w/d/file"]["mode"], 0o600);
+    let r = sh("mkdir d && chmod g+s d && chmod 00755 d && mkdir d/child");
+    assert_eq!(r["status"], 0);
+    assert_eq!(r["mkdirs"]["/w/d/child"], 0o755);
+    for mode in ["2577", "2477"] {
+        let r = sh(&format!("mkdir d; chmod {mode} d; mkdir d/no"));
+        assert_ne!(r["status"], 0);
+        assert!(r["mkdirs"].get("/w/d/no").is_none());
+    }
+}
+
+#[test]
 fn path_lookups_preserve_intermediate_permissions_and_directory_requirements() {
     for cmd in [
         "rm -f start/",

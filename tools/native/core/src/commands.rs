@@ -47,7 +47,13 @@ enum FileTarget {
 fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
     if let Ok(n) = u16::from_str_radix(arg, 8) {
         return (n <= 0o7777)
-            .then_some(n)
+            .then_some(if dir && arg.len() < 5 {
+                // A short octal mode preserves a directory's setgid bit.
+                // g-s or a five-digit mode clears it explicitly.
+                n | (mode & SETGID)
+            } else {
+                n
+            })
             .ok_or_else(|| "invalid mode".into());
     }
     let mut m = mode;
@@ -72,6 +78,10 @@ fn symbolic(arg: &str, mode: u16, dir: bool, mask: u16) -> Result<u16> {
                 'r' => 0o444,
                 'w' => 0o222,
                 'x' => 0o111,
+                's' if dir && who == 0o070 => {
+                    who |= SETGID;
+                    SETGID
+                },
                 'X' if dir || m & 0o111 != 0 => 0o111,
                 'X' => 0,
                 _ => return Err("invalid mode".into()),
@@ -98,7 +108,7 @@ impl Context<'_> {
             [flag, s]
                 if matches!(
                     flag.as_str(),
-                    "-d" | "-f" | "-e" | "-s" | "-x" | "-w" | "-r"
+                    "-d" | "-f" | "-e" | "-s" | "-x" | "-w" | "-r" | "-g"
                 ) =>
             {
                 // File predicates are false on lookup failure, including a
@@ -114,6 +124,7 @@ impl Context<'_> {
                     "-f" => !f.dir,
                     "-e" => true,
                     "-s" => f.len != 0,
+                    "-g" => f.mode & SETGID != 0,
                     "-x" => f.mode & 0o100 != 0,
                     "-w" => f.mode & 0o200 != 0,
                     "-r" => f.mode & 0o400 != 0,

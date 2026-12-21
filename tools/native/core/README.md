@@ -492,3 +492,19 @@ end and seal independently. Workspace events include the cumulative
 8 MiB plus 1 KiB for framing across the job. Loss marks the observation
 incomplete. A complete transport can still contain a producer-reported
 failure. Require a valid seal with null loss for each executed call.
+
+### Directory modes in a private workspace
+
+The native view has one owning principal and group. Access checks use
+the owner's bits even when group or other bits are more permissive.
+A new subdirectory inherits its parent's setgid bit at creation,
+including intermediate directories and directory deltas. A regular
+file inherits no special bit. Changing the parent leaves existing
+children alone. Use chmod g+s or chmod 2775 to set the bit on a directory.
+Use chmod g-s or an explicit five-digit mode such as 00755 to clear it.
+A four-digit 0755 preserves it. The test -g predicate reads the stored mode.
+
+The directory bit does not grant access or switch identities. The native
+view does not map Linux numeric credentials, foreign groups or ACLs.
+A mkdir event records its requested mode. Inspect the resulting object
+with stat to distinguish inherited bits from the request.
