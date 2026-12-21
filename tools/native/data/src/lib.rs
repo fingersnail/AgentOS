@@ -11,7 +11,7 @@ use alloc::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 pub use protocol::{File, NativeFile, NativeRequest, NativeResponse, Request, Response as Reply};
-use wagent_native_protocol::{self as protocol, valid_mode, valid_path as canonical};
+use wagent_native_protocol::{self as protocol, valid_path as canonical};
 
 mod awk;
 pub mod codec;
@@ -74,6 +74,10 @@ impl<'a> Budget<'a> {
         }
         Ok(())
     }
+}
+
+fn valid_file_mode(mode: u16) -> bool {
+    mode <= 0o777
 }
 
 fn parent(p: &str) -> &str {
@@ -149,7 +153,7 @@ impl<'a> Context<'a> {
             budget.tick()?;
             if !canonical(p)
                 || p == "/"
-                || !valid_mode(f.mode)
+                || !valid_file_mode(f.mode)
                 || r.dirs.contains_key(p)
                 || p == &r.cwd
             {
@@ -160,7 +164,9 @@ impl<'a> Context<'a> {
                 return Err("input limit".into());
             }
         }
-        if r.dirs.iter().any(|(p, m)| !canonical(p) || !valid_mode(*m)) {
+        // Workspace directories may inherit setgid. The snapshot directory
+        // tag (0o1000) is never part of the mode exposed to commands.
+        if r.dirs.iter().any(|(p, m)| !canonical(p) || m & !0o2777 != 0) {
             return Err("invalid directory".into());
         }
 
@@ -284,7 +290,7 @@ impl<'a> Context<'a> {
         {
             return Err(format!("{s}: Permission denied"));
         }
-        let mode = old.map_or(mode, |f| f.mode) & 0o777;
+        let mode = old.map_or(mode, |f| f.mode);
         self.written += bytes.len();
         if self.written > LIMIT {
             return Err("write limit".into());

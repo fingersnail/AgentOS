@@ -1170,3 +1170,55 @@ fn shell_directives_advance_by_original_utf8_line_lengths() {
     assert_eq!(pipe(&["base64", "-di"], b"Y!Q=="), b"a");
     assert_eq!(pipe(&["base64", "-iw0"], b"a"), b"YQ==");
 }
+
+#[test]
+fn workspace_modes_distinguish_directories_from_files() {
+    for mode in [0o1644, 0o2644, 0o4644] {
+        let reply = run(&["wc", "-c", "in"], &[], &[("/work/in", mode, b"abc")]);
+        assert_ne!(reply.status, 0, "file {mode:o}");
+        assert!(reply.stdout_b64.is_empty() && reply.writes.is_empty());
+    }
+    for mode in [0o2775, 0o1775, 0o3775, 0o4775, 0o2675] {
+        let mut r = request(&["sort", "-o", "out"], b"b\na\n".to_vec());
+        r.dirs.insert("/work".into(), mode);
+        let reply = invoke_native(r, Default::default()).unwrap();
+        if mode == 0o2775 {
+            assert_eq!(reply.status, 0);
+            let file = &reply.writes["/work/out"];
+            assert_eq!(file.mode, 0o644);
+            assert_eq!(file.data, b"a\nb\n");
+        } else {
+            assert_ne!(reply.status, 0, "directory {mode:o}");
+            assert!(reply.writes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn workspace_modes_reject_invalid_snapshots_before_page_access() {
+    struct Unopened;
+    impl sql::Pages for Unopened {
+        fn size(&self) -> u64 {
+            panic!("snapshot opened")
+        }
+        fn read_exact_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            panic!("snapshot read")
+        }
+    }
+    for mode in [0o1644, 0o2644, 0o4644, 0o200] {
+        let reply = invoke_native(
+            request(&["sqlite3", "db", ".tables"], vec![]),
+            protocol::Context {
+                snapshot: Some(protocol::Snapshot {
+                    path: "/work/db".into(),
+                    mode,
+                    pages: alloc::rc::Rc::new(Unopened),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(reply.status, 0);
+        assert!(reply.stdout.is_empty() && reply.writes.is_empty());
+    }
+}

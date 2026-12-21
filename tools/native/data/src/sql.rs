@@ -585,7 +585,7 @@ impl<'a> Args<'a> {
         let mut original = &[][..];
         let path = name.map(|n| c.path(n)).transpose()?;
         let mut db = if let Some(s) = snapshot {
-            if !canonical(&s.path) || !valid_mode(s.mode) || c.req.files.contains_key(&s.path) {
+            if !canonical(&s.path) || !valid_file_mode(s.mode) || c.req.files.contains_key(&s.path) {
                 return Err("invalid database snapshot".into());
             }
             if s.mode & 0o400 == 0 {
