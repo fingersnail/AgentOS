@@ -4,7 +4,6 @@ Only an already checked rejection tree with exact controls is eligible. Keep
 the original outcomes separate, including every mismatching byte digest.
 """
 import ast
-from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -12,6 +11,9 @@ import re
 
 from cases import require
 from evidence import read, records
+from environment_facts import absolute, claim, effect_scope, fields, uint
+from environment_listing import LONG as LONG, check_mounts as check_mounts, listing
+from environment_python import api_scope, iteration_sources, unordered, version
 import expected_rejections
 import receipts
 from registration import fingerprint
@@ -22,104 +24,52 @@ def sha(text):
     return sha256(text.encode()).hexdigest()
 
 
-def absolute(path):
-    p = PurePosixPath(path)
-    require(p.root == "/" and ".." not in p.parts and str(p) == path and "\0" not in path,
-            "ambiguous filesystem path")
-    return p
+def line_rule(rule, cmd):
+    require("\n" not in cmd and "\r" not in cmd, "ambiguous diagnostic source")
+    if rule.get("kind") == "virtual":
+        fields(rule, "kind entry command_sha256 bridge parser first")
+        require(rule["entry"] == "Script::bash_group" and rule["command_sha256"] == sha(cmd)
+                and 1 < uint(rule["first"]) < 2**32-1, "unbound virtual entry or source")
+        checked_sha(rule["bridge"])
+        checked_sha(rule["parser"])
+    else:
+        fields(rule, "prefix suffix")
+        require(re.fullmatch(r"\{\n+", rule["prefix"]) and rule["suffix"] == "\n}", "unsupported grouping")
 
 
-def check_mounts(policy, key, rule, evidence):
-    """Only omitted auxiliary directories may disappear from the mounted inventory."""
-    directory = absolute(rule["directory"])
-    missing = {absolute(name) for name in rule["absent"]}
-    require(missing and len(missing) == len(rule["absent"]), "missing or repeated exclusion")
-    initial = policy["initial"]
-    before = rule["mounts"]
-    for name, value in before.items():
-        absolute(name)
-        if value != "auxiliary":
-            checked_sha(value)
-    require(all(before.get(p) == h for p, h in initial.items()), "incomplete sealed inventory")
-    for path in missing:
-        require(path != directory and path.parent == directory and before.get(str(path)) == "auxiliary"
-                and not any(absolute(p).is_relative_to(path) for p in [*initial, *policy["directories"]]),
-                "exclusion touches a task input")
-    require(evidence["mounts"] == {p: h for p, h in before.items() if absolute(p) not in missing},
-            "mounted inventory changed")
-    later = policy["jobs"][policy["jobs"].index(key)+1:]
-    require(evidence["reads"].keys() == set(later), "missing dependency observations")
-    for reads in evidence["reads"].values():
-        require(isinstance(reads, list), "unresolved dependency")
-        for name in reads:
-            p = absolute(name)
-            require(not any(p.is_relative_to(d) or d.is_relative_to(p) for d in missing),
-                    "downstream dependency on omitted directory")
+def diagnostic(old, cmd, rule, trace, *, policy=None, key=None, used=None):
+    line_rule(rule, cmd)
+    matches = list(re.finditer(r"^(?:/[\w./-]+|bash|sh): line ([0-9]+): .+: "
+                               r"(?:Permission denied|command not found)$", old, re.M))
+    require(len(matches) == 1 and matches[0][1] == "1", "ambiguous diagnostic")
+    left, right = matches[0].span(1)
 
+    def at(line):
+        return old[:left]+str(line)+old[right:]
 
-# Keep every byte outside the three captured fields (including padding).
-LONG = re.compile(r"(?P<mode>[-d][rwxstST-]{9}) +[0-9]+ +(?P<owner>[^\s/]+) +(?P<group>[^\s/]+)"
-                  r" +[0-9]+ +(?P<time>[A-Z][a-z]{2} [ 0-3][0-9] (?:[0-2][0-9]:[0-5][0-9]| [0-9]{4}))"
-                  r" (?P<name>.+)\n")
+    if "prefix" in rule:
+        fields(trace, "source offset")
+        prefix = rule["prefix"]
+        require(trace["source"] == prefix+cmd+rule["suffix"]
+                and uint(trace["offset"]) == len(prefix.encode()), "unproven literal source map")
+        return at(1+prefix.count("\n"))
 
-
-def listing(old, rule, measured):
-    directory = absolute(rule["directory"])
-    extra = {"mounts", "reads"} if "absent" in rule else set()
-    require(set(measured) == {"stat"} | extra, "unexpected listing evidence")
-    require(rule["stat"].keys() == measured["stat"].keys(), "incomplete stat measurements")
-    absent = set(rule.get("absent", []))
-    require(not absent.intersection(rule["stat"]), "conflicting stat and mount evidence")
-    seen = set()
-    result = []
-    in_listing = True
-    for index, line in enumerate(old.splitlines(True)):
-        match = LONG.fullmatch(line)
-        if not match:
-            if index or not re.fullmatch(r"total [0-9]+\n", line):
-                in_listing = False
-            result.append(line)
-            continue
-        name = match["name"]
-        require("/" not in name or name.startswith("/"), "unknown listing root")
-        path = str(directory/name)
-        if name in (".", ".."):
-            path = str(directory if name == "." else directory.parent)
-        else:
-            absolute(path)
-        if path not in absent and path not in rule["stat"]:
-            result.append(line)
-            continue
-        require(in_listing and path not in seen, "ambiguous listing entry")
-        seen.add(path)
-        if path in absent:
-            require(match["mode"].startswith("d"), "omitted entry is not a directory")
-            continue
-        fields = ("owner", "group", "time")
-        require([match[f] for f in fields] == rule["stat"][path], "stat reference differs from recording")
-        values = measured["stat"][path]
-        require(isinstance(values, list) and len(values) == 3, "invalid stat evidence")
-        for field, value in reversed(list(zip(fields, values, strict=True))):
-            line = line[:match.start(field)] + value + line[match.end(field):]
-        changed = LONG.fullmatch(line)
-        require(changed and changed["name"] == name and [changed[f] for f in fields] == values,
-                "stat field affecting another column")
-        result.append(line)
-    require(seen == absent.union(rule["stat"]), "listing lacks a bound entry")
-    return "".join(result)
-
-
-def diagnostic(old, cmd, rule, trace):
-    prefix = rule["prefix"]
-    require(re.fullmatch(r"\{\n+", prefix) and rule["suffix"] == "\n}" and "\n" not in cmd,
-            "unsupported grouping")
-    require(set(trace) == {"source", "offset"} and trace["source"] == prefix+cmd+rule["suffix"]
-            and type(trace["offset"]) is int
-            and trace["offset"] == len(prefix.encode()), "unproven source map")
-    diagnostic_line = re.compile(r"^((?:/[\w./-]+|bash|sh): line )1(: .+: (?:Permission denied|command not found))$", re.M)
-    text, n = diagnostic_line.subn(lambda m: m[1]+str(1+prefix.count("\n"))+m[2], old)
-    require(n == 1, "ambiguous diagnostic")
-    return text
+    fields(trace, "elf_sha256 bridge parser probes")
+    require(trace["elf_sha256"] == policy["image"] and trace["bridge"] == rule["bridge"]
+            and trace["parser"] == rule["parser"] and len(trace["probes"]) == 4,
+            "wrong parser build or missing displacement probe")
+    scope = policy["scope"][key]
+    for index, probe in enumerate(trace["probes"]):
+        fields(probe, "entry source offset first line activity tree_sha256 status output_sha256")
+        claim(probe["activity"], used)
+        entry, first = ("Script::new", 1) if index < 2 else (rule["entry"], rule["first"])
+        shift = index % 2
+        require(probe["source"] == "\n"*shift+cmd and uint(probe["offset"]) == 0
+                and probe["entry"] == entry and uint(probe["first"]) == first
+                and uint(probe["line"]) == first+shift and uint(probe["status"]) == scope["status"]
+                and probe["tree_sha256"] == scope["tree"]
+                and probe["output_sha256"] == sha(at(first+shift)), "virtual diagnostic probe differs")
+    return at(trace["probes"][2]["line"])
 
 
 def python_source(cmd, words=None):
@@ -132,69 +82,6 @@ def python_source(cmd, words=None):
         return ast.parse(words[2])
     require(len(words) == 1 and "<<" in cmd, "missing literal Python source")
     return ast.parse(cmd.strip().partition("\n")[2].rsplit("\n", 1)[0])
-
-
-def version(old, rule, measured):
-    require(set(measured) == {"module", "artifact", "release", "calls", "probe", "status"}
-            and type(measured["status"]) is int and measured["status"] == 0
-            and re.fullmatch(r"[\w.+-]+\n", old) and re.fullmatch(r"[\w.+-]+", rule["release"])
-            and rule["calls"] and measured["probe"] == rule["release"]+"\n",
-            "invalid independent version probe")
-    checked_sha(rule["artifact"])
-    require(all(measured[k] == rule[k] for k in ("module", "release", "artifact", "calls")),
-            "module implementation or API results differ")
-    for call in rule["calls"]:
-        require(set(call) == {"coordinate", "api", "args", "result"}, "unexpected API evidence")
-        checked_sha(call["args"])
-        checked_sha(call["result"])
-    return measured["probe"]
-
-
-def api_scope(trees, key, rule):
-    """The version print alone supplies no evidence for the APIs being used."""
-    module = rule["module"]
-    require(module.isidentifier(), "invalid module")
-    expected = ast.parse(f"import {module}; print({module}.__version__)")
-    require(key in trees and ast.dump(trees[key]) == ast.dump(expected), "not a pure version query")
-    required = Counter()
-    for coord, tree in trees.items():
-        if coord == key:
-            continue
-        aliases = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                require(not any(a.name.startswith(module+".") for a in node.names), "unresolved submodule")
-                aliases.update(alias.asname or module for alias in node.names if alias.name == module)
-            if isinstance(node, ast.ImportFrom):
-                require((node.module or "").split(".")[0] != module, "unresolved module alias")
-        direct = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases:
-                direct.add(node.value)
-                required[coord, node.attr] += 1
-        require(all(node in direct for node in ast.walk(tree) if isinstance(node, ast.Name)
-                    and node.id in aliases), "indirect module use")
-    actual = Counter((item["coordinate"], item["api"]) for item in rule["calls"])
-    require(required and required == actual, "incomplete API reference")
-
-
-def unordered(old, new, rule, measured):
-    """No global sorting. Each output group must retain its own multiplicities."""
-    require(set(measured) == {"effects", "emitted"} and rule["effects"]
-            and measured["effects"] == rule["effects"], "downstream effects differ")
-    original = old.splitlines(True)
-    observed = new.splitlines(True)
-    require(len(original) == len(observed), "added or missing lines")
-    offset = 0
-    for (header, count, name), (source, kind, emitted) in zip(rule["groups"], measured["emitted"], strict=True):
-        require(kind == "set" and source == name and type(count) is int and count > 0
-                and observed[offset] == original[offset] == header+"\n", "group or iteration origin changed")
-        start = offset+1
-        offset = start+count
-        lines = observed[start:offset]
-        require(len(lines) == count and Counter(lines) == Counter(original[start:offset])
-                and [sha(line) for line in lines] == emitted, "element or emission trace changed")
-    require(offset == len(original), "unknown output outside groups")
 
 
 def _executions(bound, bundle, pack, script, jobs):
@@ -227,7 +114,7 @@ def _executions(bound, bundle, pack, script, jobs):
         receipts._tree(events, expected=job["events"])
         require(fingerprint(denial) == fingerprint(job["rejection"]) and bool(denial) == (key in bound["controls"]),
                 "unproved lookup or continuation")
-        yield key, source, output, events, direct
+        yield key, source, output, events, direct, modes
 
 
 def bind(bound, *, pin, bundle, rules, observer_sha256):
@@ -236,7 +123,10 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
     pack, script = sealed_bundle(bundle, bound["bundle_sha256"], bound["script_sha256"])
     jobs = sorted(bound["jobs"], key=lambda key: tuple(map(int, key.split("/"))))
     sources, outputs, trees, listings = {}, {}, {}, {}
-    for key, source, output, events, direct in _executions(bound, bundle, pack, script, jobs):
+    inventory = {p: dict(sha256=h, size=(bundle/"blobs"/h).stat().st_size)
+                 for p, h in pack["initial"].items()}
+    origins = {}
+    for key, source, output, events, direct, modes in _executions(bound, bundle, pack, script, jobs):
         spec = rules.get(key, {})
         if key in rules:
             sources[key], outputs[key] = source, output
@@ -252,7 +142,9 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
                     prefix = (e["tool"] for e in events if e["kind"] == "enter" and 0 < e["id"] < ident)
                     require(key not in listings and all(name == "chmod" for name in prefix),
                             "ambiguous listing origin")
-                    listings[key] = argv
+                    require(not any(e.get("tool") == "chmod" and e["id"] > ident for e in events),
+                            "mode changes after listing")
+                    listings[key] = argv, {p: dict(v, mode=modes[p]) for p, v in inventory.items()}, entry["argv_sha256"]
                 continue
             require(key not in trees, "ambiguous Python invocation")
             if len(argv) == 1 or "version" in spec or "unordered" in spec:
@@ -265,58 +157,83 @@ def bind(bound, *, pin, bundle, rules, observer_sha256):
                 "unknown or overlapping rules")
         job = bound["jobs"][key]
         if "line" in spec:
-            require(job["rejection"] and set(spec["line"]) == {"prefix", "suffix"}, "no historical diagnostic")
+            require(job["rejection"], "no historical diagnostic")
+            line_rule(spec["line"], sources[key])
         if "listing" in spec:
             require(key in listings, "no executed listing")
             listing_rule = spec["listing"]
-            argv = listings[key]
+            argv, files, digest = listings[key]
             directory = absolute(listing_rule["directory"])
             require(len(argv) == 3 and PurePosixPath(argv[0]).name == "ls"
                     and argv[1] in ("-l", "-la", "-al"), "unsupported listing form")
             target = absolute(argv[2])
-            require(all((target == directory and (absolute(name).parent == directory
-                         or absolute(name) in (directory, directory.parent))) or absolute(name) == target
-                        for name in listing_rule["stat"]), "stat unrelated to listing")
-            if "absent" in listing_rule:
-                require(target == directory and job["rejection"] and job["rejection"]["outer"] == 127
-                        and job["rejection"]["id"] == 2 and
-                        sum(e["kind"] == "enter" for e in job["events"]) == 3,
-                        "unverified same-job consumers")
+            is_dir = target == directory
+            if is_dir:
+                require("a" in argv[1] and str(directory) in pack["layout"]["directories"],
+                        "incomplete inventory scope")
+                selected = {p: v for p, v in files.items() if absolute(p).parent == directory}
+                paths = set(selected) | {str(directory), str(directory.parent)}
+                if "reference" in listing_rule:
+                    names = "directory stat reference accounting effects"
+                    if "absent" in listing_rule:
+                        names += " absent mounts"
+                    if "parent" in listing_rule:
+                        names += " parent identity"
+                    fields(listing_rule, names)
+                    effect_scope(jobs, key, listing_rule)
+                else:
+                    # An old plan can be inspected for coverage but cannot
+                    # authorize a new structural exception after dispatch.
+                    fields(listing_rule, "directory stat" + (" absent mounts" if "absent" in listing_rule else ""))
+                if "absent" in listing_rule:
+                    require(job["rejection"] and job["rejection"]["outer"] == 127
+                            and job["rejection"]["id"] == 2 and
+                            sum(e["kind"] == "enter" for e in job["events"]) == 3,
+                            "unverified same-job consumers")
+            else:
+                fields(listing_rule, "directory stat")
+                require(target.parent == directory and str(target) in files, "unbound listing target")
+                selected = {str(target): files[str(target)]}
+                paths = set(selected)
+            require(listing_rule["stat"].keys() == paths, "incomplete listing path scope")
+            listings[key] = dict(target=str(target), argv=digest, files=selected, inventory=files)
         if "version" in spec:
             api_scope(trees, key, spec["version"])
+            require(outputs[key] == spec["version"]["reference_release"]+"\n",
+                    "version reference differs from the original")
         if "unordered" in spec:
             require(key in trees, "no executed Python")
-            tree = trees[key]
-            sets = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign)
-                    and isinstance(node.value, ast.Set) for target in node.targets if isinstance(target, ast.Name)}
             order = spec["unordered"]
-            require(any(isinstance(node, ast.For) for node in ast.walk(tree)) and order["groups"]
-                    and all(name in sets for _, _, name in order["groups"]),
-                    "order is not from a set")
-            require(set(order["effects"]) == set(jobs[jobs.index(key):]), "downstream coverage gap")
-            for value in order["effects"].values():
-                checked_sha(value)
-    return dict(binding_sha256=pin, observer_sha256=checked_sha(observer_sha256),
+            fields(order, "groups effects")
+            origins[key] = iteration_sources(trees[key], order["groups"])
+            effect_scope(jobs, key, order)
+    scope = {k: dict(call=j["call_sha256"], tree=fingerprint(j["events"]), status=j["events"][-1]["status"])
+             for k, j in bound["jobs"].items()}
+    return dict(binding_sha256=pin, observer_sha256=checked_sha(observer_sha256), scope=scope,
+                image=bound["candidate"]["elf_sha256"], delivery=bound["delivery"]["sha256"],
                 rules=deepcopy(rules), initial=pack["initial"],
-                directories=list(pack["layout"]["directories"]), jobs=jobs, outputs=outputs,
+                directories=pack["layout"]["directories"], listings=listings, origins=origins, jobs=jobs, outputs=outputs,
                 commands=sources)
 
 
-def classify(policy, key, raw, proof):
+def classify(policy, key, raw, proof, used=None):
+    if used is None:
+        used = {proof["activity"]}
     rule = policy["rules"][key]
     require(set(proof) == set(rule) | {"activity"}, "missing or extra measurement")
     old, new = policy["outputs"][key], raw.decode("utf8")
     if "unordered" in rule:
-        unordered(old, new, rule["unordered"], proof["unordered"])
+        claim(proof["unordered"]["activity"], used)
+        unordered(old, new, rule["unordered"], proof["unordered"], policy, key)
         return
     if "listing" in rule:
-        if "absent" in rule["listing"]:
-            check_mounts(policy, key, rule["listing"], proof["listing"])
-        old = listing(old, rule["listing"], proof["listing"])
+        claim(proof["listing"]["activity"], used)
+        old = listing(old, rule["listing"], proof["listing"], policy=policy, key=key)
     if "line" in rule:
-        old = diagnostic(old, policy["commands"][key], rule["line"], proof["line"])
+        old = diagnostic(old, policy["commands"][key], rule["line"], proof["line"],
+                         policy=policy, key=key, used=used)
     if "version" in rule:
-        old = version(old, rule["version"], proof["version"])
+        old = version(old, rule["version"], proof["version"], policy, key, used)
     require(old == new, "additional or unexplained output difference")
 
 
@@ -340,6 +257,7 @@ def audit(bound, *, pin, bundle, original, controls, policy, policy_pin, measure
                 "policy was not bound before dispatch")
         receipts.retry_free(measurements)
         require(fingerprint(measurements) == checked_sha(measurement_pin)
+                and measurements["timed"] is False
                 and measurements["observer_sha256"] == policy["observer_sha256"]
                 and fingerprint(measurements["candidate"]) == fingerprint(bound["candidate"])
                 and measurements["input_sha256"] == bound["input_sha256"]
@@ -348,14 +266,22 @@ def audit(bound, *, pin, bundle, original, controls, policy, policy_pin, measure
                 and measurements["observer_run"] not in
                 {seal["run_id"], *(ctrl["run_id"] for _, ctrl in controls.values())},
                 "independent measurements missing or misbound")
+        for spec in policy["rules"].values():
+            if "version" in spec:
+                require(spec["version"]["reference_run"] not in
+                        {measurements["observer_run"], seal["run_id"], *(c["run_id"] for _, c in controls.values())},
+                        "reference reused the measured run")
         proofs = measurements["observations"]
         require(proofs.keys() == payloads.keys(), "uncovered or extra observation")
+        used = {job["activity"] for row in cap["rows"]
+                for job in row["mechanisms"]["tool_audit"]["native_dispatch"]["jobs"]}
+        used.update(d["control_activity"] for d in history_report["details"])
         classified = []
         for identity, (activity, raw) in payloads.items():
             lane, key = identity.split(":")
             proof = proofs[identity]
             require(key in policy["rules"] and proof["activity"] == activity, "unexpected difference or activity")
-            classify(policy, key, raw, proof)
+            classify(policy, key, raw, proof, used)
             classified.append(dict(lane=int(lane), coordinate=key, kinds=sorted(policy["rules"][key]),
                                    actual=sha256(raw).hexdigest(), historical=bound["jobs"][key]["output_sha256"]))
         result.update(state="conditional", classified=classified, environment_sha256=policy_pin,
