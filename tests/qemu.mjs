@@ -172,7 +172,9 @@ async function execute(name, scenario, options) {
       const sequence = ++imageSequence;
       const disk = join(imageDirectory, `system-${sequence}.img`);
       const scratchDisk = withScratch ? join(imageDirectory, `scratch-${sequence}.img`) : undefined;
+      options.trace?.disk('disk-start');
       await createImages(disk, scratchDisk);
+      options.trace?.disk('disk-ready');
       return runBoot(phase, { ...scenario, run }, { ...options, kernel, config, publicMock, files, env, gatewaySocket, disk, scratchDisk, timeoutMs, signal, onUart });
     }
     signal.throwIfAborted();
@@ -214,6 +216,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
   if (scenario.network) args.push('--host-port', String(hostPort ?? 1)); // shim lets SLIRP bind port zero
   else args.push('--no-forward');
   if (trace) {
+    if (!disk) trace.disk('disk-unknown');
     trace.event('launch', { timeout_ms: timeoutMs, launcher_timeout_s: Math.ceil(timeoutMs / 1000) });
     env = { ...env, AGENT_OS_BOOT_ID: trace.session, AGENT_OS_BOOT_TRACE: process.env.AGENT_OS_BOOT_TRACE };
   }

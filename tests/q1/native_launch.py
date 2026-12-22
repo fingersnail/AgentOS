@@ -98,6 +98,11 @@ def validate(argv, spec):
 
 
 if __name__ == "__main__":
+    stages = os.environ.get("AGENT_OS_BOOT_STAGES")
+    if stages:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+        from boot_stages import mark
+        mark("wrapper")
     data = json.loads(os.environ.pop("Q1_NATIVE_LAUNCH"))
     emulator = os.environ.pop("Q1_NATIVE_EMULATOR")
     try:
@@ -106,6 +111,10 @@ if __name__ == "__main__":
         with Path(data["receipt"]).with_suffix(".rejected.json").open("x") as stream:
             json.dump(dict(error=str(error), argv=sys.argv[1:], affinity=sorted(os.sched_getaffinity(0))), stream)
         raise
+    if stages:
+        mark("validated")
     with open(data["receipt"], "x") as stream:
         json.dump(result, stream)
+    if stages:
+        mark("wrapper-handoff")
     os.execv(emulator, [emulator, *sys.argv[1:]])

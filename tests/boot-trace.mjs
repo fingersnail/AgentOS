@@ -23,6 +23,12 @@ export function beginBoot(path, timeoutMs) {
   event('scenario-start', { timeout_ms: timeoutMs });
   return {
     session, event,
+    disk(event) {
+      const target = process.env.AGENT_OS_BOOT_STAGES;
+      if (!target) return;
+      const row = { session, event, ns: String(process.hrtime.bigint()), pid: process.pid };
+      appendFileSync(target, JSON.stringify(row) + '\n', { flag: event === 'disk-ready' ? 'a' : 'wx', mode: 0o600 });
+    },
     fail(phase, kind) {
       if (fault) return;
       fault = true;

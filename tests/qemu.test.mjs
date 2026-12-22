@@ -37,11 +37,24 @@ async function journal(t) {
 
 test('exit before gateway readiness records no submission or private streams', async t => {
   const read = await journal(t);
+  const stages = process.env.AGENT_OS_BOOT_TRACE + '.stages';
+  const prior = process.env.AGENT_OS_BOOT_STAGES;
+  process.env.AGENT_OS_BOOT_STAGES = stages;
+  t.after(() => {
+    if (prior === undefined) delete process.env.AGENT_OS_BOOT_STAGES;
+    else process.env.AGENT_OS_BOOT_STAGES = prior;
+  });
   await assert.rejects(runScenario('model-real', { async run(guest) {
     await guest.expectLine('webgw: ready');
     assert.fail('submitted without readiness');
   } }, { ...options, config: 'private' }), /expected serial line/);
   const rows = await read();
+  const disk = (await readFile(stages, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(disk.map(r => r.event), ['disk-unknown']);
+  assert.ok(disk.every(r => r.session === rows[0].session && r.pid === process.pid));
+  const launch = rows.find(r => r.event === 'launch');
+  assert.ok(BigInt(rows[0].ns) <= BigInt(disk[0].ns));
+  assert.ok(BigInt(disk[0].ns) <= BigInt(launch.ns));
   assert.equal(rows.filter(r => r.event === 'failure').length, 1);
   assert.ok(rows.findIndex(r => r.event === 'failure') < rows.findIndex(r => r.event === 'cleanup'));
   assert.ok(!rows.some(r => r.event === 'webgw-ready' || r.event.startsWith('submit')));

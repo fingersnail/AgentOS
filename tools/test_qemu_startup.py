@@ -22,6 +22,8 @@ spec.loader.exec_module(placement)
 
 
 def emulate(mode, delay, path):
+    if mode == "no-monitor":
+        signal.pause()
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
         listener.listen()
@@ -159,17 +161,63 @@ class QmpStartup(unittest.TestCase):
         record, = self.directory.glob("qemu-*.json")
         return json.loads(record.read_bytes())
 
-    def events(self):
+    def events(self, *, failed=True):
         rows = [json.loads(line) for line in self.journal.read_bytes().splitlines()]
         self.assertEqual({row["session"] for row in rows}, {"ab" * 16})
         self.assertEqual({row["source"] for row in rows}, {"launcher"})
         times = [int(row["ns"]) for row in rows]
         self.assertEqual(times, sorted(times))
         self.assertEqual(rows[-1]["event"], "emulator-exit")
+        if not failed:
+            self.assertFalse(any(row["event"] == "failure" for row in rows))
+            return rows
         fault, = [row for row in rows if row["event"] == "failure"]
         self.assertLess(rows.index(fault), next(i for i,row in enumerate(rows) if row["event"] == "cleanup"))
         self.assertEqual(fault["kind"], self.exit_record()["first_failure"]["kind"])
         return rows
+
+    def stages(self, mode):
+        sidecar = self.directory / "stages"
+        sidecar.touch()
+        with patch.dict(os.environ, {"AGENT_OS_BOOT_STAGES": str(sidecar)}):
+            proc = self.launch(mode)
+        proc.communicate(timeout=20)
+        raw = sidecar.read_bytes()
+        self.assertNotIn(str(self.directory).encode(), raw)
+        self.assertNotIn(b"no-monitor", raw)
+        rows = list(map(json.loads, raw.splitlines()))
+        self.assertTrue(all(row["session"] == "ab" * 16 and row["pid"] == proc.pid for row in rows))
+        self.assertEqual(rows[0]["event"], "popen")
+        summary = rows[-1]
+        self.assertEqual(summary["event"], "attempts")
+        events = self.events(failed=mode != "normal")
+        child, = (e["pid"] for e in events if e["event"] == "emulator-start")
+        self.assertTrue(all(row["child"] == child for row in rows[1:]))
+        self.assertFalse(Path(f"/proc/{child}").exists())
+        return summary, events
+
+    def test_stages_on_unmodified_connection_deadline(self):
+        # A local peer that never listens exercises the actual absolute timeout.
+        summary, events = self.stages("no-monitor")
+        failure, = (r for r in events if r["event"] == "failure")
+        deadline, = (r for r in events if r["event"] == "qmp-connect")
+        self.assertEqual((failure["phase"], failure["kind"]), ("qmp-connect", "timeout"))
+        self.assertEqual(deadline["timeout_s"], 10)
+        self.assertGreaterEqual(int(failure["ns"]), int(deadline["deadline_ns"]))
+        self.assertLess(int(failure["ns"]), int(next(r["ns"] for r in events if r["event"] == "cleanup")))
+        self.assertFalse({"qmp-cont", "submit-begin", "submit-sent"} & {e["event"] for e in events})
+        self.assertIsNone(summary["connected_ns"])
+        self.assertEqual(set(summary["counts"]), {"2"})
+        self.assertTrue(0 < summary["samples"] <= 41)
+        self.assertEqual(self.exit_record()["first_failure"]["kind"], "timeout")
+        print("isolated-timeout", json.dumps(summary))
+
+    def test_stages_on_normal_start(self):
+        summary, events = self.stages("normal")
+        self.assertEqual(summary["counts"]["0"], 1)
+        self.assertEqual(summary["connected_ns"], summary["last_ns"])
+        self.assertIn("qmp-cont", [e["event"] for e in events])
+        self.assertNotIn("failure", [e["event"] for e in events])
 
     def test_listener_has_a_connection_deadline(self):
         proc = self.spawn([sys.executable, "-c", "import signal; signal.pause()"])

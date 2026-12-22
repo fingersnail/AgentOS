@@ -106,6 +106,7 @@ def connect(proc, path, record=None):
     end = time.monotonic() + QMP_CONNECT_TIMEOUT
     if record is not None:
         record.event("qmp-connect", timeout_s=QMP_CONNECT_TIMEOUT, deadline_ns=str(int(end * 1e9)))
+    stages = getattr(record, "stages", None)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         while proc.poll() is None:
@@ -115,9 +116,17 @@ def connect(proc, path, record=None):
             sock.settimeout(remaining)
             try:
                 sock.connect(path)
-            except (FileNotFoundError, ConnectionRefusedError):
+            except (FileNotFoundError, ConnectionRefusedError) as error:
+                if stages:
+                    stages.attempt(proc.pid, error.errno)
                 time.sleep(min(.005, remaining))
                 continue
+            except OSError as error:
+                if stages:
+                    stages.attempt(proc.pid, error.errno)
+                raise
+            if stages:
+                stages.attempt(proc.pid, 0)
             # The listener is ready. QMP replies, including capabilities and
             # cont, may be delayed by host scheduling. The scenario supervisor
             # owns the remaining time and can interrupt a blocking read.
@@ -226,6 +235,10 @@ def run(args):
     supervising = False
     resuming = False
     record = ExitRecord(args.scenario)
+    stages = None
+    if record.session and os.environ.get("AGENT_OS_BOOT_STAGES"):
+        from boot_stages import Connection, mark
+        stages = record.stages = Connection()
     phase = "spawn"
     usage_start = resource.getrusage(resource.RUSAGE_CHILDREN)
 
@@ -242,6 +255,8 @@ def run(args):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
+        if stages:
+            mark("popen")
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, env=launch_environment())
         record.event("emulator-start", pid=proc.pid)
         record.observe(record.serial, proc.stdout)
@@ -286,6 +301,10 @@ def run(args):
             placement.update(mode="pinned" if cpus else "scheduler", assigned=cpus, fallback=fallback)
             tgid = next(int(line.split()[1]) for line in Path(f"/proc/{tids[0]}/status").read_text().splitlines()
                         if line.startswith("Tgid:"))
+            if stages:
+                # QMP identified the running emulator. The exec time and
+                # socket bind/listen times are not inferred from this point.
+                mark("qmp-process", child=tgid)
             print("qemu-placement " + json.dumps(placement | {"qemu_pid": tgid}, separators=(",", ":")),
                   file=sys.stderr, flush=True)
             ids = [tgid, *tids] if args.log else tids
@@ -351,6 +370,8 @@ def run(args):
         for lease in leases:
             lease.close()
         record.finish(proc.returncode if proc else None, interrupted)
+        if stages and proc:
+            stages.finish(proc.pid)
         report = publish(first, last, tids, loads, proc, tgid, placement, usage_start)
         if args.log:
             payload.update(first=first, last=last, contention=report)

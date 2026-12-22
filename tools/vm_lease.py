@@ -66,9 +66,19 @@ def main(argv):
     if not argv:
         raise SystemExit("usage: remote-vm-run.sh COMMAND [ARG ...]")
     path = Path(os.environ["AGENT_OS_TOOLCHAIN_DIR"]) / "vm/vm.lock"
+    stages = os.environ.get("AGENT_OS_BOOT_STAGES")
+    if stages:
+        from boot_stages import mark
+        mark("lease-check")
     if path.exists() and inherited(path):
+        if stages:
+            mark("lease-inherited")
         os.execvp(argv[0], argv)
+    if stages:
+        mark("lease-wait")
     with reservation([path]) as (lease,):
+        if stages:
+            mark("lease-acquired")
         os.set_inheritable(lease.fileno(), True)
         os.environ["AGENT_OS_VM_RESERVED"] = "1"
         os.execvp(argv[0], argv)
