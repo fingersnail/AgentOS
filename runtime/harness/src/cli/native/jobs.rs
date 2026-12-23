@@ -295,7 +295,7 @@ impl CommandLine {
             // Status here is the control API result; the worker's process
             // status remains in its own trace and in the response page.
             let observe = |result: Result<CallOutcome, CallError>| {
-                if let Some(observer) = self.dispatch_observer.with(|slot| slot.clone())
+                if let Some((observer, _)) = self.dispatch_observer.with(|slot| slot.clone())
                     && let Some(log) = wagent_native_core::DispatchLog::terminal(src, op)
                 {
                     let mut record = log.close(i32::from(result.is_err()));
@@ -355,8 +355,12 @@ impl CommandLine {
                 return Err(e);
             }
         };
-        let audit = self.dispatch_observer.with(|slot| slot.is_some()).then(|| {
-            let log = wagent_native_core::DispatchLog::new(src);
+        let directory_times = self.dispatch_observer.with(|slot| slot.as_ref().map(|(_, times)| *times));
+        let audit = directory_times.map(|times| {
+            let mut log = wagent_native_core::DispatchLog::new(src);
+            if times && mode == "once" && !cfg!(feature = "native-observation") {
+                log.audit_directory_times(&start.environment.to_string());
+            }
             #[cfg(feature = "native-observation")]
             let log = observation::attach(log);
             Box::new(log)
@@ -723,7 +727,7 @@ impl CommandLine {
         // Publish and disarm before formatting trace data. A foreground
         // alarm must not win simply because a large audit took time to encode.
         if let Some(log) = command.audit.take()
-            && let Some(observer) = self.dispatch_observer.with(|slot| slot.clone())
+            && let Some((observer, _)) = self.dispatch_observer.with(|slot| slot.clone())
         {
             let mut record = log.close(status);
             record["activity"] = json!(id.to_string());

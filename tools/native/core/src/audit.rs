@@ -82,7 +82,58 @@ struct Call {
     rejection: Option<&'static str>,
 }
 
+// This side record is opt-in even on audited boots. Never put variable
+// clocks into the call tree or disclose directory names to the serial log.
+const MAX_DIRECTORY_TIMES: usize = 32;
+
+fn digest(value: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(value))
+}
+
+struct DirectoryTimes {
+    view: String,
+    remaining: usize,
+    complete: bool,
+    listings: Vec<Value>,
+}
+
+// Keep a listing local until ls succeeds. An error can discard a partially
+// formatted buffer, including directory rows that never reached stdout.
+pub(super) struct Listing {
+    limit: usize,
+    entries: Option<Vec<Value>>,
+}
+
+impl Listing {
+    pub fn directory(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        path: &str,
+        mode: u16,
+        modified: u64,
+        format: &str,
+        span: core::ops::Range<usize>,
+    ) {
+        let Some(entries) = &mut self.entries else {
+            return;
+        };
+        if entries.len() == self.limit {
+            // Do not retain a prefix that may be mistaken for a complete list.
+            self.entries = None;
+            return;
+        }
+        entries.push(json!({
+            "parent_sha256":parent.map(|p| digest(p.as_bytes())),
+            "name_sha256":digest(name.as_bytes()), "path_sha256":digest(path.as_bytes()),
+            "mode":mode, "modified":modified, "format":format,
+            "offset":span.start, "length":span.len()
+        }));
+    }
+}
+
 pub struct DispatchLog {
+    directory_times: Option<alloc::boxed::Box<DirectoryTimes>>,
     #[cfg(feature = "observation")]
     recorder: Option<alloc::sync::Arc<dyn Recorder>>,
     source: Option<String>,
@@ -107,6 +158,40 @@ impl DispatchLog {
             sink: self.recorder.clone()?,
             call: *self.stack.last()?,
         })
+    }
+    /// The trusted runtime supplies the view used for FileTimeTarget::Path.
+    /// Call only on explicitly untimed, isolated single-shot jobs.
+    pub fn audit_directory_times(&mut self, view: &str) {
+        self.directory_times = Some(alloc::boxed::Box::new(DirectoryTimes {
+            view: digest(view.as_bytes()),
+            remaining: MAX_DIRECTORY_TIMES,
+            complete: true,
+            listings: Vec::new(),
+        }));
+    }
+    pub(super) fn listing(&self) -> Option<Listing> {
+        let times = self.directory_times.as_ref()?;
+        times.complete.then(|| Listing {
+            limit: times.remaining,
+            entries: Some(Vec::new()),
+        })
+    }
+    pub(super) fn listed(&mut self, listing: Listing, now: Option<u64>, stdout: &[u8]) {
+        let Some(times) = self.directory_times.as_mut() else {
+            return;
+        };
+        let (Some(entries), Some(now), Some(call)) = (listing.entries, now, self.stack.last())
+        else {
+            times.complete = false;
+            return;
+        };
+        if !entries.is_empty() {
+            times.remaining -= entries.len();
+            times.listings.push(json!({
+                "call":call, "now":now, "entries":entries,
+                "bytes":stdout.len(), "sha256":digest(stdout)
+            }));
+        }
     }
     pub fn new(source: &str) -> Self {
         Self::root(Some(source), "bash", "core")
@@ -150,6 +235,7 @@ impl DispatchLog {
     }
     fn root(source: Option<&str>, name: &str, route: &'static str) -> Self {
         let mut log = Self {
+            directory_times: None,
             #[cfg(feature = "observation")]
             recorder: None,
             source: source.map(|s| format!("{:x}", Sha256::digest(s.as_bytes()))),
@@ -257,6 +343,16 @@ impl DispatchLog {
         }
         let mut result =
             json!({"events":events, "complete":self.complete && self.stack.is_empty()});
+        if let Some(times) = self.directory_times {
+            let valid = times.complete && self.complete && self.stack.is_empty();
+            if !valid || !times.listings.is_empty() {
+                result["directory_times"] = json!({
+                    "v":1, "complete":valid, "view_sha256":times.view,
+                    "source":"file_times.path", "clock":"file_time_origin+monotonic",
+                    "zone":"UTC", "listings":times.listings
+                });
+            }
+        }
         if let Some(digest) = self.source {
             result["command_sha256"] = digest.into();
         }
@@ -293,6 +389,102 @@ mod tests {
             panic!("unexpected suspension")
         };
         fs.log.take().unwrap().close(output.status)
+    }
+
+    #[test]
+    fn directory_times_are_local_to_the_actual_completed_listing() {
+        struct Clock;
+        impl Timer for Clock {
+            fn now_ns(&self) -> u64 {
+                0
+            }
+            fn unix_seconds(&self) -> Option<i64> {
+                Some(60)
+            }
+            fn wait_until_ns(&self, _: u64) {}
+        }
+        let run = |src: &str, enabled: bool, clock: bool| {
+            let mut log = DispatchLog::new(src);
+            if enabled {
+                log.audit_directory_times("test view");
+            }
+            let mut fs = Memory {
+                log: Some(log),
+                caps: protocol::Context {
+                    timer: clock.then_some(&Clock as &dyn Timer),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for path in ["/", "/one", "/two", "/one/private", "/two/private"] {
+                fs.dirs.insert(path.into(), 0o755);
+            }
+            fs.dirs.insert("/locked".into(), 0o100);
+            let script = Script::bash_group(Session::new("/").unwrap(), src).unwrap();
+            let Step::Done(_, out) = script.advance(&mut fs) else {
+                panic!()
+            };
+            (out.stdout, fs.log.take().unwrap().close(out.status))
+        };
+        let src = "ls -l /one /two";
+        let (bytes, mut enabled) = run(src, true, true);
+        let (baseline, original) = run(src, false, true);
+        assert_eq!(bytes, baseline);
+        let data = enabled
+            .as_object_mut()
+            .unwrap()
+            .remove("directory_times")
+            .unwrap();
+        assert_eq!(enabled, original);
+        assert_eq!(data["complete"], true);
+        assert_eq!(data["view_sha256"], digest(b"test view"));
+        assert!(!data.to_string().contains("private"));
+        let listing = &data["listings"][0];
+        assert_eq!(listing["sha256"], digest(&bytes));
+        assert_eq!(listing["call"], 1);
+        assert_eq!(listing["now"], 60);
+        for (i, parent) in ["/one", "/two"].iter().enumerate() {
+            let entry = &listing["entries"][i];
+            assert_eq!(entry["parent_sha256"], digest(parent.as_bytes()));
+            assert_eq!(entry["name_sha256"], digest(b"private"));
+            assert_eq!(
+                entry["path_sha256"],
+                digest(format!("{parent}/private").as_bytes())
+            );
+            let start = entry["offset"].as_u64().unwrap() as usize;
+            assert_eq!(entry["modified"], 0);
+            assert_eq!(entry["format"], "%b %e %H:%M");
+            assert_eq!(
+                &bytes[start..start + entry["length"].as_u64().unwrap() as usize],
+                b"Jan  1 00:00"
+            );
+        }
+        let failed = run("ls -la /locked", true, true).1;
+        assert_eq!(failed["events"][2]["status"], 1);
+        assert!(failed.get("directory_times").is_none());
+        assert!(
+            run("ls /one", true, true)
+                .1
+                .get("directory_times")
+                .is_none()
+        );
+        assert_eq!(
+            run(src, true, false).1["directory_times"]["complete"],
+            false
+        );
+        let multi = run("ls -ld /one; ls -ld /two", true, true).1;
+        assert_eq!(multi["directory_times"]["listings"][1]["call"], 2);
+        assert!(multi["directory_times"]["listings"][0]["entries"][0]["parent_sha256"].is_null());
+        let at_limit = format!("ls -ld{}", " /one".repeat(MAX_DIRECTORY_TIMES));
+        assert_eq!(
+            run(&at_limit, true, true).1["directory_times"]["complete"],
+            true
+        );
+        let over = format!("{at_limit} /two");
+        let (out, overflow) = run(&over, true, true);
+        assert_eq!(overflow["directory_times"]["complete"], false);
+        assert_eq!(overflow["complete"], true);
+        assert_eq!(out, run(&over, false, true).0);
     }
 
     #[test]

@@ -301,7 +301,7 @@ impl Group {
             self.complete(pid, Err(ChildError::Unavailable), |_| {});
             return false;
         };
-        let observer = cli.dispatch_observer.with(|slot| slot.clone());
+        let observer = cli.dispatch_observer.with(|slot| slot.as_ref().map(|(emit, _)| emit.clone()));
         let mut log = match sleep {
             Some(s) => s.log,
             None => observer

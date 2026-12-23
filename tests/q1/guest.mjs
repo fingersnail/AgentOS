@@ -106,6 +106,7 @@ export function toolAudit(records, message, complete) {
       traces.push({coordinate:reply.native_coordinate, activity:r.activity,
         ...(number ? {control_number:number, control_pending:r.control_pending,
           process_state:reply.state, process_exit:reply.exit_code} : {}),
+        ...(r.directory_times === undefined ? {} : {directory_times:r.directory_times}),
         command_sha256:r.command_sha256, events:r.events});
     }
     for (const [ticket, n] of seen) {

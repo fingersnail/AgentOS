@@ -160,6 +160,10 @@ test('native dispatch is bound by the observed OS ticket, once and across worker
   const read = rows => toolAudit(rows, 'm', true).native_dispatch;
   assert.deepEqual(read([reply, other, job]), {complete:true, jobs:[
     {coordinate:[2,3], activity:'one', command_sha256:'digest', events:[{id:7}]}]});
+  const directory_times = {v:1, complete:true, listings:[{call:7}]};
+  const proof = read([reply, {...other, directory_times:{v:0}}, {...job, directory_times}]);
+  assert.deepEqual(proof.jobs[0], {...read([job, reply]).jobs[0], directory_times});
+  assert.deepEqual(read([job, reply, {...job, directory_times}]).jobs, []);
   for (const rows of [[other,reply],[job,job,reply],[job,reply,reply],[{...job,complete:false},reply]]) {
     assert.equal(read(rows).complete,false);
   }

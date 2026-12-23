@@ -278,7 +278,7 @@ pub struct CommandLine {
     #[cfg(feature = "native-tools")]
     native_jobs: ThreadLock<BTreeMap<ObjectId, native::Job>>,
     #[cfg(feature = "native-tools")]
-    dispatch_observer: ThreadLock<Option<DispatchObserver>>,
+    dispatch_observer: ThreadLock<Option<(DispatchObserver, bool)>>,
 }
 
 type DispatchObserver = Arc<dyn Fn(Json) + Send + Sync>;
@@ -321,10 +321,15 @@ impl CommandLine {
     }
     /// Optional guest-side evidence channel. It never changes program replies.
     pub fn observe_native_dispatch(&self, observer: DispatchObserver) {
+        self.configure_dispatch_audit(observer, false);
+    }
+    /// Only a trusted boot policy can request untimed directory metadata.
+    /// Install it atomically with its sink. The default observer stays unchanged.
+    pub fn configure_dispatch_audit(&self, observer: DispatchObserver, directory_times: bool) {
         #[cfg(feature = "native-tools")]
-        self.dispatch_observer.with(|slot| *slot = Some(observer));
+        self.dispatch_observer.with(|slot| *slot = Some((observer, directory_times)));
         #[cfg(not(feature = "native-tools"))]
-        let _ = observer;
+        let _ = (observer, directory_times);
     }
     pub fn bind_files(&self, files: Arc<dyn iface_harness::BoundFiles>) {
         self.files.call_once(|| files);

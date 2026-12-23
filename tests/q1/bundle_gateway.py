@@ -335,6 +335,8 @@ def main():
                    help="require audited native KVM capture with the pinned kernel and no tool disks")
     p.add_argument("--full-tool-results", action="store_true",
                    help="retain complete tool replies, their UTF-8 byte lengths and digests")
+    p.add_argument("--untimed-directory-times", action="store_true",
+                   help="request directory listing times only for an isolated, untimed single-lane audit")
     p.add_argument("--serial-tool-audit", action="store_true",
                    help="retain ordered guest tool-call and completion events for each replay lane")
     p.add_argument("--kernel", type=Path, required=True)
@@ -362,6 +364,8 @@ def main():
     phase.add_argument("--collect-only", action="store_true")
     phase.add_argument("--grade-only", action="store_true")
     args = p.parse_args()
+    if args.untimed_directory_times and not (args.native_isolation and args.width == 1):
+        p.error("directory time evidence requires single-lane native isolation")
     if args.native_isolation:
         if not (args.native_tools and args.collect_only) or args.boot_toolbox_receipt or os.environ.get("AGENT_OS_TOOL_VOLUME"):
             p.error("isolated native capture requires --native-tools and --collect-only without a boot toolbox or mounted volume")
@@ -600,6 +604,8 @@ def replay(args, pack, task):
                 switches["GATEWAY_TRACE"] = 1
             if serial_audit and getattr(args, "native_isolation", False):
                 switches["GATEWAY_TOOL_AUDIT"] = 1
+                if getattr(args, "untimed_directory_times", False):
+                    switches["GATEWAY_DIRECTORY_TIMES"] = 1
             if getattr(args, "model_io", None) is not None:
                 switches["agentos.model_io"] = args.model_io
             cfg = rec.guest_config(tmp, switches, None, port)

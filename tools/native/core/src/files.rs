@@ -73,7 +73,7 @@ struct Node {
     depth: usize,
 }
 impl Context<'_> {
-    pub(super) fn list_names(&self, args: &[String]) -> Result<Output> {
+    pub(super) fn list_names(&mut self, args: &[String]) -> Result<Output> {
         let (mut long, mut all, mut almost, mut no_walk, mut options) =
             (false, false, false, false, true);
         let mut paths = Vec::new();
@@ -115,8 +115,14 @@ impl Context<'_> {
         }
         let mut out = Vec::new();
         let now = self.fs.unix_time();
-        let mut print = |entries: Vec<(String, String, Stat)>, root: Option<&str>| -> Result<()> {
-            if let Some(root) = root {
+        let mut proof = if long {
+            self.fs.dispatch_log().and_then(|log| log.listing())
+        } else {
+            None
+        };
+        type Entries = Vec<(String, String, Stat)>;
+        let mut print = |entries: Entries, root: Option<(&str, &str)>| -> Result<()> {
+            if let Some((root, _)) = root {
                 if paths.len() > 1 {
                     if !out.is_empty() {
                         out.push(b'\n');
@@ -180,7 +186,7 @@ impl Context<'_> {
                     // one 4096-byte block and the guest account owns the view.
                     let size = st.size();
                     let modified = self.fs.modified(&path)?;
-                    let time = clock::listing(modified, now)?;
+                    let (time, format) = clock::listing(modified, now)?;
                     let links = Stat::LINKS;
                     let owner = Stat::OWNER;
                     #[cfg(feature = "observation")]
@@ -196,6 +202,20 @@ impl Context<'_> {
                     out.extend(
                         format!("    {links} {owner}    {owner}    {size:>9} {time} ").bytes(),
                     );
+                    if st.dir
+                        && let Some(proof) = &mut proof
+                    {
+                        let end = out.len() - 1;
+                        proof.directory(
+                            root.map(|(_, p)| p),
+                            &name,
+                            &path,
+                            st.mode,
+                            modified,
+                            format,
+                            end - time.len()..end,
+                        );
+                    }
                 }
                 out.extend(name.bytes());
                 out.push(b'\n');
@@ -223,7 +243,12 @@ impl Context<'_> {
                 let s = self.info(&p)?;
                 entries.push((name, p, s));
             }
-            print(entries, Some(root))?;
+            print(entries, Some((root, &path)))?;
+        }
+        if let Some(proof) = proof
+            && let Some(log) = self.fs.dispatch_log()
+        {
+            log.listed(proof, now, &out);
         }
         Ok(Output::bytes(out))
     }

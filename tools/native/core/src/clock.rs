@@ -1,13 +1,13 @@
 use super::*;
 
-pub(super) fn listing(seconds: u64, now: Option<u64>) -> Result<String> {
+pub(super) fn listing(seconds: u64, now: Option<u64>) -> Result<(String, &'static str)> {
     let recent = now.is_some_and(|t| {
         seconds <= t.saturating_add(3600) && t.saturating_sub(seconds) < 183 * 86_400
     });
     let format = if recent { "+%b %e %H:%M" } else { "+%b %e  %Y" };
     let mut text = date(seconds, &[format.into()])?;
     text.pop();
-    Ok(text)
+    Ok((text, &format[1..]))
 }
 
 pub(super) fn date(seconds: u64, args: &[String]) -> Result<String> {
@@ -93,11 +93,27 @@ pub(super) fn date(seconds: u64, args: &[String]) -> Result<String> {
     out.push('\n');
     Ok(out)
 }
-#[cfg(test)]
+#[test]
+fn display_window_edges() {
+    let stamp = 951782467; // 2000-02-29 00:01 UTC
+    for (now, expected) in [
+        (None, "Feb 29  2000"),
+        (Some(stamp - 3601), "Feb 29  2000"),
+        (Some(stamp - 3600), "Feb 29 00:01"),
+        (Some(stamp + 183 * 86400 - 1), "Feb 29 00:01"),
+        (Some(stamp + 183 * 86400), "Feb 29  2000"),
+    ] {
+        assert_eq!(listing(stamp, now).unwrap().0, expected);
+    }
+}
+
 #[test]
 fn leap_day_and_epoch() {
     assert_eq!(date(0, &[]).unwrap(), "Thu Jan  1 00:00:00 UTC 1970\n");
     assert_eq!(date(951782400, &["+%F".into()]).unwrap(), "2000-02-29\n");
-    assert_eq!(listing(0, Some(951782400)).unwrap(), "Jan  1  1970");
-    assert_eq!(listing(951782467, Some(951782500)).unwrap(), "Feb 29 00:01");
+    assert_eq!(listing(0, Some(951782400)).unwrap().0, "Jan  1  1970");
+    assert_eq!(
+        listing(951782467, Some(951782500)).unwrap().0,
+        "Feb 29 00:01"
+    );
 }

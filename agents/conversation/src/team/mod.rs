@@ -341,11 +341,11 @@ fn mount_desk(
         && let Some(cli) = r.get::<Arc<model_harness::cli::CommandLine>>()
     {
         let owner = Arc::downgrade(&desk);
-        cli.observe_native_dispatch(Arc::new(move |row| {
+        cli.configure_dispatch_audit(Arc::new(move |row| {
             if let Some(desk) = owner.upgrade() {
                 desk.trace("native-dispatch", || row);
             }
-        }));
+        }), config.get("GATEWAY_DIRECTORY_TIMES") == Some("1"));
     }
     let catalog = r.require::<Arc<dyn Builtins>>().as_ref();
     for spec in [&display::PUBLISH, &display::PROGRESS, &delivery::DECLARE, &delivery::BUFFER, &delivery::SAVE] {

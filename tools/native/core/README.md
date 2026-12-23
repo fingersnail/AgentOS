@@ -447,6 +447,46 @@ the group wakes every remaining child and discards its continuation.
 Nested commands that cannot suspend the script still use the carrier
 event and recheck the stop condition on wakeup.
 
+### Directory timestamps in an untimed audit
+
+For a predeclared, single-lane development capture with the ordinary
+native-tools image, add `--untimed-directory-times` to the isolated
+`q1.bundle_gateway --native-tools --native-isolation --collect-only`
+invocation. Keep it off for timing. This sets the trusted boot key
+`GATEWAY_DIRECTORY_TIMES=1` inside the existing gateway trace and tool
+audit. Shell variables cannot enable it. Only foreground `once` jobs can
+produce this field. The full observation image uses its existing recorder.
+
+For successful long directory listings, read `directory_times` beside
+`events` in the serial `native-dispatch` record or in
+`mechanisms.tool_audit.native_dispatch.jobs[]`. Require version `v=1`,
+`complete=true` and a unique binding to the original launch, view,
+activity, command digest, coordinate, dispatch and complete response
+pages. The output digest applies to the individual `ls` stdout before
+shell composition. A redirect, transformation or ambiguous placement
+needs separate evidence. No time value is inferred from displayed text.
+
+The lookup key is the environment (`view_sha256`, over the displayed
+environment ID) and effective path (`path_sha256`). The source
+`file_times.path` identifies the existing environment path lookup.
+The display clock `file_time_origin+monotonic` uses the boot UTC anchor
+plus elapsed monotonic time. Each member of `listings` records the
+dispatch `call`, clock `now`, stdout `bytes` and `sha256`, and ordered
+directory `entries`. Each entry gives `parent_sha256` over the directory
+being enumerated (null for a direct operand), `name_sha256` over the
+display name, effective path digest, `mode`, `modified`, `format`, and
+the zero-based byte `offset` and `length` of the formatted time. All
+string digests use unmodified UTF-8 and lower-case SHA-256 hex.
+
+Recompute the bytes independently in UTC from integer Unix seconds.
+Use English month abbreviations, a space-padded day and `%b %e %H:%M`
+when `now - 183 * 86400 < modified <= now + 3600`. Otherwise use
+`%b %e  %Y`. Verify the actual span and all surrounding bytes. A missing
+receipt, absent clock, truncated trace or overflow beyond 32 directory
+entries per job cannot substantiate a difference. Keep the raw bytes
+and verdict. This evidence alone establishes neither the history of a
+different environment nor the use of a result by subsequent operations.
+
 ### Untimed workspace observations
 
 Build the harness with `model-harness/native-observation` and install a
