@@ -105,6 +105,26 @@ def steps(a,dest):
             "single-reply":probes or [dict(status="PENDING",reason="supply a completed q1_probe.py run")]}
 
 
+def recovery_failure(proc):
+    # Do not publish the child's stderr. It may contain paths, exception
+    # payloads or the worker's stdout. Unknown exits stay unattributed.
+    error = (proc.stderr or "").strip()
+    if error.startswith("bwrap:"):
+        if "namespace" in error.lower():
+            kind = "sandbox namespace"
+        elif "source path" in error.lower() or "bind mount" in error.lower():
+            kind = "sandbox bind"
+        else:
+            kind = "sandbox"
+    elif error.startswith("Traceback (most recent call last):"):
+        kind = "probe traceback"
+    elif proc.returncode < 0:
+        kind = "signal"
+    else:
+        kind = "unknown"
+    return f"isolated recovery exited {proc.returncode} ({kind})"
+
+
 def recovery(a):
     tool = shutil.which("bwrap")
     rows = []
@@ -121,7 +141,7 @@ def recovery(a):
             start = time.monotonic_ns()
             proc = subprocess.run(command,input=json.dumps(spec),capture_output=True,text=True)
             if proc.returncode:
-                rows.append(dict(trial=trial,failure=failure,status="FAIL",reason=f"isolated recovery exited {proc.returncode}"))
+                rows.append(dict(trial=trial,failure=failure,status="FAIL",reason=recovery_failure(proc)))
                 continue
             data = json.loads(proc.stdout)
             r,outcome = data["rows"]

@@ -75,8 +75,16 @@ def audit_capture(destination, mode, rc, cli):
                 if audit["errors"]:
                     result.setdefault("wire_errors", {})[path.stem] = audit["errors"]
             else:
-                expected = sum(s.get("model_calls", 0) for s in data["sessions"])
-                result["calls"] += len(timed_calls(cell, expected))
+                # A collector can exit normally after recording lane errors.
+                # "calls" counts only audited calls. Keep observed traffic
+                # separately, including rejected configurations and controls.
+                sessions = data["sessions"]
+                row = dict(requested=data.get("requested"), recorded=len(sessions),
+                           completed=sum(s.get("completed") is True for s in sessions),
+                           errors=sum("error" in s for s in sessions), wire={})
+                result.setdefault("client_cells", {})[path.stem] = row
+                expected = sum(s.get("model_calls", 0) for s in sessions)
+                result["calls"] += len(timed_calls(cell, expected, linux_counts=row["wire"]))
         except (KeyError, TypeError, ValueError, OSError) as error:
             result.setdefault("wire_error", str(error))
             result.setdefault("wire_errors", {})[path.stem] = [str(error)]

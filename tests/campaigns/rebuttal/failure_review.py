@@ -488,6 +488,19 @@ def memory_evidence(cell, rid, seal):
                 )
 
 
+def interrupted_gateway(seal):
+    """Only an interrupted, sealed pair can lack its first capture report."""
+    if ("pair/run-stall.json" not in seal.files or "pair/data/gateway/capture.json" in seal.files
+            or "pair/data/steps.json" in seal.files or "pair/receipt.json" not in seal.files):
+        return False
+    pair = seal.root / "pair"
+    receipt = seal.read(pair / "receipt.json")
+    stall = seal.read(pair / "run-stall.json")
+    return (receipt["experiment"] == "E1" and receipt["key"] == seal.root.parent.name
+            and receipt["capture_exit_code"] == receipt["exit_code"] == 124
+            and stall["stage"] == "run" and stall["cause"] in ("no progress", "maximum elapsed"))
+
+
 def capture_details(report, rid, seal, arms, victims):
     if victims:
         return "global guest OOM", {
@@ -502,23 +515,28 @@ def capture_details(report, rid, seal, arms, victims):
         }
     if any(x["duplicates"] for x in arms):
         return "repeated inbound logical turn", {"duplicates": sum(a["duplicates"] for a in arms)}
-    if any("timeout after" in (x["observer_error"] or "") for x in arms):
-        extra = {}
+    expired = any("timeout after" in (x["observer_error"] or "") for x in arms)
+    # The pair watchdog can expire while the peer runs, even with a
+    # successful gateway. Steps are appended on exit, never on launch.
+    if seal and "pair/run-stall.json" in seal.files:
         pair = seal.root / "pair"
-        if (pair / "run-stall.json").exists():
-            stall = seal.read(pair / "run-stall.json")
-            steps = seal.read(pair / "data/steps.json")
-            extra["pair_elapsed_s"] = stall["elapsed_s"]
-            extra["pair_cause"] = stall["cause"]
-            extra["finished_steps_s"] = {s["side"]: (s["ended_ns"] - s["started_ns"]) / 1e9 for s in steps}
-            # A missing step completion does not mean Linux never started.
-            extra["linux_starts"] = [
-                e["trial"]
-                for f in sorted((pair / "data/linux").glob("round-*/guest/cells/*/host-events.jsonl"))
-                for e in lines(seal, f)
-                if e["phase"] == "start" and e.get("ack")
-            ]
-        return "batch observer timeout", extra
+        stall = seal.read(pair / "run-stall.json")
+        steps = seal.read(pair / "data/steps.json") if "pair/data/steps.json" in seal.files else []
+        starts, ends = [], []
+        for name in sorted(seal.files):
+            if not (len(Path(name).parts) == 8 and
+                    Path(name).match("pair/data/linux/round-*/guest/cells/*/host-events.jsonl")):
+                continue
+            for event in lines(seal, seal.root / name):
+                if event.get("ack") and event["phase"] in ("start", "end"):
+                    (starts if event["phase"] == "start" else ends).append(event["trial"])
+        return ("batch observer timeout" if expired else "pair capture stalled"), dict(
+            pair_elapsed_s=stall["elapsed_s"], pair_cause=stall["cause"],
+            finished_steps_s={s["side"]: (s["ended_ns"] - s["started_ns"]) / 1e9 for s in steps},
+            finished_exits={s["side"]: s["rc"] for s in steps},
+            linux_starts=starts, linux_ends=ends)
+    if expired:
+        return "batch observer timeout", {}
     blocks = report / "environment-blockers.json"
     for row in read(blocks) if blocks.exists() else []:
         if row["run_id"] == rid:
@@ -599,8 +617,11 @@ def review(root, dest, revision=None, expected_snapshot=None):
             phase = read(cell / "phase.json")
             stamp = phase["seal_sha256"]
             seal = Seal(cell, stamp)
+            # An interrupted first collection has no completed source arm
+            # to review. Verify the sealed failure, never infer any work.
+            interrupted = exp == "E1" and f["phase"] == "capture" and interrupted_gateway(seal)
             require(
-                sources[rid]
+                (sources[rid] or interrupted)
                 and all(
                     r["seal_sha256"] == stamp
                     and r["cell"] == f["cell"]
@@ -650,7 +671,7 @@ def review(root, dest, revision=None, expected_snapshot=None):
                 require(phase["capture"] == "failed", "Capture outcome differs")
                 for row in sources[rid]:
                     arm = row["arm"]
-                    if exp == "E1" and arm != "gateway":
+                    if interrupted or (exp == "E1" and arm != "gateway"):
                         continue
                     folder = seal.root / ("pair/data/gateway" if exp == "E1" else arm + "/data")
                     new_arms.append(wire_review(seal, folder, rid, arm, row, lanes, repeats))

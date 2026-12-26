@@ -323,12 +323,16 @@ def audit_calls(directory, planned, *, recorded=None, task_plans=None, expected_
 
 
 def timed_calls(directory, expected, *, recorded=None, task_plans=None, expected_messages=None,
-                guest_outputs=None, save_reports=True):
+                guest_outputs=None, save_reports=True, linux_counts=None):
     linux = None
     if directory.parent.name == "cells":
         from q1.linux_wire import counts
         linux = counts(directory)
         if linux is not None:
+            # Preserve the independent counters even if the detailed audit
+            # rejects the first delivery. Never load a stale report on disk.
+            if linux_counts is not None:
+                linux_counts.update(linux)
             expected = linux["planned"] + linux["verified_control_requests"]
             recorded = linux["actual"] if recorded is None else recorded
             if linux["actual"] is None:
