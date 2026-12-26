@@ -2517,9 +2517,7 @@ impl Vm<'_> {
                 .map(V::text)
                 .unwrap_or_else(|| a.get(1).cloned().unwrap_or(Nil)),
             "os.path.exists" | "os.path.isfile" | "os.path.isdir" => {
-                let p = self.fs.path(x()?.filename()?)?;
-                B((n != "os.path.isdir" && self.fs.is_file(&p))
-                    || (n != "os.path.isfile" && self.fs.dirs.contains_key(&p)))
+                B(self.fs.test_entry(x()?.filename()?, n, self.paths)?)
             }
             "os.path.dirname" => V::text(
                 x()?.filename()?

@@ -723,6 +723,152 @@ fn sparse_python_tree_walks_keep_siblings_private_and_remove_children_first() {
     assert_eq!(blocked["removes"], json!([]));
 }
 #[test]
+fn python_cleanup_uses_evaluated_paths_in_a_later_process() {
+    let r = sh(r#"mkdir -p keep cache/nested cache2 spare
+printf x >cache/nested/.hidden
+chmod 000 cache/nested/.hidden
+printf y >cache2/sibling
+python3 - <<'PY'
+import os, shutil
+for name in ['ca' + 'che', 'nonexistent']:
+    if os.path.isdir(name):
+        shutil.rmtree(name)
+        print(os.path.exists(name))
+os.rmdir('spare')
+PY
+echo $?
+ls -1
+cat cache2/sibling"#);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("False\n0\ncache2\nkeep\nstart\ny"),
+        "{r}"
+    );
+    assert_eq!(r["stderr_b64"], "");
+    assert_eq!(r["mkdirs"], json!({"/w/cache2":493,"/w/keep":493}));
+    assert_eq!(r["writes"].as_object().unwrap().len(), 1);
+}
+#[test]
+fn python_cleanup_respects_local_changes_and_recreated_names() {
+    let r = sh(r#"mkdir -p old/n spare; touch old/n/a
+python3 - <<'PY'
+from pathlib import Path
+import os, shutil
+name = 'o' + 'ld'
+shutil.rmtree(name)
+os.makedirs(name + '/n')
+print(os.path.exists(name + '/n/a'))
+open(name + '/n/b','w').close()
+try:
+    os.rmdir(name)
+except OSError:
+    print('nonempty')
+Path('spare').rmdir()
+PY
+echo $?
+ls -1 old/n"#);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("False\nnonempty\n0\nb\n"),
+        "{r}"
+    );
+    assert_eq!(r["stderr_b64"], "");
+    assert_eq!(r["mkdirs"], json!({"/w/old":493,"/w/old/n":493}));
+}
+#[test]
+fn python_cleanup_does_not_remove_siblings_on_failure() {
+    let r = sh(r#"mkdir -p tree/a tree/z
+touch tree/a/f tree/z/g
+chmod 555 tree/a
+python3 - <<'PY'
+import os, shutil
+root = 'tr' + 'ee'
+try:
+    shutil.rmtree(root)
+except PermissionError:
+    print('protected')
+shutil.rmtree(root, ignore_errors=True)
+try:
+    os.rmdir(root)
+except OSError:
+    print('kept')
+PY
+ls -1 tree/a tree/z"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("protected\nkept\ntree/a:\nf\n\ntree/z:\ng\n"),
+        "{r}"
+    );
+}
+#[test]
+fn python_cleanup_checks_search_before_dotdot_and_preserves_new_children() {
+    let r = sh(r#"mkdir -p dir/lower locked
+chmod 000 locked
+touch dir/lower/old
+python3 - <<'PY'
+import os, shutil
+from pathlib import Path
+p = 'd' + 'ir'
+shutil.rmtree('locked/../dir',ignore_errors=True)
+shutil.rmtree(p+'/.',ignore_errors=True)
+print(Path(p).is_dir(),os.path.isfile(p+'/lower/old'))
+os.makedirs(p,exist_ok=True)
+shutil.rmtree(p)
+os.mkdir(p)
+os.mkdir(p+'/empty')
+PY
+echo $?
+ls -1 dir"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("True True\n0\nempty\n"), "{r}");
+    assert_eq!(
+        r["mkdirs"],
+        json!({"/w/dir":493, "/w/dir/empty":493, "/w/locked":0})
+    );
+}
+
+#[test]
+fn python_cleanup_rejects_nonempty_rmdir_and_skips_unexecuted_trees() {
+    let r = sh(r#"mkdir -p saved/n; touch saved/n/f; chmod 000 saved/n
+python3 - <<'PY'
+import os,shutil
+if False:
+    shutil.rmtree('saved')
+try:
+    os.rmdir('saved')
+except FileNotFoundError:
+    print('missing')
+except OSError:
+    print('not empty')
+PY
+echo $?"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("not empty\n0\n"), "{r}");
+    assert_eq!(r["mkdirs"], json!({"/w/saved":493,"/w/saved/n":0}));
+    assert!(r["writes"].get("/w/saved/n/f").is_some());
+}
+#[test]
+fn python_cleanup_removes_sparse_files_even_after_a_local_overwrite() {
+    let r = sh(r#"mkdir -p box/sub
+echo old >box/sub/prior
+python3 - <<'PY'
+import os,shutil
+base='box/sub'
+os.makedirs(base, exist_ok=True)
+for leaf in ['prior','fresh']:
+    open(base+'/'+leaf,'w').close()
+shutil.rmtree('box')
+PY
+echo $?
+ls -1"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(r["stdout_b64"], B64.encode("0\nstart\n"), "{r}");
+    assert_eq!(r["mkdirs"], json!({}));
+    assert_eq!(r["writes"], json!({}));
+}
+
+#[test]
 fn computed_python_names_use_the_actual_parent_without_reading_a_prefix_file() {
     let ok = sh(
         r#"mkdir spool; echo untouched >spool/entry; chmod 000 spool/entry; python3 -c 'n=19

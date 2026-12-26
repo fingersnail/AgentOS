@@ -327,7 +327,7 @@ fn dispatch(
         Err(err) => return Some(failure(err)),
     };
     Some(match request() {
-        Ok(workspace) => cmd.execute(workspace, ctx, native, None),
+        Ok(workspace) => cmd.execute(workspace, ctx, native, None, None),
         Err(error) => failure(error),
     })
 }
@@ -337,7 +337,7 @@ impl Command<'_> {
     /// only data and capabilities. Never substitute another argv after
     /// discovery or reinterpret a script argument as a new switch.
     pub fn invoke(self, workspace: NativeRequest, ctx: Context<'_>) -> NativeResponse {
-        self.execute(workspace, ctx, true, None)
+        self.execute(workspace, ctx, true, None, None)
     }
     /// Diagnostic execution only. The trusted caller binds this stream to the
     /// activity, resolved command and kernel. Each frame includes its LF.
@@ -348,16 +348,28 @@ impl Command<'_> {
         ctx: Context<'_>,
         emit: &mut dyn FnMut(&[u8]) -> bool,
     ) -> NativeResponse {
-        let audit = vm::observe::Audit::begin(emit, ctx.pid, &workspace);
-        self.execute(workspace, ctx, true, Some(audit))
+        self.execute(workspace, ctx, true, Some(emit), None)
+    }
+    /// The native bridge lends a read-only namespace for the duration of
+    /// this invocation. Listing a directory never transfers file contents.
+    pub fn invoke_in_workspace<'a>(
+        self,
+        workspace: NativeRequest,
+        ctx: Context<'a>,
+        paths: &'a dyn DirectoryView,
+        emit: Option<&'a mut dyn FnMut(&[u8]) -> bool>,
+    ) -> NativeResponse {
+        self.execute(workspace, ctx, true, emit, Some(paths))
     }
     fn execute<'a>(
         self,
         workspace: NativeRequest,
         ctx: Context<'a>,
         native: bool,
-        audit: Option<vm::observe::Observer<'a>>,
+        emit: Option<&'a mut dyn FnMut(&[u8]) -> bool>,
+        paths: Option<&'a dyn DirectoryView>,
     ) -> NativeResponse {
+        let audit = emit.map(|sink| vm::observe::Audit::begin(sink, ctx.pid, &workspace));
         let start = if workspace.argv.is_empty() {
             Vm::start(workspace, ctx)
         } else {
@@ -374,6 +386,7 @@ impl Command<'_> {
             }
         };
         vm.audit = audit;
+        vm.paths = paths;
         if native {
             vm.schedule();
         }

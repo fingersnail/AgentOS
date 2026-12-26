@@ -320,15 +320,17 @@ The 16 MiB aggregate includes staged and resident files. An authorized
 producer can evict closed files through the [protocol](../protocol/README.md)
 and reopen them privately. Publication of a staged set requires new files
 in existing directories. Larger mixed edits cannot use sequential writes.
-Explicit `rglob("*")`, `rglob("*.ext")` and
-`rmtree` requests can stage a bounded subtree rooted at a literal path
-or a literal path variable. The directory walk includes dotfiles, checks
-permissions and uses the shell's walk budget. Suffix filters exclude
-nonmatching file payloads. The worker checks at most 1024 package paths
-including these hints. A directory with unreported children cannot be
-removed from either workspace adapter. A recursive remove followed by
-recreation of the directory in the same Python invocation still requires
-support for this operation in the interpreter's delta.
+Explicit `rglob("*")` and `rglob("*.ext")` can stage a bounded subtree
+rooted at a literal path or a literal path variable. Suffix filters exclude
+nonmatching file payloads. Directory tests and removals use the path the
+interpreter actually evaluated. The shell lends the invocation a read-only
+metadata view, subject to the walk and path budgets and cancellation. A
+recursive removal enumerates each selected directory, including dotfiles,
+without requesting file contents. The interpreter merges those names with
+its local edits, checks parent permissions and returns children before their
+parents. Recreating a removed directory in one invocation requires the same
+effective mode. The workspace validates and applies the delta (at most 1024
+paths). The standalone protocol still sees only the supplied entries.
 
 The [build package](../build/README.md) owns coqc and coqchk for the
 documented natural number fragment and recheckable native proof objects.

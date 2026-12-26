@@ -4,10 +4,65 @@
 use super::*;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use core::cell::Cell;
 use core::ops::ControlFlow;
 use protocol::Snapshot;
 use wagent_native_data::Stream;
-use wagent_native_language::Command as Language;
+use wagent_native_language::{Command as Language, DirectoryView, PathKind};
+
+// Python evaluates the operand (including branches and loops) before asking
+// for namespace metadata. Keep payload reads on the existing sparse path.
+struct DirectoryAccess<'a> {
+    fs: &'a dyn Workspace,
+    left: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+impl DirectoryAccess<'_> {
+    fn charge(&self, path: &str) -> Result<()> {
+        if self.fs.cancelled() || self.fs.interrupted() {
+            return Err("KeyboardInterrupt".into());
+        }
+        check_path(path)?;
+        self.left.set(
+            self.left
+                .get()
+                .checked_sub(1)
+                .ok_or("MemoryError: walk limit")?,
+        );
+        self.bytes.set(
+            self.bytes
+                .get()
+                .checked_sub(path.len())
+                .ok_or("MemoryError: path limit")?,
+        );
+        Ok(())
+    }
+}
+impl DirectoryView for DirectoryAccess<'_> {
+    fn lookup(&self, path: &str) -> Result<Option<PathKind>> {
+        self.charge(path)?;
+        Ok(self.fs.stat(path)?.map(|s| {
+            if s.dir {
+                PathKind::Directory(s.mode)
+            } else {
+                PathKind::File
+            }
+        }))
+    }
+
+    fn children(&self, path: &str) -> Result<Vec<String>> {
+        self.charge(path)?;
+        let names = self.fs.list(path)?;
+        self.left.set(
+            self.left
+                .get()
+                .checked_sub(names.len())
+                .ok_or("MemoryError: walk limit")?,
+        );
+        Ok(names)
+    }
+}
 
 pub(super) enum Package {
     Build,
@@ -489,17 +544,29 @@ impl Context<'_> {
             },
             Program::Data(plan) => Some(invoke_data(plan, call.req, capabilities)),
             Program::Language(command) => {
-                #[cfg(feature = "observation")]
-                let response = if let Some(log) = self.fs.observation() {
-                    let pid = capabilities.pid.map_or(0, core::num::NonZeroU32::get);
-                    command.invoke_with_audit(call.req, capabilities, &mut |frame| {
-                        log.language_frame(pid, frame)
-                    })
-                } else {
-                    command.invoke(call.req, capabilities)
+                let dirs = DirectoryAccess {
+                    fs: self.fs,
+                    left: Cell::new(self.left),
+                    bytes: Cell::new(MAX_BYTES),
                 };
+                #[cfg(feature = "observation")]
+                let audit = self.fs.observation();
+                #[cfg(feature = "observation")]
+                let pid = capabilities.pid.map_or(0, core::num::NonZeroU32::get);
+                #[cfg(feature = "observation")]
+                let mut emit = |frame: &[u8]| {
+                    audit
+                        .as_ref()
+                        .is_some_and(|log| log.language_frame(pid, frame))
+                };
+                #[cfg(feature = "observation")]
+                let sink = audit
+                    .as_ref()
+                    .map(|_| &mut emit as &mut dyn FnMut(&[u8]) -> bool);
                 #[cfg(not(feature = "observation"))]
-                let response = command.invoke(call.req, capabilities);
+                let sink = None;
+                let response = command.invoke_in_workspace(call.req, capabilities, &dirs, sink);
+                self.left = dirs.left.get();
                 Some(response)
             }
             #[cfg(test)]

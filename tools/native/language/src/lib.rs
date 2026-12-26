@@ -46,6 +46,7 @@ mod npy;
 mod numbers;
 mod parquet;
 mod paths;
+pub use paths::{DirectoryView, PathKind};
 mod pattern;
 mod picture;
 mod schema;
@@ -177,24 +178,36 @@ impl Fs {
         Ok(())
     }
     fn path(&self, p: &str) -> R<String> {
-        if p.is_empty() || p.len() > 4096 || p.contains('\0') {
-            return Err("ValueError: invalid path".into());
-        }
-        let mut a = if p.starts_with('/') {
+        Self::walk(self.path_base(p), p, |dir| Ok(self.local_kind(dir)))
+    }
+    fn path_base(&self, p: &str) -> String {
+        if p.starts_with('/') {
             String::new()
         } else {
             self.cwd.trim_end_matches('/').into()
-        };
+        }
+    }
+    fn walk(
+        mut a: String,
+        p: &str,
+        mut lookup: impl FnMut(&str) -> R<Option<PathKind>>,
+    ) -> R<String> {
+        if p.is_empty() || p.len() > 4096 || p.contains('\0') {
+            return Err("ValueError: invalid path".into());
+        }
         for c in p.split('/') {
             if c.is_empty() {
                 continue;
             }
             let dir = if a.is_empty() { "/" } else { &a };
-            if self.dirs.get(dir).is_some_and(|m| m & 0o100 == 0) {
-                return Err(format!("PermissionError: [Errno 13] Permission denied: '{p}'").into());
-            }
-            if self.is_file(dir) {
-                return Err("NotADirectoryError".into());
+            match lookup(dir)? {
+                Some(PathKind::Directory(mode)) if mode & 0o100 == 0 => {
+                    return Err(
+                        format!("PermissionError: [Errno 13] Permission denied: '{p}'").into(),
+                    );
+                }
+                Some(PathKind::File) => return Err("NotADirectoryError".into()),
+                _ => {}
             }
             match c {
                 "." => {}

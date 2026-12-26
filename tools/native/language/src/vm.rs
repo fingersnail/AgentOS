@@ -150,6 +150,7 @@ pub(super) enum Echo {
 
 pub(crate) struct Vm<'a> {
     pub fs: Fs,
+    pub paths: Option<&'a dyn DirectoryView>,
     pub(crate) audit: Option<observe::Observer<'a>>,
     pub rng: Option<random::Generator>,
     pub timer: Option<&'a dyn Timer>,
@@ -196,6 +197,7 @@ impl<'a> Vm<'a> {
     pub fn new(fs: Fs, cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
             fs,
+            paths: None,
             rng: None,
             audit: None,
             cancelled,

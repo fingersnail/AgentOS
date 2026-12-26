@@ -5,6 +5,25 @@ use super::*;
 use crate::builtins::arg;
 use V::*;
 
+/// Only namespace metadata is borrowed from the invoking workspace. A
+/// regular file discovered here is never installed as a readable empty file.
+#[derive(Clone, Copy)]
+pub enum PathKind {
+    File,
+    Directory(u16),
+}
+
+pub trait DirectoryView {
+    fn lookup(&self, path: &str) -> Result<Option<PathKind>, String>;
+    fn children(&self, path: &str) -> Result<Vec<String>, String>;
+}
+
+enum Removal {
+    File,
+    Empty,
+    Tree,
+}
+
 impl V {
     pub fn filename(&self) -> R<&str> {
         match self {
@@ -117,43 +136,86 @@ impl Fs {
         self.dirty.insert(to.into());
         Ok(())
     }
-    fn unlink(&mut self, p: &str, dir: bool) -> R<()> {
-        if p == "/" || child(&self.cwd, p).is_some() {
-            return Err("PermissionError: active directory".into());
+    pub(super) fn local_kind(&self, path: &str) -> Option<PathKind> {
+        self.dirs
+            .get(path)
+            .copied()
+            .map(PathKind::Directory)
+            .or_else(|| self.is_file(path).then_some(PathKind::File))
+    }
+
+    // A command sees its own edits first. In particular a workspace query
+    // must not resurrect a deletion before the response reaches the owner.
+    fn lookup(&mut self, path: &str, view: Option<&dyn DirectoryView>) -> R<Option<PathKind>> {
+        if let Some(kind) = self.local_kind(path) {
+            return Ok(Some(kind));
         }
-        if self.pinned(p) {
-            return Err("PermissionError: immutable snapshot".into());
+        let Some(view) = view else { return Ok(None) };
+        if self.removed.contains(path) || self.new_dirs.contains_key(parent(path)) {
+            return Ok(None);
         }
-        let is_dir = self.dirs.contains_key(p);
-        if !is_dir && !self.is_file(p) {
-            return Err("FileNotFoundError".into());
+        let kind = view.lookup(path)?;
+        if let Some(PathKind::Directory(mode)) = kind {
+            limited(self.dirs.len() + 1, 4096)?;
+            self.dirs.insert(path.into(), mode);
         }
-        if self.dirs[parent(p)] & 0o300 != 0o300 {
-            return Err("PermissionError".into());
-        }
-        if dir {
-            if !is_dir {
-                return Err("NotADirectoryError".into());
+        Ok(kind)
+    }
+
+    // Check components before reducing "..". Only creation may walk through
+    // missing directories, and make_dirs still enforces its parents flag.
+    fn resolve_entry(
+        &mut self,
+        name: &str,
+        view: Option<&dyn DirectoryView>,
+        create: bool,
+    ) -> R<(String, Option<PathKind>)> {
+        let p = Self::walk(self.path_base(name), name, |dir| {
+            let kind = self.lookup(dir, view)?;
+            if kind.is_none() && !create {
+                return Err("FileNotFoundError".into());
             }
-            if self
-                .files
-                .keys()
-                .chain(self.staged.keys())
-                .chain(self.snapshot.iter().map(|s| &s.path))
-                .chain(self.dirs.keys())
-                .any(|k| parent(k) == p)
+            Ok(kind)
+        })?;
+        let kind = self.lookup(&p, view)?;
+        if name.ends_with('/') && matches!(kind, Some(PathKind::File)) {
+            return Err("NotADirectoryError".into());
+        }
+        Ok((p, kind))
+    }
+
+    pub(super) fn test_entry(
+        &mut self,
+        name: &str,
+        test: &str,
+        view: Option<&dyn DirectoryView>,
+    ) -> R<bool> {
+        let kind = match self.resolve_entry(name, view, false) {
+            Ok((_, kind)) => kind,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    "FileNotFoundError" | "NotADirectoryError" | "PermissionError"
+                ) =>
             {
-                return Err("OSError: Directory not empty".into());
+                None
             }
-            let mode = self.dirs.remove(p).ok_or("FileNotFoundError")?;
+            Err(e) => return Err(e),
+        };
+        Ok(match test {
+            "os.path.isdir" | "is_dir" => matches!(kind, Some(PathKind::Directory(_))),
+            "os.path.isfile" | "is_file" => matches!(kind, Some(PathKind::File)),
+            _ => kind.is_some(),
+        })
+    }
+
+    fn detach(&mut self, p: &str) -> R<()> {
+        if let Some(mode) = self.dirs.remove(p) {
             if self.new_dirs.remove(p).is_none() {
                 self.deleted_dirs.insert(p.into(), mode);
                 self.removed.insert(p.into());
             }
         } else {
-            if is_dir {
-                return Err("IsADirectoryError".into());
-            }
             self.withdraw(p)?;
             self.closed.remove(p);
             self.files.remove(p);
@@ -164,7 +226,7 @@ impl Fs {
         }
         Ok(())
     }
-    fn tree(&self, p: &str) -> R<Vec<String>> {
+    fn tree(&self, p: &str) -> R<BTreeSet<String>> {
         if !self.dirs.contains_key(p) {
             return Err(if self.is_file(p) {
                 "NotADirectoryError"
@@ -173,14 +235,14 @@ impl Fs {
             }
             .into());
         }
-        let mut names = Vec::new();
+        let mut names = BTreeSet::new();
         for (k, m) in &self.dirs {
             if child(k, p).is_some() {
                 if m & 0o500 != 0o500 {
                     return Err("PermissionError".into());
                 }
                 if k != p {
-                    names.push(k.clone())
+                    names.insert(k.clone());
                 }
             }
         }
@@ -194,14 +256,66 @@ impl Fs {
         if let Some(s) = &self.snapshot
             && child(&s.path, p).is_some()
         {
-            names.push(s.path.clone());
+            names.insert(s.path.clone());
         }
-        names.sort_unstable();
         Ok(names)
     }
-    fn rmtree(&mut self, p: &str) -> R<()> {
+    // Merge names from the workspace with the interpreter's resident set.
+    // rmdir needs only the emptiness test. Descending into a directory for
+    // rmtree additionally requires both read and search permission.
+    fn live_children(
+        &mut self,
+        p: &str,
+        recursive: bool,
+        view: &dyn DirectoryView,
+        names: &mut BTreeSet<String>,
+    ) -> R<()> {
+        let mut pending = vec![p.to_string()];
+        while let Some(folder) = pending.pop() {
+            if self.new_dirs.contains_key(&folder) {
+                continue;
+            }
+            if recursive && self.dirs[&folder] & 0o500 != 0o500 {
+                return Err("PermissionError".into());
+            }
+            for name in view.children(&folder)? {
+                let path = format!("{folder}/{name}");
+                if !valid(&path) || parent(&path) != folder {
+                    return Err("OSError: invalid directory entry".into());
+                }
+                if self.removed.contains(&path) {
+                    continue;
+                }
+                if !recursive {
+                    return Err("OSError: Directory not empty".into());
+                }
+                if let PathKind::Directory(_) =
+                    self.lookup(&path, Some(view))?.ok_or("FileNotFoundError")?
+                {
+                    pending.push(path.clone());
+                }
+                names.insert(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(
+        &mut self,
+        p: &str,
+        kind: Option<PathKind>,
+        how: Removal,
+        view: Option<&dyn DirectoryView>,
+    ) -> R<()> {
         if child(&self.cwd, p).is_some() {
             return Err("PermissionError: active directory".into());
+        }
+        let dir = matches!(kind.ok_or("FileNotFoundError")?, PathKind::Directory(_));
+        if matches!(how, Removal::File) && dir {
+            return Err("IsADirectoryError".into());
+        }
+        if !matches!(how, Removal::File) && !dir {
+            return Err("NotADirectoryError".into());
         }
         if self
             .snapshot
@@ -210,10 +324,51 @@ impl Fs {
         {
             return Err("PermissionError: immutable snapshot".into());
         }
-        for k in self.tree(p)?.into_iter().rev() {
-            self.unlink(&k, self.dirs.contains_key(&k))?
+        let mut names = BTreeSet::new();
+        if dir {
+            let recursive = matches!(how, Removal::Tree);
+            if recursive {
+                names = self.tree(p)?;
+            } else if self
+                .files
+                .keys()
+                .chain(self.staged.keys())
+                .chain(self.dirs.keys())
+                .any(|k| parent(k) == p)
+            {
+                return Err("OSError: Directory not empty".into());
+            }
+            if let Some(view) = view {
+                self.live_children(p, recursive, view, &mut names)?;
+            }
         }
-        self.unlink(p, true)
+        names.insert(p.into());
+        // Reject a protected descendant before scheduling *any* sibling.
+        // The workspace rechecks the resulting delta at publication.
+        for name in &names {
+            if self
+                .dirs
+                .get(parent(name))
+                .is_none_or(|m| m & 0o300 != 0o300)
+            {
+                return Err("PermissionError".into());
+            }
+            // A write to a computed path can shadow a file absent from the
+            // sparse input. Only a genuinely new file cancels its own unlink.
+            if self.created.contains(name)
+                && let Some(view) = view
+                && let Some(original) = view.lookup(name)?
+            {
+                if matches!(original, PathKind::Directory(_)) {
+                    return Err("IsADirectoryError".into());
+                }
+                self.created.remove(name);
+            }
+        }
+        for name in names.into_iter().rev() {
+            self.detach(&name)?;
+        }
+        Ok(())
     }
     // Called parent first, after checking the plan. Keep the session's view
     // and the returned delta consistent with workspace creation.
@@ -273,14 +428,49 @@ impl Vm<'_> {
             }
             return Ok(path);
         }
-        let p = self.fs.path(arg(&a, 0)?.filename()?)?;
-        if matches!(n, "os.unlink" | "os.remove" | "shutil.rmtree")
-            && self.arena.iter().any(
-                |obj| matches!(obj,Object::File{path,closed:false,..} if child(path,&p).is_some()),
-            )
-        {
-            return Err("NotImplementedError: removing an open file".into());
+        let name = arg(&a, 0)?.filename()?;
+        if a.len() == 1 && matches!(n, "os.unlink" | "os.remove" | "os.rmdir" | "shutil.rmtree") {
+            let how = match n {
+                "os.rmdir" => Removal::Empty,
+                "shutil.rmtree" => Removal::Tree,
+                _ => Removal::File,
+            };
+            let ignore = matches!(how, Removal::Tree)
+                && kw.remove("ignore_errors").is_some_and(|x| self.truth(&x));
+            if !kw.is_empty() {
+                return Err("TypeError: removal keyword".into());
+            }
+            let result = self.fs.resolve_entry(name, self.paths, false).and_then(|(p, kind)| {
+                if matches!(basename(name.trim_end_matches('/')), "." | "..") {
+                    return Err("OSError: invalid removal target".into());
+                }
+                if self.arena.iter().any(
+                    |obj| matches!(obj,Object::File{path,closed:false,..} if child(path,&p).is_some()),
+                ) {
+                    return Err("NotImplementedError: removing an open file".into());
+                }
+                self.fs.remove(&p,kind,how,self.paths)
+            });
+            if let Err(e) = result
+                && !(ignore
+                    && matches!(
+                        e.kind(),
+                        "OSError" | "FileNotFoundError" | "PermissionError" | "NotADirectoryError"
+                    ))
+            {
+                return Err(e);
+            }
+            return Ok(Nil);
         }
+        let p = if matches!(n, "os.mkdir" | "os.makedirs" | "mkdir") {
+            let (p, kind) = self.fs.resolve_entry(name, self.paths, true)?;
+            if matches!(kind, Some(PathKind::File)) {
+                return Err("FileExistsError".into());
+            }
+            p
+        } else {
+            self.fs.path(name)?
+        };
         match n {
             "os.rename" | "os.replace" if a.len() == 2 && kw.is_empty() => {
                 let dest = self.fs.path(a[1].filename()?)?;
@@ -298,20 +488,6 @@ impl Vm<'_> {
                     return Err("NotImplementedError: moving an open file".into());
                 }
                 self.fs.rename(&p, &dest)?
-            }
-            "os.remove" | "os.unlink" | "os.rmdir" if a.len() == 1 && kw.is_empty() => {
-                self.fs.unlink(&p, n == "os.rmdir")?
-            }
-            "shutil.rmtree" if a.len() == 1 => {
-                let ignore = kw.remove("ignore_errors").is_some_and(|x| self.truth(&x));
-                if !kw.is_empty() {
-                    return Err("TypeError: rmtree keyword".into());
-                }
-                if let Err(e) = self.fs.rmtree(&p)
-                    && !ignore
-                {
-                    return Err(e);
-                }
             }
             "os.chmod" if a.len() == 2 && kw.is_empty() => {
                 if self.fs.pinned(&p) {
@@ -393,6 +569,9 @@ impl Vm<'_> {
                 _ => self.path_call(&format!("os.{n}"), a, kw),
             };
         }
+        if a.is_empty() && kw.is_empty() && matches!(n, "is_dir" | "is_file" | "exists") {
+            return Ok(B(self.fs.test_entry(name, n, self.paths)?));
+        }
         let p = self.fs.path(name)?;
         if matches!(n, "write_text" | "read_text") {
             let count = usize::from(n == "write_text");
@@ -426,9 +605,6 @@ impl Vm<'_> {
                 self.fs.write(&p, b, 0, true)?;
                 I(b.len() as i64)
             }
-            ("is_dir", []) => B(self.fs.dirs.contains_key(&p)),
-            ("is_file", []) => B(self.fs.is_file(&p)),
-            ("exists", []) => B(self.fs.is_file(&p) || self.fs.dirs.contains_key(&p)),
             ("resolve", []) => lexical(&p)?,
             ("rglob", [S(pattern)])
                 if pattern.as_ref() == "*"
