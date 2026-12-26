@@ -17,6 +17,16 @@ enum Fault {
     MissingEnd,
     TruncatedHttp,
     Late,
+    Chunked(Tail),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Immediate,
+    Delayed,
+    Reset,
+    Timeout,
+    FinalRead(u64),
 }
 
 struct Wire {
@@ -33,6 +43,7 @@ struct Socket {
     fault: Option<Fault>,
     response: Vec<u8>,
     offset: usize,
+    split: usize,
 }
 
 const TEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n";
@@ -57,7 +68,22 @@ impl Tcp for Wire {
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\n\r\n"
         );
+        let mut split = 0;
         let response = match fault {
+            Some(Fault::Chunked(_)) => {
+                let mut wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_owned();
+                let chunk = |data: &str| format!("{:x}\r\n{data}\r\n", data.len());
+                let args = json!({"payload": payload()}).to_string();
+                let calls = json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"id":"one","function":{"name":"act","arguments":"{}"}},
+                    {"index":1,"id":"two","function":{"name":"send","arguments":args}}
+                ]}}]});
+                wire += &chunk(&format!("data: {calls}\n\n"));
+                split = wire.len();
+                wire += &chunk("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+                wire += &chunk(END);
+                wire + "0\r\n\r\n"
+            }
             Some(Fault::RateLimit) => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
             Some(Fault::Rejected) => "HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\n\r\nprivate".to_owned(),
             Some(Fault::LostReply) => String::new(),
@@ -74,6 +100,7 @@ impl Tcp for Wire {
             fault,
             response: response.into_bytes(),
             offset: 0,
+            split,
         }))
     }
 
@@ -131,7 +158,31 @@ impl Connection for Socket {
                 _ => Ok(0),
             };
         }
-        let n = dst.len().min(self.response.len() - self.offset);
+        let mut end = self.response.len();
+        if let Some(Fault::Chunked(tail)) = self.fault {
+            // The entire tool delta arrives before a quiet interval. Receiving
+            // its arguments alone must never authorize tool execution.
+            if self.offset < self.split {
+                end = self.split;
+            } else if !matches!(tail, Tail::Immediate) {
+                if self.clock.now_ns() == 0 {
+                    self.clock.0.store(90_845_000_000, Ordering::Relaxed);
+                    return Err(TcpError::Busy);
+                }
+                match tail {
+                    Tail::Reset => return Err(TcpError::Reset),
+                    Tail::Timeout => return Err(TcpError::TimedOut),
+                    Tail::FinalRead(_) if self.offset < end - 5 => end -= 5,
+                    Tail::FinalRead(at) => {
+                        // Only the HTTP terminator remains when the poll crosses the deadline.
+                        self.clock.0.store(at, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            end = end.min(self.offset + 509);
+        }
+        let n = dst.len().min(end - self.offset);
         dst[..n].copy_from_slice(&self.response[self.offset..self.offset + n]);
         self.offset += n;
         Ok(n)
@@ -142,6 +193,10 @@ impl Connection for Socket {
 enum Call {
     WithTools,
     TextDecision,
+}
+
+fn payload() -> String {
+    "ab界".repeat(15_000)
 }
 
 fn run(fault: Fault, diagnostics: bool, call: Call) {
@@ -189,6 +244,17 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
                     returns: vec![],
                 },
             });
+            if matches!(fault, Fault::Chunked(_)) {
+                req.tools.push(Tool {
+                    name: "send".into(),
+                    description: "send text".into(),
+                    parameter_descriptions: vec![],
+                    signature: Signature::new(
+                        vec![Parameter::new("payload", ValueType::Text)],
+                        vec![],
+                    ),
+                });
+            }
             sched.submit(req.clone()).unwrap()
         }
         Call::TextDecision => sched
@@ -261,13 +327,27 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         );
     }
     let parts = sys.parts(&req.context.context, 2);
-    if reconnect || matches!(fault, Fault::Late) {
+    let completed = events.iter().filter(|e| e.kind == MODEL_COMPLETED).count();
+    assert_eq!(completed, usize::from(result.is_ok()), "{fault:?}");
+    if matches!(fault, Fault::Chunked(Tail::Immediate | Tail::Delayed))
+        || matches!(fault, Fault::Chunked(Tail::FinalRead(at)) if at < Policy::default().timeout_ns)
+    {
+        assert!(matches!(result.unwrap().as_slice(),
+            [Chunk::Tool { id: a, .. }, Chunk::Tool { id: b, call }, Chunk::Finished(_)]
+            if a == "one" && b == "two" && call.arguments == [Value::Text(payload())]));
+        assert_eq!(parts.len(), 2);
+    } else if reconnect || matches!(fault, Fault::Late) {
         assert!(matches!(
             result.unwrap().as_slice(),
             [Chunk::Tool { .. }, Chunk::Finished(_)]
         ));
         assert_eq!(parts.len(), 1);
     } else {
+        assert!(
+            result.is_err(),
+            "{fault:?}: published success with {} context parts",
+            parts.len()
+        );
         assert!(parts.is_empty());
         let failed = events.iter().find(|e| e.kind == MODEL_FAILED).unwrap();
         if matches!(fault, Fault::Rejected) {
@@ -280,6 +360,10 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
             field(failed, "request_bytes_expected"),
             attempts[0].len() as u64
         );
+        if matches!(fault, Fault::Chunked(Tail::FinalRead(_))) {
+            assert_eq!(field(failed, "input_tokens"), 4);
+            assert_eq!(field(failed, "output_tokens"), 1);
+        }
         let received = field(failed, "response_bytes_read");
         assert_eq!(
             received == 0,
@@ -296,8 +380,9 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         );
         let reason = match fault {
             Fault::Rejected => "request_rejected",
-            Fault::LostReply => "timeout",
-            Fault::Deadline => "deadline",
+            Fault::Chunked(Tail::Reset) => "reset",
+            Fault::Chunked(Tail::Timeout) | Fault::LostReply => "timeout",
+            Fault::Chunked(Tail::FinalRead(_)) | Fault::Deadline => "deadline",
             Fault::Text | Fault::Tool => "reset",
             Fault::MissingEnd => "transport",
             _ => "closed",
@@ -319,6 +404,21 @@ fn run(fault: Fault, diagnostics: bool, call: Call) {
         );
     }
     assert!(sched.take_result(&req.caller, &id).is_none());
+}
+
+#[test]
+fn chunked_tools_wait_for_the_tail_and_are_delivered_once() {
+    for tail in [Tail::Immediate, Tail::Delayed, Tail::Reset, Tail::Timeout] {
+        run(Fault::Chunked(tail), false, Call::WithTools);
+    }
+}
+
+#[test]
+fn chunked_tools_expiring_during_final_read_are_rolled_back() {
+    let deadline = Policy::default().timeout_ns;
+    for at in [deadline - 1, deadline, deadline + 1] {
+        run(Fault::Chunked(Tail::FinalRead(at)), false, Call::WithTools);
+    }
 }
 
 #[test]

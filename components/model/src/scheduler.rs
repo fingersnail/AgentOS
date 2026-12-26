@@ -1083,6 +1083,11 @@ impl<L: Locked<State>> Scheduler<L> {
     }
     fn complete(&self, job: &mut Job, end: Finished) -> Result<bool, ModelError> {
         let usage = end.usage;
+        // The last poll can cross the absolute deadline while consuming the
+        // HTTP terminator. Settle reported usage but never commit late tools.
+        if self.services.clock.now_ns() >= job.deadline {
+            return self.fail_with_usage(job, ModelError::Transport, Some(usage), true);
+        }
         if let Err(error) = end.reason.check() {
             return self.fail_with_usage(job, error, Some(usage), false);
         }
