@@ -312,8 +312,12 @@ Literal `Path` roots and slash joins can use up to 128 named paths and
 view. The UTC clock reads the same epoch as file timestamps and `date`.
 Dynamic imports and other computed input paths may still fail. The Python implementation
 is a subset. The interpreter and worker share one argument parser and wheel
-selection policy. The worker can pass a local wheel and locate installed modules
-under `.native/site-packages`. There is no network package fetch or binary
+selection policy. By default the worker installs and finds packages in
+`$HOME/.native/site-packages` under the assignment's private home. A change of
+working directory leaves that site in place. Requests without an absolute HOME
+retain the relative site. Explicit pip targets are ordinary workspace paths.
+The installer checks destination ancestors and occupied entries against the live
+workspace before emitting any changes. There is no network package fetch or binary
 extension loader. Ordinary reads retain the 1 MiB limit. The Python input
 window and each inline file in a package delta are bounded at 2 MiB.
 The 16 MiB aggregate includes staged and resident files. An authorized

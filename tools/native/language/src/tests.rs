@@ -412,7 +412,7 @@ fn wheel_failures_are_atomic() {
     })
     .unwrap();
     let files = BTreeMap::from([("foo".into(), vec![]), ("foo/pkg.py".into(), vec![])]);
-    assert!(fs.install("/app/libs", files).is_err());
+    assert!(fs.install("/app/libs", files, None).is_err());
     assert!(fs.dirty.is_empty() && fs.new_dirs.is_empty())
 }
 

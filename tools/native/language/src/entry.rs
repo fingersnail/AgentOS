@@ -139,7 +139,7 @@ impl PythonOptions<'_> {
         cwd: &'a str,
         script_dir: Option<&'a str>,
         env: &'a BTreeMap<String, String>,
-    ) -> impl Iterator<Item = &'a str> {
+    ) -> impl Iterator<Item = alloc::borrow::Cow<'a, str>> {
         let env_path = if self.ignore_env {
             None
         } else {
@@ -152,7 +152,8 @@ impl PythonOptions<'_> {
                     .flat_map(|s| s.split(':'))
                     .map(move |p| if p.is_empty() { cwd } else { p }),
             )
-            .chain((!self.no_site).then_some(wheel::SITE))
+            .map(alloc::borrow::Cow::Borrowed)
+            .chain((!self.no_site).then(|| wheel::site(env)))
     }
 }
 

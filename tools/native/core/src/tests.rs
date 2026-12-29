@@ -723,6 +723,75 @@ fn sparse_python_tree_walks_keep_siblings_private_and_remove_children_first() {
     assert_eq!(blocked["removes"], json!([]));
 }
 #[test]
+fn python_site_follows_home_across_working_directories() {
+    let r = sh(r#"mkdir private src other
+export HOME=/w/private
+cd src
+pip install -q numpy
+echo $?
+cd ../other
+python3 -c 'import numpy; print(numpy.__file__)'
+python3 -S -c 'import numpy; print(numpy.__version__)'
+export HOME=/w/other
+python3 -c 'import numpy; print(numpy.__version__)'
+ls -A ../src"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode(
+            "0\n/w/private/.native/site-packages/numpy/__init__.py\nnative-subset\nnative-subset\n"
+        )
+    );
+    assert!(
+        !r["mkdirs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|p| p.starts_with("/w/src/"))
+    );
+}
+
+#[test]
+fn python_site_rejects_denied_and_occupied_destinations_without_touching_neighbors() {
+    let r = sh(r#"mkdir -p locked user/.native/site-packages/numpy
+chmod 555 locked
+echo original >user/.native/site-packages/numpy/__init__.py
+echo kept >user/.native-other
+export HOME=/w/locked
+pip install -q numpy 2>/dev/null
+echo $?
+export HOME=/w/user
+pip install -q pandas 2>/dev/null
+echo $?
+cat user/.native/site-packages/numpy/__init__.py user/.native-other
+ls -1 user/.native/site-packages"#);
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("1\n1\noriginal\nkept\nnumpy\n"),
+        "{r}"
+    );
+    assert_eq!(r["writes"].as_object().unwrap().len(), 2);
+    assert!(r["mkdirs"].get("/w/locked/.native").is_none());
+}
+
+#[test]
+fn python_site_respects_explicit_targets_and_existing_parents() {
+    let r = sh(r#"mkdir -p cache/packages sibling
+export HOME=/w/cache PIP_TARGET=sibling
+pip3 install -q numpy
+echo $?
+python3 -m pip install -q --target cache/packages/sub numpy
+echo $?
+ls -1 cache/packages/sub/numpy sibling/numpy"#);
+    assert_eq!(r["stderr_b64"], "", "{r}");
+    assert_eq!(
+        r["stdout_b64"],
+        B64.encode("0\n0\ncache/packages/sub/numpy:\n__init__.py\n\nsibling/numpy:\n__init__.py\n")
+    );
+    assert!(r["mkdirs"].get("/w/cache/.native").is_none());
+}
+
+#[test]
 fn python_cleanup_uses_evaluated_paths_in_a_later_process() {
     let r = sh(r#"mkdir -p keep cache/nested cache2 spare
 printf x >cache/nested/.hidden

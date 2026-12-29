@@ -195,7 +195,7 @@ impl Context<'_> {
             if imports.roots.len() == 18 {
                 return Err("Python search path limit".into());
             }
-            if let Ok(root) = resolve(cwd, dir) {
+            if let Ok(root) = resolve(cwd, &dir) {
                 imports.roots.push(root);
             }
         }
@@ -424,9 +424,6 @@ impl Context<'_> {
             // Execution produces the interpreter's own option diagnostic.
             return Ok(());
         };
-        if let Ok(p) = self.path(plan.dest) {
-            paths.insert(p);
-        }
         if plan.spec.ends_with(".whl") {
             paths.insert(self.path(plan.spec)?);
             return Ok(());

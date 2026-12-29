@@ -47,7 +47,7 @@ fn raw_entry_ownership_and_offline_policy() {
     ]);
     opts.env.insert("PIP_TARGET".into(), "dest".into());
     let plan = wheel_plan(pip_args(&opts.argv).unwrap(), &opts.env).unwrap();
-    assert_eq!((plan.dest, plan.links), ("dest", "wheels"));
+    assert_eq!((plan.dest.as_ref(), plan.links), ("dest", "wheels"));
     assert!(plan.matches("distro-1.1-py3-none-any.whl"));
     assert!(!plan.matches("distro-1.2-py3-none-any.whl"));
     assert!(!plan.matches("distro-1.1-cp310-abi3-linux.whl"));
@@ -193,6 +193,7 @@ fn workspace_modes_install_inherits_without_changing_regular_files() {
     fs.install(
         "/work/site",
         BTreeMap::from([("demo/value.py".into(), b"x=1".to_vec())]),
+        None,
     )
     .unwrap();
     let reply = fs.finish(Ok(0), false);

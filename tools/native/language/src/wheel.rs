@@ -1,6 +1,7 @@
 //! Offline installation of a single pure Python wheel. Validate the entire
 //! archive and destination before publishing any changes to the workspace.
 use super::*;
+use alloc::borrow::Cow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
@@ -9,6 +10,18 @@ const NO_MATCH: &str = "ERROR: No matching offline pure Python distribution";
 const BAD: &str = "ValueError: invalid wheel";
 const UNSUPPORTED: &str = "NotImplementedError: requires a pure py3-none-any wheel";
 pub(super) const SITE: &str = ".native/site-packages";
+
+// A worker's private home survives cd and is shared by its Python processes.
+// Standalone requests without an absolute home retain their relative site.
+pub(super) fn site(env: &BTreeMap<String, String>) -> Cow<'_, str> {
+    match env.get("HOME") {
+        Some(home) if home.starts_with('/') => {
+            Cow::Owned(format!("{}/{SITE}", home.trim_end_matches('/')))
+        }
+        _ => Cow::Borrowed(SITE),
+    }
+}
+
 fn le16(b: &[u8], at: usize) -> R<usize> {
     Ok(u16::from_le_bytes(b.get(at..at + 2).ok_or(BAD)?.try_into().unwrap()) as usize)
 }
@@ -220,15 +233,22 @@ fn record(files: &mut BTreeMap<String, Vec<u8>>, info: &str, requested: bool) ->
     Ok(())
 }
 impl Fs {
-    pub(crate) fn install(&mut self, root: &str, files: BTreeMap<String, Vec<u8>>) -> R<()> {
+    pub(crate) fn install(
+        &mut self,
+        root: &str,
+        files: BTreeMap<String, Vec<u8>>,
+        view: Option<&dyn DirectoryView>,
+    ) -> R<()> {
         let available = self.space_for(root); // The install root is a directory.
         let mut total = 0;
         limited(self.files.len() + files.len(), 4096)?;
         let mut dirs = BTreeSet::new();
         let mut writes = BTreeMap::new();
         for (name, data) in files {
-            let path = self.path(&format!("{root}/{name}"))?;
-            if self.is_file(&path) || self.dirs.contains_key(&path) || dirs.contains(&path) {
+            // Sparse staging does not include the installed tree. Check the
+            // actual destinations without reading existing file contents.
+            let (path, existing) = self.resolve_entry(&format!("{root}/{name}"), view, true)?;
+            if existing.is_some() || dirs.contains(&path) {
                 return Err("FileExistsError: install target is occupied".into());
             }
             limited(data.len(), MAX)?;
@@ -261,7 +281,7 @@ impl Fs {
 /// Offline selection is shared by the interpreter and input discovery.
 /// Only the installer validates the archive and can publish its contents.
 pub struct WheelPlan<'a> {
-    pub dest: &'a str,
+    pub dest: Cow<'a, str>,
     pub links: &'a str,
     pub spec: &'a str,
     pub no_deps: bool,
@@ -294,7 +314,7 @@ pub fn wheel_plan<'a>(
     if args.next() != Some("install") {
         return Err("NotImplementedError: expected pip install".into());
     }
-    let mut dest = env.get("PIP_TARGET").map(String::as_str).unwrap_or(SITE);
+    let mut dest = env.get("PIP_TARGET").map(String::as_str);
     let mut links = env.get("PIP_FIND_LINKS").map(String::as_str);
     let mut quiet = false;
     let mut no_deps = false;
@@ -304,11 +324,11 @@ pub fn wheel_plan<'a>(
             "--no-index" | "--no-compile" | "--disable-pip-version-check" => {}
             "--quiet" | "-q" => quiet = true,
             "--no-deps" => no_deps = true,
-            "--target" | "-t" => dest = args.next().ok_or("ValueError: missing target")?,
+            "--target" | "-t" => dest = Some(args.next().ok_or("ValueError: missing target")?),
             "--find-links" | "-f" => {
                 links = Some(args.next().ok_or("ValueError: missing wheel directory")?)
             }
-            _ if x.starts_with("--target=") => dest = &x[9..],
+            _ if x.starts_with("--target=") => dest = Some(&x[9..]),
             _ if x.starts_with("--find-links=") => links = Some(&x[13..]),
             _ if x.starts_with('-') || spec.is_some() => {
                 return Err("NotImplementedError: pip arguments".into());
@@ -318,7 +338,7 @@ pub fn wheel_plan<'a>(
     }
     let spec = spec.ok_or("ValueError: no requirement")?;
     Ok(WheelPlan {
-        dest,
+        dest: dest.map(Cow::Borrowed).unwrap_or_else(|| site(env)),
         links: links.unwrap_or("."),
         local: links.is_none(),
         spec,
@@ -374,11 +394,15 @@ impl Vm<'_> {
     pub fn pip(&mut self, args: &[String]) -> R<i32> {
         self.tick()?;
         let plan = wheel_plan(args, &self.fs.env)?;
-        let dest = self.fs.path(plan.dest)?;
         let (files, installed) = plan.resolve(&self.fs, self.cancelled)?;
         let quiet = plan.quiet;
+        let target = plan.dest.into_owned();
+        let (dest, entry) = self.fs.resolve_entry(&target, self.paths, true)?;
+        if matches!(entry, Some(PathKind::File)) {
+            return Err("NotADirectoryError".into());
+        }
         self.tick()?;
-        self.fs.install(&dest, files)?;
+        self.fs.install(&dest, files, self.paths)?;
         if !quiet {
             push(
                 &mut self.fs.out,

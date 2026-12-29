@@ -164,7 +164,7 @@ impl Fs {
 
     // Check components before reducing "..". Only creation may walk through
     // missing directories, and make_dirs still enforces its parents flag.
-    fn resolve_entry(
+    pub(super) fn resolve_entry(
         &mut self,
         name: &str,
         view: Option<&dyn DirectoryView>,

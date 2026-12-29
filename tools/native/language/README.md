@@ -277,9 +277,14 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * For an external archive, supply one offline pure Python wheel.
   Name matching ignores case and treats each run of dots, underscores or
   hyphens as one separator. Supply a .whl path or a name with optional
-  exact version, --find-links and --target. The default target is
-  .native/site-packages. The workspace must supply the selected archive and later expose
-  the installed modules. ZIP storage and deflate, checksums and SHA-256
+  exact version, --find-links and --target. Both installation and import
+  use `$HOME/.native/site-packages` when HOME is absolute, so changing
+  directories preserves access to the installation. Requests without an
+  absolute HOME retain the relative `.native/site-packages` site. An explicit
+  --target or -t takes precedence over PIP_TARGET, which overrides the install
+  destination only. Use PYTHONPATH to import from a custom destination.
+  The workspace must supply the selected archive and later expose the
+  installed modules. ZIP storage and deflate, checksums and SHA-256
   RECORD entries are checked before writing. No index, executable extension,
   external dependency solver, entry point installation or native package upgrade is
   provided. A binary wheel cannot enable new interpreter modules.
