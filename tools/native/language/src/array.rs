@@ -220,31 +220,47 @@ impl Vm<'_> {
     pub fn array_bin(&mut self, op: &str, x: &V, y: &V) -> R<V> {
         let a = self.array(x);
         let b = self.array(y);
-        if let (Some(a), Some(b)) = (&a, &b)
-            && (a.cols != b.cols || a.data.len() != b.data.len())
-        {
-            return Err("ValueError: shape mismatch".into());
+        // Resolve broadcasting and the operator once per array. The
+        // iterators have exact lengths and never mutate a shared view.
+        enum Inputs<'a> {
+            Pair(&'a [f64], &'a [f64]),
+            Left(f64, &'a [f64]),
+            Right(&'a [f64], f64),
         }
-        let arr = a.as_ref().or(b.as_ref()).ok_or("TypeError")?;
-        let l = if a.is_none() { x.num()? } else { 0. };
-        let r = if b.is_none() { y.num()? } else { 0. };
-        // An iterator over Result values hides its length from collect.
-        // Allocate once for the exact shape, including on bump allocators.
-        let mut data = Vec::with_capacity(arr.data.len());
-        for j in 0..arr.data.len() {
-            let p = a.as_ref().map_or(l, |a| a.data[j]);
-            let q = b.as_ref().map_or(r, |b| b.data[j]);
-            data.push(match op {
-                "+" => p + q,
-                "-" => p - q,
-                "*" => p * q,
-                "/" => p / q,
-                "**" => libm::pow(p, q),
-                "min" => p.min(q),
-                "max" => p.max(q),
-                _ => return Err("NotImplementedError: array operator".into()),
-            });
+        impl Inputs<'_> {
+            fn map(self, f: impl Fn(f64, f64) -> f64) -> Vec<f64> {
+                match self {
+                    Self::Pair(a, b) => a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect(),
+                    Self::Left(x, b) => b.iter().map(|&y| f(x, y)).collect(),
+                    Self::Right(a, y) => a.iter().map(|&x| f(x, y)).collect(),
+                }
+            }
         }
+        let (arr, input) = match (&a, &b) {
+            (Some(a), Some(b)) => {
+                if a.cols != b.cols || a.data.len() != b.data.len() {
+                    return Err("ValueError: shape mismatch".into());
+                }
+                (a, Inputs::Pair(&a.data, &b.data))
+            }
+            (None, Some(b)) => (b, Inputs::Left(x.num()?, &b.data)),
+            (Some(a), None) => (a, Inputs::Right(&a.data, y.num()?)),
+            (None, None) => return Err("TypeError".into()),
+        };
+        let data = match op {
+            "+" => input.map(|x, y| x + y),
+            "-" => input.map(|x, y| x - y),
+            "*" => input.map(|x, y| x * y),
+            "/" => input.map(|x, y| x / y),
+            // libm uses one multiply for exponent two. Reassociating
+            // higher powers can change the last bit of a gradient.
+            "**" if matches!(input, Inputs::Right(_, 2.)) => input.map(|x, _| x * x),
+            "**" => input.map(libm::pow),
+            "min" => input.map(f64::min),
+            "max" => input.map(f64::max),
+            _ if arr.data.is_empty() => Vec::new(),
+            _ => return Err("NotImplementedError: array operator".into()),
+        };
         self.dense(arr.cols, data)
     }
     fn least_squares(&mut self, args: &[V], kw: &Kw) -> R<V> {

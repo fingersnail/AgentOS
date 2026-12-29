@@ -273,31 +273,29 @@ impl Code {
                 Get(cell, recv, col) if recv == row => {
                     if src != local {
                         changes.push((use_pc, CellRead(cell, row, col, i)));
-                    } else {
-                        let test = reg(cell).single()?;
-                        if test != use_pc + 1
-                            || targets[test]
-                            || (cell as usize) < self.defaults.len()
-                        {
-                            return None;
-                        }
-                        let Binary(d, op @ (Math::Eq | Math::Ne), a, b) = self.ops[test] else {
-                            return None;
-                        };
-                        if cell != a {
-                            return None;
-                        }
-                        let other = b;
-                        if (other as usize) < self.defaults.len() && reg(other).writes == 0 {
-                            needle = Some(other);
-                        } else if reg(other).writes == 0
-                            && self.template[other as usize].kind() == TEXT
-                        {
-                            needle.get_or_insert(other);
+                    }
+                    // An adjacent equality test with a single use observes only
+                    // its truth value. No other edge may enter that comparison.
+                    if let Some(test) = reg(cell).single()
+                        && test == use_pc + 1
+                        && !targets[test]
+                        && (cell as usize) >= self.defaults.len()
+                        && let Binary(d, op @ (Math::Eq | Math::Ne), a, b) = self.ops[test]
+                        && a == cell
+                        && reg(b).writes == 0
+                        && ((b as usize) < self.defaults.len()
+                            || self.template[b as usize].kind() == TEXT)
+                    {
+                        if (b as usize) < self.defaults.len() {
+                            needle = Some(b);
                         } else {
-                            return None;
+                            needle.get_or_insert(b);
                         }
-                        changes.push((test, CompareCell(d, op, cell, other)));
+                        changes.push((test, CompareCell(d, op, cell, b)));
+                    } else if src == local {
+                        // A scan needs the proof for every read. An edited
+                        // copy can keep an exact CellRead dependency instead.
+                        return None;
                     }
                 }
                 _ => return None,
@@ -321,12 +319,13 @@ struct Guard {
     row: u8,
     column: u8,
     byte: u8,
+    unequal: bool,
 }
 pub(super) struct Probe {
     key: Key,
     bucket: usize,
     source: W,
-    pub needle: W,
+    needle: W,
     guards: [Guard; 6],
     count: usize,
 }
@@ -362,7 +361,13 @@ impl Store {
         }
         let needle = match plan.kind {
             Kind::Compare(r) => {
-                let n = regs[r as usize];
+                // Only parameters have been bound. A literal operand
+                // is available in the template even on a cache hit.
+                let n = if (r as usize) < code.defaults.len() {
+                    regs[r as usize]
+                } else {
+                    code.template[r as usize]
+                };
                 if n.kind() != TEXT || n.at() >= 128 {
                     return None;
                 }
@@ -376,13 +381,13 @@ impl Store {
             if v.kind() != TEXT {
                 return None;
             }
-            let s = self.strings.get(v);
+            let s = self.strings.bytes(v);
             if s.len() > 8 || !s.is_ascii() {
                 return None;
             }
             shape |= (s.len() as u32) << (i * 4);
             if needle != UNSET {
-                for (j, &c) in s.as_bytes().iter().enumerate() {
+                for (j, &c) in s.iter().enumerate() {
                     bits |= u64::from(c as usize == needle.at()) << (i * 8 + j);
                 }
             }
@@ -431,15 +436,36 @@ impl Probe {
         let Some(&s) = heap.items(self.source).get(r) else {
             return false;
         };
-        let Some(&byte) = heap.strings.get(s).as_bytes().get(c) else {
+        let Some(&byte) = heap.strings.bytes(s).get(c) else {
             return false;
         };
         self.guards[self.count] = Guard {
             row: r as u8,
             column: c as u8,
             byte,
+            unequal: false,
         };
         self.count += 1;
+        true
+    }
+
+    pub fn compare(&mut self, value: W, other: W) -> bool {
+        if self.needle != UNSET {
+            return self.needle == other;
+        }
+        // The copy plan recorded this read just before CompareCell.
+        // Keep the exact dependency for overwritten cells and non-ASCII tests.
+        let Some(g) = self.guards[..self.count].last_mut() else {
+            return false;
+        };
+        if value == W::tagged(TEXT, g.byte as usize)
+            && other.kind() == TEXT
+            && other.at() < 128
+            && value != other
+        {
+            g.byte = other.at() as u8;
+            g.unequal = true;
+        }
         true
     }
 }
@@ -472,19 +498,23 @@ fn freeze(
     fresh: usize,
     words: &mut Key,
     at: &mut usize,
-    seen: &mut [W; 8],
+    seen: &mut Key,
     depth: usize,
 ) -> Option<()> {
-    let slot = words.get_mut(*at)?;
+    let index = *at;
+    let slot = words.get_mut(index)?;
     *at += 1;
     if scalar(x) {
         *slot = x;
     } else if depth < 4
         && matches!(x.kind(), LIST | TUPLE | SET)
         && x.at() >= fresh
-        && !seen.contains(&x)
+        && !seen[..index].contains(&x)
     {
-        *seen.iter_mut().find(|x| **x == UNSET)? = x;
+        // One header per container already fits in the word budget.
+        // Use the same offset in scratch for identity, even for empty
+        // descendants. A shared node still invalidates the entire tree.
+        seen[index] = x;
         *slot = W::tagged(x.kind(), heap.len(x));
         for &v in heap.items(x) {
             freeze(heap, v, fresh, words, at, seen, depth + 1)?
@@ -525,9 +555,12 @@ impl Store {
             if entry.key == probe.key
                 && entry.guards[..entry.count].iter().all(|g| {
                     let s = self.items(probe.source)[g.row as usize];
-                    self.strings.get(s).as_bytes()[g.column as usize] == g.byte
+                    (self.strings.bytes(s)[g.column as usize] != g.byte) == g.unequal
                 })
             {
+                if scalar(entry.value[0]) {
+                    return Ok(Some(entry.value[0]));
+                }
                 let words = entry.value;
                 return self.thaw(&mut &words[..]).map(Some);
             }
@@ -536,7 +569,7 @@ impl Store {
     }
     pub fn remember_projected(&mut self, probe: Probe, x: W, fresh: usize) {
         let mut value = [UNSET; WORDS];
-        if freeze(self, x, fresh, &mut value, &mut 0, &mut [UNSET; 8], 0).is_none() {
+        if freeze(self, x, fresh, &mut value, &mut 0, &mut [UNSET; WORDS], 0).is_none() {
             return;
         }
         let spare = self.room().saturating_sub(self.mem.len()) * 4;

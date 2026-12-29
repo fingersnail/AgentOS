@@ -106,9 +106,12 @@ impl Strings {
             + 4 * (self.slots.capacity() + self.ends.capacity())
             + self.decimals.capacity() * core::mem::size_of::<(W, u16, W)>()
     }
-    pub fn get(&self, x: W) -> &str {
+    pub fn bytes(&self, x: W) -> &[u8] {
         let i = x.at();
-        core::str::from_utf8(&self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]).unwrap()
+        &self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]
+    }
+    pub fn get(&self, x: W) -> &str {
+        core::str::from_utf8(self.bytes(x)).unwrap()
     }
     pub fn decimal(&mut self, vm: &Vm<'_>, value: W, id: u16, fmt: &str) -> R<W> {
         let index = (value.0 ^ u32::from(id).wrapping_mul(31)) as usize % 64;
@@ -134,7 +137,7 @@ impl Strings {
             limited(size, 1 << 20)?;
             self.slots = vec![0; size];
             for i in 0..count {
-                let mut j = hash(self.get(W::tagged(TEXT, i)).as_bytes()) & (size - 1);
+                let mut j = hash(self.bytes(W::tagged(TEXT, i))) & (size - 1);
                 while self.slots[j] != 0 {
                     j = (j + 1) & (size - 1)
                 }
@@ -154,7 +157,7 @@ impl Strings {
                 return Ok(W::tagged(TEXT, count));
             }
             let v = W::tagged(TEXT, n as usize - 1);
-            if self.get(v) == text {
+            if self.bytes(v) == text.as_bytes() {
                 return Ok(v);
             }
             j = (j + 1) & mask;

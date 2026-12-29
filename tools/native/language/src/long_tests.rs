@@ -1233,3 +1233,152 @@ print(out,list(t),list(s))
     assert_eq!(r.stdout,br#"[0, 8, 12, 13, 16, 24, 28, 29, 32, 40, -20, -19, -1, -4, -3, -2] [0, 8, 12, 13, 16, 24, 28, 29, 32, 40, -20, -19, -1, -4, -3, -2] [6, -10, -2, -1, 14]
 "#, "{:?}",String::from_utf8_lossy(&r.stderr));
 }
+
+#[test]
+fn projected_trees_share_the_word_limit_not_an_extra_container_limit() {
+    let clock = Clock::default();
+    clock.end.set(Some(u64::MAX));
+    let src = r#"
+def positions(rows,needle):
+ return [[(i,j)] for i in range(3) for j in range(5) if rows[i][j]==needle]
+n=0
+total=0
+while n<1:
+ for k in range(1000):
+  a=positions(['.p..p','..p..','...p.'],'p')
+  total+=len(a[0])
+  a[0].append(7)
+ n+=1
+print(total,a[3][0][1])
+"#;
+    let r = run(&clock, src, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"1000 3\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    // A scalar match repeated on identical inputs should not rescan every
+    // row. Each returned nested list must still be independent of the last.
+    assert_eq!(clock.turns.get(), 0);
+}
+
+#[test]
+fn projected_predicates_preserve_defaults_mutation_and_late_errors() {
+    let clock = Clock::default();
+    clock.end.set(Some(u64::MAX));
+    let src = r#"
+def mark(rows,stop,col=1):
+ data=[list(row) for row in rows]
+ if data[0][col]!=stop:
+  return None
+ data[0][0]='!'
+ return [''.join(r) for r in data]
+xs=['ab']
+alias=xs
+n=0
+while n<1:
+ for s in ['qa','ab','ac','ad','ae','af','aq','áq','a']:
+  alias[0]=s
+  print(mark(xs,'q'),mark(xs,'a',0))
+ n+=1
+"#;
+    let r = run(&clock, src, &|| false);
+    assert_eq!(r.status, 1);
+    assert_eq!(r.stdout, b"None None\nNone ['!b']\nNone ['!c']\nNone ['!d']\nNone ['!e']\nNone ['!f']\n['!q'] ['!q']\n['!q'] None\n");
+    assert_eq!(r.stderr, b"IndexError: list index out of range\n");
+}
+
+#[test]
+fn projected_misses_do_not_evict_each_other_by_rejected_character() {
+    let clock = Clock::default();
+    clock.end.set(Some(u64::MAX));
+    let src = r#"
+def rejected(src):
+ rows=[list(row) for row in src]
+ if rows[0][0]=='/':
+  return False
+ return True
+n=0
+ok=0
+while n<1:
+ for j in range(800):
+  for s in ['t','h','v','z','b','/']:
+   if rejected([s]):
+    ok+=1
+ n+=1
+print(ok)
+"#;
+    let r = run(&clock, src, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"4000\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    assert_eq!(clock.turns.get(), 0);
+}
+
+#[test]
+fn projected_values_used_beyond_the_comparison_remain_exact() {
+    let clock = Clock::default();
+    clock.end.set(Some(u64::MAX));
+    let src = r#"
+def peek(src):
+ rows=[list(row) for row in src]
+ x=rows[0][0]
+ if x!='!':
+  return x
+ return '-'
+def scan(rows,ch):
+ a=[]
+ result=[[],[],[],[],[],[],[],[],a,a]
+ for i in range(1):
+  if rows[0][i]==ch:
+   a.append(i)
+ return result
+n=0
+while n<1:
+ for s in ['ba','ca','!b','aa','ac']:
+  t=scan([s],'a')
+  t[8].append(9)
+  print(peek([s]),len(t[9]))
+ n+=1
+"#;
+    let r = run(&clock, src, &|| false);
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stdout, b"b 1\nc 1\n- 1\na 2\na 2\n");
+}
+
+#[test]
+fn dense_arithmetic_keeps_operand_order_views_and_errors() {
+    let clock = Clock::default();
+    clock.end.set(Some(u64::MAX));
+    let r = run(
+        &clock,
+        r#"
+import numpy as np
+v=np.array([-2.,4.])
+a=v.reshape(1,2)
+b=(v**2+2*v)/4
+c=np.maximum(1-v,v-1)
+d=8/v
+v[1]=9
+print(b.tolist(),c.tolist(),d.tolist(),a.tolist())
+print((np.minimum(1.5,v)**3).tolist())
+print((v**np.array([3.,0.5])).tolist())
+print((a+v).tolist())
+"#,
+        &|| false,
+    );
+    assert_eq!(r.status, 1);
+    assert_eq!(
+        r.stdout,
+        b"[0.0, 6.0] [3.0, 3.0] [-4.0, 2.0] [[-2.0, 9.0]]\n[-8.0, 3.375]\n[-8.0, 3.0]\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.stderr, b"ValueError: shape mismatch\n");
+}

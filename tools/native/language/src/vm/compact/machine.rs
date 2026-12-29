@@ -194,7 +194,7 @@ impl Machine {
         for &(r, g) in &self.program.code[0].init {
             self.regs[r as usize] = self.heap.globals[g as usize];
         }
-        let result = self.dispatch(vm, 0, 0, 0);
+        let result = self.dispatch(vm, 0, 0, 0, 0);
         // Only the complete suffix of a non-interactive command has no
         // caller. I/O is already in the VM. Rebuilding dead module globals
         // here can fail after successful output or hide the original error.
@@ -219,19 +219,26 @@ impl Machine {
             .ok_or_else(|| "AttributeError: missing field".into())
     }
     #[inline(never)]
-    fn dispatch(&mut self, vm: &mut Vm<'_>, id: usize, base: usize, depth: usize) -> R<W> {
+    fn dispatch(
+        &mut self,
+        vm: &mut Vm<'_>,
+        id: usize,
+        base: usize,
+        pos: usize,
+        depth: usize,
+    ) -> R<W> {
         use Op::*;
         use Op::{Next, Return};
         let code = &self.program.code[id];
-        let mut probe = self.heap.probe(id, code, &self.regs[base..]);
+        let args = &self.regs[pos..pos + code.defaults.len()];
+        let mut probe = self.heap.probe(id, code, args);
         if let Some(p) = &probe
             && let Some(value) = self.heap.projected_hit(p)?
         {
             return Ok(value);
         }
         let mut key = if code.reducer {
-            self.heap
-                .reduction_key(id, &self.regs[base..base + code.defaults.len()])
+            self.heap.reduction_key(id, args)
         } else {
             None
         };
@@ -240,6 +247,15 @@ impl Machine {
         {
             // The caller already paid for Invoke. A hit avoids entering the body.
             return Ok(v);
+        }
+        // A call with all parameters supplied probes directly in the
+        // caller. Only materialize the nested frame on a miss.
+        if depth != 0 {
+            if pos != base {
+                self.regs.extend_from_within(pos..pos + code.defaults.len());
+            }
+            self.regs
+                .extend_from_slice(&code.template[code.defaults.len()..]);
         }
         // No collection occurs in a nested frame. Writes to older storage
         // are visible to the caller, even when two parameters alias.
@@ -393,8 +409,8 @@ impl Machine {
                 }
                 CompareCell(d, op, a, b) => {
                     let v = self.heap.binary(op, value!(a), value!(b))?;
-                    if let Some(p) = &probe
-                        && p.needle != reg!(b)
+                    if let Some(p) = &mut probe
+                        && !p.compare(reg!(a), reg!(b))
                     {
                         probe = None
                     }
@@ -565,12 +581,16 @@ impl Machine {
             return Err("TypeError: unexpected argument".into());
         }
         let base = self.regs.len();
-        self.regs.extend_from_within(pos..pos + n);
-        for d in &f.defaults[n..] {
-            self.regs.push(d.ok_or("TypeError: missing argument")?)
-        }
-        self.regs.extend_from_slice(&f.template[f.defaults.len()..]);
-        let v = self.dispatch(vm, id as usize, base, depth + 1)?;
+        let args = if n == f.defaults.len() {
+            pos
+        } else {
+            self.regs.extend_from_within(pos..pos + n);
+            for d in &f.defaults[n..] {
+                self.regs.push(d.ok_or("TypeError: missing argument")?)
+            }
+            base
+        };
+        let v = self.dispatch(vm, id as usize, base, args, depth + 1)?;
         self.regs.truncate(base);
         Ok(if v == UNSET { NIL } else { v })
     }
