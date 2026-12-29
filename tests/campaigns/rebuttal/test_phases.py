@@ -328,6 +328,7 @@ class PhaseTests(unittest.TestCase):
 
                 def child(argv, folder, stage, env, cwd, idle, limit):
                     wrapper, replay = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+                    self.assertEqual(env["REBUTTAL_GRADE_DEADLINE_NS"], str(110 * 10**9))
                     self.assertEqual(wrapper[wrapper.index("--checker-timeout") + 1], "10")
                     self.assertEqual(replay[replay.index("--timeout") + 1], "2")
                     self.assertEqual(idle, limit)

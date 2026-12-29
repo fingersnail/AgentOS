@@ -1,4 +1,5 @@
 """Track observed lane and provider progress and retain the process tree on a stall."""
+import ctypes
 import hashlib
 import json
 import os
@@ -104,57 +105,99 @@ def preserve_checker_verdicts(workspace, observed, archive):
         pending.unlink(missing_ok=True)
 
 
+def stop_tree(proc):
+    """Stop this launch only, including children which started new sessions."""
+    # On Linux orphaned QEMU processes would otherwise be reparented to
+    # init. Adopt during teardown only. Never waitpid(-1): a score worker
+    # for an independent cell can be a sibling of this command.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prior = ctypes.c_int()
+    adopted = (prctl(37, ctypes.byref(prior), 0, 0, 0) == 0 and not prior.value
+               and prctl(36, 1, 0, 0, 0) == 0)  # PR_GET/SET_CHILD_SUBREAPER
+    try:
+        children = psutil.Process(proc.pid).children(recursive=True)
+        until = time.monotonic() + 5
+        for child in reversed(children):
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=max(0, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        _, alive = psutil.wait_procs(children, timeout=max(0, until - time.monotonic()))
+        for child in alive:
+            try:
+                child.kill()
+            except psutil.NoSuchProcess:
+                pass
+        if alive:
+            _, remaining = psutil.wait_procs(alive, timeout=5)
+            if remaining:
+                raise RuntimeError("workload processes still present after SIGKILL")
+    finally:
+        if adopted and prctl(36, 0, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), "restore child subreaper")
+
+
 def monitored(argv, folder, stage, env, cwd, idle, limit):
     from campaigns.rebuttal.slots import capture_fds, grade_fds
     began = last = time.monotonic()
+    deadline = began + limit
     data = folder / "data"
-    checker_workspace = Path(env["TMPDIR"]) if stage in ("grade", "checker") and env.get("TMPDIR") else None
+    grading = stage in ("grade", "checker")
+    checker_workspace = Path(env["TMPDIR"]) if grading and env.get("TMPDIR") else None
+    if grading:
+        # A shared E6 budget may expire earlier than this per-arm cap.
+        end_ns = int(deadline * 1_000_000_000)
+        end_ns = min(end_ns, int(env.get("REBUTTAL_GRADE_DEADLINE_NS", end_ns)))
+        deadline = end_ns / 1_000_000_000
+        env = dict(env, REBUTTAL_GRADE_DEADLINE_NS=str(end_ns))
+
+    def stalled(now, observed, processes):
+        detail = dict(stage=stage, cause="maximum elapsed" if now >= deadline else "no progress",
+                      elapsed_s=now-began, idle_s=now-last, files=observed, processes=processes)
+        (folder / (stage + "-stall.json")).write_text(json.dumps(detail, indent=2))
+
     previous = progress(data, checker_workspace)
-    with (folder / (stage + ".log")).open("wb") as log, subprocess.Popen(
-            argv, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-            close_fds=True, pass_fds=capture_fds(env) + grade_fds(env)) as proc:
-        while proc.poll() is None:
-            now = time.monotonic()
-            wait = min(5, began + limit - now, last + idle - now)
-            if wait > 0:
-                try:
-                    return proc.wait(timeout=wait)
-                except subprocess.TimeoutExpired:
-                    pass
-            now = time.monotonic()
-            observed = progress(data, checker_workspace)
-            if observed != previous:
-                previous, last = observed, now
-            if now - began < limit and now - last < idle:
-                continue
-            parent = psutil.Process(proc.pid)
-            descendants = parent.children(recursive=True)
-            detail = dict(stage=stage, cause="no progress" if now-last >= idle else "maximum elapsed",
-                          elapsed_s=now-began, idle_s=now-last, files=observed, processes=tree(parent))
-            (folder / (stage + "-stall.json")).write_text(json.dumps(detail, indent=2))
-            for child in reversed(descendants):
-                try:
-                    child.terminate()
-                except psutil.NoSuchProcess:
-                    pass
-            os.killpg(proc.pid, signal.SIGTERM)
-            _, alive = psutil.wait_procs(descendants, timeout=5)
-            for child in alive:
-                try:
-                    child.kill()
-                except psutil.NoSuchProcess:
-                    pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            if checker_workspace is not None:
-                # The launcher removes the private export when this function returns.
-                # Reap the timed workload before archiving its last observed verdicts.
-                try:
-                    preserve_checker_verdicts(checker_workspace, observed, folder / (stage + "-partial-checks.zip"))
-                except OSError as exc:
-                    log.write(f"Could not archive partial checker receipts: {exc}\n".encode())
+    with (folder / (stage + ".log")).open("wb") as log:
+        now = time.monotonic()
+        if now >= min(deadline, last + idle):
+            stalled(now, previous, [])
             return 124
-        return proc.returncode
+        with subprocess.Popen(argv, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True, close_fds=True,
+                              pass_fds=capture_fds(env) + grade_fds(env)) as proc:
+            try:
+                while True:
+                    now = time.monotonic()
+                    wait = min(5, deadline - now, last + idle - now)
+                    if wait > 0:
+                        try:
+                            return proc.wait(timeout=wait)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    observed = progress(data, checker_workspace)
+                    now = time.monotonic()
+                    if observed != previous:
+                        previous, last = observed, now
+                    if now >= min(deadline, last + idle):
+                        stalled(now, observed, tree(psutil.Process(proc.pid)))
+                        break
+            finally:
+                # Popen.__exit__ waits unconditionally, including when an
+                # observation or stall write raises. Clean up before it runs.
+                if proc.returncode is None:
+                    stop_tree(proc)
+        if checker_workspace is not None:
+            try:
+                preserve_checker_verdicts(checker_workspace, observed, folder / (stage + "-partial-checks.zip"))
+            except OSError as exc:
+                log.write(f"Could not archive partial checker receipts: {exc}\n".encode())
+        return 124

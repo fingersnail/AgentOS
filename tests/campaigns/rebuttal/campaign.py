@@ -263,6 +263,7 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
                 if grade_deadline is not None:
                     # A checker can run silently until it publishes the guest's exit status.
                     idle = limit = grade_deadline - time.monotonic()
+                    env["REBUTTAL_GRADE_DEADLINE_NS"] = str(int(grade_deadline * 1_000_000_000))
                 if limit > 0:
                     code = monitored(argv, folder, "grade" if phase == "grade" else "run", env, ROOT, idle, limit)
                 else:

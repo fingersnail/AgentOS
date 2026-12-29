@@ -141,6 +141,15 @@ def run_reserved(a, quality, vm, lease, info):
         env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(vm / "lib"),
                             os.environ.get("LD_LIBRARY_PATH")))), QEMU_MODULE_DIR=str(vm / "modules"))
         env.pop("AGENT_OS_VM_RESERVED", None)
+        # The controller, staging helpers and QEMU launcher share the host
+        # monotonic clock. Preparation and earlier arms have spent part of the
+        # cell budget. The per-VM limit remains an independent upper bound.
+        deadline = os.environ.get("REBUTTAL_GRADE_DEADLINE_NS")
+        if deadline is not None:
+            info["cell_deadline_ns"] = int(deadline)
+            if time.monotonic_ns() >= info["cell_deadline_ns"]:
+                info["cell_timeout"] = "before-launch"
+                return 124
         with (a.arm / "checker-serial.log").open("wb") as log, subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env,
                 close_fds=True, pass_fds=(lease.fileno(),)) as proc:
@@ -149,11 +158,16 @@ def run_reserved(a, quality, vm, lease, info):
                             qemu_started_ns=time.monotonic_ns())
                 from benchmarks.artifacts import save_json
                 save_json(a.arm / "grading-resource.json", info)
-                rc = proc.wait(timeout=a.timeout)
+                timeout = a.timeout
+                if deadline is not None:
+                    remaining = (info["cell_deadline_ns"] - time.monotonic_ns()) / 1_000_000_000
+                    timeout = min(timeout, max(0, remaining))
+                rc = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                # This VM limit can fire before the parent cell deadline. Its
-                # partial files remain available to the export in the caller.
-                info["qemu_timeout_s"] = a.timeout
+                if timeout < a.timeout:
+                    info["cell_timeout"] = "waiting"
+                else:
+                    info["qemu_timeout_s"] = a.timeout
                 return 124
             finally:
                 if proc.poll() is None:

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,6 +113,35 @@ class ReplayEntryTest(unittest.TestCase):
         resource = json.loads((self.data.parent / "grading-resource.json").read_bytes())
         self.assertEqual(resource["qemu_timeout_s"], 27)
         self.assertIn("qemu_ended_ns", resource)
+
+    def test_checker_vm_obeys_enclosing_deadline(self):
+        # Independent VM cap is 27 s. A previous arm can have used the rest.
+        for left in (-1, 5):
+            with (self.subTest(remaining=left), tempfile.TemporaryFile() as lease,
+                  patch.object(slots, "kit", return_value=self.root),
+                  patch.object(slots, "grade_lease", return_value=contextlib.nullcontext((lease, {"vm_mib": 1}))),
+                  patch.object(subprocess, "check_output", return_value=b"tests/campaigns/rebuttal/checker_vm.py\0"),
+                  patch.dict(os.environ, REBUTTAL_GRADE_DEADLINE_NS=str(time.monotonic_ns() + left * 10**9)),
+                  patch.object(subprocess, "Popen") as launch):
+                proc = launch.return_value.__enter__.return_value
+                proc.pid = os.getpid()
+                proc.poll.return_value = None
+                proc.wait.side_effect = [subprocess.TimeoutExpired("checker", left), -9]
+                rc = model_pair.main(["--phase", "grade", "--image", str(self.image),
+                                      "--checker-timeout", "27", "--", *self.command])
+                self.assertEqual(rc, 124)
+                if left < 0:
+                    launch.assert_not_called()
+                else:
+                    timeout = proc.wait.call_args_list[0].kwargs["timeout"]
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, left)
+                    proc.kill.assert_called_once()
+                    self.assertEqual(proc.wait.call_count, 2)
+                resource = json.loads((self.data.parent / "grading-resource.json").read_bytes())
+                self.assertNotIn("qemu_timeout_s", resource)
+                self.assertEqual(resource["cell_timeout"], "before-launch" if left < 0 else "waiting")
+
 
     def test_capture_arguments_and_failure_are_preserved(self):
         for options in ([], ["--timeout", "9"]):
