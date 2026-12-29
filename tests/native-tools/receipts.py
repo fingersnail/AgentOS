@@ -91,7 +91,7 @@ def audit(row, plan, calls, native, wanted):
     return _audit(row, plan, calls, native, wanted, None)
 
 
-def _audit(row, plan, calls, native, wanted, expected):
+def _audit(row, plan, calls, native, wanted, expected, *, with_pages=False):
     """Bind serial pairs and gateway IDs together in the registered order."""
     log = row["mechanisms"]["tool_audit"]
     retry_free(log)
@@ -116,6 +116,12 @@ def _audit(row, plan, calls, native, wanted, expected):
         for c in controls.pop(i, []):
             planned.append((c["id"], i, c["index"], c["number"]+1, "shell_output"))
     require(not controls and planned and len(events) == 2*len(planned), "serial retry or missing completion")
+    # The original guest only serializes transport acknowledgements. Only the
+    # page reader also has the independently hashed process result for each ID.
+    compact = with_pages and not native and expected is None and any(
+        e["kind"] == "tool" and e["tool"] in ("shell_run", "shell_output") and "state" not in e
+        for e in events)
+    labels = {}
     if expected is not None:
         sequence = []
         for sample in calls:
@@ -123,7 +129,6 @@ def _audit(row, plan, calls, native, wanted, expected):
             count = 1 if sample.get("shell_control") else len(plan["guest"][sample["logical_round"]])
             sequence.extend(["tool-call", "tool"] * count)
         require([e["kind"] for e in log["inputs"][0]] == sequence, "serial request order")
-        labels = {}
     for pos, (name, i, j, page, tool) in enumerate(planned):
         start, end = events[2*pos:2*pos+2]
         require(start["kind"] == "tool-call" and end["kind"] == "tool"
@@ -131,16 +136,22 @@ def _audit(row, plan, calls, native, wanted, expected):
                 "serial order or route mismatch")
         key = f"{i}/{j}"
         outer = None
-        if expected is not None:
+        if compact:
+            require(set(start) == {"kind", "tool", "tool_id"}
+                    and set(end) == {"kind", "tool", "tool_id", "success"}
+                    and end["success"] is True, "partial or failed transport receipt")
+        if compact or expected is not None:
             require(type(start["tool_id"]) is int and type(end["tool_id"]) is int
                     and start["tool_id"] == labels.setdefault(tool, len(labels)+1), "wrong serial tool ID")
+        if expected is not None:
             if not page:
                 require(start["arguments"] == argument_shape(plan["guest"][i][j][1]),
                         "serial arguments differ")
             if tool in ("native_run", "shell_output"):
                 require(type(end["truncated"]) is bool, "missing serial page state")
                 outer = expected[key]["events"][-1]["status"]
-        _completion(end, plan, key, outer)
+        if not compact:
+            _completion(end, plan, key, outer)
         require(name not in wanted, "reused gateway call ID")
         wanted[name] = row["id"], i, j, page, end
     return names
@@ -416,7 +427,7 @@ def _pages(root, rows, plan, native, records, *, expected, differences=None):
     for lane, row in enumerate(rows):
         message = row["message"]
         calls = sorted(trace[message], key=lambda e: e["start_ns"])
-        observations_by_lane[lane] = _audit(row, plan, calls, native, wanted, expected)
+        observations_by_lane[lane] = _audit(row, plan, calls, native, wanted, expected, with_pages=True)
         samples[lane] = calls
     seen, pieces = {}, defaultdict(dict)
     for item in records(root/"tool-results.jsonl"):
@@ -449,6 +460,21 @@ def _pages(root, rows, plan, native, records, *, expected, differences=None):
                 if expected is not None:
                     require(job.get("error_class", completion.get("error_class")) == completion.get("error_class")
                             and job.get("success", True) is True, "contradictory gateway outcome")
+                if not native and tool in ("shell_run", "shell_output") and "state" not in completion:
+                    # An absent error_class in the old wire format is not a
+                    # claim of exit 0. Require the actual state and typed code.
+                    code = job["exit_code"]
+                    require(job.get("success", True) is True and type(job["truncated"]) is bool
+                            and ("error_class" not in job or
+                                 job["error_class"] == ("process_exit" if code else None)),
+                            "failed or contradictory process receipt")
+                    if job["state"] == "running":
+                        require(code is None, "exit on running job")
+                    else:
+                        require(job["state"] == "completed" and type(code) is int,
+                                "invalid comparison process outcome")
+                        if code not in (126, 127):
+                            require(code == registered_exit(plan, f"{i}/{j}"), "wrong comparison exit")
                 if job.get("exit_code") in (126, 127) and (
                         expected is None or job["exit_code"] != completion.get("exit_code")):
                     raise CommandUnavailable("command unavailable or not executable")

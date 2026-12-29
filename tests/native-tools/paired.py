@@ -10,13 +10,24 @@ import sys
 import traceback
 
 from cases import require
-from evidence import CheckerRejected, digest, failure_route, read, review_pair, CATEGORIES
+from evidence import CheckerRejected, CheckerUnavailable, digest, failure_route, read, review_pair, CATEGORIES
 from receipts import CommandUnavailable
 from isolation import ROOT, locked_vm, private_output
 from registration import fingerprint, plans
 sys.path.insert(0, str(ROOT / "tests"))
 from joint.cpu_groups import E1_CPU_GROUPS, TERMINAL_GROUPS
 from joint.timing_locks import reserve_group
+
+
+def checker_pins(args):
+    image = getattr(args, "checker_image", None)
+    expected = getattr(args, "checker_image_sha256", None)
+    if image is None and expected is None:
+        return {}
+    require(image and expected, "supply both checker image and digest")
+    from campaigns.rebuttal.quality_check import image_identity
+    require(image_identity(image) == expected, "checker image changed")
+    return dict(checker_image_sha256=expected)
 
 
 def materialize(registration, line, scratch):
@@ -56,21 +67,33 @@ def allocation(group):
 
 def invoke(args, settings, phase, arm, directory, bundle):
     native = arm == "native"
-    argv = [sys.executable, "-B", str(Path(__file__).with_name("gateway.py").resolve()),
-            "--bundle", str(bundle), "--sha256", settings["bundle_sha256"],
-            "--kernel", str(args.native if native else args.original), "--out", str(directory),
-            "--width", str(settings["width"]), "--delay", settings["delay"], "--match-host-cpus",
-            "--guest-memory-mib", str(settings["memory_mib"]), "--cache", str(args.cache),
-            "--mechanism-counts", "--serial-tool-audit", "--full-tool-results",
-            "--separate-shell-deadlines", "--no-recover-observer", "--" + phase + "-only"]
-    if native:
-        argv.append("--native-tools")
-        if phase == "collect":
-            argv.append("--native-isolation")
-    # checked_task verifies the pinned volume even during collection. The native
-    # guest receives neither the path nor its contents. Grading is a separate process.
-    if args.checker_volume:
-        argv.extend(["--tool-volume", str(args.checker_volume)])
+    image = getattr(args, "checker_image", None)
+    if phase == "grade" and image:
+        # Select the checker before collection. Do not retry a host grade in
+        # the VM. Both captures are closed and the timing leases are released.
+        argv = [sys.executable, "-B", str(ROOT / "tests/campaigns/rebuttal/checker_vm.py"),
+                "--image", str(image), "--image-sha256", settings["checker_image_sha256"],
+                "--arm", str(directory), "--capture-dir", str(directory),
+                "--kernel-sha", settings[arm], "--bundle-sha", settings["bundle_sha256"],
+                "--bundle", str(bundle), "--cache", str(args.cache), "--width", str(settings["width"])]
+        if args.checker_volume:
+            argv.extend(["--volume", str(args.checker_volume)])
+    else:
+        argv = [sys.executable, "-B", str(Path(__file__).with_name("gateway.py").resolve()),
+                "--bundle", str(bundle), "--sha256", settings["bundle_sha256"],
+                "--kernel", str(args.native if native else args.original), "--out", str(directory),
+                "--width", str(settings["width"]), "--delay", settings["delay"], "--match-host-cpus",
+                "--guest-memory-mib", str(settings["memory_mib"]), "--cache", str(args.cache),
+                "--mechanism-counts", "--serial-tool-audit", "--full-tool-results",
+                "--separate-shell-deadlines", "--no-recover-observer", "--" + phase + "-only"]
+        if native:
+            argv.append("--native-tools")
+            if phase == "collect":
+                argv.append("--native-isolation")
+        # checked_task verifies the pinned volume even during collection. The native
+        # guest receives neither the path nor its contents. Grading is a separate process.
+        if args.checker_volume:
+            argv.extend(["--tool-volume", str(args.checker_volume)])
     env = {k: v for k, v in os.environ.items() if k in {
         "HOME", "PATH", "LANG", "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME",
         "AGENT_OS_TOOLCHAIN_DIR", "AGENT_OS_VM_RESERVED", "AGENT_OS_REMOTE_WORKER",
@@ -123,14 +146,17 @@ def main():
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--cache", type=Path, required=True, help="original pinned checker cache")
     p.add_argument("--checker-volume", type=Path)
+    p.add_argument("--checker-image", type=Path)
+    p.add_argument("--checker-image-sha256")
     p.add_argument("--width", action="append", type=int, choices=tuple(E1_CPU_GROUPS))
     p.add_argument("--delay", action="append", choices=["none", "uniform", "recorded"])
     p.add_argument("--memory-mib", type=int, default=4096)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    for field in ("registration", "original", "native", "cache", "checker_volume"):
+    for field in ("registration", "original", "native", "cache", "checker_volume", "checker_image"):
         if value := getattr(args, field):
             setattr(args, field, value.resolve(strict=True))
+    pins = checker_pins(args)
     out = private_output(args.out)
     bundle, row = materialize(args.registration, args.line, out)
     pack = read(bundle / "bundle.json")
@@ -140,7 +166,7 @@ def main():
     require(len(set(targets)) == len(targets), "duplicate matrix point")
     report = dict(line=args.line, repeat=args.repeat, requested=len(targets), completed=[], failures=[], failure_routes={}, failure_kinds={},
                   lanes={k: 0 for k in CATEGORIES})
-    base = dict(memory_mib=args.memory_mib, seed=17, repeat=args.repeat, bundle_sha256=row["bundle_sha256"],
+    base = dict(**pins, memory_mib=args.memory_mib, seed=17, repeat=args.repeat, bundle_sha256=row["bundle_sha256"],
                 plans={arm: fingerprint(plan) for arm, plan in plans(pack, bundle / "blobs").items()},
                 script_blob=pack["script"],
                 script_sha256=row["script_sha256"], original=digest(args.original), native=digest(args.native))
@@ -161,6 +187,7 @@ def main():
             route = failure_route(out / name / "native")
             report["failure_routes"][name] = route
             report["failure_kinds"][name] = ("command-unavailable" if isinstance(error, CommandUnavailable)
+                else "checker-unavailable" if isinstance(error, CheckerUnavailable)
                 else "checker-rejected" if isinstance(error, CheckerRejected) else "incomplete-or-different")
             report["lanes"][route] += width
             print(name, "failed", type(error).__name__, flush=True)

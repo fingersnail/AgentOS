@@ -12,6 +12,7 @@ from cases import cases, require
 from coverage_report import matrix
 from evidence import digest, read, records
 from isolation import private_output
+from paired import checker_pins
 from protocol_build import PACKAGES
 from protocol_cases import matrix as probes
 from protocol_check import activities
@@ -69,6 +70,9 @@ def command(args, line, repeat, widths):
         cmd.extend(["--width", str(width)])
     if args.checker_volume:
         cmd.extend(["--checker-volume", str(args.checker_volume)])
+    if getattr(args, "checker_image", None):
+        cmd.extend(["--checker-image", str(args.checker_image),
+                    "--checker-image-sha256", args.checker_image_sha256])
     return cmd
 
 
@@ -99,10 +103,11 @@ def main():
     p.add_argument("action", choices=("index", "run", "review"))
     p.add_argument("--registration", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
-    for key in ("original", "native", "cache", "checker-volume", "batch"):
+    p.add_argument("--checker-image-sha256")
+    for key in ("original", "native", "cache", "checker-volume", "checker-image", "batch"):
         p.add_argument("--"+key, type=Path)
     args = p.parse_args()
-    for field in ("registration", "original", "native", "cache", "checker_volume", "batch"):
+    for field in ("registration", "original", "native", "cache", "checker_volume", "checker_image", "batch"):
         if path := getattr(args, field):
             setattr(args, field, path.resolve(strict=True))
     if args.action != "index" and not (args.original and args.native):
@@ -124,7 +129,7 @@ def main():
     print("Static schedule", schedule["cells"], "cells,", schedule["arms"], "arms")
     if args.action == "index":
         return 0
-    pins = dict(original=digest(args.original), native=digest(args.native), memory_mib=4096)
+    pins = dict(original=digest(args.original), native=digest(args.native), memory_mib=4096, **checker_pins(args))
     require(pins["original"] != pins["native"], "comparison image reused")
     spec["pins"] = pins
     if args.action == "run":

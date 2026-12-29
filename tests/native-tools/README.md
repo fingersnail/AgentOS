@@ -140,6 +140,18 @@ listeners and TCP monitors are rejected. Set `AGENT_OS_LINUX_TOOLS` to the
 existing offline toolbox directory for reference collection when the toolbox
 builder is unavailable. The paired launcher never passes this directory to
 native collection or grading.
+
+For remote paired comparisons, select the existing networkless checker VM
+before collection with both `--checker-image` and `--checker-image-sha256` on
+`paired.py` or `full_matrix.py`. Supply the same pins for matrix review. The
+digest follows `campaigns.rebuttal.quality_check.image_identity`. Both arms use
+the independent grading lease after timing. Omitting both options selects the
+host checker. A failed sandbox start never switches the checker or earns credit.
+
+The original kernel can emit transport-only serial shell acknowledgements.
+These require the matching hashed process pages, including state, typed exit
+and complete output. Standalone serial audits and native receipts still require
+the full process outcome.
 The comparator uses the test shim. Both plans are pinned before boot. The gateway still needs
 its fixed loopback model/control transport. The trust boundary includes QEMU,
 the measured kernels and the existing gateway and checker. This is not an

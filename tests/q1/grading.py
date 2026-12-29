@@ -45,6 +45,7 @@ def references():
 
 
 def check_once(task, data, directory):
+    unavailable = False
     directory.mkdir(parents=True, exist_ok=True)
     with (directory/"stdout.log").open("w+b") as stdout, (directory/"stderr.log").open("w+b") as stderr:
         # Raw-byte grading is an explicit capability. Proxy tasks can synthesize
@@ -60,6 +61,14 @@ def check_once(task, data, directory):
         if hasattr(task, "check_output"):
             checker = task.check_bytes if binary else task.check_output
             passed, reason = checker(content, stdout, stderr)
+            # A denied loopback setup happens before bwrap execs the checker.
+            # Keep ordinary nonzero checker exits (including empty output)
+            # distinct from this specific launcher diagnostic.
+            if not passed and not reason:
+                stdout.seek(0)
+                stderr.seek(0)
+                unavailable = (not stdout.read(1) and stderr.read(256).strip() ==
+                               b"bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted")
             failures = set()
             for stream in (stdout,stderr):
                 stream.seek(0)
@@ -72,6 +81,8 @@ def check_once(task, data, directory):
             stdout.write((("PASS" if passed else "FAIL")+" "+reason+"\n").encode())
             failures = set() if passed else {task.name}
     verdict = dict(passed=passed, reason=reason, failed_checks=sorted(failures))
+    if unavailable:
+        verdict.update(checker_error="sandbox-start", reason="checker sandbox could not configure loopback")
     if hasattr(os, "sched_getaffinity"):
         verdict["checker_cpus"] = sorted(os.sched_getaffinity(0))
     timeout = getattr(task, "checker_timeout_s", None)
@@ -83,11 +94,11 @@ def check_once(task, data, directory):
 def outcome(record, path):
     first = record["first"] or {"passed":False,"reason":"no task deliverable; cause undetermined"}
     after = (record["recheck"] or first)["passed"]
-    if not record["first"] or record["attribution"]=="recheck_pending":
+    if not record["first"] or record["attribution"] in ("recheck_pending", "checker_unavailable"):
         after = None
     second = record["recheck"]
     changes = 0
-    if second:
+    if second and after is not None:
         before_nodes = set(first.get("failed_checks",[]))
         after_nodes = set(second.get("failed_checks",[]))
         # A timeout or validation error can end a check before pytest lists node IDs.
@@ -142,13 +153,15 @@ def assess(task, content, directory, *, fixed=False, resume=False):
         if record["first"] is None:
             record["first"] = check_once(task, submission.read_bytes(), directory/"first")
         passed = after = record["first"]["passed"]
-        if not passed:
+        if not passed and not record["first"].get("checker_error"):
             record["attribution"] = "recheck_pending"
             write(path,record)
             record["recheck"] = check_once(task,submission.read_bytes(),directory/"recheck")
             after = record["recheck"]["passed"]
         attribution = "passed" if passed else "checker_unstable" if after else "checker_rejected"
-        if fixed:
+        if any(check and check.get("checker_error") for check in (record["first"], record["recheck"])):
+            attribution = "checker_unavailable"
+        elif fixed:
             ref = references().get(task.name)
             if ref and ref["output"]==filename:
                 equal = data == ref["text"].encode("utf-8")

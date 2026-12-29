@@ -192,6 +192,10 @@ def delays(samples, plan, delay, seed):
     return result
 
 
+class CheckerUnavailable(ValueError):
+    """No answer verdict because the checker sandbox did not start."""
+
+
 class CheckerRejected(ValueError):
     """A genuine submission failed the original first check."""
 
@@ -224,6 +228,8 @@ def deliveries(root, task, rows):
                 and file["sha256"] == grade["sha256"]
                 and (directory/output).read_bytes() == raw, "submitted bytes, lane or checker identity changed")
         require(row["passed"] is grade["first"]["passed"], "checker verdict changed")
+        if grade["first"].get("checker_error"):
+            raise CheckerUnavailable("original checker unavailable")
         if grade["first"]["passed"] is False:
             raise CheckerRejected("original checker rejected the delivered answer")
         require(grade["first"]["passed"] is True and grade["recheck"] is None, "missing or retried first grade")
@@ -302,7 +308,16 @@ def review(root, native, settings):
     for data in (capture, trial):
         require(data["expected_http"] == expected and data["control_requests"] == controls and
                 data["actual_http"] == actual, "extra or missing gateway request")
+    if "checker_image_sha256" in settings:
+        resource = read(root / "offline-grading-resource.json")
+        require(resource["checker_image_sha256"] == settings["checker_image_sha256"]
+                and resource["acquired_ns"] <= resource["qemu_started_ns"]
+                <= resource["qemu_ended_ns"] <= resource["ended_ns"], "wrong or incomplete grading VM")
+        guest_exit = (root / "offline-guest-exit").read_text().strip()
+        require(guest_exit in ("0", "1"), "grading VM did not produce a verdict")
     grades = deliveries(root, task, rows)
+    if "checker_image_sha256" in settings:
+        require(guest_exit == "0", "grading VM did not succeed")
     require(trial["status"] == "complete", "checker or replay failed")
     calls, kinds = Counter(), Counter()
     for lane, row in enumerate(rows):

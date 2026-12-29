@@ -49,7 +49,9 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
                 require(config["plans"] == bundle["plans"] and config["script_blob"] == bundle["script_blob"],
                         "wrong adapter or substituted operations")
             if pins:
-                require(all(config[k] == value for k, value in pins.items()), "image or memory changed")
+                require(all(config[k] == value for k, value in pins.items())
+                        and config.get("checker_image_sha256") == pins.get("checker_image_sha256"),
+                        "image or memory changed")
                 require(not (root.parent/(root.name+".failure")).exists() or root.name in report["failures"],
                         "failed stage silently replaced")
             if root.name in report["failures"]:

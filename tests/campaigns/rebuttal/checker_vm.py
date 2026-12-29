@@ -64,6 +64,11 @@ def run(a, *, quality=None):
     from benchmarks.artifacts import save_json
     boundary = os.environ.get("REBUTTAL_COORDINATOR_PID")
     with grade_lease(int(boundary) if boundary else None) as (lease, info):
+        if getattr(a, "image_sha256", None):
+            from campaigns.rebuttal.quality_check import image_identity
+            info["checker_image_sha256"] = image_identity(a.image)
+            if info["checker_image_sha256"] != a.image_sha256:
+                raise ValueError("checker image changed before grading")
         path = a.arm / "grading-resource.json"
         save_json(path, info)
         try:
@@ -170,6 +175,7 @@ if __name__ == "__main__":
         p.add_argument("--" + arg, type=Path, required=arg != "volume")
     p.add_argument("--series", choices=("none", "uniform", "recorded"))
     p.add_argument("--capture-dir", type=Path, help="grade a capture whose directory name is chosen by the caller")
+    p.add_argument("--image-sha256")
     p.add_argument("--kernel-sha", required=True)
     p.add_argument("--bundle-sha", required=True)
     p.add_argument("--width", type=int, required=True)
