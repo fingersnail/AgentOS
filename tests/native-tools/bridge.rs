@@ -30,10 +30,15 @@ fn response(status: i32, out: &[u8], err: &[u8], writes: BTreeMap<String, Value>
         "writes":writes,"mkdirs":{},"removes":[]})
 }
 fn session(v: Value, h: Rc<Hooks>) -> (Value, Value) {
+    // The wire adapter supplies the workspace root implicitly. A Session
+    // asks Workspace::stat for each ancestor, including this root. Preserve
+    // explicit permissions and do not invent missing intermediate directories.
+    let mut dirs: BTreeMap<String, u16> = serde_json::from_value(v["dirs"].clone()).unwrap();
+    dirs.entry("/".into()).or_insert(0o755);
     let mut fs = View {
         h,
         files: files(&v),
-        dirs: serde_json::from_value(v["dirs"].clone()).unwrap(),
+        dirs,
         changes: vec![],
     };
     let argv: Vec<String> = serde_json::from_value(v["argv"].clone()).unwrap();

@@ -1,10 +1,14 @@
 """Checker self-tests with synthetic responses only. No package or VM invoked."""
 import unittest
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from cases import file, encode
 from protocol_build import counts, PACKAGES
-from protocol_cases import matrix, WIRE, MIB, Probe
-from protocol_check import before_commit, check, clean, compare, pages, stopped
+from protocol_cases import NESTED, matrix, WIRE, MIB, Probe
+from protocol_check import Suite, before_commit, check, clean, compare, pages, stopped
 
 
 def reply(**changes):
@@ -34,6 +38,22 @@ class Protocol(unittest.TestCase):
         self.assertEqual(counts(report)["encode"], 3)
         with self.assertRaises(ValueError):
             clean({"codec_entries": counts(report)})
+
+    def test_discovery_and_raw_inputs_have_distinct_arms(self):
+        def dispatch(binary, folder, kind, package, body, action, *args):
+            folder.mkdir()
+            paths = [] if "/work/leaf" in json.loads(body)["files"] else ["/work/leaf"]
+            value = paths if kind == "discover" or action == "inputs" else reply(stdout_b64=encode(b"stage\ndone\n"))
+            return value, dict(codec_entries=dict(json=0, base64=0)), dict(events=[])
+
+        with TemporaryDirectory() as root, patch("protocol_check.run_one", dispatch):
+            suite = Suite(Path(root), dict(old="baseline", new="candidate"), ["build"])
+            suite.controls = True  # Synthetic run_one supplies the interval counts.
+            suite.case("raw-inputs", suite.active, "inputs", "build", NESTED, "raw")
+            self.assertEqual(suite.row["state"], "passed", suite.row.get("reason"))
+            self.assertCountEqual([(v["kind"], v["action"]) for v in suite.row["arms"].values()],
+                                  [("raw", "plain")] + 2 * [("raw", "inputs"), ("discover", "plain"), ("discover", "plain")])
+            self.assertEqual(len({v["input_sha256"] for v in suite.row["arms"].values()}), 2)
 
     def test_equivalence(self):
         test = Probe("read", b"", {}, "match")

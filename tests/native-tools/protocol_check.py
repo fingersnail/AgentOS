@@ -183,6 +183,7 @@ class Suite:
             raise RuntimeError("native adapter not linked: "+pkg)
         if profile and not self.controls and kind != "calibrate":
             raise RuntimeError("instrumentation not calibrated")
+        require(label not in self.row["arms"], "duplicate protocol arm")
         arm = dict(input_sha256=sha256(body).hexdigest(), action=action, at=at, kind=kind, owner=pkg)
         self.row["arms"][label] = arm
         r, m, h = run_one(self.bins[rev], self.folder/label, kind, pkg, body, action, at,
@@ -264,7 +265,12 @@ class Suite:
             self.row["session_diff"] = differences(old, r)
             require(old == r, "session behavior changed")
         if name == "transfer":
-            require(om["read_bytes"] > 0 and min(om["codec_entries"].values()) > 0, "baseline transfer")
+            # BASE uses execute_data's typed structs with Base64 payloads,
+            # not the JSON round trip used by the language delivery control.
+            counts = om["codec_entries"]
+            require(om["read_bytes"] == om["write_bytes"] == 32768
+                    and all(counts[k] > 0 for k in ("base64", "encode", "decode"))
+                    and all(counts[k] == 0 for k in ("json", "to_vec", "from_slice")), "baseline transfer")
             require(m["read_bytes"] == m["write_bytes"] == 32768 and
                     decode(r["writes"]["/work/x"]["data_b64"]) == b"b\n"*16384
                     and r["status"] == 0, "wrong sparse transfer")
@@ -273,14 +279,21 @@ class Suite:
             reads = [p for op, p, n in events if op == "read"]
             require(sorted(reads) == ["/work/Makefile", "/work/leaf"], "dependency selection")
         elif name == "inputs":
-            before, after = [self.call(k+"-inputs", k, "discover", pkg, wire(req))[0]
-                             for k in ("old", "new")]
-            paths, pm, _ = run("inputs")
-            require(before == after == paths, "discovery changed")
-            require(len(paths) == len(set(paths)) and "/work/leaf" in paths and
-                    "/work/unrelated" not in paths, "nested dependency discovery")
+            # Both discovery APIs return missing paths. Ask before and after
+            # supplying the leaf. The actual execution above uses all inputs.
+            for tag, missing in (("sparse", True), ("complete", False)):
+                files = req["files"].copy()
+                if missing:
+                    del files["/work/leaf"]
+                body = wire(dict(req, files=files))
+                before, after = [self.call(k+"-discover-"+tag, k, "discover", pkg, body)[0]
+                                 for k in ("old", "new")]
+                paths, pm, _ = self.call("new-inputs-"+tag, "new", kind, pkg, body, "inputs", profile=True)
+                require(before == after == paths, "discovery changed")
+                require(len(paths) == len(set(paths)) and ("/work/leaf" in paths) == missing
+                        and "/work/unrelated" not in paths, "nested dependency discovery")
+                clean(pm)
             success(r, b"stage\ndone\n")
-            clean(pm)
         elif name == "repeat":
             success(r, b"1\n2\n3\n")
         elif name == "sparse":
@@ -289,6 +302,7 @@ class Suite:
             stopped(cancelled, ch)
             clean(cm)
         elif name == "delivery":
+            require(min(om["codec_entries"].values()) > 0, "baseline JSON transfer")
             require(r["status"] == 0 and set(r["writes"]) == {"/work/a", "/work/b"}
                     and h["polls"] > 0, "two-write control")
             # Locate the final poll while there have been no writes yet.

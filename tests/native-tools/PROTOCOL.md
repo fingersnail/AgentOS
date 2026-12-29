@@ -35,6 +35,11 @@ arm directories. Normal suite exits are 0 for complete, 1 for failures and 2
 for incomplete evidence. Interrupted builds leave the initial unverified report.
 Do not discard timeouts, contention, failed commands or incomplete points.
 
+The Session view supplies the implicit workspace root with mode 0755 unless
+the fixture specifies its permissions. Dependency discovery compares the
+missing inputs for a sparse view and again after supplying the requested leaf.
+The execution always receives the complete fixture.
+
 ## Contract and difference list
 
 There are 38 generated probes per owner. For every wire probe, compare the
@@ -93,7 +98,9 @@ probe requests a non-default process identifier.
   reads dynamic function counts for serde_json and base64, with separate
   to_vec, from_slice, Engine encode and decode counts. Family counts include
   helpers and monomorphizations. Calibration requires both a positive round trip
-  and a zero-codec byte copy. The old sed session also needs positive counts.
+  and a zero-codec byte copy. The baseline sed session transfers 32 KiB each
+  way through typed data requests, with positive Base64 counts and zero JSON
+  counts. The baseline language delivery must exercise both codec families.
   Metered raw deltas and inner session probes require zero. The base64 command
   itself legitimately encodes data and is excluded from that binary-payload
   assertion. Counts cover instrumented functions only. Missing profiles,
