@@ -89,8 +89,16 @@ impl Writer {
         Ok(true)
     }
 
-    fn exception(&mut self, e: &Exception) -> R<()> {
+    fn exception(&mut self, vm: &Vm, e: &Exception) -> R<()> {
         match e {
+            Exception::Called(p, msg) => {
+                self.put(&[5])?;
+                i64::from(p.status).emit(self)?;
+                msg.to_string().emit(self)?;
+                self.value(vm, &p.args)?;
+                self.value(vm, &p.stdout)?;
+                self.value(vm, &p.stderr)
+            }
             Exception::Error(s) => {
                 self.put(&[0])?;
                 s.emit(self)
@@ -119,8 +127,21 @@ impl<'a> Reader<'a> {
             left: MAX * 2,
         }
     }
-    fn exception(&mut self) -> R<Exception> {
+    fn exception(&mut self, vm: &mut Vm) -> R<Exception> {
         Ok(match u8::read(self)? {
+            5 => {
+                let status = i32::try_from(i64::read(self)?).map_err(|_| UNSUPPORTED)?;
+                let msg = String::read(self)?;
+                Exception::Called(
+                    Rc::new(subprocess::Process {
+                        status,
+                        args: self.value(vm, 0)?,
+                        stdout: self.value(vm, 0)?,
+                        stderr: self.value(vm, 0)?,
+                    }),
+                    msg.into(),
+                )
+            }
             0 => Exception::Error(String::read(self)?),
             1 => Exception::SystemExit(Exit::None),
             2 => Exception::SystemExit(Exit::Integer(i64::read(self)?)),
@@ -307,7 +328,7 @@ impl Work {
             Ok(w) => (0, w),
             Err(error) => {
                 let mut packet = Writer::default();
-                if packet.exception(&error).is_err() {
+                if packet.exception(&vm, &error).is_err() {
                     return NativeResponse {
                         v: 1,
                         status: 2,
@@ -329,7 +350,7 @@ impl Work {
     }
 }
 
-fn scheduling(err: ChildError) -> Exception {
+pub(crate) fn scheduling(err: ChildError) -> Exception {
     match err {
         ChildError::Cancelled => "KeyboardInterrupt",
         ChildError::Unavailable => NO_GROUP,
@@ -428,7 +449,7 @@ impl Vm<'_> {
         let mut packet = Reader::packet(&r.stdout);
         let result = match r.status {
             0 => packet.value(self, 0),
-            1 => Err(packet.exception()?),
+            1 => Err(packet.exception(self)?),
             2 => return Err("MemoryError: child reply limit".into()),
             _ => return Err("RuntimeError: invalid child status".into()),
         };

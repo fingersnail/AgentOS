@@ -238,3 +238,51 @@ except ValueError:
     assert!(result.writes.is_empty());
     assert_eq!(s.reaped.get(), 1);
 }
+
+#[test]
+fn subprocess_uses_guest_activities_and_reaps_on_cancel() {
+    let s = Scheduler::default();
+    let r = invoke_pool(
+        r#"
+import subprocess as sp
+print(sp.run(['echo','-n','x y'],text=True,capture_output=True).stdout)
+print(sp.run(['false']).returncode)
+"#,
+        Some(&s),
+        &|| false,
+    );
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stdout, b"x y\n1\n");
+    assert_eq!((s.reaped.get(), s.stopped.get()), (2, 0));
+    let r = invoke_pool(
+        "import subprocess; subprocess.run(['true']); print('continued')",
+        Some(&s),
+        &|| s.next.get() > 2,
+    );
+    assert_eq!(r.status, 130);
+    assert!(r.stdout.is_empty());
+    assert_eq!((s.reaped.get(), s.stopped.get()), (3, 1));
+    assert!(s.jobs.borrow().is_empty());
+}
+
+#[test]
+fn subprocess_checked_failure_survives_a_worker_boundary() {
+    let s = Scheduler::default();
+    let r = invoke_pool(
+        r#"
+import subprocess
+from concurrent.futures import ProcessPoolExecutor
+def worker():
+    subprocess.run(['false'],check=True,capture_output=True)
+with ProcessPoolExecutor(1) as pool:
+    try: pool.submit(worker).result()
+    except subprocess.CalledProcessError as e:
+        print(e.cmd[0],e.returncode,e.stdout==b'',e.stderr==b'')
+"#,
+        Some(&s),
+        &|| false,
+    );
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stdout, b"false 1 True True\n");
+    assert_eq!(s.reaped.get(), 1);
+}

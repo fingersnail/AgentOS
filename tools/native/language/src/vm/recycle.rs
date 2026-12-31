@@ -73,6 +73,7 @@ impl Mark {
             v = receiver;
         }
         match v {
+            Exc(Exception::Called(p, _)) => self.value(&p.args),
             Obj(i) => self.id(*i),
             Bound(i, f) => {
                 self.id(*i);
@@ -110,6 +111,7 @@ impl Mark {
             Deque(items) => self.values(items),
             SetIter(id, ..) => self.id(*id),
             Set(items) => self.values(items.iter()),
+            Completed(p) | Future(Some(Err(Exception::Called(p, _)))) => self.value(&p.args),
             Future(Some(Ok(value))) => self.value(value),
             Map(items) => {
                 for (k, v) in items {
@@ -159,6 +161,7 @@ impl Vm<'_> {
                 Seq(..)
                     | Map(_)
                     | Set(_)
+                    | Completed(_)
                     | Future(_)
                     | Executor { closed: true, .. }
                     | Instance(..)
@@ -200,6 +203,9 @@ impl Vm<'_> {
         }
         mark.value(&self.search);
         mark.value(&self.argv);
+        if let Some(Exception::Called(p, _)) = &self.exc {
+            mark.value(&p.args);
+        }
         let mut visited = 0;
         while let Some(i) = mark.todo.pop() {
             visited += 1;

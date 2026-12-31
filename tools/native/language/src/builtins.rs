@@ -52,6 +52,7 @@ fn exported(module: &str, name: &str) -> bool {
         "signal" => "raise_signal",
         "sqlite3" => "Error DatabaseError IntegrityError OperationalError ProgrammingError connect",
         "struct" => "calcsize error pack unpack",
+        "subprocess" => "run CalledProcessError SubprocessError CompletedProcess",
         "sys" => "exit",
         "sys.stdin" => "read readline",
         "sys.stdout" | "sys.stderr" => "write",
@@ -170,6 +171,7 @@ fn typename(vm: &Vm, x: &V) -> String {
             Signature(_) => "Signature",
             Symbol(s) => s.name(),
             Executor { .. } => "ProcessPoolExecutor",
+            Completed(_) => "CompletedProcess",
             Future(_) => "Future",
             File { .. } => "TextIOWrapper",
         },
@@ -377,6 +379,7 @@ impl Vm<'_> {
                 | "pathlib"
                 | "shutil"
                 | "math"
+                | "subprocess"
                 | "sys"
                 | "__future__"
                 | "typing"
@@ -1175,6 +1178,10 @@ impl Vm<'_> {
             "math.inf" => F(f64::INFINITY),
             "math.nan" => F(f64::NAN),
             "sys.path" => self.search.clone(),
+            "sys.executable" => V::text(format!("/usr/bin/{}", self.exe)),
+            "subprocess.PIPE" => I(-1),
+            "subprocess.STDOUT" => I(-2),
+            "subprocess.DEVNULL" => I(-3),
             "sys.argv" => self.argv.clone(),
             "sys.stdin" | "sys.stderr" | "sys.stdout" | "os.path" => Module(n),
             "os.environ" => self.map(
@@ -1198,6 +1205,18 @@ impl Vm<'_> {
         result
     }
     fn attribute(&mut self, v: V, name: &str) -> R<V> {
+        if let Exc(Exception::Called(p, _)) = &v {
+            return p.attr(name, true);
+        }
+        if let Obj(i) = &v
+            && let Completed(p) = &self.arena[*i]
+        {
+            return if name == "check_returncode" {
+                Ok(Method(Box::new(v), name.into()))
+            } else {
+                p.attr(name, false)
+            };
+        }
         if name == "code"
             && let Exc(Exception::SystemExit(code)) = &v
         {
@@ -1339,11 +1358,13 @@ impl Vm<'_> {
         if let Builtin(k) = &v
             && name == "__name__"
         {
-            return Ok(V::text(if k.starts_with("numpy.") {
-                k.rsplit('.').next().unwrap()
-            } else {
-                k
-            }));
+            return Ok(V::text(
+                if k.starts_with("numpy.") || k.starts_with("subprocess.") {
+                    k.rsplit('.').next().unwrap()
+                } else {
+                    k
+                },
+            ));
         }
         Ok(Method(Box::new(v), name.into()))
     }
@@ -1469,6 +1490,15 @@ impl Vm<'_> {
         })
     }
     pub fn method(&mut self, v: V, n: &str, a: Vec<V>, kw: Kw) -> R<V> {
+        if let Obj(i) = &v
+            && let Completed(p) = &self.arena[*i]
+            && n == "check_returncode"
+        {
+            if !a.is_empty() || !kw.is_empty() {
+                return Err("TypeError: check_returncode takes no arguments".into());
+            }
+            return p.check(self);
+        }
         if let Range(r) = v {
             if a.len() != 1 || !kw.is_empty() {
                 return Err("TypeError: expected a single value".into());
@@ -1948,6 +1978,7 @@ impl Vm<'_> {
         let x = || arg(&a, 0);
         let y = || arg(&a, 1);
         match n.split('.').next().unwrap_or("") {
+            "subprocess" if n == "subprocess.run" => return self.subprocess(a, kw),
             "pathlib" | "shutil" => return self.path_call(n, a, kw),
             "os" if matches!(
                 n,
@@ -2212,7 +2243,9 @@ impl Vm<'_> {
                 Some(v) => v.num()?,
             }),
             "type" => match x()? {
+                Exc(Exception::Called(..)) => Builtin("subprocess.CalledProcessError".into()),
                 Obj(id) => match &self.arena[*id] {
+                    Completed(_) => Builtin("subprocess.CompletedProcess".into()),
                     Instance(class, _) => Obj(*class),
                     _ => Builtin(typename(self, x()?)),
                 },
@@ -2227,6 +2260,17 @@ impl Vm<'_> {
                     if matches!(x()?,Stamp(d) if !d.is_day()) && t == "datetime.datetime" =>
                 {
                     true
+                }
+                Builtin(t) if t == "subprocess.CompletedProcess" => {
+                    matches!(x()?,Obj(i) if matches!(self.arena[*i],Completed(_)))
+                }
+                Builtin(t)
+                    if matches!(
+                        t.as_str(),
+                        "subprocess.CalledProcessError" | "subprocess.SubprocessError"
+                    ) =>
+                {
+                    matches!(x()?, Exc(Exception::Called(..)))
                 }
                 Builtin(t) if t == "numpy.ndarray" => typename(self, x()?) == "ndarray",
                 Builtin(t) if t == "float" && matches!(x()?, Npf(_)) => true,

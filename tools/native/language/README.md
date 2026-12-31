@@ -17,8 +17,8 @@ uncommitted transaction.
 
 The `invoke` entry accepts a sparse v1 request as documented in ../core.
 `invoke_with_cancel` also accepts a cancellation predicate. Each ordinary
-script runs in a fresh interpreter. There is no guest executable, FFI,
-subprocess or host callback for evaluation. All computation in this package
+script runs in a fresh interpreter. There is no ELF interpreter, FFI or host
+callback for evaluation. All computation in this package
 is safe Rust with no_std and alloc. No program stream is generated.
 
 ## Current scope
@@ -242,6 +242,22 @@ is safe Rust with no_std and alloc. No program stream is generated.
   The plain v1 and invoke_timed entries do not supply a PID, so process
   lookup fails explicitly. No cross-process signalling, general signal
   handlers, socket event loops or asynchronous iterators are provided.
+* subprocess.run accepts an argument vector (or a single executable name)
+  without shell splitting. It supports check, capture_output, text (UTF-8),
+  input, PIPE and DEVNULL. CompletedProcess provides args, returncode,
+  stdout, stderr and check_returncode(). A checked failure raises
+  CalledProcessError with cmd, returncode, output/stdout and stderr.
+  A missing executable raises FileNotFoundError independently of check.
+  Commands are restricted to the native /bin and /usr/bin entries for
+  echo, printf, true, false, pwd, cat (stdin only) and Python/pip.
+  The byte utilities support stderr=STDOUT and use the guest activity
+  provider when available. The standalone package executes the same
+  utilities synchronously. A failed submission is never retried.
+  Nested Python uses a separate interpreter and the caller's workspace,
+  remaining step budget, deadline and cancellation signal, up to four
+  nested invocations. It does not inherit the caller's PID. Shell mode,
+  arbitrary executables, general descriptor redirection and per-call
+  timeouts are unsupported. No child invocation runs a host command.
 * concurrent.futures.ProcessPoolExecutor uses the scoped child activities
   supplied by the guest scheduler. Without that capability, construction
   raises NotImplementedError. A submission starts an independent activity

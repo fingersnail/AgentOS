@@ -265,8 +265,8 @@ impl<'a> Vm<'a> {
         vm.pid = ctx.pid;
         vm
     }
-    fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
-        let (mut result, mut keep) = match result {
+    pub(crate) fn exit(&mut self, result: R<i32>, interactive: bool) -> (R<i32>, bool) {
+        match result {
             _ if self.interrupted
                 || matches!(&result, Err(e) if e.kind() == "KeyboardInterrupt") =>
             {
@@ -283,7 +283,10 @@ impl<'a> Vm<'a> {
                 (status, false)
             }
             other => (other, interactive),
-        };
+        }
+    }
+    fn complete(&mut self, result: R<i32>, interactive: bool) -> (NativeResponse, bool) {
+        let (mut result, mut keep) = self.exit(result, interactive);
         // Check the final exit status, including SystemExit. A failed batch
         // must not survive in an interactive session or publish a prefix.
         let staged = !self.fs.staged.is_empty();

@@ -85,6 +85,8 @@ pub(super) fn catches(vm: &Vm<'_>, names: &[String], error: &Exception) -> bool 
             let x = match qualified {
                 "asyncio.CancelledError" => "CancelledError",
                 "numpy.linalg.LinAlgError" => "LinAlgError",
+                "subprocess.CalledProcessError" => "CalledProcessError",
+                "subprocess.SubprocessError" if kind == "CalledProcessError" => kind,
                 "re.error" => "error",
                 "jsonschema.SchemaError" => "SchemaError",
                 "jsonschema.ValidationError" => "ValidationError",

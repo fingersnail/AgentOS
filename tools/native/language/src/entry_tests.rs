@@ -785,3 +785,141 @@ fn offline_science_honours_requested_source_pin_limits_and_cancellation() {
     assert_eq!(bad.status, 1);
     assert!(String::from_utf8_lossy(&bad.stderr).contains("ImportError"));
 }
+
+#[test]
+fn subprocess_vector_and_streams() {
+    let r = run(input(
+        &[
+            "python3",
+            "-c",
+            r#"
+import subprocess as sp, sys
+sp.run(['printf','<%s>','',sys.argv[1],'-n'],check=True)
+r=sp.run(args=('/bin/echo','-n','a b','λ'),capture_output=True,text=True)
+assert isinstance(r,sp.CompletedProcess)
+print(r.returncode,r.stdout,r.stderr=='',r.args[0],r.check_returncode())
+print(sp.run(['cat'], input=b'abc', stdout=sp.PIPE).stdout==b'abc')
+print(sp.run(['pwd'], capture_output=True, text=True).stdout.strip())
+"#,
+            "λ *;$(exit 7)",
+        ],
+        &[],
+    ));
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stdout,
+        "<><λ *;$(exit 7)><-n>0 a b λ True /bin/echo None\nTrue\n/work\n".as_bytes()
+    );
+    assert!(r.writes.is_empty());
+}
+
+#[test]
+fn subprocess_failure_and_missing_are_distinct() {
+    let r = run(input(
+        &[
+            "python",
+            "-c",
+            r#"
+from subprocess import run, CalledProcessError
+import subprocess as sp
+r=run(['false'])
+print(r.returncode,r.stdout,r.stderr)
+try:
+    r.check_returncode()
+except CalledProcessError as e:
+    print(e.returncode,e.cmd[0])
+try:
+    run(['printf','%d','bad'],check=True,capture_output=True,text=True)
+except sp.CalledProcessError as e:
+    assert isinstance(e,sp.CalledProcessError)
+    print(e.returncode,e.output=='',e.stderr.strip())
+for cmd in ['does-not-exist','echo hello','/work/true']:
+    try: run([cmd])
+    except FileNotFoundError: print('missing')
+"#,
+        ],
+        &[],
+    ));
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stdout,
+        b"1 None None\n1 false\n1 True invalid integer\nmissing\nmissing\nmissing\n"
+    );
+    let r = run(input(
+        &[
+            "python",
+            "-c",
+            "import subprocess; subprocess.run(['false'],check=True); print('continued')",
+        ],
+        &[],
+    ));
+    assert_eq!(r.status, 1);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.starts_with(b"subprocess.CalledProcessError:"));
+}
+
+#[test]
+fn subprocess_nested_dispatch_and_parent_state() {
+    let r = run(input(
+        &[
+            "python",
+            "-c",
+            r#"
+import sys,subprocess
+print('before')
+p=subprocess.run([sys.executable,'child.py','child arg'],capture_output=True,text=True)
+print(p.returncode,p.stdout,p.stderr.strip(),sys.argv[1],open('new').read())
+"#,
+            "parent arg",
+        ],
+        &[(
+            "/work/child.py",
+            r#"
+import subprocess,sys
+subprocess.run(['echo','-n',sys.argv[1]],check=True)
+print('warning',file=sys.stderr)
+open('new','w').write('saved')
+sys.exit(7)
+"#,
+        )],
+    ));
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stdout, b"before\n7 child arg warning parent arg saved\n");
+    assert_eq!(r.writes["/work/new"].data, b"saved");
+}
+
+#[test]
+fn subprocess_rejects_invalid_inputs_before_launch() {
+    for (args, expected) in [
+        ("[]", "IndexError"),
+        ("['true',3]", "TypeError"),
+        ("['true','x\\x00y']", "ValueError"),
+        ("['true'],shell=True", "NotImplementedError"),
+        ("['true'],capture_output=True,stdout=sp.PIPE", "ValueError"),
+        ("['true'],input='x'", "TypeError"),
+        ("['true']*1025", "MemoryError"),
+    ] {
+        let src = format!("import subprocess as sp; sp.run({args})");
+        let r = run(input(&["python", "-c", &src], &[]));
+        assert_eq!(r.status, 1, "{src}");
+        assert!(
+            r.stderr.starts_with(expected.as_bytes()),
+            "{src} {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+}
+
+#[test]
+fn subprocess_cancel_does_not_return_a_child_status() {
+    let n = core::cell::Cell::new(0);
+    let cancel = || {
+        n.set(n.get() + 1);
+        n.get() > 200
+    };
+    let r=invoke_native(input(&["python","-c",r#"import subprocess; subprocess.run(['python','-c','while True: pass']); print('continued')"#],&[]),Context{cancelled:&cancel,..Default::default()}).unwrap();
+    assert!(n.get() > 200);
+    assert_eq!(r.status, 130, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.stderr, b"KeyboardInterrupt\n");
+    assert!(r.stdout.is_empty());
+}

@@ -1382,3 +1382,29 @@ print((a+v).tolist())
     );
     assert_eq!(r.stderr, b"ValueError: shape mismatch\n");
 }
+
+#[test]
+fn subprocess_deadline_and_remaining_steps_are_inherited() {
+    let c = Clock::default();
+    c.end.set(Some(1));
+    let r = run(
+        &c,
+        "import subprocess; subprocess.run(['python','-c','while True: pass']); print('continued')",
+        &|| false,
+    );
+    assert_eq!(c.turns.get(), 1);
+    assert_eq!(r.status, 1);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.starts_with(b"TimeoutError: execution deadline"));
+    let mut vm = Vm::new(Fs::default(), &|| false);
+    vm.fs.cwd = "/work".into();
+    vm.left = 40;
+    let argv = vec![
+        "python".into(),
+        "-c".into(),
+        "for i in range(100): print(i)".into(),
+    ];
+    let err = vm.child_python(command(&argv).unwrap(), None).unwrap_err();
+    assert_eq!(err.kind(), "TimeoutError");
+    assert_eq!(vm.left, 0);
+}

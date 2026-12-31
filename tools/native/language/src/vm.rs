@@ -102,6 +102,7 @@ pub(crate) enum Object {
         image: Option<Arc<bytecode::pool::Image>>,
     },
     Future(Option<R<V>>),
+    Completed(Rc<subprocess::Process>),
     Database(Option<Box<database::Db>>),
     Cursor(database::Rows),
     FrameQuery(Option<Box<database::frames::Connection>>),
@@ -164,6 +165,9 @@ pub(crate) struct Vm<'a> {
     pub modules: BTreeMap<String, usize>,
     pub factories: BTreeMap<usize, V>,
     pub patterns: BTreeMap<String, Rc<fancy_regex::Regex>>,
+    pub exe: String,
+    nesting: usize,
+    stack_base: usize,
     pub argv: V,
     pub search: V,
     pub exc: Option<Exception>,
@@ -215,6 +219,9 @@ impl<'a> Vm<'a> {
             factories: BTreeMap::new(),
             patterns: BTreeMap::new(),
             search: Nil,
+            exe: "python3".into(),
+            nesting: 0,
+            stack_base: 0,
             argv: Nil,
             exc: None,
             left: STEPS,
@@ -397,6 +404,7 @@ impl<'a> Vm<'a> {
         let args = core::iter::once(V::text(name))
             .chain(opts.args.iter().map(V::text))
             .collect();
+        self.exe = opts.executable.into();
         self.argv = self.list(args)?;
         let mut paths = vec![];
         let mut bytes = 0usize;
@@ -540,7 +548,7 @@ impl<'a> Vm<'a> {
         self.run_frame(body, false)
     }
     fn run_frame(&mut self, body: &Block, terminal: bool) -> R<Flow> {
-        if self.depth >= 44 {
+        if self.depth + self.stack_base >= 44 {
             return Err("RecursionError: maximum nesting".into());
         }
         self.depth += 1;
@@ -824,7 +832,7 @@ impl<'a> Vm<'a> {
     }
     pub fn eval(&mut self, e: &Ex) -> R<V> {
         self.tick()?;
-        if self.depth >= 56 {
+        if self.depth + self.stack_base >= 56 {
             return Err("RecursionError: expression depth".into());
         }
         self.depth += 1;
@@ -1190,3 +1198,62 @@ pub(super) fn source(b: &[u8]) -> R<&str> {
         .map_err(|_| "SyntaxError: source encoding".into())
 }
 use crate::builtins::builtin;
+
+impl Vm<'_> {
+    /// A synchronous child gets its own globals and descriptors, but not
+    /// another copy of the workspace, a fresh deadline or a replenished
+    /// instruction budget. Restore the parent even on abnormal exit.
+    pub(crate) fn child_python(
+        &mut self,
+        command: Command<'_>,
+        input: Option<Vec<u8>>,
+    ) -> R<(i32, Vec<u8>, Vec<u8>)> {
+        if self.nesting >= 4 {
+            return Err("RecursionError: nested command limit".into());
+        }
+        // Reject unbounded synchronous recursion even when each child calls
+        // run from deep inside a user function.
+        if self.depth + self.stack_base >= 44 {
+            return Err("RecursionError: nested interpreter depth".into());
+        }
+        let mut fs = core::mem::take(&mut self.fs);
+        let stdout = core::mem::take(&mut fs.out);
+        let stderr = core::mem::take(&mut fs.err);
+        let stdin = input.map(|data| core::mem::replace(&mut fs.input, data));
+        let cwd = fs.cwd.clone();
+        let env = fs.env.clone();
+        let mut child = Box::new(Self::new(fs, self.cancelled));
+        child.nesting = self.nesting + 1;
+        child.stack_base = self.stack_base + self.depth;
+        child.left = self.left;
+        child.budget = self.budget;
+        child.timer = self.timer;
+        child.deadline = self.deadline;
+        child.next_yield = self.next_yield;
+        child.paths = self.paths;
+        let result = child.checkpoint().and_then(|_| child.main(command));
+        let (result, _) = child.exit(result, false);
+        child.finish_workers();
+        self.left = child.left;
+        self.next_yield = child.next_yield;
+        let fatal = self.left == 0 || child.budget == 0;
+        let interrupted = child.interrupted;
+        self.fs = core::mem::take(&mut child.fs);
+        self.fs.cwd = cwd;
+        self.fs.env = env;
+        if let Some(data) = stdin {
+            self.fs.input = data;
+        }
+        let result = if fatal || interrupted {
+            result
+        } else {
+            Ok(self.fs.exit_status(result))
+        };
+        let out = core::mem::replace(&mut self.fs.out, stdout);
+        let err = core::mem::replace(&mut self.fs.err, stderr);
+        if interrupted {
+            return Err(self.interrupt());
+        }
+        Ok((result?, out, err))
+    }
+}

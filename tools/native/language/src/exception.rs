@@ -6,6 +6,7 @@ use super::*;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Exception {
     Error(String),
+    Called(Rc<subprocess::Process>, Rc<str>),
     SystemExit(Exit),
 }
 
@@ -27,12 +28,14 @@ impl Exception {
     }
     pub fn kind(&self) -> &str {
         match self {
+            Self::Called(..) => "CalledProcessError",
             Self::Error(s) => s.split(':').next().unwrap(),
             Self::SystemExit(_) => "SystemExit",
         }
     }
     pub fn message(&self) -> String {
         match self {
+            Self::Called(_, msg) => msg.to_string(),
             Self::Error(s) => s.split_once(": ").map_or("", |p| p.1).into(),
             Self::SystemExit(Exit::None) => String::new(),
             Self::SystemExit(Exit::Integer(i)) => i.to_string(),
@@ -55,6 +58,7 @@ impl From<&str> for Exception {
 impl core::fmt::Display for Exception {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Called(_, msg) => write!(f, "subprocess.CalledProcessError: {msg}"),
             Self::Error(s) => f.write_str(s),
             Self::SystemExit(Exit::None) => f.write_str("SystemExit"),
             Self::SystemExit(_) => write!(f, "SystemExit: {}", self.message()),

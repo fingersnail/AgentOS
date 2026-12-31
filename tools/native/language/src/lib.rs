@@ -30,6 +30,7 @@ mod tasks;
 
 mod builtins;
 mod bytecode;
+mod subprocess;
 pub use bytecode::py_compile_inputs;
 mod codec;
 mod convex;
@@ -333,10 +334,8 @@ impl Fs {
         self.removed.remove(p);
         Ok(())
     }
-    fn finish(&mut self, result: R<i32>, retain: bool) -> NativeResponse {
-        self.deleted_dirs.clear();
-        self.created.clear();
-        let status = match result {
+    fn exit_status(&mut self, result: R<i32>) -> i32 {
+        match result {
             Ok(n) => n,
             Err(e) => {
                 if push(&mut self.err, format!("{e}\n").as_bytes()).is_err() {
@@ -344,7 +343,12 @@ impl Fs {
                 }
                 1
             }
-        };
+        }
+    }
+    fn finish(&mut self, result: R<i32>, retain: bool) -> NativeResponse {
+        self.deleted_dirs.clear();
+        self.created.clear();
+        let status = self.exit_status(result);
         let writes = core::mem::take(&mut self.dirty)
             .into_iter()
             .filter_map(|p| {
