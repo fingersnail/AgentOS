@@ -116,6 +116,43 @@ pub(super) fn sum(x: f64, y: f64) -> f64 {
     pack(a, e, (n + 3 + ((n >> 3) & 1)) >> 3)
 }
 
+// On targets without hardware floating point even a small integer exponent
+// normally requires the split log and exp in libm::pow. Only bypass them
+// when an interval containing *their* answer before the last rounding lies
+// entirely in one binary64 rounding cell. See tests/power_bounds.py for
+// the derivation, the dependency on libm's algorithm and a guard check.
+#[inline]
+pub(super) fn small_power(x: f64, n: u32) -> f64 {
+    let bits = x.to_bits();
+    let e = exponent(bits) as i32 - 1023;
+    if (-15..=15).contains(&e) && (3..=8).contains(&n) {
+        // Track a normalized lower endpoint with 11 extra bits. Each
+        // discarded tail contributes less than 2^-63 relative error.
+        let m = significand(bits);
+        let mut a = m << 11;
+        let mut scale = e * n as i32;
+        for _ in 1..n {
+            let product = u128::from(a) * u128::from(m);
+            let carry = (product >> 116) as u32;
+            scale += carry as i32;
+            a = (product >> (52 + carry)) as u64;
+        }
+        // Distance from a rounding midpoint in units of 1/2048 ulp.
+        // Wide intervals (including the range-reduction boundary) always
+        // take the original path. No special handling based on input data.
+        const GUARD: [u16; 16] = [
+            144, 224, 280, 448, 544, 656, 1024, 1024, 1024, 736, 576, 496, 464, 288, 272, 184,
+        ];
+        let guard = GUARD[((a >> 59) & 15) as usize];
+        if (a as u16 & 2047).abs_diff(1024) > guard {
+            let rounded = (a >> 11) + ((a >> 10) & 1);
+            let sign = if n & 1 != 0 { bits & SIGN } else { 0 };
+            return pack(sign, (scale + 1023) as u32, rounded);
+        }
+    }
+    libm::pow(x, n as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +206,52 @@ mod tests {
             let y = f64::from_bits(((1023 - gap) << 52) | (b.to_bits() & (SIGN | HIDDEN - 1)));
             check(x, y);
             check(y, x);
+        }
+    }
+
+    #[test]
+    fn integer_powers_keep_libm_rounding_at_bin_edges_and_midpoints() {
+        let check = |x: f64, n: u32| {
+            let a = small_power(x, n);
+            let b = libm::pow(x, n as f64);
+            assert!(
+                a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                "{x:?} ** {n}: {a:?} vs {b:?}"
+            );
+        };
+        let mut seed = 13u64;
+        for n in 3..=8 {
+            for x in [
+                f64::NAN,
+                -0.,
+                f64::INFINITY,
+                f64::MIN_POSITIVE,
+                f64::from_bits(1),
+                f64::MAX,
+                -1.,
+                0.99,
+                -0.599,
+            ] {
+                check(x, n)
+            }
+            for e in -16..=16 {
+                for bin in 0..=16 {
+                    let pivot = libm::pow(1. + (bin as f64) / 16., 1. / n as f64).to_bits();
+                    for d in -3..=3 {
+                        let x = f64::from_bits((pivot as i64 + ((e as i64) << 52) + d) as u64);
+                        check(x, n);
+                        check(-x, n);
+                    }
+                }
+            }
+            for _ in 0..100_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let e = (seed >> 53) % 31 + 1008;
+                check(
+                    f64::from_bits((seed & (SIGN | (HIDDEN - 1))) | (e << 52)),
+                    n,
+                );
+            }
         }
     }
 }

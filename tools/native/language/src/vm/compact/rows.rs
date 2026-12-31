@@ -24,6 +24,69 @@ impl Uses {
 // One conservative use graph, including implicit register ranges. A register
 // used twice in one instruction is deliberately not a single-use temporary.
 impl Code {
+    // A temporary used as a membership key need not escape on both
+    // successors. Follow every path up to its unique definition or return.
+    // An edge back into the test itself would expose the deferred value.
+    fn defer_keys(&mut self, uses: &[Uses]) {
+        use Op::*;
+        let target = |op: Op| match op {
+            Branch(_, _, t)
+            | BranchNil(_, _, t)
+            | BranchHas(_, _, _, t, _)
+            | Jump(t)
+            | Op::Next(_, _, _, _, _, t) => Some(t as usize),
+            _ => None,
+        };
+        for pc in 1..self.ops.len() {
+            let BranchHas(key, container, cond, to, _) = self.ops[pc] else {
+                continue;
+            };
+            let Invoke(dst, Call::Library(Native::Tuple), src, 1) = self.ops[pc - 1] else {
+                continue;
+            };
+            let u = &uses[key as usize];
+            if dst != key
+                || key == container
+                || u.writes != 1
+                || self.ops.iter().any(|op| target(*op) == Some(pc))
+            {
+                continue;
+            }
+            let dead = |start: usize| {
+                let mut pending = vec![start];
+                let mut seen = vec![false; self.ops.len()];
+                while let Some(at) = pending.pop() {
+                    if at >= seen.len() || seen[at] {
+                        continue;
+                    }
+                    if u.reads.binary_search(&at).is_ok() {
+                        return false;
+                    }
+                    if at == pc - 1 {
+                        continue;
+                    }
+                    seen[at] = true;
+                    let op = self.ops[at];
+                    if let Some(t) = target(op) {
+                        pending.push(t)
+                    }
+                    if !matches!(op, Op::Return(..) | Jump(..)) {
+                        pending.push(at + 1)
+                    }
+                }
+                true
+            };
+            let discard = if dead(pc + 1) {
+                !cond
+            } else if dead(to as usize) {
+                cond
+            } else {
+                continue;
+            };
+            self.ops[pc - 1] = Invoke(dst, Call::Library(Native::TupleKey), src, 1);
+            self.ops[pc] = BranchHas(key, container, cond, to, Some(discard));
+        }
+    }
     fn uses(&self) -> Vec<Uses> {
         use Op::*;
         let mut regs: Vec<_> = (0..self.size).map(|_| Uses::default()).collect();
@@ -178,9 +241,6 @@ impl Code {
 }
 impl Program {
     pub(super) fn plan_borrows(&mut self) {
-        if !self.code.iter().any(|c| c.projection.is_some()) {
-            return;
-        }
         let mut params = vec![0u8; self.code.len()];
         for (i, c) in self.code.iter().enumerate() {
             if c.projection.is_none() {
@@ -200,10 +260,16 @@ impl Program {
             .iter()
             .any(|c| c.ops.iter().any(|op| matches!(op, Op::Root(..))));
         for c in self.code.iter_mut().skip(usize::from(skip_root)) {
-            if c.ops.len() > 1024 || !c.ops.iter().any(|op| matches!(op, Op::Direct(..))) {
+            if c.ops.len() > 1024
+                || !c
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Direct(..) | Op::BranchHas(..)))
+            {
                 continue;
             }
             let uses = c.uses();
+            c.defer_keys(&uses);
             for pc in 0..c.ops.len() {
                 if let Op::Direct(d, id, args, n, _) = c.ops[pc]
                     && c.read_only(&uses, d, &params)
@@ -262,7 +328,7 @@ impl Code {
                 Jump(to)
                 | Branch(_, _, to)
                 | BranchNil(_, _, to)
-                | BranchHas(_, _, _, to)
+                | BranchHas(_, _, _, to, _)
                 | Op::Next(_, _, _, _, _, to) => {
                     targets[to as usize] = true;
                 }
@@ -475,6 +541,7 @@ struct Guard {
 pub(super) struct Probe {
     key: Key,
     bucket: usize,
+    signature: u16,
     source: W,
     needle: W,
     edits: u64,
@@ -483,6 +550,57 @@ pub(super) struct Probe {
     pending: Option<(Reg, Guard)>,
     guards: [Guard; 6],
     count: usize,
+}
+
+// A prefix-free short key uses one byte per small integer or small
+// unsigned pair and an explicit kind and length for each container.
+// Zero is reserved for padding. Other values keep the full word encoding.
+#[inline]
+fn short_args(heap: &Store, args: &[W], src: usize) -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut emit = |v: u64| {
+        if bytes >> 56 != 0 {
+            return None;
+        }
+        bytes = (bytes << 8) | v;
+        Some(())
+    };
+    for (i, &v) in args.iter().enumerate() {
+        if i == src {
+            continue;
+        }
+        let n = v.0.wrapping_sub((1 << 30) - 63);
+        if n < 127 {
+            emit(u64::from(n + 1))?
+        } else if matches!(v.kind(), LIST | TUPLE) {
+            let row = heap.items(v);
+            if row.len() >= 8 {
+                return None;
+            }
+            let base = if v.kind() == LIST { 192 } else { 224 };
+            emit(base + row.len() as u64)?;
+            for &item in row {
+                let n = item.0.wrapping_sub((1 << 30) - 63);
+                if n < 127 {
+                    emit(u64::from(n + 1))?
+                } else if item.kind() == TUPLE
+                    && let &[a, b] = heap.items(item)
+                {
+                    let j = a.0.wrapping_sub(1 << 30);
+                    let k = b.0.wrapping_sub(1 << 30);
+                    if (j | k) >= 8 {
+                        return None;
+                    }
+                    emit(u64::from(128 + 8 * j + k))?
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(bytes)
 }
 
 #[inline]
@@ -532,8 +650,15 @@ impl Store {
     // Shape is always part of the key, including lengths of empty rows. Packed
     // offsets are used only for bounded ASCII inputs. All other arguments
     // take the original bytecode path, including conversion failures.
-    #[inline]
-    pub(super) fn probe(&mut self, id: usize, code: &Code, regs: &[W]) -> Option<Probe> {
+    // Only misses carry mutable observation state into the new frame.
+    pub fn projected(
+        &mut self,
+        id: usize,
+        code: &Code,
+        regs: &[W],
+        borrow: bool,
+        pending: &mut Option<Probe>,
+    ) -> Option<R<W>> {
         let plan = code.projection.as_ref()?;
         let source = regs[plan.source as usize];
         if !matches!(source.kind(), TUPLE | LIST) || self.len(source) > 8 {
@@ -593,26 +718,83 @@ impl Store {
         key[0] = id as u32;
         key[1] = W::tagged(source.kind(), n).0;
         key[2] = shape;
-        key[3] = bits as u32;
-        key[4] = (bits >> 32) as u32;
-        let mut at = 5;
-        for (i, &a) in regs[..code.defaults.len()].iter().enumerate() {
-            if i != plan.source as usize {
-                snapshot(self, a, &mut key, &mut at, 0)?
+        let mut h = 0x9e3779b97f4a7c15u64;
+        let at = if needle == UNSET
+            && plan.globals.is_empty()
+            && let Some(packed) =
+                short_args(self, &regs[..code.defaults.len()], plan.source as usize)
+        {
+            // Copy plans never use the membership bitmap. Reserve a
+            // disjoint tag so no long-form entry can match a short key.
+            key[1] |= 1 << 20;
+            key[3] = packed as u32;
+            key[4] = (packed >> 32) as u32;
+            h = (h ^ packed).wrapping_mul(0x9e3779b97f4a7c15);
+            h = (h ^ u64::from(key[0] ^ key[1] ^ key[2])).wrapping_mul(0x9e3779b97f4a7c15);
+            5
+        } else {
+            key[3] = bits as u32;
+            key[4] = (bits >> 32) as u32;
+            let mut at = 5;
+            for (i, &a) in regs[..code.defaults.len()].iter().enumerate() {
+                if i != plan.source as usize {
+                    snapshot(self, a, &mut key, &mut at, 0)?
+                }
+            }
+            for &j in &plan.globals {
+                snapshot(self, self.globals[j as usize], &mut key, &mut at, 0)?
+            }
+            for pair in key[..at.next_multiple_of(2)].chunks_exact(2) {
+                let x = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+                h = (h ^ x).wrapping_mul(0x9e3779b97f4a7c15);
+            }
+            at
+        };
+        let bucket = ((h >> 48) as usize % BUCKETS) * WAYS;
+        // Use spare hash bits to reject candidates before touching their
+        // larger results. The length is exact, never just a fingerprint.
+        let signature = (h as u16 & !31) | ((at - 1) as u16);
+        let cache = &self.projections;
+
+        for &slot in cache.slots.get(bucket..bucket + WAYS).unwrap_or_default() {
+            if slot.index == u16::MAX {
+                break;
+            }
+            if slot.signature != signature || !slot.first.matches(&cache.last) {
+                continue;
+            }
+            let entry = &cache.entries[slot.index as usize];
+            if entry.guards[..entry.count]
+                .iter()
+                .all(|g| g.matches(&cache.last))
+                && (if at == 5 {
+                    entry.key[..5] == key[..5]
+                } else {
+                    entry.key[..at] == key[..at]
+                })
+            {
+                if let Some(edits) = entry.edits {
+                    let rows = entry.value;
+                    return Some(self.patched(source, edits, &rows));
+                }
+                if scalar(entry.value[0]) {
+                    return Some(Ok(entry.value[0]));
+                }
+                if borrow && entry.borrowed != UNSET {
+                    return Some(Ok(entry.borrowed));
+                }
+                let words = entry.value;
+                let value = self.thaw(&mut &words[..]);
+                if borrow && let Ok(value) = value {
+                    // Never lend an object produced by user code or a
+                    // previous call that could have exposed a writable alias.
+                    self.projections.entries[slot.index as usize].borrowed = value;
+                }
+                return Some(value);
             }
         }
-        for &j in &plan.globals {
-            snapshot(self, self.globals[j as usize], &mut key, &mut at, 0)?
-        }
-        // Mix pairs of words. The index only selects candidate entries.
-        // Both the full key and every observed cell must still match.
-        let mut h = 0x9e3779b97f4a7c15u64;
-        for pair in key[..at.next_multiple_of(2)].chunks_exact(2) {
-            let x = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
-            h = (h ^ x).wrapping_mul(0x9e3779b97f4a7c15);
-        }
-        let bucket = ((h >> 48) as usize % BUCKETS) * WAYS;
-        Some(Probe {
+        *pending = Some(Probe {
+            signature,
             source,
             needle,
             edits: 0,
@@ -623,7 +805,8 @@ impl Store {
             bucket,
             guards: Default::default(),
             count: 0,
-        })
+        });
+        None
     }
 }
 
@@ -716,7 +899,7 @@ impl Probe {
 
 struct Entry {
     key: Key,
-    guards: [Guard; 6],
+    guards: [Guard; 5],
     count: usize,
     edits: Option<u64>,
     value: Tree,
@@ -738,10 +921,36 @@ impl Default for Input {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct Slot {
+    signature: u16,
+    index: u16,
+    first: Guard,
+}
+impl Guard {
+    const ANY: Self = Self {
+        row: 8,
+        column: 0,
+        byte: 0,
+        unequal: false,
+    };
+    fn matches(&self, input: &Input) -> bool {
+        self.row == 8
+            || (input.bytes[self.row as usize][self.column as usize] != self.byte) == self.unequal
+    }
+}
+impl Slot {
+    const EMPTY: Self = Self {
+        signature: 0,
+        index: u16::MAX,
+        first: Guard::ANY,
+    };
+}
+
 #[derive(Default)]
 pub(super) struct Memo {
     last: Input,
-    slots: Vec<u16>,
+    slots: Vec<Slot>,
     entries: Vec<Entry>,
     hand: usize,
 }
@@ -754,7 +963,8 @@ impl Memo {
         }
     }
     pub fn used(&self) -> usize {
-        2 * self.slots.capacity() + self.entries.capacity() * core::mem::size_of::<Entry>()
+        self.slots.capacity() * core::mem::size_of::<Slot>()
+            + self.entries.capacity() * core::mem::size_of::<Entry>()
     }
 }
 
@@ -813,41 +1023,6 @@ impl Store {
         }
         Ok(dst)
     }
-    pub fn projected_hit(&mut self, probe: &Probe, borrow: bool) -> R<Option<W>> {
-        let cache = &self.projections;
-        if cache.slots.is_empty() {
-            return Ok(None);
-        }
-        for &slot in &cache.slots[probe.bucket..probe.bucket + WAYS] {
-            let Some(entry) = cache.entries.get(slot as usize) else {
-                break;
-            };
-            if entry.guards[..entry.count].iter().all(|g| {
-                (cache.last.bytes[g.row as usize][g.column as usize] != g.byte) == g.unequal
-            }) && entry.key == probe.key
-            {
-                if let Some(edits) = entry.edits {
-                    let rows = entry.value;
-                    return self.patched(probe.source, edits, &rows).map(Some);
-                }
-                if scalar(entry.value[0]) {
-                    return Ok(Some(entry.value[0]));
-                }
-                if borrow && entry.borrowed != UNSET {
-                    return Ok(Some(entry.borrowed));
-                }
-                let words = entry.value;
-                let value = self.thaw(&mut &words[..])?;
-                if borrow {
-                    // Never lend an object produced by user code or a
-                    // previous call that could have exposed a writable alias.
-                    self.projections.entries[slot as usize].borrowed = value;
-                }
-                return Ok(Some(value));
-            }
-        }
-        Ok(None)
-    }
     // An untouched character belongs to this invocation. Only take
     // overwritten positions from the interned output of the earlier call.
     fn patched(&mut self, source: W, mut edits: u64, rows: &Tree) -> R<W> {
@@ -883,25 +1058,30 @@ impl Store {
         if freeze(self, x, fresh, &mut value, &mut 0, &mut [UNSET; WORDS], 0).is_none() {
             return;
         }
-        let spare = self.room().saturating_sub(self.mem.len()) * 4;
+        let mut spare = self.room().saturating_sub(self.mem.len()) * 4;
         let cache = &mut self.projections;
         if cache.slots.is_empty() {
-            if spare < WAYS * BUCKETS * 2 || cache.slots.try_reserve_exact(WAYS * BUCKETS).is_err()
-            {
+            let cost = WAYS * BUCKETS * core::mem::size_of::<Slot>();
+            if spare < cost || cache.slots.try_reserve_exact(WAYS * BUCKETS).is_err() {
                 return;
             }
-            cache.slots.resize(WAYS * BUCKETS, u16::MAX);
+            cache.slots.resize(WAYS * BUCKETS, Slot::EMPTY);
+            spare -= cost;
         }
+        // Test one dependency with the slot before fetching an entire
+        // result. A dependency-free entry still requires the exact key.
+        let [head, tail @ ..] = probe.guards;
+        let first = if probe.count == 0 { Guard::ANY } else { head };
         let entry = Entry {
             key: probe.key,
-            guards: probe.guards,
-            count: probe.count,
+            guards: tail,
+            count: probe.count.saturating_sub(1),
             edits: probe.joined.then_some(probe.edits),
             value,
             borrowed: UNSET,
         };
         let row = &mut cache.slots[probe.bucket..probe.bucket + WAYS];
-        if let Some(free) = row.iter_mut().find(|x| **x == u16::MAX) {
+        if let Some(free) = row.iter_mut().find(|x| x.index == u16::MAX) {
             let len = cache.entries.len();
             if len == cache.entries.capacity() {
                 let more = len.max(8);
@@ -911,10 +1091,17 @@ impl Store {
                     return;
                 }
             }
-            *free = len as u16;
+            *free = Slot {
+                index: len as u16,
+                signature: probe.signature,
+                first,
+            };
             cache.entries.push(entry)
         } else {
-            cache.entries[row[cache.hand] as usize] = entry;
+            let slot = &mut row[cache.hand];
+            slot.signature = probe.signature;
+            slot.first = first;
+            cache.entries[slot.index as usize] = entry;
             cache.hand = (cache.hand + 1) % WAYS;
         }
     }

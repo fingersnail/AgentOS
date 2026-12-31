@@ -50,6 +50,7 @@ impl Code {
     }
 }
 
+#[inline]
 pub(super) fn scalar(x: W) -> bool {
     x.is_int() || matches!(x, TRUE | FALSE | NIL) || x.kind() == TEXT
 }

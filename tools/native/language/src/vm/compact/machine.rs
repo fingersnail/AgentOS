@@ -234,11 +234,11 @@ impl Machine {
         let code = &self.program.code[id];
         let (args, borrow) =
             direct.unwrap_or_else(|| (&self.regs[pos..pos + code.defaults.len()], false));
-        let mut probe = self.heap.probe(id, code, args);
-        if let Some(p) = &probe
-            && let Some(value) = self.heap.projected_hit(p, borrow)?
+        let mut probe = None;
+        if code.projection.is_some()
+            && let Some(value) = self.heap.projected(id, code, args, borrow, &mut probe)
         {
-            return Ok(value);
+            return value;
         }
         let mut key = if code.reducer {
             self.heap.reduction_key(id, args)
@@ -452,10 +452,26 @@ impl Machine {
                         _ => return Err("TypeError: slice".into()),
                     }
                 }
-                BranchHas(a, b, cond, to) => {
+                BranchHas(a, b, cond, to, discard) => {
                     let key = value!(a);
                     let collection = value!(b);
-                    if self.heap.contains(collection, key)? == cond {
+                    let found = if let Some(drop_on) = discard
+                        && key.kind() == LIST
+                    {
+                        // List and tuple have the same element layout. This
+                        // tag is only visible to the read-only lookup. No
+                        // callback, collection or write can occur inside it.
+                        let hit = self.heap.contains(collection, W::tagged(TUPLE, key.at()))?;
+                        reg!(a) = if hit == drop_on {
+                            UNSET
+                        } else {
+                            self.heap.sequence(TUPLE, key)?
+                        };
+                        hit
+                    } else {
+                        self.heap.contains(collection, key)?
+                    };
+                    if found == cond {
                         pc = to as usize
                     }
                 }
@@ -783,7 +799,8 @@ impl Machine {
                     (Set, [src]) => self.heap.set_from(*src, vm)?,
                     (Queue, []) => self.heap.make(DEQUE, 0)?,
                     (List, [s]) => self.heap.sequence(LIST, *s)?,
-                    (Tuple, [s]) => self.heap.sequence(TUPLE, *s)?,
+                    (TupleKey, [s]) if s.kind() == LIST => *s,
+                    (Tuple | TupleKey, [s]) => self.heap.sequence(TUPLE, *s)?,
                     (Queue, [s]) => self.heap.sequence(DEQUE, *s)?,
                     (Sorted, [s]) => {
                         let out = self.heap.sequence(LIST, *s)?;

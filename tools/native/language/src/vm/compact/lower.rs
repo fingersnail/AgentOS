@@ -263,7 +263,7 @@ impl Compiler<'_, '_> {
         match &mut self.code.ops[i] {
             Jump(d)
             | BranchNil(_, _, d)
-            | BranchHas(_, _, _, d)
+            | BranchHas(_, _, _, d, _)
             | Branch(_, _, d)
             | Next(_, _, _, _, _, d) => *d = p,
             _ => unreachable!(),
@@ -991,7 +991,7 @@ impl Compiler<'_, '_> {
             E::Binary(op, x, y) if matches!(op.as_str(), "in" | "not in") => {
                 let k = self.expr(x)?;
                 let o = self.expr(y)?;
-                edges.push(self.emit(BranchHas(k, o, when == (op == "in"), 0))?);
+                edges.push(self.emit(BranchHas(k, o, when == (op == "in"), 0, None))?);
             }
             E::Binary(op, x, y)
                 if matches!(op.as_str(), "is" | "is not")

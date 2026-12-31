@@ -1641,3 +1641,109 @@ print(test())
     assert_eq!(r.status, 0);
     assert!(c.turns.get() > 0);
 }
+
+#[test]
+fn tuple_lookup_materializes_on_live_paths_and_keeps_the_original_elements() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def classify():
+ known = {(4,2):0}
+ j = 0
+ total = 0
+ while j < 6000:
+  for row in [[4,2],[7,3],[5,1]]:
+   key = tuple(row)
+   if key in known:
+    continue
+   row[1]=9
+   known[key]=key[1]
+  for row in [[7,3],[0,1]]:
+   item = tuple(row)
+   if item not in known:
+    continue
+   row[0] = 42
+   total += item[0]
+  j+=1
+ return (known[(7,3)],known[(5,1)],total)
+print(classify())
+"#;
+    let o = run(&c, code, &|| false);
+    assert_eq!(o.status, 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.stdout, b"(3, 1, 42000)\n");
+    assert!(c.turns.get() > 0);
+}
+
+#[test]
+fn membership_keeps_loop_carried_keys_and_unhashable_errors() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let body = r#"
+def test(rows):
+ seen={(3,4):1}
+ j=0
+ while j<2:
+  for row in rows:
+   key=tuple(row)
+   if key in seen:
+    continue
+   seen[key]=2
+  j+=1
+ return key
+print(test([[5,1],(3,4),[3,4]]))
+"#;
+    let o = run(&c, body, &|| false);
+    assert_eq!(
+        o.stdout,
+        b"(3, 4)\n",
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let r = run(&c, &format!("{body}\nprint(test([[[1],2]]))"), &|| false);
+    assert_ne!(r.status, 0);
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("TypeError"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn short_and_full_projection_keys_preserve_types_aliases_and_collisions() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let body = r#"
+def apply(xs,args,shift):
+ rows=[list(x) for x in xs]
+ a,b=args[0]
+ if a+shift < b:
+  return rows[0][0]
+ return rows[1][0]
+def run_many():
+ src=['x','y']
+ shift=0
+ score=0
+ n=0
+ while n<200:
+  for i in range(80):
+   args=[(i,4)]
+   alias=args
+   if apply(src,args,shift)=='x':
+    score+=1
+   alias[0]=(i,7)
+   if apply(src,args,shift)=='x':
+    score+=1
+  n+=1
+  shift=1-shift
+ return score
+print(run_many())
+"#;
+    let r = run(&c, body, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"2000\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+}

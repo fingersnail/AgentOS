@@ -269,6 +269,15 @@ impl Vm<'_> {
             // libm uses one multiply for exponent two. Reassociating
             // higher powers can change the last bit of a gradient.
             "**" if matches!(input, Inputs::Right(_, 2.)) => input.map(|x, _| product(x, x)),
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
+            "**" => match input {
+                Inputs::Right(a, y) if (3.0..=8.0).contains(&y) && y == y as u32 as f64 => {
+                    let n = y as u32;
+                    a.iter().map(|&x| soft::small_power(x, n)).collect()
+                }
+                other => other.map(libm::pow),
+            },
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse2"))))]
             "**" => input.map(libm::pow),
             "min" => input.map(f64::min),
             "max" => input.map(f64::max),

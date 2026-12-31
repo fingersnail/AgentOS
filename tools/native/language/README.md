@@ -92,8 +92,13 @@ is safe Rust with no_std and alloc. No program stream is generated.
   On x86-64 without SSE2, dense binary64 sums and products use integer
   significands. Broadcast division computes one reciprocal per divisor,
   then rounds each quotient using the exact remainder. Exceptional operands
-  and gradual underflow retain platform operations. Higher powers retain
-  libm rounding.
+  and gradual underflow retain platform operations. Dense broadcasts
+  with a positive integer exponent from 3 to 8 can avoid the log/exp
+  calculation when a normalized integer product and its error interval
+  establish the same rounding as the locked libm. Ambiguous cases and
+  inputs outside the proven range use libm directly. When updating libm,
+  review its pow implementation and run `python3 -B tests/power_bounds.py`
+  from this directory to check the rounding margins.
   Sparse ogrid indexing uses integer slices with up to two axes of at most
   4096 elements each. A single slice produces a vector. A tuple of slices
   produces a tuple of axes. Complex steps are outside this subset.
@@ -163,6 +168,13 @@ is safe Rust with no_std and alloc. No program stream is generated.
   same heap, with up to 8,192 entries. Unproven cases retain normal execution.
   Direct positional calls with two to four local or literal operands can
   pass registers in evaluation order without argument staging instructions.
+  Short integer arguments can share a compact, length-delimited encoding.
+  Slot signatures and the first observed cell filter out misses. A match
+  still requires the complete key and all remaining observations.
+  An immediately tested tuple conversion may use a list's elements during
+  the lookup. The result is materialized on any branch where the tuple
+  might be read before its next definition. Both instructions remain
+  metered and the borrowed key cannot escape the lookup.
   Conditional expressions used only for branching retain short-circuit
   order without materializing intermediate operands. A rotated for-loop
   tests the live iterator at entry and on each back edge. Fixed-size
