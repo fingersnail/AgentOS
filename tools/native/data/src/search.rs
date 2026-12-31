@@ -917,10 +917,25 @@ impl Sed<'_> {
                     c.error(4, "sed: cannot edit standard input");
                     return Ok(());
                 };
-                if !backup.is_empty() {
-                    c.write(&format!("{p}{backup}"), data.into_owned(), mode, true)?
+                let edit = (*p, path, NativeFile { mode, data: out });
+                let result = if backup.is_empty() {
+                    c.write_files([edit], true)
+                } else {
+                    let name = format!("{p}{backup}");
+                    c.path(&name).and_then(|dst| {
+                        let original = NativeFile {
+                            mode,
+                            data: data.into_owned(),
+                        };
+                        c.write_files([(&name, dst, original), edit], true)
+                    })
+                };
+                if let Err(e) = result {
+                    // v1 reports a failed replacement as a file error, even
+                    // when the script itself parsed and ran successfully.
+                    c.error(2, &format!("sed: {e}"));
+                    return Ok(());
                 }
-                c.write_at(p, path, out, mode, true)?
             } else {
                 c.append(out)?
             }

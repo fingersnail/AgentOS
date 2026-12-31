@@ -86,6 +86,69 @@ fn sed_range_and_edit() {
     }
 }
 #[test]
+fn sed_replacement_denial_preserves_the_v1_file_error() {
+    let mut req = request(&["sed", "-i", "s/old/new/", "x"], vec![]);
+    req.files.insert(
+        "/work/x".into(),
+        NativeFile {
+            mode: 0o640,
+            data: b"old\n".to_vec(),
+        },
+    );
+    req.dirs.insert("/work".into(), 0o555);
+    let reply = invoke_native(req, Default::default()).unwrap();
+    assert_eq!(reply, failure(2, "sed: /work: Permission denied"));
+}
+
+#[test]
+fn sed_stages_the_backup_and_replacement_together() {
+    let edit = ["sed", "-i.bak", "s/a/b/", "x"];
+    for (mode, backup_mode) in [(0o400, 0o600), (0o600, 0o400)] {
+        let r = run(
+            &edit,
+            b"",
+            &[
+                ("/work/x", mode, b"a"),
+                ("/work/x.bak", backup_mode, b"keep"),
+            ],
+        );
+        assert!(r.writes.is_empty() && r.removes.is_empty());
+        assert_eq!(r.status, 2);
+    }
+    let exact = vec![b'a'; LIMIT / 2];
+    let ok = run(&edit, b"", &[("/work/x", 0o640, &exact)]);
+    assert_eq!(ok.status, 0);
+    assert_eq!(decode(&ok.writes["/work/x.bak"].data_b64).unwrap(), exact);
+    assert_eq!(decode(&ok.writes["/work/x"].data_b64).unwrap()[0], b'b');
+    let over = run(
+        &["sed", "-i.bak", "s/a/bb/", "x"],
+        b"",
+        &[("/work/x", 0o640, &exact)],
+    );
+    assert_eq!(over.status, 2);
+    assert!(over.writes.is_empty() && over.removes.is_empty());
+    assert_eq!(decode(&over.stderr_b64).unwrap(), b"sed: write limit\n");
+}
+
+#[test]
+fn sed_failed_edit_keeps_only_previously_completed_operands() {
+    let r = run(
+        &["sed", "-i.save", "s/a/b/", "a", "b", "c"],
+        b"",
+        &[
+            ("/work/a", 0o640, b"a"),
+            ("/work/b", 0o400, b"a"),
+            ("/work/c", 0o600, b"a"),
+        ],
+    );
+    assert_eq!(r.status, 2);
+    assert_eq!(decode(&r.stderr_b64).unwrap(), b"sed: b: Permission denied\n");
+    assert_eq!(r.writes.len(), 2);
+    assert_eq!(decode(&r.writes["/work/a"].data_b64).unwrap(), b"b");
+    assert_eq!(decode(&r.writes["/work/a.save"].data_b64).unwrap(), b"a");
+}
+
+#[test]
 fn bytes_and_partial_lines() {
     assert_eq!(pipe(&["tail", "-n", "+2"], b"a\nb\nc"), b"b\nc");
     assert_eq!(pipe(&["wc", "-l"], b"a\nb\nc"), b"2\n");

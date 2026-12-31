@@ -280,23 +280,38 @@ impl<'a> Context<'a> {
         mode: u16,
         replace: bool,
     ) -> Result<()> {
+        self.write_files([(s, p, NativeFile { mode, data: bytes })], replace)
+    }
+    // A replacement and its optional backup are one edit. Check both paths
+    // and their combined charge before exposing either to later operands.
+    fn write_files<const N: usize>(
+        &mut self,
+        mut files: [(&str, String, NativeFile); N],
+        replace: bool,
+    ) -> Result<()> {
         check_cancel(self.cancel)?;
-        let old = self.file(&p);
-        if replace || old.is_none() {
-            self.check(parent(&p), 0o300)?
+        let mut written = self.written;
+        for (name, path, file) in &mut files {
+            let old = self.file(path);
+            if replace || old.is_none() {
+                self.check(parent(path), 0o300)?;
+            }
+            if let Some(old) = old {
+                if old.mode & 0o200 == 0 {
+                    return Err(format!("{name}: Permission denied"));
+                }
+                file.mode = old.mode;
+            }
+            written += file.data.len();
+            if written > LIMIT {
+                return Err("write limit".into());
+            }
         }
-        if let Some(f) = old
-            && f.mode & 0o200 == 0
-        {
-            return Err(format!("{s}: Permission denied"));
+        self.written = written;
+        for (_, path, file) in files {
+            self.removes.remove(&path);
+            self.writes.insert(path, file);
         }
-        let mode = old.map_or(mode, |f| f.mode);
-        self.written += bytes.len();
-        if self.written > LIMIT {
-            return Err("write limit".into());
-        }
-        self.removes.remove(&p);
-        self.writes.insert(p, NativeFile { mode, data: bytes });
         Ok(())
     }
     fn emit(&mut self, b: &[u8]) -> Result<()> {
