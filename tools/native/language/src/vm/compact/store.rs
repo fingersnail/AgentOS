@@ -62,19 +62,27 @@ impl W {
         if self.kind() == SET {
             return cap + set_space(cap);
         }
-        cap * (self.stride()
-            + if cap >= 16 && self.kind() == MAP {
-                2
+        cap * self.stride()
+            + if self.kind() == MAP && cap >= 16 {
+                map_slots(cap)
             } else {
                 0
-            })
+            }
     }
+}
+
+// Keep at least a quarter of the probe slots empty. Entries occupy a
+// separate ordered prefix, so an empty slot needs no key/value pair.
+fn map_slots(entries: usize) -> usize {
+    (entries + entries.div_ceil(3)).next_power_of_two()
 }
 
 #[derive(Default)]
 pub(super) struct Strings {
-    bytes: Vec<u8>,
-    ends: Vec<u32>,
+    pages: Vec<Vec<u8>>,
+    offsets: Vec<u32>,
+    length: usize,
+    reserved: usize,
     slots: Vec<u32>,
     // Region-local format IDs and interned text IDs never move.
     decimals: Vec<(W, u16, W)>,
@@ -95,20 +103,26 @@ fn mix(mut x: u32) -> usize {
 }
 impl Strings {
     pub fn ascii(&mut self) -> R<()> {
-        self.ends.push(0);
         for i in 0..128u8 {
             self.intern(core::str::from_utf8(&[i]).unwrap())?;
         }
         Ok(())
     }
     pub fn used(&self) -> usize {
-        self.bytes.capacity()
-            + 4 * (self.slots.capacity() + self.ends.capacity())
+        self.reserved
+            + self.pages.capacity() * core::mem::size_of::<Vec<u8>>()
+            + 4 * (self.slots.capacity() + self.offsets.capacity())
             + self.decimals.capacity() * core::mem::size_of::<(W, u16, W)>()
     }
     pub fn bytes(&self, x: W) -> &[u8] {
         let i = x.at();
-        &self.bytes[self.ends[i] as usize..self.ends[i + 1] as usize]
+        let addr = self.offsets[i];
+        let page = &self.pages[(addr >> 16) as usize];
+        let end = match self.offsets.get(i + 1) {
+            Some(&next) if next >> 16 == addr >> 16 => next as u16 as usize,
+            _ => page.len(),
+        };
+        &page[addr as u16 as usize..end]
     }
     pub fn get(&self, x: W) -> &str {
         core::str::from_utf8(self.bytes(x)).unwrap()
@@ -122,20 +136,59 @@ impl Strings {
         }
         let text = self.intern(&vm.format(&I(i64::from(value.int()?)), fmt)?)?;
         if self.decimals.is_empty() {
+            self.decimals.try_reserve_exact(64).map_err(|_| FULL)?;
             self.decimals.resize(64, (UNSET, 0, UNSET));
         }
         self.decimals[index] = (value, id, text);
         Ok(text)
     }
+    // Keep a borrowed str contiguous, without relocating all earlier text
+    // on growth. A large string owns one page starting at offset zero.
+    fn append(&mut self, text: &str) -> R<()> {
+        const PAGE: usize = 1 << 16;
+        limited(text.len(), MAX)?;
+        limited(self.length + text.len(), 8 * MAX)?;
+        self.offsets.try_reserve(1).map_err(|_| FULL)?;
+        if self
+            .pages
+            .last()
+            .is_none_or(|p| p.len() >= PAGE || p.len() + text.len() > PAGE)
+        {
+            let mut page = Vec::new();
+            self.pages.try_reserve(1).map_err(|_| FULL)?;
+            page.try_reserve_exact(text.len()).map_err(|_| FULL)?;
+            self.reserved += page.capacity();
+            self.pages.push(page);
+        }
+        let index = self.pages.len() - 1;
+        let page = &mut self.pages[index];
+        let cap = page.capacity();
+        if page.len() + text.len() > cap {
+            let target = (cap * 2).clamp(128, PAGE).max(page.len() + text.len());
+            page.try_reserve_exact(target - page.len())
+                .map_err(|_| FULL)?;
+            self.reserved += page.capacity() - cap;
+        }
+        // Every two successive pages hold more than PAGE bytes together,
+        // so the byte limit bounds the page index well below 2^16.
+        self.offsets.push(((index << 16) | page.len()) as u32);
+        page.extend_from_slice(text.as_bytes());
+        self.length += text.len();
+        Ok(())
+    }
     pub fn intern(&mut self, text: &str) -> R<W> {
-        let count = self.ends.len() - 1;
+        let count = self.offsets.len();
         if text.len() == 1 && count >= 128 {
             return Ok(W::tagged(TEXT, text.as_bytes()[0] as usize));
         }
         if 3 * count >= 2 * self.slots.len() {
             let size = (self.slots.len() * 2).max(256);
             limited(size, 1 << 20)?;
-            self.slots = vec![0; size];
+            self.slots
+                .try_reserve_exact(size - self.slots.len())
+                .map_err(|_| FULL)?;
+            self.slots.clear();
+            self.slots.resize(size, 0);
             for i in 0..count {
                 let mut j = hash(self.bytes(W::tagged(TEXT, i))) & (size - 1);
                 while self.slots[j] != 0 {
@@ -149,11 +202,8 @@ impl Strings {
         for _ in 0..2048 {
             let n = self.slots[j];
             if n == 0 {
-                limited(text.len(), MAX)?;
-                limited(self.bytes.len() + text.len(), 8 * MAX)?;
+                self.append(text)?;
                 self.slots[j] = (count + 1) as u32;
-                self.bytes.extend_from_slice(text.as_bytes());
-                self.ends.push(self.bytes.len() as u32);
                 return Ok(W::tagged(TEXT, count));
             }
             let v = W::tagged(TEXT, n as usize - 1);
@@ -180,7 +230,7 @@ pub(super) struct Store {
     pub limit: usize,
     pub threshold: usize,
 }
-// Both buffers use word offsets. A logical budget cannot guarantee that
+// A logical budget cannot guarantee that
 // the allocator can provide a contiguous block for this command.
 fn reserve_words(words: &mut Vec<W>, target: usize) -> R<()> {
     words
@@ -253,8 +303,7 @@ impl Store {
         Ok(x)
     }
     fn grow(&mut self, end: usize) -> R<()> {
-        // The live word offsets can move during collection. Reserve
-        // room for both the source and the destination before growing.
+        // Keep the original logical limit, including room for collector scratch.
         let room = self.room().min(MASK as usize);
         if end > room {
             return Err(FULL.into());
@@ -372,7 +421,7 @@ impl Store {
             }
             return Ok((None, 0));
         }
-        let mask = cap * 2 - 1;
+        let mask = map_slots(cap) - 1;
         for _ in 0..2048 {
             let slot = base + cap * stride + (at & mask);
             let p = self.mem[slot].0 as usize;
@@ -394,7 +443,11 @@ impl Store {
     }
     fn expand(&mut self, x: W) -> R<()> {
         let n = self.len(x);
-        let cap = (n * 2).max(4);
+        let cap = if x.kind() == MAP && n >= 8 {
+            map_slots(n + 1) / 4 * 3
+        } else {
+            (n * 2).max(4)
+        };
         let old = self.base(x);
         let next = self.mem.len();
         let stride = x.stride();
@@ -451,67 +504,128 @@ impl Store {
     }
 }
 
-// Offsets in the stack, globals and object payloads are the only roots.
-// A forwarding record handles cycles. The table index contains entry
-// numbers, so copying a dictionary needs no rehash.
+// One bit per old word. The rank of a marked word is its address after
+// sliding. Headers and payloads can move separately: a growing container
+// appends its new payload and a deque can drop a prefix.
+#[derive(Clone, Default)]
+struct Marks {
+    bits: u32,
+    before: u32,
+}
+
+impl Marks {
+    fn mark(map: &mut [Self], mut pos: usize, mut n: usize) {
+        while n != 0 {
+            let bit = pos % 32;
+            let take = n.min(32 - bit);
+            map[pos / 32].bits |= (u32::MAX >> (32 - take)) << bit;
+            pos += take;
+            n -= take;
+        }
+    }
+
+    fn rank(map: &[Self], pos: usize) -> u32 {
+        let block = &map[pos / 32];
+        block.before + (block.bits & ((1 << (pos % 32)) - 1)).count_ones()
+    }
+}
+
 impl Store {
     pub fn collect(&mut self, regs: &mut [W], vm: &mut Vm<'_>) -> R<()> {
-        // Reserve before installing any forwarding address or changing a
-        // root. Each live allocation is copied at most once, at its original
-        // capacity. Keep follow's bound within that reservation throughout.
+        vm.checkpoint()?;
         let limit = self.room().min(MASK as usize);
-        let capacity = self.mem.len().min(limit);
-        let mut dst = Vec::new();
-        reserve_words(&mut dst, capacity)?;
-        let old = &mut self.mem;
-        fn follow(old: &mut [W], dst: &mut Vec<W>, x: W, limit: usize) -> R<W> {
-            if x.kind() < LIST {
-                return Ok(x);
-            }
-            let p = x.at();
-            if old[p].kind() >= LIST {
-                return Ok(old[p]);
-            }
-            let len = old[p];
-            let base = old[p + 1].0 as usize;
-            let cap = old[p + 2];
-            let next = dst.len();
-            let out = W::tagged(x.kind(), next);
-            let n = x.size(cap.0 as usize);
-            if next + 3 + n > limit {
-                return Err(FULL.into());
-            }
-            // Store the tag with the capacity until the breadth-first pass
-            // visits the header. Unused capacity is never interpreted.
-            dst.push(len);
-            dst.push(W(next as u32 + 3));
-            dst.push(W::tagged(x.kind(), cap.0 as usize));
-            dst.extend_from_slice(&old[base..base + n]);
-            old[p] = out;
-            Ok(out)
-        }
-        for x in regs.iter_mut().chain(self.globals.iter_mut()) {
-            *x = follow(old, &mut dst, *x, capacity)?;
-        }
-        let mut p = 0;
-        let mut poll = 0;
-        while p < dst.len() {
-            let tag = dst[p + 2];
-            let n = tag.at();
-            dst[p + 2] = W(n as u32);
-            for i in p + 3..p + 3 + dst[p].0 as usize * tag.stride() {
-                if poll == 0 {
-                    vm.checkpoint()?;
-                    poll = 8192
+        // Include the one-past-end address of a zero-capacity payload.
+        let blocks = self.mem.len() / 32 + 1;
+        let mut map = Vec::new();
+        map.try_reserve_exact(blocks).map_err(|_| FULL)?;
+        map.resize(blocks, Marks::default());
+        let mut objects = Vec::new();
+        fn visit(map: &mut [Marks], objects: &mut Vec<W>, x: W) -> R<()> {
+            if x.kind() >= LIST {
+                let i = x.at();
+                if map[i / 32].bits & (1 << (i % 32)) == 0 {
+                    objects.try_reserve(1).map_err(|_| FULL)?;
+                    objects.push(x);
+                    Marks::mark(map, i, 3);
                 }
-                poll -= 1;
-                let v = dst[i];
-                dst[i] = follow(old, &mut dst, v, capacity)?;
             }
-            p += 3 + tag.size(n);
+            Ok(())
         }
-        self.threshold = dst.len() + (limit.saturating_sub(dst.len()) / 2).min(2 * 1024 * 1024);
-        self.mem = dst;
+        for &x in regs.iter().chain(&self.globals) {
+            visit(&mut map, &mut objects, x)?;
+        }
+        let mut next = 0;
+        while next < objects.len() {
+            if next % 2048 == 0 {
+                vm.checkpoint()?;
+            }
+            let x = objects[next];
+            next += 1;
+            Marks::mark(&mut map, self.base(x), x.size(self.cap(x)));
+            // Trace only logical entries. Spare slots and raw hash indexes
+            // move with their owner but must not keep old references alive.
+            for (i, &child) in self.items(x).iter().enumerate() {
+                if i % 8192 == 8191 {
+                    vm.checkpoint()?;
+                }
+                visit(&mut map, &mut objects, child)?;
+            }
+        }
+
+        let mut live = 0;
+        for block in &mut map {
+            block.before = live;
+            live += block.bits.count_ones();
+        }
+        if live as usize > limit {
+            return Err(FULL.into());
+        }
+        // No further heap reservations or fallible reference discovery.
+        // Interrupted relocation, like interrupted copying, terminates the
+        // machine without exporting its roots.
+        let relocate = |v: &mut W| {
+            if v.kind() >= LIST {
+                *v = W::tagged(v.kind(), Marks::rank(&map, v.at()) as usize);
+            }
+        };
+        for (i, &x) in objects.iter().enumerate() {
+            if i % 2048 == 0 {
+                vm.checkpoint()?;
+            }
+            let base = self.base(x);
+            let end = base + self.len(x) * x.stride();
+            for (j, slot) in self.mem[base..end].iter_mut().enumerate() {
+                if j % 8192 == 8191 {
+                    vm.checkpoint()?;
+                }
+                relocate(slot);
+            }
+            self.mem[x.at() + 1] = W(Marks::rank(&map, base));
+        }
+        for root in regs.iter_mut().chain(&mut self.globals) {
+            relocate(root);
+        }
+
+        // Walk in old address order. A run's destination never crosses its
+        // old end, so copy_within cannot overwrite a later source.
+        for (i, block) in map.iter().enumerate() {
+            if i % 256 == 0 {
+                vm.checkpoint()?;
+            }
+            let mut bits = block.bits;
+            let mut dst = block.before as usize;
+            while bits != 0 {
+                let offset = bits.trailing_zeros();
+                let n = (bits >> offset).trailing_ones();
+                let start = i * 32 + offset as usize;
+                self.mem.copy_within(start..start + n as usize, dst);
+                dst += n as usize;
+                bits &= !((u32::MAX >> (32 - n)) << offset);
+            }
+        }
+        let live = live as usize;
+        self.mem.truncate(live);
+        self.threshold = live + ((limit - live) / 2).min(1024 * 1024);
         Ok(())
     }
 }
@@ -701,5 +815,94 @@ mod allocation_tests {
         assert_eq!(heap.globals, [regs[0]]);
         assert_eq!(heap.items(regs[0]), &[regs[0]]);
         heap.make(LIST, 1).unwrap();
+    }
+
+    #[test]
+    fn compaction_reuses_storage_and_preserves_detached_payloads() {
+        let mut heap = Store {
+            limit: 1 << 20,
+            ..Default::default()
+        };
+        let mut vm = Vm::new(Fs::default(), &|| false);
+        let mut roots = [NIL; 4];
+        for gap in 0..32 {
+            heap.make(TUPLE, gap).unwrap();
+            let map = heap.make(MAP, 0).unwrap();
+            let queue = heap.make(DEQUE, 0).unwrap();
+            let set = heap.make(SET, 0).unwrap();
+            let child = heap.from_slice(LIST, &[map, queue, set]).unwrap();
+            for i in 0..65 {
+                heap.make(TUPLE, i % 11).unwrap();
+                heap.insert(map, W::integer(i as i64).unwrap(), child)
+                    .unwrap();
+                heap.push(queue, child).unwrap();
+                heap.set_insert(set, W::integer(i as i64).unwrap()).unwrap();
+            }
+            for _ in 0..19 {
+                heap.pop(queue, true).unwrap();
+            }
+            let slots = heap.slots(set).to_vec();
+            roots.copy_from_slice(&[map, child, queue, set]);
+            let storage = heap.mem.as_ptr();
+            heap.collect(&mut roots, &mut vm).unwrap();
+            assert_eq!(heap.mem.as_ptr(), storage);
+            let [map, child, queue, set] = roots;
+            assert_eq!(heap.items(child), [map, queue, set]);
+            assert_eq!(heap.items(queue), [child; 46]);
+            assert_eq!(heap.slots(set), slots);
+            for i in 0..65 {
+                let key = W::integer(i).unwrap();
+                let entry = heap.locate(map, key).unwrap().0.unwrap();
+                assert_eq!(heap.items(map)[2 * entry + 1], child);
+            }
+            heap.push(queue, map).unwrap();
+            assert_eq!(heap.items(queue)[46], map);
+        }
+    }
+
+    #[test]
+    fn cancellation_before_relocation_keeps_every_root_and_word() {
+        let mut heap = Store {
+            limit: 1 << 20,
+            ..Default::default()
+        };
+        heap.make(LIST, 5).unwrap();
+        let list = heap.from_slice(LIST, &[TRUE, NIL]).unwrap();
+        heap.globals.push(list);
+        let mut regs = [list];
+        let before = heap.mem.clone();
+        let mut vm = Vm::new(Fs::default(), &|| true);
+        assert_eq!(
+            heap.collect(&mut regs, &mut vm).unwrap_err().kind(),
+            "KeyboardInterrupt"
+        );
+        assert_eq!(heap.mem, before);
+        assert_eq!(regs, [list]);
+        assert_eq!(heap.globals, [list]);
+    }
+
+    #[test]
+    fn interned_text_survives_page_boundaries_and_rehash() {
+        let mut strings = Strings::default();
+        strings.ascii().unwrap();
+        let fill = "x".repeat((1 << 16) - 128);
+        let large = "界".repeat(30000);
+        let texts = [fill.as_str(), "", "é", &large, "last"];
+        let keys = texts.map(|s| strings.intern(s).unwrap());
+        for i in 0..2048 {
+            strings.intern(&i.to_string()).unwrap();
+        }
+        for (key, text) in keys.into_iter().zip(texts) {
+            assert_eq!(strings.get(key), text);
+            assert_eq!(strings.intern(text).unwrap(), key);
+        }
+        assert_eq!(
+            strings.reserved,
+            strings.pages.iter().map(Vec::capacity).sum::<usize>()
+        );
+        assert_eq!(
+            strings.length,
+            strings.pages.iter().map(Vec::len).sum::<usize>()
+        );
     }
 }
