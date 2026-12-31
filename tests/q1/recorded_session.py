@@ -26,6 +26,33 @@ def send_group(child, sig):
     return True
 
 
+def wait_for_exit(job, child, deadline):
+    sent_kill = False
+    try:
+        publish(job / "started", time.monotonic_ns())
+        request = job / "interrupt"
+        while child.poll() is None:
+            if deadline and time.monotonic_ns() >= deadline:
+                # The supervisor can be descheduled after poll. Even a
+                # successful killpg can race an already waitable leader.
+                if child.poll() is None:
+                    sent_kill = send_group(child, signal.SIGKILL)
+                    child.wait()
+                break
+            if request.exists():
+                ordinal = json.loads(request.read_bytes())
+                if send_group(child, signal.SIGINT):
+                    publish(job / "delivered", ordinal)
+                request.unlink()
+            time.sleep(0.025)
+    finally:
+        # The command owns a new session. A failed leader or supervisor
+        # must not leave helpers holding the output or workspace open.
+        if not sent_kill and child.returncode != 0:
+            send_group(child, signal.SIGKILL)
+    return sent_kill and child.returncode == -signal.SIGKILL
+
+
 def keep(job, argv, deadline):
     os.setsid()
     with open(os.devnull, "rb") as stdin, (job / "output").open("wb") as output:
@@ -33,20 +60,7 @@ def keep(job, argv, deadline):
             os.dup2(stream.fileno(), number)
         with subprocess.Popen(argv, stdin=stdin, stdout=output,
                               stderr=output, start_new_session=True) as child:
-            publish(job / "started", time.monotonic_ns())
-            request = job / "interrupt"
-            expired = False
-            while child.poll() is None:
-                if deadline and time.monotonic_ns() >= deadline:
-                    expired = send_group(child, signal.SIGKILL)
-                    child.wait()
-                    break
-                if request.exists():
-                    ordinal = json.loads(request.read_bytes())
-                    if send_group(child, signal.SIGINT):
-                        publish(job / "delivered", ordinal)
-                    request.unlink()
-                time.sleep(0.025)
+            expired = wait_for_exit(job, child, deadline)
             code = child.returncode
             publish(job / "exit", dict(state="timed_out" if expired else "exited",
                                         exit_observed_ns=time.monotonic_ns(), returncode=code,

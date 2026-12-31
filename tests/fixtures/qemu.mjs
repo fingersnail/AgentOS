@@ -99,8 +99,22 @@ switch (values.scenario) {
   case 'hang':
     spawn(process.execPath, [import.meta.filename, '--scenario', 'linger', '--host-port', String(port)], { stdio: 'inherit' });
     break;
+  case 'silent-hang':
+  case 'silent-fail': {
+    // A helper can still hold its listener after dropping the launcher's pipes.
+    const helper = spawn(process.execPath, [import.meta.filename, '--scenario', 'linger', '--host-port', String(port)],
+      { stdio: ['ignore', 'pipe', 'ignore'] });
+    const [ready] = await once(helper.stdout, 'data');
+    helper.stdout.destroy();
+    helper.unref();
+    process.stdout.write(ready);
+    if (values.scenario === 'silent-fail') process.exitCode = 7;
+    else setTimeout(() => process.exit(1), 5000);
+    break;
+  }
   case 'linger':
     process.on('SIGTERM', () => {});
+    setTimeout(() => process.exit(1), 5000).unref();
     createServer({ noDelay: true }).listen(port, '127.0.0.1', () => console.log('ready'));
     break;
   default:

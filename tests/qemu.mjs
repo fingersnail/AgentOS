@@ -6,6 +6,7 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { guestModelPort } from './guest-model.mjs';
@@ -403,12 +404,17 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
       };
     },
   };
-  function killGroup(sig) {
-    if (!child.pid) return;
-    trace?.event('cleanup-send', { signal: sig, grace_ms: 250 });
-    try { process.kill(-child.pid, sig); }
-    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  const graceMs = 250;
+  function signalGroup(sig) {
+    if (!child.pid) return false;
+    if (sig) trace?.event('cleanup-send', { signal: sig, grace_ms: graceMs });
+    try { process.kill(-child.pid, sig); return true; }
+    catch (error) {
+      if (error.code === 'ESRCH') return false;
+      throw error;
+    }
   }
+  let failed = false;
   try {
     return await Promise.race([failure, (async () => {
       const result = await scenario.run(guest);
@@ -418,6 +424,7 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
       return result;
     })()]);
   } catch (error) {
+    failed = true;
     trace?.fail('host', error instanceof GatewaySocketClosed ? 'gateway-closed' : 'scenario-error');
     if (error instanceof ScenarioSkipped) throw error;
     if (config && !publicMock && !scenario.programFiles) {
@@ -452,11 +459,26 @@ async function runBoot(name, scenario, { runner, kernel, cwd, timeoutMs, hostPor
     signal?.removeEventListener('abort', cancelled);
     stop.abort();
     for (const socket of sockets) socket.close();
-    if (!closed) {
-      killGroup('SIGTERM');
-      const force = setTimeout(() => killGroup('SIGKILL'), 250);
+    // 'close' only covers the launcher and its pipes. Same-group helpers
+    // can drop all three streams and still hold disks or listeners.
+    if (!closed || (failed && signalGroup(0))) {
+      signalGroup('SIGTERM');
+      let timer;
+      const grace = new Promise(resolve => { timer = setTimeout(resolve, graceMs); });
+      await Promise.race([exited, grace]);
+      if (signalGroup(0)) {
+        await grace;
+        if (signalGroup('SIGKILL')) {
+          // Signal delivery is asynchronous. Let the kernel release the
+          // helpers' descriptors before handing back the lease. Bound this
+          // cleanup because init may retain zombies we cannot waitpid.
+          const until = performance.now() + graceMs;
+          while (signalGroup(0) && performance.now() < until) await delay(10);
+        }
+      } else {
+        clearTimeout(timer);
+      }
       await exited;
-      clearTimeout(force);
     }
     serial.close();
   }

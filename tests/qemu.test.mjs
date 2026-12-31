@@ -165,6 +165,23 @@ test('a timeout terminates the launcher and its unresponsive descendant', async 
   assert.deepEqual(rows.filter(r => r.event === 'cleanup-send').map(r => r.signal), ['SIGTERM', 'SIGKILL']);
 });
 
+for (const [name, reason] of [['silent-hang', /timeout/], ['silent-fail', /launcher exited with 7/]]) {
+  test(`cleanup after ${name} releases a helper without inherited pipes`, async t => {
+    const read = await journal(t);
+    const hostPort = await availablePort();
+    let ready = false;
+    await assert.rejects(runScenario(name, { network: true, async run(guest) {
+      await guest.expectLine('ready');
+      ready = true;
+      await new Promise(() => {});
+    } }, { ...options, hostPort, timeoutMs: 1200 }), reason);
+    assert(ready);
+    const rows = await read();
+    assert.deepEqual(rows.filter(r => r.event === 'cleanup-send').map(r => r.signal), ['SIGTERM', 'SIGKILL']);
+    assert.equal(await availablePort(hostPort), hostPort);
+  });
+}
+
 test('configured guests distinguish a panic from launcher exit without publishing serial text', async () => {
   for (const [name, expected] of [['panic', 'kernel panic'], ['bad-exit', 'launcher exited with 7']]) {
     let receipt;

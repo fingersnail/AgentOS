@@ -1,6 +1,7 @@
 """Process visibility and lifetime at the fixed Linux terminal entry point."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -12,10 +13,76 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+from q1 import recorded_session
 from q1.recorded_tools import RecordedTools
+
+
+class RecordedSupervisorTest(unittest.TestCase):
+    def run_job(self, job, source, limit_ms):
+        deadline = time.monotonic_ns() + limit_ms * 1_000_000
+        pid = recorded_session.start_supervisor(job, [sys.executable, "-c", source, str(job)],
+                                                dict(deadline_ns=deadline))
+        self.assertEqual(os.waitpid(pid, 0), (pid, 0))
+        self.assertTrue(recorded_session.supervisor_ended(job))
+        return json.loads((job / "exit").read_bytes())
+
+    def test_waitable_exit_wins_over_group_signal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            send = recorded_session.send_group
+
+            def finish_before_signal(child, sig):
+                # Run the child to completion in the gap between checking and
+                # signalling. The kernel still accepts killpg for a zombie.
+                (job / "finish").touch()
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                return send(child, sig)
+
+            source = """import os, sys, time
+for _ in range(200):
+    if os.path.exists(sys.argv[1] + '/finish'):
+        print('done')
+        break
+    time.sleep(.01)
+else:
+    sys.exit(1)
+"""
+            with patch.object(recorded_session, "send_group", finish_before_signal):
+                result = self.run_job(job, source, 50)
+            self.assertEqual((result["state"], result["returncode"], result["total_bytes"]), ("exited", 0, 5))
+
+    def test_deadline_still_stops_a_live_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_job(Path(directory), "import time; time.sleep(5)", 100)
+            self.assertEqual((result["state"], result["returncode"]), ("timed_out", -9))
+
+    def test_failed_leader_releases_its_helpers_lock(self):
+        source = """import fcntl, os, signal, sys, time
+with open(sys.argv[1] + '/lock', 'wb') as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    if os.fork() == 0:
+        time.sleep(5)
+        os._exit(0)
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            result = self.run_job(job, source, 3000)
+            self.assertEqual((result["state"], result["returncode"]), ("exited", -9))
+            with (job / "lock").open("rb") as f:
+                until = time.monotonic() + .5
+                while True:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            self.fail("failed process left a helper holding its lock")
+                        time.sleep(.01)
 
 
 class RecordedLauncherLifetime(unittest.IsolatedAsyncioTestCase):
