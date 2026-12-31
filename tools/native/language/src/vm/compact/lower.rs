@@ -37,6 +37,7 @@ struct Compiler<'a, 'v> {
     in_init: bool,
     read_start: usize,
     rows: Option<(usize, Reg, u32)>,
+    joins: Vec<(usize, Reg, u32)>,
     remaining: usize,
     depth: u8,
 }
@@ -111,6 +112,7 @@ impl Machine {
             in_init: false,
             read_start: 0,
             rows: None,
+            joins: Vec::new(),
             remaining: 16384,
             depth: 0,
         };
@@ -235,7 +237,9 @@ impl Compiler<'_, '_> {
         self.emit(Return(u16::MAX))?;
         self.code.template.resize(self.code.size, UNSET);
         self.read_start = 0;
-        self.code.plan_rows(&self.m.program, self.rows.take());
+        self.code
+            .plan_rows(&self.m.program, self.rows.take(), &self.joins);
+        self.joins.clear();
         self.code.reducer = self.code.projection.is_none() && self.code.can_reduce(&self.m.program);
         self.m.program.code.push(core::mem::take(&mut self.code));
         Some(())
@@ -599,14 +603,21 @@ impl Compiler<'_, '_> {
                     && clause.filters.is_empty()
                     && let (E::Atom(name), E::Atom(input)) = (&*clause.target, &*clause.iterable)
                     && let E::Call(f, args) = &**item
-                    && matches!(self.direct(f),Some(Builtin(ref s)) if s=="list")
                     && let [(key, x)] = args.as_slice()
                     && key.is_empty()
                     && matches!(&**x,E::Atom(id) if id==name)
                     && let Some(&r) = saved.vars.get(input)
-                    && (r as usize) < self.code.defaults.len()
                 {
-                    self.rows = Some((start, r, self.pc()));
+                    if (r as usize) < self.code.defaults.len()
+                        && matches!(self.direct(f),Some(Builtin(ref s)) if s=="list")
+                    {
+                        self.rows = Some((start, r, self.pc()));
+                    } else if matches!(&**f,E::Dot(sep,n) if n=="join" && matches!(&**sep,E::Text(t) if t.is_empty()))
+                    {
+                        // The use graph must still establish a private copy
+                        // and a direct return before replay is possible.
+                        self.joins.push((start, r, self.pc()));
+                    }
                 }
                 self.scope = saved;
                 return Some(d);
@@ -651,11 +662,19 @@ impl Compiler<'_, '_> {
                             self.scope = caller;
                             return Some(r);
                         }
-                        (
-                            Call::Function(self.function(i, None)?),
-                            self.inputs(params)?,
-                            params.len(),
-                        )
+                        let id = self.function(i, None)?;
+                        // All operands are already bound to registers. No
+                        // intervening expression could change an earlier value.
+                        if (2..=4).contains(&params.len()) && params.len()==fun.args.len()
+                        && params.iter().all(|(k,x)| k.is_empty() && (matches!(&**x,E::Atom(name) if self.scope.vars.contains_key(name)) || matches!(&**x,E::Text(_)))) {
+                            let mut regs=[0;4];
+                            for (slot,(_,x)) in regs.iter_mut().zip(params) {
+                               *slot=self.expr(x)?;
+                            }
+                            self.emit(Direct(d,id,regs,params.len() as u8,false))?;
+                            return Some(d);
+                        }
+                        (Call::Function(id), self.inputs(params)?, params.len())
                     }
                     Some(Builtin(n)) => {
                         let lib = match n.as_str() {
@@ -920,11 +939,12 @@ impl Compiler<'_, '_> {
         if value as usize >= first
             && let Some(op) = self.code.ops.last_mut()
         {
-            let call_result = matches!(op, Invoke(..) | Method1(..));
+            let call_result = matches!(op, Invoke(..) | Method1(..) | Direct(..));
             let result = match op {
                 Binary(r, ..)
                 | Get(r, ..)
                 | Field(r, ..)
+                | Direct(r, ..)
                 | Invoke(r, ..)
                 | Method1(r, ..)
                 | Neg(r, ..)

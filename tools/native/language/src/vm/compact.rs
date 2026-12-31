@@ -70,8 +70,9 @@ enum Op {
     Get(Reg, Reg, Reg),
     CopyRows(Reg, Reg, u32),
     Detach(Reg, Reg, Reg),
-    CellRead(Reg, Reg, Reg, Reg),
+    CellRead(Reg, Reg, Reg, Reg, bool),
     CompareCell(Reg, Math, Reg, Reg),
+    CellPut(Reg, Reg, Reg, Reg),
     Put(Reg, Reg, Reg),
     Inside(Reg, Reg, Reg, Reg),
     Slice(Reg, Reg),
@@ -84,6 +85,7 @@ enum Op {
     // First test exits on exhaustion, the latch branches on a value.
     Next(Reg, Reg, Reg, Reg, bool, u32),
     Invoke(Reg, Call, Reg, u16),
+    Direct(Reg, u16, [Reg; 4], u8, bool),
     New(Reg, u16, Reg),
     Method1(Reg, u16, Reg, Reg, bool),
     BranchNil(Reg, bool, u32),

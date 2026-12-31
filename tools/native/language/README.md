@@ -89,6 +89,11 @@ is safe Rust with no_std and alloc. No program stream is generated.
   dimension with -1. Ragged input, incompatible sizes, zero-width matrices
   and unsupported layouts fail explicitly. Row-wise unique with counts
   preserves numeric values, including signed integers outside byte range.
+  On x86-64 without SSE2, dense binary64 sums and products use integer
+  significands. Broadcast division computes one reciprocal per divisor,
+  then rounds each quotient using the exact remainder. Exceptional operands
+  and gradual underflow retain platform operations. Higher powers retain
+  libm rounding.
   Sparse ogrid indexing uses integer slices with up to two axes of at most
   4096 elements each. A single slice produces a vector. A tuple of slices
   produces a tuple of axes. Complex steps are outside this subset.
@@ -149,8 +154,15 @@ is safe Rust with no_std and alloc. No program stream is generated.
   Pure scans can reuse a completed result if the shape and observed
   comparisons or read cells match, along with all other arguments and
   globals. Only fresh, unaliased container trees can be reconstructed.
-  The region charges this separate four-way table against the same heap,
-  with up to 8,192 entries. Unproven cases retain normal execution.
+  For a direct return of joined rows, a hit copies the current input and
+  replays only the positions written, including equal-value stores. A read
+  used solely as a store value becomes a dependency when the store runs.
+  A thawed tree can be borrowed until collection only if every use of its
+  descendants excludes identity, writes and escape. Other callers receive
+  fresh containers. The region charges this eight-way table against the
+  same heap, with up to 8,192 entries. Unproven cases retain normal execution.
+  Direct positional calls with two to four local or literal operands can
+  pass registers in evaluation order without argument staging instructions.
   Conditional expressions used only for branching retain short-circuit
   order without materializing intermediate operands. A rotated for-loop
   tests the live iterator at entry and on each back edge. Fixed-size

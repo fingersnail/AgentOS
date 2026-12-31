@@ -14,6 +14,7 @@ impl Code {
                 | Detach(..)
                 | CellRead(..)
                 | CompareCell(..)
+                | CellPut(..)
                 | Global(..)
                 | Root(..)
                 | Save(..)
@@ -22,7 +23,7 @@ impl Code {
                 | Binary(_, Math::Is | Math::IsNot, ..) => false,
                 Invoke(_, Call::Library(Native::Abs | Native::Len | Native::Range), ..) => true,
                 Invoke(_, Call::Method(sym), ..) => program.symbols[sym as usize] == "join",
-                Invoke(..) | New(..) | Method1(..) => false,
+                Direct(..) | Invoke(..) | New(..) | Method1(..) => false,
                 BranchNil(..) | BranchHas(..) => true,
                 // Stores, method receivers and formatting have additional runtime guards.
                 Literal(..)

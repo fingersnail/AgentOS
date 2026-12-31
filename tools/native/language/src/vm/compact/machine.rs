@@ -190,11 +190,12 @@ impl Store {
 }
 impl Machine {
     pub(super) fn execute(&mut self, vm: &mut Vm<'_>, terminal: bool) -> R<Flow> {
+        self.program.plan_borrows();
         self.regs.extend_from_slice(&self.program.code[0].template);
         for &(r, g) in &self.program.code[0].init {
             self.regs[r as usize] = self.heap.globals[g as usize];
         }
-        let result = self.dispatch(vm, 0, 0, 0, 0);
+        let result = self.dispatch(vm, 0, 0, 0, 0, None);
         // Only the complete suffix of a non-interactive command has no
         // caller. I/O is already in the VM. Rebuilding dead module globals
         // here can fail after successful output or hide the original error.
@@ -226,14 +227,16 @@ impl Machine {
         base: usize,
         pos: usize,
         depth: usize,
+        direct: Option<(&[W], bool)>,
     ) -> R<W> {
         use Op::*;
         use Op::{Next, Return};
         let code = &self.program.code[id];
-        let args = &self.regs[pos..pos + code.defaults.len()];
+        let (args, borrow) =
+            direct.unwrap_or_else(|| (&self.regs[pos..pos + code.defaults.len()], false));
         let mut probe = self.heap.probe(id, code, args);
         if let Some(p) = &probe
-            && let Some(value) = self.heap.projected_hit(p)?
+            && let Some(value) = self.heap.projected_hit(p, borrow)?
         {
             return Ok(value);
         }
@@ -251,7 +254,9 @@ impl Machine {
         // A call with all parameters supplied probes directly in the
         // caller. Only materialize the nested frame on a miss.
         if depth != 0 {
-            if pos != base {
+            if let Some((args, _)) = direct {
+                self.regs.extend_from_slice(args);
+            } else if pos != base {
                 self.regs.extend_from_within(pos..pos + code.defaults.len());
             }
             self.regs
@@ -283,6 +288,7 @@ impl Machine {
                     return Err(FULL.into());
                 }
                 if depth == 0 && self.heap.mem.len() > self.heap.threshold {
+                    self.heap.projections.release_borrows();
                     self.heap.collect(&mut self.regs, vm)?;
                 }
             }
@@ -393,7 +399,7 @@ impl Machine {
                     let x = self.heap.get(rows, index)?;
                     reg!(d) = self.heap.detach(vm, rows, index, x)?;
                 }
-                CellRead(d, a, b, i) => {
+                CellRead(d, a, b, i, deferred) => {
                     // An undetached row is still a Python list.
                     let v = self.heap.subscript(
                         value!(a),
@@ -401,7 +407,7 @@ impl Machine {
                         "IndexError: list index out of range",
                     )?;
                     if let Some(p) = &mut probe
-                        && !p.observe(&self.heap, reg!(i), reg!(b))
+                        && !p.observe(&self.heap, reg!(i), reg!(b), deferred.then_some(d))
                     {
                         probe = None
                     }
@@ -417,7 +423,20 @@ impl Machine {
                     reg!(d) = v
                 }
                 Get(d, a, b) => reg!(d) = self.heap.get(value!(a), value!(b))?,
+                CellPut(x, k, v, i) => {
+                    self.heap.put(value!(x), value!(k), value!(v))?;
+                    if let Some(p) = &mut probe
+                        && (!p.stored(v) || !p.write(reg!(i), reg!(k), reg!(v)))
+                    {
+                        probe = None;
+                    }
+                }
                 Put(x, k, v) => {
+                    if let Some(p) = &mut probe
+                        && !p.stored(v)
+                    {
+                        probe = None;
+                    }
                     let obj = value!(x);
                     if obj.at() < fresh {
                         probe = None;
@@ -475,13 +494,15 @@ impl Machine {
                 }
                 Jump(to) => pc = to as usize,
                 Iterate(d, s) => {
-                    if probe.is_some()
-                        && self.program.code[id]
-                            .projection
-                            .as_ref()
-                            .is_some_and(|p| p.iterates(s))
+                    if let Some(p) = &mut probe
+                        && let Some(plan) = &self.program.code[id].projection
+                        && plan.iterates(s)
                     {
-                        probe = None
+                        if plan.joins(d) {
+                            p.joined = true
+                        } else {
+                            probe = None
+                        }
                     }
                     let source = value!(s);
                     reg!(d) = if source.kind() == SET {
@@ -515,6 +536,26 @@ impl Machine {
                     } else if !repeat {
                         pc = to as usize
                     }
+                }
+                Direct(d, func, src, n, borrow) => {
+                    let mut args = [UNSET; 4];
+                    for j in 0..n as usize {
+                        args[j] = value!(src[j]);
+                    }
+                    if depth >= 24 {
+                        return Err("RecursionError: call depth".into());
+                    }
+                    let saved = self.regs.len();
+                    let value = self.dispatch(
+                        vm,
+                        func as usize,
+                        saved,
+                        saved,
+                        depth + 1,
+                        Some((&args[..n as usize], borrow)),
+                    )?;
+                    self.regs.truncate(saved);
+                    reg!(d) = value;
                 }
                 Invoke(d, call, i, n) => {
                     if n == 1 && !matches!(call, Call::Construct(_)) {
@@ -590,7 +631,7 @@ impl Machine {
             }
             base
         };
-        let v = self.dispatch(vm, id as usize, base, args, depth + 1)?;
+        let v = self.dispatch(vm, id as usize, base, args, depth + 1, None)?;
         self.regs.truncate(base);
         Ok(if v == UNSET { NIL } else { v })
     }

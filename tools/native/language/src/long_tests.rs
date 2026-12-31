@@ -1408,3 +1408,236 @@ fn subprocess_deadline_and_remaining_steps_are_inherited() {
     assert_eq!(err.kind(), "TimeoutError");
     assert_eq!(vm.left, 0);
 }
+
+#[test]
+fn joined_rows_replay_only_written_cells_and_preserve_errors() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def update(src, col, replacement):
+ data=[list(row) for row in src]
+ data[0][col]='!'
+ if data[0][col]!='!':
+  return None
+ data[1][col]=data[0][1]
+ data[0][col]=replacement
+ return [''.join(row) for row in data]
+rows=['Ya','ba','xy']
+alias=rows
+n=0
+i=0
+x=0
+while n<1:
+ for i in range(2000):
+  out=update(rows,x,'Y')
+  out[0]='not shared'
+ for first in ['Ya','Qa','Zb','áü','']:
+  alias[0]=first
+  alias[1]='j?'
+  print(update(rows,x,'Y'),rows[0])
+ n+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout,"['Ya', 'a?', 'xy'] Ya\n['Ya', 'a?', 'xy'] Qa\n['Yb', 'b?', 'xy'] Zb\n['Yü', 'ü?', 'xy'] áü\n".as_bytes(),"{}",String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stderr,
+        b"IndexError: list assignment index out of range\n"
+    );
+    assert_eq!(c.turns.get(), 0);
+    let r = run(&c, &code.replace("range(2000)", "range(1000000)"), &|| {
+        c.turns.get() > 0
+    });
+    assert_eq!(r.status, 130);
+    assert!(r.writes.is_empty());
+}
+
+#[test]
+fn joined_rows_respect_dynamic_shape_separator_and_observable_elements() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def render(xs, value):
+ rows=[list(s) for s in xs]
+ rows[0][0]=value
+ return [''.join(v) for v in rows]
+def visit(xs,sep):
+ rows=[list(s) for s in xs]
+ return [sep.join(v) for v in rows]
+def use(xs,k):
+ rows=[list(s) for s in xs]
+ return [''.join(v) for v in rows if v[k]=='a']
+i=0
+while i<1:
+ for a in [['a','bc'],['d'],['abc','d'],['xaa','z'],['a','c']]:
+  v='ab'
+  print(render(a,v),visit(a,'-'),use(a,0))
+ v=4
+ print(render(a,v))
+ i+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.stdout,b"['ab', 'bc'] ['a', 'b-c'] ['a']\n['ab'] ['d'] []\n['abbc', 'd'] ['a-b-c', 'd'] ['abc']\n['abaa', 'z'] ['x-a-a', 'z'] []\n['ab', 'c'] ['a', 'c'] ['a']\n","{}",String::from_utf8_lossy(&r.stderr));
+    assert_eq!(r.status, 1);
+    assert!(r.stderr.starts_with(b"TypeError"));
+}
+
+#[test]
+fn borrowed_projection_excludes_aliases_mutation_and_identity() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def find(rows,ch):
+ return [[(i,0)] for i in range(2) if rows[i][0]==ch]
+def overwrite(row,cell):
+ row[0]=cell
+ return row
+def consume(rows,part):
+ copy=[list(x) for x in rows]
+ for i,j in part:
+  copy[i][j]='!'
+ return [''.join(v) for v in copy]
+def save(rows,ch):
+ return find(rows,ch)
+i=0
+rows=['aa','ab']
+ch='a'
+new=(1,1)
+kept=[]
+while i<3:
+ for part in find(rows,ch):
+  print(consume(rows,part))
+ orig=save(rows,ch)
+ a=find(rows,ch)
+ b=find(rows,ch)
+ for v in a:
+  overwrite(v,new)
+ kept.append(b)
+ print(a[0][0],b[0][0],a is b,orig[0] is b[0])
+ i+=1
+kept[0][0].append(1)
+print(len(kept[1][0]))
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    let mut expected = b"['!a', 'ab']\n['aa', '!b']\n(1, 1) (0, 0) False False\n".repeat(3);
+    expected.extend_from_slice(b"1\n");
+    assert_eq!(r.stdout, expected);
+}
+
+#[test]
+fn register_arguments_preserve_aliases_evaluation_order_and_unbound_reads() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def add(a,b,c,d):
+ a.append(c)
+ return b[0]+d
+def side(x):
+ print('effect')
+ return x
+def run_calls():
+ n=0
+ while n<1:
+  for v in [4]:
+   xs=[]
+   a=add(xs,xs,v,v)
+   print(a,xs)
+   print(add(xs,xs,side(8),v))
+   if n:
+    missing=0
+   print(add(xs,xs,missing,v))
+  n+=1
+run_calls()
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"8 [4]\neffect\n8\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 1);
+    assert!(
+        r.stderr.starts_with(b"UnboundLocalError"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn late_cell_dependencies_activate_only_on_stores_that_execute() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def edit(text,col):
+ rows=[list(line) for line in text]
+ held=rows[0][col]
+ if rows[1][col]!='.':
+  return None
+ rows[1][col]=held
+ return [''.join(r) for r in rows]
+def list_store(text,col):
+ rows=[list(line) for line in text]
+ first=rows[0][col]
+ values=[42]
+ values[0]=first
+ return values[0]
+i=0
+while i<1:
+ for v in ['A','B','C','A']:
+  col=0
+  xs=[v,'?']
+  print(edit(xs,col))
+  xs[1]='.'
+  print(edit(xs,col),list_store(xs,col))
+ i+=1
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(r.status, 0, "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.stdout,
+        b"None\n['A', 'A'] A\nNone\n['B', 'B'] B\nNone\n['C', 'C'] C\nNone\n['A', 'A'] A\n"
+    );
+}
+
+#[test]
+fn borrowed_descendants_survive_collection_without_reusing_stale_offsets() {
+    let c = Clock::default();
+    c.end.set(Some(u64::MAX));
+    let code = r#"
+def locate(xs,ch):
+ return [[(i,0)] for i in range(3) if xs[i][0]==ch]
+def tally(xs,coords):
+ rows=[list(x) for x in xs]
+ i=coords[0][0]
+ return rows[i][0]
+def mutate(xs,coords):
+ rows=[list(x) for x in xs]
+ for i,j in coords:
+  rows[i][j]='?'
+ coords[0]=(2,0)
+ return rows[0][0]
+def test():
+ total=0
+ n=0
+ xs=['A','A','Z']
+ while n<25000:
+  for coords in locate(xs,'A'):
+   if tally(xs,coords)=='A':
+    total+=1
+  for tmp in locate(xs,'A'):
+   mutate(xs,tmp)
+  n+=1
+ return total
+print(test())
+"#;
+    let r = run(&c, code, &|| false);
+    assert_eq!(
+        r.stdout,
+        b"50000\n",
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(r.status, 0);
+    assert!(c.turns.get() > 0);
+}

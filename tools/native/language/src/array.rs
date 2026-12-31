@@ -3,6 +3,8 @@
 use super::*;
 use crate::builtins::arg;
 use V::*;
+#[cfg(any(test, all(target_arch = "x86_64", not(target_feature = "sse2"))))]
+mod soft;
 mod view;
 use view::Floats;
 pub(crate) use view::{Kind, Values, View};
@@ -247,14 +249,26 @@ impl Vm<'_> {
             (Some(a), None) => (a, Inputs::Right(&a.data, y.num()?)),
             (None, None) => return Err("TypeError".into()),
         };
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
+        use soft::{product, sum as plus};
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse2"))))]
+        let product = |x: f64, y: f64| x * y;
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse2"))))]
+        let plus = |x: f64, y: f64| x + y;
         let data = match op {
-            "+" => input.map(|x, y| x + y),
-            "-" => input.map(|x, y| x - y),
-            "*" => input.map(|x, y| x * y),
+            "+" => input.map(plus),
+            "-" => input.map(|x, y| plus(x, -y)),
+            "*" => input.map(product),
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
+            "/" => match input {
+                Inputs::Right(a, y) => a.iter().copied().map(soft::divide_by(y)).collect(),
+                other => other.map(|x, y| x / y),
+            },
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse2"))))]
             "/" => input.map(|x, y| x / y),
             // libm uses one multiply for exponent two. Reassociating
             // higher powers can change the last bit of a gradient.
-            "**" if matches!(input, Inputs::Right(_, 2.)) => input.map(|x, _| x * x),
+            "**" if matches!(input, Inputs::Right(_, 2.)) => input.map(|x, _| product(x, x)),
             "**" => input.map(libm::pow),
             "min" => input.map(f64::min),
             "max" => input.map(f64::max),

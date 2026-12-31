@@ -1,5 +1,6 @@
 //! Value dependencies for pure functions over short, immutable text rows.
-//! No code or input identities, heap offsets or mutable results are cached.
+//! Entries key on value snapshots. Private read-only materializations
+//! are discarded before the next collection.
 use super::reuse::scalar;
 use super::*;
 
@@ -56,6 +57,12 @@ impl Code {
                     read(c);
                     d
                 }
+                Direct(d, _, inputs, n, _) => {
+                    for &r in &inputs[..n as usize] {
+                        read(r)
+                    }
+                    d
+                }
                 Build(d, _, a, n) | Invoke(d, _, a, n) => {
                     for r in a..a + n {
                         read(r)
@@ -94,7 +101,28 @@ impl Code {
                     continue;
                 }
                 Jump(_) => continue,
-                CopyRows(..) | Detach(..) | CellRead(..) | CompareCell(..) => unreachable!(),
+                CopyRows(d, a, _) => {
+                    read(a);
+                    d
+                }
+                Detach(d, a, b) | CompareCell(d, _, a, b) => {
+                    read(a);
+                    read(b);
+                    d
+                }
+                CellRead(d, a, b, c, _) => {
+                    read(a);
+                    read(b);
+                    read(c);
+                    d
+                }
+                CellPut(a, b, c, d) => {
+                    read(a);
+                    read(b);
+                    read(c);
+                    read(d);
+                    continue;
+                }
             };
             regs[dst as usize].writes += 1;
         }
@@ -102,9 +130,95 @@ impl Code {
     }
 }
 
+// Can a call's result, including any descendant, only be read? Follow
+// every register use, even after a jump or later assignment. Reject identity,
+// writes, publication, and unknown callees. A second pass may use the proof
+// for a leaf function's parameters, never assuming recursive calls are pure.
+impl Code {
+    fn read_only(&self, uses: &[Uses], start: Reg, params: &[u8]) -> bool {
+        use Op::*;
+        let mut pending = vec![start];
+        let mut seen = vec![false; uses.len()];
+        while let Some(r) = pending.pop() {
+            if core::mem::replace(&mut seen[r as usize], true) {
+                continue;
+            }
+            for &pc in &uses[r as usize].reads {
+                match self.ops[pc] {
+                    Copy(d, _) | Iterate(d, _) => pending.push(d),
+                    Get(d, x, _) | CellRead(d, x, ..) => {
+                        if x == r {
+                            pending.push(d)
+                        }
+                    }
+                    Op::Next(_, _, _, d, ..) => pending.push(d),
+                    Unpack(d, _, n) => pending.extend(d..d + n),
+                    Binary(_, Math::Is | Math::IsNot, ..) => return false,
+                    Binary(..) | Branch(..) | BranchHas(..) | BranchNil(..) | Not(..) | Neg(..)
+                    | Inside(..) | CompareCell(..) => (),
+                    // A verified list store never keeps its indices.
+                    Detach(_, x, _) if x != r => (),
+                    CellPut(x, _, v, _) if x != r && v != r => (),
+                    Direct(_, id, args, n, _)
+                        if params.get(id as usize).is_some_and(|mask| {
+                            args[..n as usize]
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &a)| a != r || mask & (1 << i) != 0)
+                        }) =>
+                    {
+                        ()
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+impl Program {
+    pub(super) fn plan_borrows(&mut self) {
+        if !self.code.iter().any(|c| c.projection.is_some()) {
+            return;
+        }
+        let mut params = vec![0u8; self.code.len()];
+        for (i, c) in self.code.iter().enumerate() {
+            if c.projection.is_none() {
+                continue;
+            }
+            let uses = c.uses();
+            for r in 0..c.defaults.len().min(4) {
+                if c.read_only(&uses, r as Reg, &[]) {
+                    params[i] |= 1 << r
+                }
+            }
+        }
+        // Save and Return are explicit escapes. Root operands are also
+        // visible to nested functions outside the local use graph.
+        let skip_root = self
+            .code
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, Op::Root(..))));
+        for c in self.code.iter_mut().skip(usize::from(skip_root)) {
+            if c.ops.len() > 1024 || !c.ops.iter().any(|op| matches!(op, Op::Direct(..))) {
+                continue;
+            }
+            let uses = c.uses();
+            for pc in 0..c.ops.len() {
+                if let Op::Direct(d, id, args, n, _) = c.ops[pc]
+                    && c.read_only(&uses, d, &params)
+                {
+                    c.ops[pc] = Op::Direct(d, id, args, n, true);
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Plan {
     source: Reg,
     globals: Vec<u16>,
+    joins: Vec<Reg>,
     kind: Kind,
 }
 enum Kind {
@@ -114,6 +228,9 @@ enum Kind {
     Copy { local: Reg, iters: Vec<Reg> },
 }
 impl Plan {
+    pub fn joins(&self, iter: Reg) -> bool {
+        self.joins.contains(&iter)
+    }
     pub fn iterates(&self, r: Reg) -> bool {
         matches!(&self.kind,Kind::Copy{local,..} if *local==r)
     }
@@ -122,7 +239,12 @@ impl Plan {
     }
 }
 impl Code {
-    pub(super) fn plan_rows(&mut self, p: &Program, copy: Option<(usize, Reg, u32)>) {
+    pub(super) fn plan_rows(
+        &mut self,
+        p: &Program,
+        copy: Option<(usize, Reg, u32)>,
+        joins: &[(usize, Reg, u32)],
+    ) {
         use Op::*;
         if self.defaults.is_empty()
             || self.ops.len() > 1024
@@ -172,7 +294,7 @@ impl Code {
                 Method1(_, j, ..) if matches!(p.symbols[j as usize].as_str(), "append" | "add") => {
                     ()
                 }
-                Invoke(..) | Method1(..) => return,
+                Direct(..) | Invoke(..) | Method1(..) => return,
                 _ => (),
             }
         }
@@ -185,7 +307,22 @@ impl Code {
                 for (i, op) in changes {
                     self.ops[i] = op
                 }
+                let mut returns = Vec::new();
+                for &(start, input, end) in joins {
+                    // Only an unfiltered map of empty-string joins whose
+                    // fresh list is returned directly. Any other iteration
+                    // exposes the whole copy and disables reuse.
+                    if matches!(kind,Kind::Copy{local,..} if local==input)
+                        && let Build(d, LIST, _, 0) = self.ops[start]
+                        && matches!(self.ops.get(end as usize),Some(Op::Return(s)) if *s==d)
+                        && let Iterate(iter, s) = self.ops[start + 1]
+                        && s == input
+                    {
+                        returns.push(iter);
+                    }
+                }
                 self.projection = Some(Plan {
+                    joins: returns,
                     source: r,
                     globals,
                     kind,
@@ -267,12 +404,13 @@ impl Code {
                 return None;
             }
             match self.ops[use_pc] {
-                Put(dst, ..) if dst == row && src != local => {
-                    changes.push((pc, Detach(row, local, i)))
+                Put(dst, col, v) if dst == row && src != local => {
+                    changes.push((pc, Detach(row, local, i)));
+                    changes.push((use_pc, CellPut(dst, col, v, i)));
                 }
                 Get(cell, recv, col) if recv == row => {
                     if src != local {
-                        changes.push((use_pc, CellRead(cell, row, col, i)));
+                        changes.push((use_pc, CellRead(cell, row, col, i, false)));
                     }
                     // An adjacent equality test with a single use observes only
                     // its truth value. No other edge may enter that comparison.
@@ -301,6 +439,18 @@ impl Code {
                 _ => return None,
             }
         }
+        // A cell read solely for a subsequent store cannot
+        // influence a path that returns before reaching that store. The
+        // read still executes, and shape remains guarded on every path.
+        for (_, op) in &mut changes {
+            if let CellRead(d, _, _, _, deferred) = op
+                && (*d as usize) >= self.defaults.len()
+                && let Some(pc) = reg(*d).single()
+                && matches!(self.ops[pc], Put(_,_,v) if v==*d)
+            {
+                *deferred = true;
+            }
+        }
         let kind = if local == src {
             Kind::Compare(needle?)
         } else {
@@ -311,9 +461,10 @@ impl Code {
 }
 
 const WORDS: usize = 32;
-const WAYS: usize = 4;
-const BUCKETS: usize = 2048;
-type Key = [W; WORDS];
+const WAYS: usize = 8;
+const BUCKETS: usize = 1024;
+type Key = [u32; WORDS];
+type Tree = [W; WORDS];
 #[derive(Clone, Copy, Default)]
 struct Guard {
     row: u8,
@@ -326,19 +477,47 @@ pub(super) struct Probe {
     bucket: usize,
     source: W,
     needle: W,
+    edits: u64,
+    pub joined: bool,
+    from_edit: bool,
+    pending: Option<(Reg, Guard)>,
     guards: [Guard; 6],
     count: usize,
 }
 
+#[inline]
 fn snapshot(heap: &Store, x: W, key: &mut Key, at: &mut usize, depth: usize) -> Option<()> {
     let slot = key.get_mut(*at)?;
     *at += 1;
     if scalar(x) {
-        *slot = x;
+        *slot = x.0;
     } else if depth < 3 && matches!(x.kind(), LIST | TUPLE) {
-        *slot = W::tagged(x.kind(), heap.len(x));
-        for &v in heap.items(x) {
-            snapshot(heap, v, key, at, depth + 1)?
+        // The tag is outside the scalar and container header domains.
+        // Two small integers in a tuple then need a single key word.
+        if x.kind() == TUPLE
+            && let &[a, b] = heap.items(x)
+        {
+            let i = a.0.wrapping_sub((1 << 30) - 2048);
+            let j = b.0.wrapping_sub((1 << 30) - 2048);
+            if i < 4096 && j < 4096 {
+                *slot = 0xff00_0000 | (i << 12) | j;
+                return Some(());
+            }
+        }
+        *slot = W::tagged(x.kind(), heap.len(x)).0;
+        // Avoid a recursive call and a bounds check per leaf of a
+        // homogeneous row. Preserve the same length-delimited encoding.
+        let items = heap.items(x);
+        if items.len() > WORDS - *at {
+            return None;
+        }
+        for &v in items {
+            if scalar(v) {
+                *key.get_mut(*at)? = v.0;
+                *at += 1;
+            } else {
+                snapshot(heap, v, key, at, depth + 1)?
+            }
         }
     } else {
         return None;
@@ -353,7 +532,8 @@ impl Store {
     // Shape is always part of the key, including lengths of empty rows. Packed
     // offsets are used only for bounded ASCII inputs. All other arguments
     // take the original bytecode path, including conversion failures.
-    pub(super) fn probe(&self, id: usize, code: &Code, regs: &[W]) -> Option<Probe> {
+    #[inline]
+    pub(super) fn probe(&mut self, id: usize, code: &Code, regs: &[W]) -> Option<Probe> {
         let plan = code.projection.as_ref()?;
         let source = regs[plan.source as usize];
         if !matches!(source.kind(), TUPLE | LIST) || self.len(source) > 8 {
@@ -375,29 +555,46 @@ impl Store {
             }
             Kind::Copy { .. } => UNSET,
         };
-        let mut shape = 0u32;
+        // Interned text is immutable. Recheck every handle on each call
+        // so even a write through a list alias invalidates the decoded rows.
+        let rows = self.items(source);
+        let n = rows.len();
+        if n != self.projections.last.len || self.projections.last.text[..n] != *rows {
+            let mut input = Input {
+                len: n,
+                ..Input::default()
+            };
+            for (i, &v) in rows.iter().enumerate() {
+                if v.kind() != TEXT {
+                    return None;
+                }
+                let s = self.strings.bytes(v);
+                if s.len() > 8 || !s.is_ascii() {
+                    return None;
+                }
+                input.text[i] = v;
+                input.shape |= (s.len() as u32) << (4 * i);
+                input.bytes[i][..s.len()].copy_from_slice(s);
+            }
+            self.projections.last = input;
+        }
+        let input = &self.projections.last;
+        let shape = input.shape;
         let mut bits = 0u64;
-        for (i, &v) in self.items(source).iter().enumerate() {
-            if v.kind() != TEXT {
-                return None;
-            }
-            let s = self.strings.bytes(v);
-            if s.len() > 8 || !s.is_ascii() {
-                return None;
-            }
-            shape |= (s.len() as u32) << (i * 4);
-            if needle != UNSET {
-                for (j, &c) in s.iter().enumerate() {
+        if needle != UNSET {
+            for i in 0..n {
+                let len = (shape >> (4 * i)) & 15;
+                for (j, &c) in input.bytes[i][..len as usize].iter().enumerate() {
                     bits |= u64::from(c as usize == needle.at()) << (i * 8 + j);
                 }
             }
         }
-        let mut key = [UNSET; WORDS];
-        key[0] = W(id as u32);
-        key[1] = W::tagged(source.kind(), self.len(source));
-        key[2] = W(shape);
-        key[3] = W(bits as u32);
-        key[4] = W((bits >> 32) as u32);
+        let mut key = [UNSET.0; WORDS];
+        key[0] = id as u32;
+        key[1] = W::tagged(source.kind(), n).0;
+        key[2] = shape;
+        key[3] = bits as u32;
+        key[4] = (bits >> 32) as u32;
         let mut at = 5;
         for (i, &a) in regs[..code.defaults.len()].iter().enumerate() {
             if i != plan.source as usize {
@@ -407,13 +604,21 @@ impl Store {
         for &j in &plan.globals {
             snapshot(self, self.globals[j as usize], &mut key, &mut at, 0)?
         }
-        let h = key[..at]
-            .iter()
-            .fold(2166136261u32, |h, x| (h ^ x.0).wrapping_mul(16777619));
-        let bucket = ((h ^ (h >> 16)) as usize % BUCKETS) * WAYS;
+        // Mix pairs of words. The index only selects candidate entries.
+        // Both the full key and every observed cell must still match.
+        let mut h = 0x9e3779b97f4a7c15u64;
+        for pair in key[..at.next_multiple_of(2)].chunks_exact(2) {
+            let x = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+            h = (h ^ x).wrapping_mul(0x9e3779b97f4a7c15);
+        }
+        let bucket = ((h >> 48) as usize % BUCKETS) * WAYS;
         Some(Probe {
             source,
             needle,
+            edits: 0,
+            joined: false,
+            from_edit: false,
+            pending: None,
             key,
             bucket,
             guards: Default::default(),
@@ -425,7 +630,32 @@ impl Store {
 impl Probe {
     // This handle lives only within a non-root call, where the collector
     // cannot move its input. Entries persist only coordinates and bytes.
-    pub fn observe(&mut self, heap: &Store, i: W, j: W) -> bool {
+    // Even a store into another temporary list can expose this value.
+    pub fn stored(&mut self, r: Reg) -> bool {
+        if let Some((v, guard)) = self.pending
+            && r == v
+        {
+            if self.count == self.guards.len() {
+                return false;
+            }
+            self.guards[self.count] = guard;
+            self.count += 1;
+            self.pending = None;
+        }
+        true
+    }
+    // Record writes even if the previous cell had the same value.
+    pub fn write(&mut self, i: W, j: W, v: W) -> bool {
+        let (Ok(r), Ok(c)) = (i.int(), j.int()) else {
+            return false;
+        };
+        if !(0..8).contains(&r) || !(0..8).contains(&c) || v.kind() != TEXT || v.at() >= 128 {
+            return false;
+        }
+        self.edits |= 1u64 << (8 * r + c);
+        true
+    }
+    pub fn observe(&mut self, heap: &Store, i: W, j: W, defer: Option<Reg>) -> bool {
         if self.count == self.guards.len() {
             return false;
         }
@@ -439,19 +669,33 @@ impl Probe {
         let Some(&byte) = heap.strings.bytes(s).get(c) else {
             return false;
         };
-        self.guards[self.count] = Guard {
+        self.from_edit = self.edits & (1u64 << (8 * r + c)) != 0;
+        if self.from_edit {
+            return true;
+        }
+        let guard = Guard {
             row: r as u8,
             column: c as u8,
             byte,
             unequal: false,
         };
-        self.count += 1;
+        if let Some(r) = defer
+            && self.pending.is_none()
+        {
+            self.pending = Some((r, guard));
+        } else {
+            self.guards[self.count] = guard;
+            self.count += 1;
+        }
         true
     }
 
     pub fn compare(&mut self, value: W, other: W) -> bool {
         if self.needle != UNSET {
             return self.needle == other;
+        }
+        if self.from_edit {
+            return true;
         }
         // The copy plan recorded this read just before CompareCell.
         // Keep the exact dependency for overwritten cells and non-ASCII tests.
@@ -474,15 +718,41 @@ struct Entry {
     key: Key,
     guards: [Guard; 6],
     count: usize,
-    value: Key,
+    edits: Option<u64>,
+    value: Tree,
+    borrowed: W,
+}
+struct Input {
+    len: usize,
+    text: [W; 8],
+    bytes: [[u8; 8]; 8],
+    shape: u32,
+}
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            text: [UNSET; 8],
+            bytes: [[0; 8]; 8],
+            shape: 0,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Memo {
+    last: Input,
     slots: Vec<u16>,
     entries: Vec<Entry>,
     hand: usize,
 }
 impl Memo {
+    // Borrowed materializations are never collector roots. Every live
+    // register is relocated normally and no old offset survives collection.
+    pub fn release_borrows(&mut self) {
+        for entry in &mut self.entries {
+            entry.borrowed = UNSET
+        }
+    }
     pub fn used(&self) -> usize {
         2 * self.slots.capacity() + self.entries.capacity() * core::mem::size_of::<Entry>()
     }
@@ -496,9 +766,9 @@ fn freeze(
     heap: &Store,
     x: W,
     fresh: usize,
-    words: &mut Key,
+    words: &mut Tree,
     at: &mut usize,
-    seen: &mut Key,
+    seen: &mut Tree,
     depth: usize,
 ) -> Option<()> {
     let index = *at;
@@ -543,7 +813,7 @@ impl Store {
         }
         Ok(dst)
     }
-    pub fn projected_hit(&mut self, probe: &Probe) -> R<Option<W>> {
+    pub fn projected_hit(&mut self, probe: &Probe, borrow: bool) -> R<Option<W>> {
         let cache = &self.projections;
         if cache.slots.is_empty() {
             return Ok(None);
@@ -552,20 +822,61 @@ impl Store {
             let Some(entry) = cache.entries.get(slot as usize) else {
                 break;
             };
-            if entry.key == probe.key
-                && entry.guards[..entry.count].iter().all(|g| {
-                    let s = self.items(probe.source)[g.row as usize];
-                    (self.strings.bytes(s)[g.column as usize] != g.byte) == g.unequal
-                })
+            if entry.guards[..entry.count].iter().all(|g| {
+                (cache.last.bytes[g.row as usize][g.column as usize] != g.byte) == g.unequal
+            }) && entry.key == probe.key
             {
+                if let Some(edits) = entry.edits {
+                    let rows = entry.value;
+                    return self.patched(probe.source, edits, &rows).map(Some);
+                }
                 if scalar(entry.value[0]) {
                     return Ok(Some(entry.value[0]));
                 }
+                if borrow && entry.borrowed != UNSET {
+                    return Ok(Some(entry.borrowed));
+                }
                 let words = entry.value;
-                return self.thaw(&mut &words[..]).map(Some);
+                let value = self.thaw(&mut &words[..])?;
+                if borrow {
+                    // Never lend an object produced by user code or a
+                    // previous call that could have exposed a writable alias.
+                    self.projections.entries[slot as usize].borrowed = value;
+                }
+                return Ok(Some(value));
             }
         }
         Ok(None)
+    }
+    // An untouched character belongs to this invocation. Only take
+    // overwritten positions from the interned output of the earlier call.
+    fn patched(&mut self, source: W, mut edits: u64, rows: &Tree) -> R<W> {
+        let result = self.copy(LIST, source, 0, self.len(source))?;
+        while edits != 0 {
+            let i = edits.trailing_zeros() as usize / 8;
+            let mut mask = (edits >> (8 * i)) as u8;
+            edits ^= u64::from(mask) << (8 * i);
+            let old = self.items(source)[i];
+            let new = rows[i + 1];
+            if old == new {
+                continue;
+            }
+            let mut bytes = [0; 8];
+            let src = self.strings.bytes(old);
+            let n = src.len();
+            bytes[..n].copy_from_slice(src);
+            let dest = self.strings.bytes(new);
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                bytes[j] = dest[j];
+                mask &= mask - 1;
+            }
+            let s = self
+                .strings
+                .intern(core::str::from_utf8(&bytes[..n]).unwrap())?;
+            self.items_mut(result)[i] = s;
+        }
+        Ok(result)
     }
     pub fn remember_projected(&mut self, probe: Probe, x: W, fresh: usize) {
         let mut value = [UNSET; WORDS];
@@ -585,7 +896,9 @@ impl Store {
             key: probe.key,
             guards: probe.guards,
             count: probe.count,
+            edits: probe.joined.then_some(probe.edits),
             value,
+            borrowed: UNSET,
         };
         let row = &mut cache.slots[probe.bucket..probe.bucket + WAYS];
         if let Some(free) = row.iter_mut().find(|x| **x == u16::MAX) {
