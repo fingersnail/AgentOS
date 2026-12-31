@@ -180,6 +180,14 @@ pub(super) struct Store {
     pub limit: usize,
     pub threshold: usize,
 }
+// Both buffers use word offsets. A logical budget cannot guarantee that
+// the allocator can provide a contiguous block for this command.
+fn reserve_words(words: &mut Vec<W>, target: usize) -> R<()> {
+    words
+        .try_reserve_exact(target - words.len())
+        .map_err(|_| FULL.into())
+}
+
 impl Store {
     pub fn room(&self) -> usize {
         self.limit.saturating_sub(
@@ -252,8 +260,8 @@ impl Store {
             return Err(FULL.into());
         }
         if end > self.mem.capacity() {
-            self.mem
-                .reserve_exact(end.max((self.mem.len() + 65536).min(room)) - self.mem.len());
+            let target = end.max((self.mem.len() + 65536).min(room));
+            reserve_words(&mut self.mem, target)?;
         }
         self.mem.resize(end, W(0));
         Ok(())
@@ -448,8 +456,13 @@ impl Store {
 // numbers, so copying a dictionary needs no rehash.
 impl Store {
     pub fn collect(&mut self, regs: &mut [W], vm: &mut Vm<'_>) -> R<()> {
+        // Reserve before installing any forwarding address or changing a
+        // root. Each live allocation is copied at most once, at its original
+        // capacity. Keep follow's bound within that reservation throughout.
         let limit = self.room().min(MASK as usize);
-        let mut dst = Vec::with_capacity(self.mem.len());
+        let capacity = self.mem.len().min(limit);
+        let mut dst = Vec::new();
+        reserve_words(&mut dst, capacity)?;
         let old = &mut self.mem;
         fn follow(old: &mut [W], dst: &mut Vec<W>, x: W, limit: usize) -> R<W> {
             if x.kind() < LIST {
@@ -478,7 +491,7 @@ impl Store {
             Ok(out)
         }
         for x in regs.iter_mut().chain(self.globals.iter_mut()) {
-            *x = follow(old, &mut dst, *x, limit)?;
+            *x = follow(old, &mut dst, *x, capacity)?;
         }
         let mut p = 0;
         let mut poll = 0;
@@ -493,7 +506,7 @@ impl Store {
                 }
                 poll -= 1;
                 let v = dst[i];
-                dst[i] = follow(old, &mut dst, v, limit)?;
+                dst[i] = follow(old, &mut dst, v, capacity)?;
             }
             p += 3 + tag.size(n);
         }
@@ -643,5 +656,50 @@ impl Store {
             self.set_insert(x, self.items(seq)[i])?;
         }
         Ok(x)
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_reservation_preserves_source_and_empty_destination() {
+        for mut words in [vec![TRUE, NIL], Vec::new()] {
+            let before = words.clone();
+            let capacity = words.capacity();
+            // Exercise TryReserveError deterministically without exhausting RAM.
+            assert_eq!(reserve_words(&mut words, usize::MAX), Err(FULL.into()));
+            assert_eq!(words, before);
+            assert_eq!(words.capacity(), capacity);
+            reserve_words(&mut words, 8).unwrap();
+            assert!(words.capacity() >= 8);
+        }
+    }
+
+    #[test]
+    fn growth_limit_and_collection_preserve_shared_cycles() {
+        let mut heap = Store {
+            globals: vec![NIL],
+            limit: 8 * 8 + 4, // eight words plus one global root
+            ..Default::default()
+        };
+        heap.make(LIST, 1).unwrap();
+        let live = heap.make(LIST, 1).unwrap();
+        heap.items_mut(live)[0] = live;
+        heap.globals[0] = live;
+        let mut regs = [live, live];
+        assert_eq!(heap.make(LIST, 0), Err(FULL.into()));
+        assert_eq!(heap.items(live), &[live]);
+        let mut vm = Vm::new(Fs::default(), &|| false);
+        heap.limit += 8 * 8;
+        heap.collect(&mut regs, &mut vm).unwrap();
+        // Schedule the next collection against the budget, not the old length.
+        assert_eq!(heap.threshold, 10);
+        assert_eq!(heap.mem.len(), 4);
+        assert_eq!(regs[0], regs[1]);
+        assert_eq!(heap.globals, [regs[0]]);
+        assert_eq!(heap.items(regs[0]), &[regs[0]]);
+        heap.make(LIST, 1).unwrap();
     }
 }
