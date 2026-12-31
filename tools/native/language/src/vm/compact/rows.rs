@@ -527,6 +527,8 @@ impl Code {
 }
 
 const WORDS: usize = 32;
+// Function, source kind and length, shape, and 64 bits of input data.
+const PREFIX: usize = 5;
 const WAYS: usize = 8;
 const BUCKETS: usize = 1024;
 type Key = [u32; WORDS];
@@ -731,11 +733,11 @@ impl Store {
             key[4] = (packed >> 32) as u32;
             h = (h ^ packed).wrapping_mul(0x9e3779b97f4a7c15);
             h = (h ^ u64::from(key[0] ^ key[1] ^ key[2])).wrapping_mul(0x9e3779b97f4a7c15);
-            5
+            PREFIX
         } else {
             key[3] = bits as u32;
             key[4] = (bits >> 32) as u32;
-            let mut at = 5;
+            let mut at = PREFIX;
             for (i, &a) in regs[..code.defaults.len()].iter().enumerate() {
                 if i != plan.source as usize {
                     snapshot(self, a, &mut key, &mut at, 0)?
@@ -756,22 +758,25 @@ impl Store {
         let signature = (h as u16 & !31) | ((at - 1) as u16);
         let cache = &self.projections;
 
-        for &slot in cache.slots.get(bucket..bucket + WAYS).unwrap_or_default() {
-            if slot.index == u16::MAX {
+        for slot in cache.slots.get(bucket..bucket + WAYS).unwrap_or_default() {
+            if slot.empty() {
                 break;
             }
             if slot.signature != signature || !slot.first.matches(&cache.last) {
                 continue;
             }
-            let entry = &cache.entries[slot.index as usize];
+            if slot.key != key[..PREFIX] {
+                continue;
+            }
+            if slot.scalar != UNSET {
+                return Some(Ok(slot.scalar));
+            }
+            let index = slot.index as usize;
+            let entry = &cache.entries[index];
             if entry.guards[..entry.count]
                 .iter()
                 .all(|g| g.matches(&cache.last))
-                && (if at == 5 {
-                    entry.key[..5] == key[..5]
-                } else {
-                    entry.key[..at] == key[..at]
-                })
+                && entry.tail[..at - PREFIX] == key[PREFIX..at]
             {
                 if let Some(edits) = entry.edits {
                     let rows = entry.value;
@@ -788,7 +793,7 @@ impl Store {
                 if borrow && let Ok(value) = value {
                     // Never lend an object produced by user code or a
                     // previous call that could have exposed a writable alias.
-                    self.projections.entries[slot.index as usize].borrowed = value;
+                    self.projections.entries[index].borrowed = value;
                 }
                 return Some(value);
             }
@@ -898,7 +903,7 @@ impl Probe {
 }
 
 struct Entry {
-    key: Key,
+    tail: [u32; WORDS - PREFIX],
     guards: [Guard; 5],
     count: usize,
     edits: Option<u64>,
@@ -923,6 +928,8 @@ impl Default for Input {
 }
 #[derive(Clone, Copy)]
 struct Slot {
+    key: [u32; PREFIX],
+    scalar: W,
     signature: u16,
     index: u16,
     first: Guard,
@@ -940,7 +947,12 @@ impl Guard {
     }
 }
 impl Slot {
+    fn empty(&self) -> bool {
+        self.index == u16::MAX && self.scalar == UNSET
+    }
     const EMPTY: Self = Self {
+        key: [0; PREFIX],
+        scalar: UNSET,
         signature: 0,
         index: u16::MAX,
         first: Guard::ANY,
@@ -1072,37 +1084,119 @@ impl Store {
         // result. A dependency-free entry still requires the exact key.
         let [head, tail @ ..] = probe.guards;
         let first = if probe.count == 0 { Guard::ANY } else { head };
-        let entry = Entry {
-            key: probe.key,
-            guards: tail,
-            count: probe.count.saturating_sub(1),
-            edits: probe.joined.then_some(probe.edits),
-            value,
-            borrowed: UNSET,
-        };
         let row = &mut cache.slots[probe.bucket..probe.bucket + WAYS];
-        if let Some(free) = row.iter_mut().find(|x| x.index == u16::MAX) {
-            let len = cache.entries.len();
-            if len == cache.entries.capacity() {
-                let more = len.max(8);
-                if spare < more * core::mem::size_of::<Entry>()
-                    || cache.entries.try_reserve_exact(more).is_err()
-                {
-                    return;
+        let free = row.iter().position(Slot::empty);
+        let slot = &mut row[free.unwrap_or(cache.hand)];
+        // A five-word query with at most one cell guard and a scalar
+        // result fits beside the fingerprint. Compare the entire key.
+        // An existing entry index stays reserved for this slot only.
+        let small = probe.signature & 31 == (PREFIX - 1) as u16
+            && probe.count <= 1
+            && !probe.joined
+            && scalar(x);
+        if small {
+            slot.scalar = x;
+        } else {
+            let entry = Entry {
+                tail: probe.key[PREFIX..].try_into().unwrap(),
+                guards: tail,
+                count: probe.count.saturating_sub(1),
+                edits: probe.joined.then_some(probe.edits),
+                value,
+                borrowed: UNSET,
+            };
+            if slot.index == u16::MAX {
+                let len = cache.entries.len();
+                if len == cache.entries.capacity() {
+                    // The directory is already resident. Grow the larger
+                    // out-of-line records at most 256 at a time.
+                    let more = len.clamp(8, 256);
+                    if spare < more * core::mem::size_of::<Entry>()
+                        || cache.entries.try_reserve_exact(more).is_err()
+                    {
+                        return;
+                    }
+                }
+                slot.index = len as u16;
+                cache.entries.push(entry)
+            } else {
+                cache.entries[slot.index as usize] = entry;
+            }
+            slot.scalar = UNSET;
+        }
+        slot.key.copy_from_slice(&probe.key[..PREFIX]);
+        slot.first = first;
+        slot.signature = probe.signature;
+        if free.is_none() {
+            cache.hand = (cache.hand + 1) % WAYS;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_an_inline_result_retains_exact_keys_and_a_bounded_record_count() {
+        let mut heap = Store::default();
+        heap.limit = 2 << 20;
+        let input = heap.make(LIST, 0).unwrap();
+        let code = Code {
+            projection: Some(Plan {
+                source: 0,
+                kind: Kind::Copy {
+                    local: 1,
+                    iters: vec![],
+                },
+                globals: vec![],
+                joins: vec![],
+            }),
+            defaults: vec![None, None],
+            ..Code::default()
+        };
+        let key = [input, W::integer(12).unwrap()];
+        let lookup = |heap: &mut Store, pending: &mut Option<Probe>| {
+            heap.projected(0, &code, &key, false, pending)
+                .map(|result| result.unwrap())
+        };
+        let mut pending = None;
+        assert_eq!(lookup(&mut heap, &mut pending), None);
+        let slot = pending.as_ref().unwrap().bucket;
+        // Fill the same bucket with distinct keys and the same fingerprint.
+        // Then cycle through all slots twice, changing payload types.
+        for round in 0..4 {
+            for i in 0..WAYS {
+                let mut probe = pending.take().unwrap();
+                if i + 1 < WAYS {
+                    probe.key[PREFIX - 1] ^= (i + 1) as u32;
+                }
+                let expected = if round % 2 == 0 {
+                    NIL
+                } else {
+                    heap.make(LIST, 0).unwrap()
+                };
+                heap.remember_projected(probe, expected, input.at() + 3);
+                let got = lookup(&mut heap, &mut pending);
+                if i + 1 < WAYS {
+                    assert_eq!(got, None);
+                } else {
+                    if expected == NIL {
+                        assert_eq!(got, Some(NIL));
+                    } else {
+                        let list = got.unwrap();
+                        assert_eq!(list.kind(), LIST);
+                        assert_ne!(list, expected);
+                        assert_eq!(heap.len(list), 0);
+                    }
+                    heap.projections.slots[slot + i].key[PREFIX - 1] ^= 100;
+                    assert_eq!(lookup(&mut heap, &mut pending), None);
                 }
             }
-            *free = Slot {
-                index: len as u16,
-                signature: probe.signature,
-                first,
-            };
-            cache.entries.push(entry)
-        } else {
-            let slot = &mut row[cache.hand];
-            slot.signature = probe.signature;
-            slot.first = first;
-            cache.entries[slot.index as usize] = entry;
-            cache.hand = (cache.hand + 1) % WAYS;
+            assert_eq!(
+                heap.projections.entries.len(),
+                if round == 0 { 0 } else { WAYS }
+            );
         }
     }
 }
