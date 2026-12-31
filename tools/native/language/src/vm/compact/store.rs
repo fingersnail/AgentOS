@@ -361,6 +361,10 @@ impl Store {
             if depth > 48 {
                 return Err("RecursionError: comparison".into());
             }
+            if x.kind() == TUPLE && self.items(x) == self.items(y) {
+                // Word identity already implies equality for each child.
+                return Ok(true);
+            }
             if x.kind() == MAP {
                 for row in self.items(x).chunks_exact(2) {
                     let Some(index) = self.locate(y, row[0])?.0 else {
@@ -398,8 +402,13 @@ impl Store {
                     return Err("RecursionError: key".into());
                 }
                 let mut h = 0x345678usize;
-                for v in self.items(k) {
-                    h = (h ^ self.hash_key(*v, depth + 1)?).wrapping_mul(1000003)
+                for &v in self.items(k) {
+                    let hash = if v.is_int() || v.kind() == TEXT {
+                        mix(v.0)
+                    } else {
+                        self.hash_key(v, depth + 1)?
+                    };
+                    h = (h ^ hash).wrapping_mul(1000003)
                 }
                 Ok(h ^ (h >> 17))
             }
@@ -408,11 +417,18 @@ impl Store {
             _ => Ok(mix(k.0)),
         }
     }
-    fn bucket(&self, x: W, k: W, check: bool) -> R<(Option<usize>, usize)> {
+    // The ordered pair storage alone bounds the 1-based entry index
+    // below 2^24. Use the remaining byte to reject collisions before
+    // following the index into a potentially cold tuple. Never accept
+    // a hash match without comparing the keys.
+    fn map_index(hash: usize, entry: usize) -> W {
+        W((hash as u32 & !MASK) | (entry + 1) as u32)
+    }
+    fn bucket(&self, x: W, k: W, hash: usize, check: bool) -> R<(Option<usize>, usize)> {
         let cap = self.cap(x);
         let stride = x.stride();
         let base = self.base(x);
-        let mut at = self.hash_key(k, 0)?;
+        let mut at = hash;
         if cap < 16 {
             for j in 0..self.len(x) {
                 if self.eq(self.mem[base + j * stride], k, 0)? {
@@ -424,12 +440,15 @@ impl Store {
         let mask = map_slots(cap) - 1;
         for _ in 0..2048 {
             let slot = base + cap * stride + (at & mask);
-            let p = self.mem[slot].0 as usize;
-            if p == 0 {
+            let word = self.mem[slot].0;
+            if word == 0 {
                 return Ok((None, slot));
             }
-            if check && self.eq(self.mem[base + (p - 1) * stride], k, 0)? {
-                return Ok((Some(p - 1), slot));
+            if check && (word ^ hash as u32) & !MASK == 0 {
+                let j = (word & MASK) as usize - 1;
+                if self.eq(self.mem[base + j * stride], k, 0)? {
+                    return Ok((Some(j), slot));
+                }
             }
             at = at.wrapping_add(1)
         }
@@ -439,7 +458,7 @@ impl Store {
         if x.kind() == SET {
             return self.set_probe(x, k, self.set_hash(k, 0)?);
         }
-        self.bucket(x, k, true)
+        self.bucket(x, k, self.hash_key(k, 0)?, true)
     }
     fn expand(&mut self, x: W) -> R<()> {
         let n = self.len(x);
@@ -457,8 +476,10 @@ impl Store {
         self.mem[x.at() + 2] = W(cap as u32);
         if x.kind() == MAP && cap >= 16 {
             for j in 0..n {
-                let slot = self.bucket(x, self.mem[next + j * stride], false)?.1;
-                self.mem[slot] = W((j + 1) as u32)
+                let k = self.mem[next + j * stride];
+                let hash = self.hash_key(k, 0)?;
+                let slot = self.bucket(x, k, hash, false)?.1;
+                self.mem[slot] = Self::map_index(hash, j)
             }
         }
         Ok(())
@@ -467,7 +488,8 @@ impl Store {
         if x.kind() == SET {
             return self.set_insert(x, k);
         }
-        let (found, mut slot) = self.locate(x, k)?;
+        let hash = self.hash_key(k, 0)?;
+        let (found, mut slot) = self.bucket(x, k, hash, true)?;
         if let Some(j) = found {
             if x.kind() == MAP {
                 self.items_mut(x)[2 * j + 1] = v
@@ -478,11 +500,11 @@ impl Store {
         if n == self.cap(x) {
             self.expand(x)?;
             if self.cap(x) >= 16 {
-                slot = self.bucket(x, k, false)?.1
+                slot = self.bucket(x, k, hash, false)?.1
             }
         }
         if slot != 0 {
-            self.mem[slot] = W((n + 1) as u32)
+            self.mem[slot] = Self::map_index(hash, n)
         }
         self.mem[x.at()].0 += 1;
         let p = self.base(x) + n * x.stride();
@@ -564,16 +586,31 @@ impl Store {
             Marks::mark(&mut map, self.base(x), x.size(self.cap(x)));
             // Trace only logical entries. Spare slots and raw hash indexes
             // move with their owner but must not keep old references alive.
+            let mut has_refs = false;
             for (i, &child) in self.items(x).iter().enumerate() {
                 if i % 8192 == 8191 {
                     vm.checkpoint()?;
                 }
-                visit(&mut map, &mut objects, child)?;
+                if child.kind() >= LIST {
+                    has_refs = true;
+                    visit(&mut map, &mut objects, child)?;
+                }
+            }
+            // Once scanned, the worklist needs only the header offset
+            // for a leaf. Its payload contains no relocatable references.
+            if !has_refs {
+                objects[next - 1] = W(x.at() as u32);
             }
         }
 
+        // Before the first hole, offsets are unchanged. Still relocate
+        // references *in* that prefix, which may point into the suffix.
+        let mut fixed = 0;
         let mut live = 0;
-        for block in &mut map {
+        for (i, block) in map.iter_mut().enumerate() {
+            if i * 32 == live as usize {
+                fixed = i * 32;
+            }
             block.before = live;
             live += block.bits.count_ones();
         }
@@ -584,7 +621,7 @@ impl Store {
         // Interrupted relocation, like interrupted copying, terminates the
         // machine without exporting its roots.
         let relocate = |v: &mut W| {
-            if v.kind() >= LIST {
+            if v.kind() >= LIST && v.at() >= fixed {
                 *v = W::tagged(v.kind(), Marks::rank(&map, v.at()) as usize);
             }
         };
@@ -593,14 +630,18 @@ impl Store {
                 vm.checkpoint()?;
             }
             let base = self.base(x);
-            let end = base + self.len(x) * x.stride();
-            for (j, slot) in self.mem[base..end].iter_mut().enumerate() {
-                if j % 8192 == 8191 {
-                    vm.checkpoint()?;
+            if x.kind() >= LIST {
+                let end = base + self.len(x) * x.stride();
+                for (j, slot) in self.mem[base..end].iter_mut().enumerate() {
+                    if j % 8192 == 8191 {
+                        vm.checkpoint()?;
+                    }
+                    relocate(slot);
                 }
-                relocate(slot);
             }
-            self.mem[x.at() + 1] = W(Marks::rank(&map, base));
+            if base >= fixed {
+                self.mem[x.at() + 1] = W(Marks::rank(&map, base));
+            }
         }
         for root in regs.iter_mut().chain(&mut self.globals) {
             relocate(root);
@@ -611,6 +652,9 @@ impl Store {
         for (i, block) in map.iter().enumerate() {
             if i % 256 == 0 {
                 vm.checkpoint()?;
+            }
+            if i * 32 < fixed {
+                continue;
             }
             let mut bits = block.bits;
             let mut dst = block.before as usize;
@@ -776,6 +820,96 @@ impl Store {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[test]
+    fn colliding_tuple_keys_survive_growth_equality_and_relocation() {
+        let mut heap = Store {
+            limit: 1 << 20,
+            ..Default::default()
+        };
+        // Force both the same home bucket and the same high byte.
+        let tmp = heap.from_slice(TUPLE, &[NIL, TRUE]).unwrap();
+        let mut seen = vec![None; 256 * 64];
+        let mut pair = None;
+        for i in 0..=seen.len() {
+            let key = W::integer(i as i64).unwrap();
+            heap.items_mut(tmp)[0] = key;
+            let h = heap.hash_key(tmp, 0).unwrap() as u32;
+            let slot = ((h >> 24) * 64 + (h & 63)) as usize;
+            if let Some(first) = seen[slot].replace(key) {
+                pair = Some([first, key]);
+                break;
+            }
+        }
+        let keys = pair.unwrap();
+        let map = heap.make(MAP, 0).unwrap();
+        for i in 0..32 {
+            heap.insert(map, W::integer(i).unwrap(), NIL).unwrap();
+        }
+        for (value, key) in [FALSE, TRUE].into_iter().zip(keys) {
+            let tuple = heap.from_slice(TUPLE, &[key, TRUE]).unwrap();
+            heap.insert(map, tuple, value).unwrap();
+        }
+        let invalid = heap.from_slice(TUPLE, &[map]).unwrap();
+        assert_eq!(
+            heap.insert(map, invalid, NIL).unwrap_err().kind(),
+            "TypeError"
+        );
+        let mut roots = [map];
+        let mut vm = Vm::new(Fs::default(), &|| false);
+        for n in [32, 100] {
+            for i in 32..n {
+                heap.insert(roots[0], W::integer(i).unwrap(), NIL).unwrap();
+            }
+            heap.collect(&mut roots, &mut vm).unwrap();
+            let map = roots[0];
+            for (j, key) in keys.into_iter().enumerate() {
+                let tuple = heap
+                    .from_slice(TUPLE, &[key, W::integer(1).unwrap()])
+                    .unwrap();
+                let index = heap.locate(map, tuple).unwrap().0.unwrap();
+                assert_eq!(index, 32 + j);
+                assert_eq!(heap.items(map)[index * 2 + 1], [FALSE, TRUE][j]);
+                heap.insert(map, tuple, [FALSE, TRUE][j]).unwrap();
+                assert_eq!(heap.len(map), n as usize + 2);
+                let original = heap.items(map)[2 * index];
+                assert_eq!(heap.items(original), [key, TRUE]);
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_prefix_still_relocates_its_children_and_failure_preserves_the_map() {
+        let mut heap = Store {
+            limit: 1 << 20,
+            ..Default::default()
+        };
+        let prefix = heap.make(LIST, 61).unwrap();
+        heap.make(LIST, 17).unwrap();
+        let child = heap.from_slice(TUPLE, &[NIL, TRUE]).unwrap();
+        heap.items_mut(prefix).fill(child);
+        let mut roots = [prefix, child];
+        let mut vm = Vm::new(Fs::default(), &|| false);
+        heap.collect(&mut roots, &mut vm).unwrap();
+        assert_eq!(roots[0], prefix);
+        assert_eq!(roots[1].at(), 64);
+        assert_eq!(heap.items(prefix), [roots[1]; 61]);
+        assert_eq!(heap.items(roots[1]), [NIL, TRUE]);
+
+        let map = heap.make(MAP, 0).unwrap();
+        for i in 0..24 {
+            heap.insert(map, W::integer(i).unwrap(), prefix).unwrap();
+        }
+        let before = heap.mem.clone();
+        heap.limit = heap.mem.len() * 8;
+        assert_eq!(heap.insert(map, NIL, TRUE), Err(FULL.into()));
+        assert_eq!(heap.mem, before);
+        assert_eq!(heap.locate(map, NIL).unwrap().0, None);
+        assert_eq!(
+            heap.locate(map, W::integer(23).unwrap()).unwrap().0,
+            Some(23)
+        );
+    }
 
     #[test]
     fn rejected_reservation_preserves_source_and_empty_destination() {
