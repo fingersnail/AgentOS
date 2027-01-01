@@ -110,7 +110,9 @@ def recovery_failure(proc):
     # payloads or the worker's stdout. Unknown exits stay unattributed.
     error = (proc.stderr or "").strip()
     if error.startswith("bwrap:"):
-        if "namespace" in error.lower():
+        if error.startswith("bwrap: loopback:"):
+            kind = "sandbox loopback"
+        elif "namespace" in error.lower():
             kind = "sandbox namespace"
         elif "source path" in error.lower() or "bind mount" in error.lower():
             kind = "sandbox bind"

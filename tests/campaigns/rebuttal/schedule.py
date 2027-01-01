@@ -160,9 +160,14 @@ def registered_jobs(a, points, native):
         if experiment in ("E0","E4","E5"):
             for key, arms in jobs(params, spec(experiment)):
                 target = getattr(a, "cell", None)
-                if experiment == "E0" and key == "recovery" and target == "recovery-guest":
+                # Run the registered recovery probe inside the offline Linux peer
+                # when an image is supplied. The host can deny loopback setup
+                # before bwrap even starts Python. Choose once, before timing.
+                if experiment == "E0" and key == "recovery" and (
+                        target == "recovery-guest" or
+                        (target in (None, key) and a.checker_image is not None and not a.smoke)):
                     repeat = 1 if a.smoke else spec("E0")["points"]["repeats"]
-                    yield experiment, target, [("linux", [*PY, Path(__file__).with_name("linux_vm.py"),
+                    yield experiment, target or key, [("linux", [*PY, Path(__file__).with_name("linux_vm.py"),
                         "--experiment", experiment, "--image", a.checker_image, "--side", "recovery",
                         "--timeout", str(a.timeout), "--repeat", str(repeat)])]
                     continue
