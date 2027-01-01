@@ -245,6 +245,12 @@ is safe Rust with no_std and alloc. No program stream is generated.
 * Coroutines support async def, await as a statement or direct assignment
   or return, asyncio.run, create_task, gather, sleep, Event and Semaphore,
   task cancellation, exception propagation and asynchronous cleanup.
+  A gather reports the first child error in completion order, even when
+  another child is still cleaning up. Cancelling its waiter requests
+  cancellation of pending children. With return_exceptions=True, the group
+  waits for all children before propagating that cancellation. Repeated
+  awaits observe the same outcome. Cancelling a task again during an
+  asynchronous finally block can interrupt that cleanup.
   asyncio.run uses the embedded Python Runner. Repeated Runner.run calls
   share a loop and pending work. Closing it cancels and drains its remaining
   tasks. A pending task belongs to a single loop. There is no support for

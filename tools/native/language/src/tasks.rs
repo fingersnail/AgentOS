@@ -15,7 +15,13 @@ pub(crate) enum Awaitable {
     Loop(Option<alloc::collections::VecDeque<usize>>),
     Coro(Option<(usize, Block)>),
     Task(usize),
-    Gather(Vec<usize>, bool),
+    Gather {
+        ids: Vec<usize>,
+        remaining: usize,
+        return_exceptions: bool,
+        cancel_requested: bool,
+    },
+    Gathered(R<V>),
     Sleep(u64),
     Event(bool, u64),
     Wait(usize),
@@ -31,8 +37,19 @@ pub(crate) struct Scheduler {
     jobs: Vec<Option<Task>>,
     order: alloc::collections::VecDeque<usize>,
     results: Vec<Option<R<V>>>,
+    gathers: Vec<Vec<usize>>,
     cancel: Vec<bool>,
 }
+impl Scheduler {
+    fn cancel_pending(&mut self, id: usize) -> bool {
+        if self.results[id].is_some() {
+            return false;
+        }
+        self.cancel[id] = true;
+        true
+    }
+}
+
 pub(crate) struct Task {
     yielded: Option<V>,
     scope: usize,
@@ -47,7 +64,6 @@ enum Wait {
     Event(usize, u64),
     Acquire(usize),
     Future(usize),
-    Drain(usize),
 }
 enum Dest {
     Ignore,
@@ -144,6 +160,7 @@ impl Vm<'_> {
             wait: None,
         }));
         self.tasks.results.push(None);
+        self.tasks.gathers.push(Vec::new());
         self.tasks.cancel.push(false);
         Ok(id)
     }
@@ -232,10 +249,8 @@ impl Vm<'_> {
                     };
                     ids.push(id)
                 }
-                A::Gather(
-                    ids,
-                    kw.get("return_exceptions").is_some_and(|v| self.truth(v)),
-                )
+                let catch = kw.get("return_exceptions").is_some_and(|v| self.truth(v));
+                return self.gather(ids, catch);
             }
             "time.time" if a.is_empty() => {
                 return Ok(F(self.wall_seconds()? as f64));
@@ -283,11 +298,7 @@ impl Vm<'_> {
             }
             (Async(A::Event(x, _)), "is_set") => Ok(B(*x)),
             (Async(A::Event(..)), "wait") => self.alloc(Async(A::Wait(i))),
-            (Async(A::Task(id)), "cancel") => {
-                let active = self.tasks.results[*id].is_none();
-                self.tasks.cancel[*id] = active;
-                Ok(B(active))
-            }
+            (Async(A::Task(id)), "cancel") => Ok(B(self.tasks.cancel_pending(*id))),
             (Async(A::Task(id)), "done") => Ok(B(self.tasks.results[*id].is_some())),
             (Async(A::Task(id)), "cancelled") => Ok(B(
                 matches!(&self.tasks.results[*id],Some(Err(e)) if e.kind()==CANCEL),
@@ -325,50 +336,78 @@ impl Vm<'_> {
                     Some(Nil)
                 }
             }
-            Wait::Drain(i) => match &self.arena[*i] {
-                // Awaiting a task observes its actual outcome, including a
-                // handler that suppresses cancellation or raises a new error.
-                Async(A::Task(id)) => self.tasks.results[*id].clone().transpose()?,
-                Async(A::Gather(ids, catch)) => {
-                    if ids.iter().all(|id| self.tasks.results[*id].is_some()) {
-                        if !catch
-                            && let Some(e) = ids
-                                .iter()
-                                .find_map(|id| self.tasks.results[*id].as_ref()?.as_ref().err())
-                        {
-                            return Err(e.clone());
-                        }
-                        return Err(CANCEL.into());
-                    }
-                    None
-                }
-                _ => unreachable!(),
-            },
             Wait::Future(i) => match &self.arena[*i] {
                 Async(A::Task(id)) => self.tasks.results[*id].clone().transpose()?,
-                Async(A::Gather(ids, catch)) => {
-                    let mut pending = false;
-                    for id in ids {
-                        match &self.tasks.results[*id] {
-                            None => pending = true,
-                            Some(Err(e)) if !catch => return Err(e.clone()),
-                            _ => {}
-                        }
-                    }
-                    if pending {
-                        None
-                    } else {
-                        let values = ids
-                            .iter()
-                            .map(|id| self.tasks.results[*id].clone().unwrap().unwrap_or_else(Exc))
-                            .collect();
-                        Some(self.list(values)?)
-                    }
-                }
+                Async(A::Gathered(result)) => Some(result.clone()?),
+                Async(A::Gather { .. }) => None,
                 _ => unreachable!(),
             },
         })
     }
+    fn gather(&mut self, ids: Vec<usize>, return_exceptions: bool) -> R<V> {
+        use Awaitable as A;
+        let remaining = ids.len();
+        if remaining == 0 {
+            let empty = self.list(Vec::new())?;
+            return self.alloc(Async(A::Gathered(Ok(empty))));
+        }
+        // Account for both the ordered results and child subscriptions.
+        self.charge(remaining * 2 * core::mem::size_of::<usize>())?;
+        let group = self.alloc(Async(A::Gather {
+            ids,
+            remaining,
+            return_exceptions,
+            cancel_requested: false,
+        }))?;
+        let i = group.id()?;
+        for n in 0..remaining {
+            let Async(A::Gather { ids, .. }) = &self.arena[i] else {
+                break; // Already failed on a completed task.
+            };
+            let id = ids[n];
+            if self.tasks.results[id].is_some() {
+                self.gather_done(i, id);
+            } else {
+                self.tasks.gathers[id].push(i);
+            }
+        }
+        Ok(group)
+    }
+
+    // A child notifies in completion order. The same task may occupy several
+    // result positions. All observers see the first terminal outcome.
+    fn gather_done(&mut self, group: usize, id: usize) {
+        use Awaitable as A;
+        let Async(A::Gather {
+            ids,
+            remaining,
+            return_exceptions,
+            cancel_requested,
+        }) = &mut self.arena[group]
+        else {
+            return;
+        };
+        *remaining -= 1;
+        let results = &self.tasks.results;
+        let result = if !*return_exceptions && let Some(Err(error)) = &results[id] {
+            // A queued child can finish while its siblings await cleanup.
+            Err(error.clone())
+        } else if *remaining != 0 {
+            return;
+        } else if *cancel_requested {
+            // Even if the children suppressed cancellation, it was requested
+            // on the group, so it cannot return a list of successes.
+            Err(CANCEL.into())
+        } else {
+            let values = ids
+                .iter()
+                .map(|id| results[*id].clone().unwrap().unwrap_or_else(Exc))
+                .collect();
+            self.list(values)
+        };
+        self.arena[group] = Async(A::Gathered(result));
+    }
+
     fn store_await(&mut self, d: Dest, v: V) -> R<Flow> {
         match d {
             Dest::Return => return Ok(Return(v)),
@@ -406,7 +445,8 @@ impl Vm<'_> {
                 self.task_on_loop(*id)?;
                 Wait::Future(i)
             }
-            Async(A::Gather(ids, _)) => {
+            Async(A::Gathered(_)) => Wait::Future(i),
+            Async(A::Gather { ids, .. }) => {
                 for id in ids {
                     self.task_on_loop(*id)?;
                 }
@@ -579,21 +619,31 @@ impl Vm<'_> {
     }
     fn poll(&mut self, t: &mut Task, cancel: bool) -> R<bool> {
         if cancel {
-            if let Some((Wait::Future(i) | Wait::Drain(i), dest)) = t.wait.take() {
-                match &self.arena[i] {
-                    Async(Awaitable::Task(id)) => self.tasks.cancel[*id] = true,
-                    Async(Awaitable::Gather(ids, _)) => {
-                        for id in ids {
-                            self.tasks.cancel[*id] = true
+            if let Some((Wait::Future(i), _)) = &t.wait {
+                // Keep waiting on the same future. All waiters must observe
+                // the same result, including cleanup errors and suppression.
+                let forwarded = match &mut self.arena[*i] {
+                    Async(Awaitable::Task(id)) => self.tasks.cancel_pending(*id),
+                    Async(Awaitable::Gathered(_)) => false,
+                    Async(Awaitable::Gather {
+                        ids,
+                        cancel_requested,
+                        ..
+                    }) => {
+                        let mut any = false;
+                        for &id in ids.iter() {
+                            any |= self.tasks.cancel_pending(id);
                         }
+                        *cancel_requested |= any;
+                        any
                     }
                     _ => unreachable!(),
+                };
+                if forwarded {
+                    return Ok(true);
                 }
-                // Cancellation of a waiting parent must not overtake its
-                // children's asynchronous finally handlers.
-                t.wait = Some((Wait::Drain(i), dest));
-                return Ok(true);
             }
+            t.wait = None;
             t.flow = Err(CANCEL.into());
         } else if let Some((w, d)) = t.wait.take() {
             match self.ready(&w) {
@@ -672,7 +722,9 @@ impl Vm<'_> {
     }
     fn drive(&mut self, main: Option<usize>) -> R<V> {
         let mut stopping = false;
+        let mut completed = alloc::collections::VecDeque::new();
         loop {
+            let callbacks = completed.len();
             let mut active = false;
             let mut progress = false;
             let mut wake = None::<u64>;
@@ -717,15 +769,28 @@ impl Vm<'_> {
                         Err(CANCEL.into())
                     } else {
                         result
-                    })
+                    });
+                    if !self.tasks.gathers[id].is_empty() {
+                        completed.push_back(id);
+                    }
                 }
+            }
+            // Child callbacks run behind work already queued (including a
+            // sibling's sleep(0)). They wake waiters for the following turn.
+            let exiting = stopping || (!active && self.tasks.order.is_empty());
+            let count = if exiting { completed.len() } else { callbacks };
+            for id in completed.drain(..count) {
+                for group in core::mem::take(&mut self.tasks.gathers[id]) {
+                    self.gather_done(group, id);
+                }
+                progress = true;
             }
             // run_until_complete schedules its stop callback after the
             // current ready batch. Let already queued work run once more.
             let done = main
                 .and_then(|id| self.tasks.results[id].as_ref())
                 .is_some();
-            if stopping || (!active && self.tasks.order.is_empty()) {
+            if exiting {
                 let result = match main {
                     Some(id) => self.tasks.results[id]
                         .clone()

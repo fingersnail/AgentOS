@@ -326,6 +326,137 @@ asyncio.run(main())"#;
     );
 }
 #[test]
+fn cancelled_gather_exposes_first_failure_before_sibling_cleanup() {
+    let code = r#"import asyncio
+async def hold(i,limit):
+    async with limit:
+        started.append(i)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            entered.append(i)
+            try:
+                await finish.wait()
+                closed.append(i)
+            except asyncio.CancelledError:
+                cut.append(i)
+                raise
+async def group(n,k,again):
+    lock=asyncio.Semaphore(k)
+    jobs=[asyncio.create_task(hold(i,lock)) for i in range(n)]
+    try:
+        await asyncio.gather(*jobs)
+    except asyncio.CancelledError:
+        print('observed',started,entered,closed)
+        if again:
+            for j in jobs:
+                j.cancel()
+        finish.set()
+        await asyncio.gather(*jobs,return_exceptions=True)
+        raise
+async def run(n,k,again):
+    task=asyncio.create_task(group(n,k,again))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        print('ended',closed,cut)
+for again in (True,False):
+    started=[]
+    entered=[]
+    closed=[]
+    cut=[]
+    finish=asyncio.Event()
+    asyncio.run(run(4,2,again))"#;
+    assert_eq!(
+        success(code),
+        "observed [0, 1] [0, 1] []\nended [] [0, 1]\nobserved [0, 1] [0, 1] []\nended [0, 1] []\n"
+    );
+}
+
+#[test]
+fn gather_notifies_after_ready_cleanup_and_shares_its_exception() {
+    let code = r#"import asyncio, signal
+
+async def interrupt():
+    await asyncio.sleep(0)
+    signal.raise_signal(signal.SIGINT)
+
+async def blocked():
+    await asyncio.Event().wait()
+
+async def worker():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await asyncio.sleep(0)
+        print("released")
+        raise ValueError("late")
+
+async def main():
+    asyncio.create_task(interrupt())
+    job=asyncio.create_task(worker())
+    group=asyncio.gather(job,blocked())
+    for i in range(2):
+        try:
+            await group
+        except asyncio.CancelledError:
+            print("cancelled",job.done())
+        except ValueError:
+            print("wrong error")
+
+asyncio.run(main())"#;
+    assert_eq!(success(code), "released\ncancelled True\ncancelled True\n");
+}
+
+#[test]
+fn gather_retains_completion_order_and_waits_when_collecting_exceptions() {
+    let code = r#"import asyncio
+
+async def fail(n):
+    if n == 0:
+        await asyncio.sleep(0)
+    raise ValueError(n)
+
+async def slow():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await asyncio.sleep(0)
+        print("cleanup")
+        raise ValueError("cleanup")
+
+async def collect():
+    try:
+        await asyncio.gather(slow(),return_exceptions=True)
+    except asyncio.CancelledError:
+        print("cancelled")
+
+async def main():
+    later=asyncio.create_task(fail(0))
+    first=asyncio.create_task(fail(1))
+    group=asyncio.gather(later,first)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    try:
+        await group
+    except ValueError as e:
+        print(str(e))
+    errors=await asyncio.gather(later,first,first,return_exceptions=True)
+    print([str(e) for e in errors])
+    t=asyncio.create_task(collect())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    t.cancel()
+    await t
+
+asyncio.run(main())"#;
+    assert_eq!(success(code), "1\n['0', '1', '1']\ncleanup\ncancelled\n");
+}
+
+#[test]
 fn deadlines_across_semaphores_and_external_cancellation() {
     use core::cell::Cell;
     struct TestClock(Cell<u64>);
