@@ -93,7 +93,10 @@ def summarize(results):
     require([r["points"] for r in results] == expected, "incorrect E1 denominator")
     matched = sum(r["matched"] for r in results)
     gaps = sum(r["unverified_dispatch_lanes"] for r in results)
+    counts = {field: sum(r[field] for r in results) for field in
+              ("legacy_points", "byte_equal", "byte_different", "command_output_different")}
     return dict(scope="E1 registered coordinates", repetitions=results, matched=matched, requested=sum(expected),
+                comparison="original-first-v1", **counts,
                 unverified_dispatch_lanes=gaps, delivery="matched" if matched == sum(expected) else "incomplete",
                 tools="unverified" if gaps or matched != sum(expected) else "observed")
 

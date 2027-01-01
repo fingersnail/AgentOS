@@ -332,7 +332,10 @@ def review(root, native, settings):
     metrics = dict(cpu_ns=usage["user_ns"]+usage["system_ns"], wall_ns=usage["wall_ns"],
                    peak_rss_bytes=usage["peak_rss_bytes"])
     require(all(metrics.values()), "missing QEMU measurement")
-    return (dict(**metrics, calls=calls, lanes={k: kinds[k] for k in CATEGORIES},
+    return (dict(**metrics, task=task, bundle_sha256=settings["bundle_sha256"],
+                 script_sha256=settings["script_sha256"], rounds=plan["round_sha256"],
+                 outputs=[row["file"]["path"] for row in rows],
+                 calls=calls, lanes={k: kinds[k] for k in CATEGORIES},
                  native_launch=trial.get("launch_sha256"),
                  unverified_dispatch_lanes=sum(d["state"] == "unverified" for d in inner),
                  observed_dispatches=sum(d["events"] for d in inner),
@@ -349,9 +352,23 @@ def review(root, native, settings):
 def compare(original, native, script):
     left, delivered, replies_a, delays_a = original
     right, output, replies_b, delays_b = native
-    require(delivered == output, "delivery bytes differ")
+    # Each arm has already supplied every delivered byte, its checker input,
+    # and a passing original first verdict. Exact-content requirements belong
+    # to that checker. Preserve the stricter differential as a separate result.
+    width = len(delivered)
+    require(width and width == len(output) == len(left["grades"]) == len(right["grades"]),
+            "missing delivery or grade")
+    require(left["task"] == right["task"] and left["bundle_sha256"] == right["bundle_sha256"]
+            and left["outputs"] == right["outputs"]
+            and left["script_sha256"] == right["script_sha256"]
+            and left["rounds"] == right["rounds"] == [r["logical_sha256"] for r in script["rounds"]]
+            and ("script_sha256" not in script or script["script_sha256"] == left["script_sha256"]),
+            "different workload")
+    require(len(delays_a) == width * len(script["rounds"]) > 0, "missing logical turns")
     require(delays_a == delays_b, "logical rounds, delay targets or draws differ")
+    equal = sum(x == y for x, y in zip(delivered, output))
     pairs = 0
+    different = 0
     require(left["flows"] == right["flows"], "changed computation coordinates")
     for i, turn in enumerate(script["rounds"]):
         ops = turn["operations"]
@@ -363,12 +380,15 @@ def compare(original, native, script):
             if tool in ("exec_command", "write_stdin") and f"{i}/{j}" not in left["flows"]:
                 for lane in range(len(delivered)):
                     coord = lane, i, j
-                    require(coord in replies_a and replies_a[coord] == replies_b.get(coord),
-                            f"{coord}: command status, length or output differs")
+                    require(coord in replies_a and coord in replies_b, f"{coord}: missing command receipt")
+                    require(replies_a[coord][0] == replies_b[coord][0], f"{coord}: different command status")
+                    different += replies_a[coord][1:] != replies_b[coord][1:]
                     if f"{i}/{j}" not in right["denials"]:
                         pairs += 1
             j += 1
-    return dict(original=left, native=right, command_pairs=pairs)
+    return dict(original=left, native=right, command_pairs=pairs,
+                comparison="original-first-v1", byte_equal=equal, byte_different=width-equal,
+                command_output_different=different, legacy_match=equal == width and not different)
 
 
 def review_pair(root, settings, script):

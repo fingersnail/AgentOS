@@ -159,14 +159,18 @@ attestation against a compromised kernel or host.
 
 For every lane require registered logical hashes, actual ordered tool-call and
 tool completions, full command replies, unchanged delay draws and targets, a
-real delivered file, matching content and a passing original checker. Compare
-exit code and bytes of the combined gateway output. Require strict v1 stream
+real delivered file and a passing original first check on each side. The
+original checker enforces exact content where the task requires it. Verify
+each submission against its own archived bytes and checker digest. Require
+the same command statuses and complete authenticated output on each arm.
+Report raw delivery equality, command output differences and the original
+byte-matched subset separately. Require strict v1 stream
 checks separately. The checker uses the original criteria, budget and workload
 even for file-only submissions. Results are deliberately incomplete for an
 unimplemented interactive adapter, missing final tool evidence, paging without
-a full response, missing timing, an unavailable recorded delay, or any
-unexplained byte difference. A difference can occur even if both graders
-accept nondeterministic artifacts. The original score remains intact.
+a full response, missing timing or an unavailable recorded delay. A difference
+can occur even if both graders accept nondeterministic artifacts. The original
+score remains intact. Protocol probes still require byte equality.
 
 The fixed gateway reads its per-worker journals in filesystem order. A
 reply repeated in conversation history must have identical bytes and a

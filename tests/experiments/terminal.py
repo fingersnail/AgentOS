@@ -6,7 +6,7 @@ import json
 from statistics import median
 
 from q1.row_archive import read_rows
-from q1.bundle_compare import answer, fastest, original
+from q1.bundle_compare import answer, fastest, original, recheck_pair
 from q1.bundle_gateway import audit
 from q1.clock_fields import check_rule, masked, rule_for
 
@@ -112,6 +112,8 @@ def export(directory, results):
         folder = directory / summary["directory"] / "terminal-pair/data"
         receipt = json.loads((folder / "pair.json").read_bytes())
         cells = receipt["metrics"]
+        if "comparison" in receipt or any("comparison" in r for r in cells):
+            recheck_pair(folder, receipt)
         if len(cells) != 8 or len({(r["cli"], r["scheduler"], r["interpreter"]) for r in cells}) != 8:
             raise ValueError(f"{key}: eight distinct Linux configurations are required")
         guest = json.loads((folder / "gateway/trial.json").read_bytes())
@@ -132,6 +134,10 @@ def export(directory, results):
         def chosen(row):
             return all(row[k] == result[k] for k in ("cli", "scheduler", "interpreter"))
         selected = [r for cells in replicas for r in cells if chosen(r)]
+        if all(r.get("comparison") for r in selected):
+            result.update(legacy_match=all(r["legacy_match"] for cells in replicas for r in cells),
+                          **{k: sum(r[k] for r in selected)
+                             for k in ("byte_equal", "byte_different", "clock_only", "other_different")})
         for field in ("gateway_cpu_ns", "linux_cpu_ns", "gateway_peak_rss_bytes", "linux_peak_rss_bytes"):
             values = [r.get(field) for r in selected]
             result[field] = median(values) if None not in values else None

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from benchmarks.core import ROOT
 from experiments.d77_capture import ARM_SETS, SUPPLEMENTS, capture_phase
 from joint.host import TERMINAL_GROUPS, TimingWindowExpired, reserve, snapshot
 from joint.images import save
-from .bundle_compare import compare
+from .bundle_compare import CONTRACT, compare
 from .replay_bundle import validate
 from .session_clocks import BATCH_SECONDS, arm_timeout_seconds, linux_clocks
 
@@ -354,15 +355,26 @@ def run_pair(args):
              model_in_flight=trial.get("model_in_flight"), guest_memory_mib=trial.get("guest_memory_mib")))
         if cohort != CURRENT:
             raise ValueError(f"128-lane capture requires {CURRENT}, observed {cohort}")
-    metrics = compare(root/"gateway", root/"linux", args.width, phase_profile=getattr(args, "phase_profile", False))
+    save(root/"pair.json", graded_pair(root, args, pack, memory, config))
+    return 0
+
+
+def graded_pair(root, args, pack, memory, config, *, save_reports=True):
+    """Use the same acceptance rule for a live exit and a read-only replay."""
+    metrics = compare(root/"gateway", root/"linux", args.width, save_reports=save_reports,
+                      phase_profile=getattr(args, "phase_profile", False))
     observed = {(r["cli"], r["scheduler"], r["interpreter"]) for r in metrics}
     if config and (len(metrics) != 1 or observed != {tuple(config)}):
         raise ValueError("measurement differs from selected uniform winner")
-    if not config and (len(metrics) != 8 or len(observed) != 8):
+    expected = set(product(("codex", "claude"), ("off", "on"), ("default", "resident")))
+    if not config and (len(metrics) != 8 or observed != expected):
         raise ValueError("expected all eight Linux CLI configurations")
-    save(root/"pair.json", dict(task=pack["task"], source=pack["provider_source"],
-                                mode=args.mode, pair=args.pair, guest_memory=memory, metrics=metrics))
-    return 0
+    if not all(r["task"] == pack["task"] and r["source"] == pack["provider_source"]
+               and r["width"] == args.width and r["bundle_sha256"] == args.sha256
+               and r["delay"] == args.delay for r in metrics):
+        raise ValueError("graded metrics differ from the requested E1 input")
+    return dict(comparison=CONTRACT, task=pack["task"], source=pack["provider_source"],
+                mode=args.mode, pair=args.pair, guest_memory=memory, metrics=metrics)
 
 
 def pair_memory(root, requested, configurations):

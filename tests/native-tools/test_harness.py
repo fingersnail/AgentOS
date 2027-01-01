@@ -111,7 +111,8 @@ def emulator(cpus):
             "-display", "none", "-monitor", "none", "-serial", "stdio"]
 
 
-def fixture(root, native, config):
+def fixture(root, native, config, *, delivery=b"ok", command_output="/app/sub\n"):
+    import base64
     from hashlib import sha256
     from registration import fingerprint
     config.setdefault("plans", {})["native" if native else "original"] = fingerprint(plan(native))
@@ -124,21 +125,21 @@ def fixture(root, native, config):
                   dict(kind="tool", tool="work.declare_delivery", success=True)]
     folder = root/"answers"/"0000-participant"
     folder.mkdir(parents=True)
-    (folder/"result").write_bytes(b"ok")
-    answer = dict(sha256=sha256(b"ok").hexdigest(), bytes=2, path="app/result")
+    (folder/"result").write_bytes(delivery)
+    answer = dict(sha256=sha256(delivery).hexdigest(), bytes=len(delivery), path="app/result")
     store(folder/"check.json", dict(task="participant", sha256=answer["sha256"], output="result",
-                                    bytes=2, first={"passed": True}, recheck=None))
+                                    bytes=len(delivery), first={"passed": True}, recheck=None))
     row = dict(id=0, task="participant", message="message_abc", passed=True,
                answer_sha256=answer["sha256"], file=answer, check_record=str(folder/"check.json"),
                mechanisms=dict(tool_audit=dict(serial_complete=True, inputs=[events])))
     store(root / "logical-plans.json", {"participant": plan(native)})
     boot = dict(cpus=config["cpus"], memory_mib=512, kvm=True, native=native, drives=["d0", "d1"], boot_files=0)
     store(root / "process/usage.json", dict(user_ns=2, system_ns=3, wall_ns=9, peak_rss_bytes=4))
-    store(root / "gateway-outputs.json", [dict(id=0, file=dict(answer, base64="b2s="))])
+    store(root / "gateway-outputs.json", [dict(id=0, file=dict(answer, base64=base64.b64encode(delivery).decode()))])
     with (root / "delay.jsonl").open("w") as delays, (root / "tool-results.jsonl").open("w") as replies:
         print(json.dumps(dict(call="file_abc_0_0", request=1, result="ok", result_bytes=2,
                               result_sha256=sha256(b"ok").hexdigest())), file=replies)
-        for i, value in enumerate(["", "/app/sub\n"]):
+        for i, value in enumerate(["", command_output]):
             token = str(i)*32
             job = json.dumps(dict(state="completed", exit_code=0, stream="stdout+stderr", text=value, offset=0,
                                   activity=("native-job_" if native else "activity_")+token, version=1,
@@ -236,6 +237,52 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "delivery"):
             validate_plan(changed, script(), pack, "/app", ["/app/other"])
 
+    def test_independent_original_verdicts(self):
+        config = dict(width=1, cpus=[16, 17], group="16-17", memory_mib=512, native="new", original="old",
+                      bundle_sha256="bundle", script_sha256="sequence", delay="none", seed=17,
+                      order=["original", "native"])
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            root = dest / "w1-none"
+            root.mkdir()
+            native = root/"native"
+            fixture(root/"original", False, config)
+            fixture(native, True, config, delivery=b"another valid answer", command_output="another transcript\n")
+            a, b = review(root/"original", False, config), review(native, True, config)
+            pair = compare(a, b, script())
+            self.assertEqual((pair["byte_equal"], pair["byte_different"], pair["command_output_different"],
+                              pair["command_pairs"], pair["legacy_match"]), (0, 1, 1, 2, False))
+            for k, v in (("task", "substitute"), ("bundle_sha256", "other"), ("script_sha256", "other"),
+                         ("outputs", ["app/wrong"]), ("grades", []), ("rounds", ["0"])):
+                with self.subTest(k=k), self.assertRaises(ValueError):
+                    compare(a, (dict(b[0], **{k: v}), *b[1:]), script())
+            coord = next(iter(b[2]))
+            changed = deepcopy(b)
+            changed[2][coord] = (1, *b[2][coord][1:])
+            with self.assertRaisesRegex(ValueError, "status"):
+                compare(a, changed, script())
+            (root/"stages.jsonl").write_text("".join(json.dumps(dict(phase=phase, arm=arm, stage=s, rc=0))+"\n"
+                for phase in ("collect", "grade") for arm in config["order"] for s in ("start", "end")))
+            store(root/"settings.json", config)
+            entry = dict(pair, width=1, delay="none")
+            report = dict(line=2, requested=1, completed=[entry], failures=[], lanes=pair["native"]["lanes"])
+            store(dest/"report.json", report)
+            item = dict(line=2, turns=script()["rounds"], bundle_sha256="bundle", script_sha256="sequence")
+            for turn in item["turns"]:
+                for op in turn["operations"]:
+                    op.update(dependencies=[], route="shell")
+            stats = matrix([item], [dest], [1], ["none"])
+            self.assertEqual((stats["matched"], stats["legacy_points"], stats["byte_different"],
+                              stats["command_output_different"]), (1, 0, 1, 1))
+            entry["legacy_match"] = True
+            store(dest/"report.json", report)
+            with self.assertRaisesRegex(ValueError, "changed measurement"):
+                matrix([item], [dest], [1], ["none"])
+            checked = native/"answers/0000-participant"
+            (checked/"result").write_bytes(b"ok")
+            with self.assertRaisesRegex(ValueError, "submitted bytes"):
+                review(native, True, config)
+
     def test_pair(self):
         config = dict(width=1, cpus=[16, 17], group="16-17", memory_mib=512, native="new", original="old",
                       bundle_sha256="bundle", script_sha256="sequence", delay="none", seed=17)
@@ -250,6 +297,7 @@ class Evidence(unittest.TestCase):
             native = review(new, True, config)
             pair = compare(original, native, script())
             self.assertEqual(pair["native"]["cpu_ns"], 5)
+            self.assertTrue(pair["legacy_match"])
             self.assertEqual(pair["command_pairs"], 2)
             for k in (1, 2, 3):
                 changed = list(deepcopy(native))

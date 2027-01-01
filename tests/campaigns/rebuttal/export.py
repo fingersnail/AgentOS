@@ -148,9 +148,15 @@ def clock_rows(exp, key, task, configuration, proofs, sides):
 
 
 def e1_clocks(source, key, protocol):
-    from q1.bundle_compare import compare
+    from q1.bundle_compare import compare, recheck_pair
     pair = read(source)
     saved = pair["metrics"]
+    if "comparison" in pair or any("comparison" in row for row in saved):
+        for row in recheck_pair(source.parent, pair):
+            config = "/".join(row[k] for k in ("cli", "scheduler", "interpreter"))
+            yield from clock_rows("E1", key, pair["task"], config, row.get("clock_fields", []),
+                                  ("linux", "gateway"))
+        return
     if not any(r.get("clock_fields") or protocol and r.get("clock_only") for r in saved):
         return
     first = saved[0]

@@ -1,6 +1,7 @@
 """Audit an offline Terminal-Bench pair from its saved lane, wire and grader receipts."""
 
 import base64
+import hashlib
 from collections import Counter, defaultdict
 import csv
 import json
@@ -14,6 +15,8 @@ from .file_plan import digest
 from .linux_wire import provider_rounds, verify_controls
 from .model_delay import timed_calls
 from .terminalbench import COMMIT
+
+CONTRACT = "original-first-v1"
 
 
 def read(path):
@@ -59,6 +62,37 @@ def original(path, name, sha):
     require(row["task"] == name and row["upstream_commit"] == COMMIT
             and row["sha256"] == sha and row["first"]["passed"] is True,
             f"{path}: original first check or answer digest differs")
+    return row
+
+
+def checked_file(path, name, filename, sha):
+    """The pinned original checker owns content requirements, including exact answers.
+
+    Bind each first verdict to its own input. Reference equality and the other
+    participant's answer are diagnostics, neither is an oracle for this lane.
+    """
+    require(filename and Path(filename).name == filename and filename not in (".", ".."),
+            "invalid submission name")
+    record = original(path, name, sha)
+    require(record["output"] == filename and not record["first"].get("checker_error")
+            and record["recheck"] is None, f"{path}: invalid first verdict")
+    submission = path.parent / filename
+    require(submission.stat().st_size == record["bytes"] and file_digest(submission) == sha,
+            f"{path}: checker input changed")
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def clock_sample(payload, rule):
+    # This is the old equivalence subset only. A non-matching clock field
+    # provides no masking proof. The intact file still has its own verdict.
+    try:
+        return masked(payload, rule)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
 
 
 def answer(row):
@@ -117,7 +151,11 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
     plan = plans[name]
     turns = len(plan["rounds"])
     rows = sorted(trial["rows"], key=lambda r: r["id"])
-    require([r["id"] for r in rows] == list(range(width))
+    require(type(width) is int and width > 0 and turns > 0
+            and name == plan["task"] and all(r["task"] == name for r in rows)
+            and [r["id"] for r in rows] == list(range(width))
+            and trial["status"] == "complete" and trial["replay_status"] == "matched"
+            and not trial.get("timing_unavailable")
             and trial["script_sha256"] == plan["sha256"]
             and trial["expected_http"] == width * turns,
             f"{gateway}: incomplete gateway recording")
@@ -125,10 +163,16 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
     if reason := guest.get("timing_unavailable"):
         raise ValueError(f"{gateway}: {reason}")
     archive = gateway / "gateway-outputs.json"
+    require(trial["wall_ns"] == guest["wall_ns"] and trial["floor_ns"] == guest["floor_ns"]
+            and file_digest(archive) == trial["outputs_sha256"]
+            and file_digest(gateway / "delay.jsonl") == trial["delay_sha256"],
+            "gateway timing or output binding changed")
     exported = {}
     for event in read_rows(archive):
         lane = event["id"]
-        require(lane not in exported, "duplicate gateway output")
+        require(type(lane) is int and 0 <= lane < width and lane not in exported, "duplicate or invalid gateway output")
+        require({k: v for k, v in event["file"].items() if k != "base64"} == rows[lane]["file"],
+                "gateway file metadata changed")
         exported[lane] = answer(event["file"])
     require(set(exported) == set(range(width)), "gateway output lanes differ")
     masked_gateway = {}
@@ -142,14 +186,30 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
         lane_record = Path("answers") / f'{r["id"]:04d}-{name}' / "check.json"
         # The offline VM mounts each capture at /out/data. Resolve its receipt
         # against the archived arm, including captures from before relative paths.
-        if path in (lane_record, Path("/out/data") / lane_record):
-            path = gateway / lane_record
-        original(path, name, sha)
+        require(path in (lane_record, Path("/out/data") / lane_record, gateway / lane_record),
+                "wrong gateway checker lane")
+        output = Path(r["file"]["path"])
+        require(output.parent == Path("app") and r["passed"] is True
+                and r.get("session_status", "complete") == "complete"
+                and not any(r.get(k) for k in ("delivery_error", "gateway_error", "fixed_divergence", "script_error")),
+                "invalid gateway delivery")
+        checked_file(gateway / lane_record, name, output.name, sha)
         answers.append(sha)
 
     series = read(linux / "series.json")
+    with (gateway / "delay.jsonl").open() as stream:
+        for line in stream:
+            request = json.loads(line)
+            if "logical_round" in request:
+                require((request["mode"], request["seed"]) == (series["mode"], series["seed"]),
+                        "different gateway delay or seed")
     registered = read(linux / "logical-plans.json")[name]
+    (run,) = [r for r in series["rounds"] if r["directory"] == round_name]
+    require(name in series["tasks"] and width in series["sessions"] and not run["warmup"]
+            and run["wire_verified"] is True and run["collect_rc"] == run["export_rc"] == 0,
+            "unverified Linux recording")
     require(series["bundles"][name]["sha256"] == trial["bundle_sha256"]
+            and registered["task"] == name and registered["rounds"] == plan["rounds"]
             and registered["sha256"] == plan["sha256"]
             and registered["round_sha256"] == plan["round_sha256"]
             and registered["logical_bytes"] == plan["logical_bytes"],
@@ -163,18 +223,31 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
             require(lane not in checks[key], "duplicate Linux checker receipt")
             checks[key][lane] = s
     results = []
+    seen = set()
     summary = read(folder / "summary.json")
     for b in summary["batches"]:
         if b["requested"] != width:
             continue
         cfg = (width, b["cli"], b["scheduler"], b["interpreter"], b["task"])
         cell = "-".join(map(str, cfg))
-        sessions = sorted(read(folder / "guest/raw" / (cell + ".json"))["sessions"],
-                          key=lambda s: s["session"])
+        # Multi-lane summaries carry a batch label. native_delivery checks
+        # the registered task on every individual session and model turn.
+        require(b["checked"] == width and b["failed"] == 0,
+                f"{cell}: incomplete Linux workload")
+        require(cfg not in seen and set(checks[cfg]) == set(range(width)), f"{cell}: checker lanes differ")
+        seen.add(cfg)
+        raw = read(folder / "guest/raw" / (cell + ".json"))
+        require(raw["name"] == cell and raw["requested"] == width
+                and all(raw[k] == b[k] for k in ("cli", "interpreter", "scheduler", "task")),
+                f"{cell}: different Linux batch")
+        sessions = sorted(raw["sessions"], key=lambda s: s["session"])
         require([s["session"] for s in sessions] == list(range(width)), f"{cell}: missing lane")
         calls = timed_calls(folder / "guest/cells" / cell, turns * width, save_reports=save_reports)
         trace = defaultdict(list)
         for call in calls:
+            if "logical_round" in call:
+                require((call["mode"], call["seed"]) == (series["mode"], series["seed"]),
+                        "different Linux delay or seed")
             trace[call["session"]].append(call)
         floors = []
         digests = []
@@ -183,30 +256,36 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
             floor, sha = native_delivery(cell, name, i, s, trace.pop(i, []), registered, plan)
             floors.append(floor)
             checked = checks[cfg][i]
-            require(checked["answer_sha256"] == sha and checked["first_passed"] == "True",
+            record = Path("checks") / cell / str(i) / "check.json"
+            require(checked["task"] == name and checked["answer_sha256"] == sha
+                    and checked["first_passed"] == "True" and Path(checked["check_record"]) == record,
                     f"{cell} lane {i}: original check differs")
-            original(folder / checked["check_record"], name, sha)
+            filename = s["original_check"]["file"]
+            require(rows[i]["file"]["path"] == "app/" + filename, "different delivery declaration")
+            checked_file(folder / record, name, filename, sha)
             digests.append(sha)
             if rule and sha != answers[i]:
                 data = base64.b64decode(s["original_check"]["base64"], validate=True)
-                clock_proofs[i] = masked(data, rule)
+                clock_proofs[i] = clock_sample(data, rule)
         needed = clock_proofs.keys() - masked_gateway.keys()
         if needed:
             for event in read_rows(archive):
                 if event["id"] in needed:
                     data = base64.b64decode(event["file"]["base64"], validate=True)
-                    masked_gateway[event["id"]] = masked(data, rule)
+                    masked_gateway[event["id"]] = clock_sample(data, rule)
         proofs = []
         for lane, proof in clock_proofs.items():
             peer = masked_gateway[lane]
-            require(peer["raw_sha256"] == answers[lane] and proof["raw_sha256"] == digests[lane]
-                    and peer["masked_sha256"] == proof["masked_sha256"],
-                    f"{cell} lane {lane}: differs outside the registered clock field")
+            if not peer or not proof or peer["masked_sha256"] != proof["masked_sha256"]:
+                continue
+            require(peer["raw_sha256"] == answers[lane] and proof["raw_sha256"] == digests[lane],
+                    f"{cell} lane {lane}: changed clock proof")
             proofs.append(dict(lane=lane, rule=rule, linux=proof, gateway=peer))
         clock_only = len(proofs)
         require(not trace and max(floors) == guest["floor_ns"], f"{cell}: different model schedule")
         wall, floor = b["window_ns"], guest["floor_ns"]
-        require(wall > 0 and wall >= floor, f"{cell}: invalid Linux workload window")
+        require(type(wall) is int and wall > 0 and wall >= floor and wall == raw["guest"]["window_ns"],
+                f"{cell}: invalid Linux workload window")
         equal = sum(x == y for x, y in zip(answers, digests))
         resources = {"gateway_phases_ns": guest["gateway_phases_ns"]} if phase_profile else {}
         gw_window = gateway / "process/vcpu-window.json"
@@ -240,8 +319,6 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
                                              gateway_after_attachment_kvm_guest_cpu_ns=execution,
                                              gateway_attachment_wall_ns=ready["at_ns"] - window["start"]["at_ns"],
                                              gateway_after_attachment_wall_ns=window["end"]["at_ns"] - ready["at_ns"])
-        if not rule and name != "openssl-selfsigned-cert":
-            require(equal == width, f"{cell}: {width-equal} different deterministic artifacts")
         results.append(dict(task=name, width=width, cli=b["cli"], scheduler=b["scheduler"],
                             interpreter=b["interpreter"], source=trial["provider_source"],
                             bundle_sha256=trial["bundle_sha256"], script_sha256=plan["sha256"],
@@ -249,14 +326,30 @@ def compare(gateway, linux, width, round_name="round-1", *, save_reports=True, p
                             linux_http=len(calls), gateway_control_http=guest["control_requests"],
                             linux_control_http=len(calls) - width * turns,
                             guest_first=width, linux_first=width, byte_equal=equal, clock_only=clock_only,
+                            comparison=CONTRACT, byte_different=width-equal,
+                            other_different=width-equal-clock_only, legacy_match=equal+clock_only == width,
                             **({"clock_fields": proofs} if proofs else {}),
                             delay=series["mode"], gateway_W_ns=guest["wall_ns"], linux_W_ns=wall, F_ns=floor,
                             linux_W_over_F=wall/floor if floor else None, speedup=wall/guest["wall_ns"],
                             wagent_other_over_linux_other=((guest["wall_ns"]-floor)/(wall-floor) if wall>floor else None),
                             gateway_elf=trial["elf_sha256"], linux_revision=series["revision"],
                             round=round_name, **resources))
-    require(results, f"{folder}: no {width}-session batch")
+    require(results and seen == {cfg for cfg in checks if cfg[0] == width},
+            f"{folder}: missing or extra {width}-session batch")
     return results
+
+
+def recheck_pair(root, pair):
+    """Rebuild metrics from the graded arms without writing into the capture."""
+    saved = pair["metrics"]
+    first = saved[0]
+    require(pair["comparison"] == CONTRACT and first["round"] == "round-1"
+            and pair["task"] == first["task"] and pair["source"] == first["source"],
+            "unexpected E1 comparison contract")
+    observed = compare(root / "gateway", root / "linux", first["width"], save_reports=False,
+                       phase_profile="gateway_phases_ns" in first)
+    require(observed == saved, "E1 metrics differ from the original receipts")
+    return observed
 
 
 def fastest(pairs):

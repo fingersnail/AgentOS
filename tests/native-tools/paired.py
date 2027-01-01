@@ -179,7 +179,8 @@ def main():
             report["completed"].append(result)
             for key, count in result["native"]["lanes"].items():
                 report["lanes"][key] += count
-            print(name, "delivery matched", flush=True)
+            print(name, "both first checks passed", "byte differences", result["byte_different"],
+                  "command output differences", result["command_output_different"], flush=True)
         except (OSError, ValueError, KeyError, RuntimeError, IndexError, TypeError) as error:
             # A missing artifact is an uncovered point. Retain all original captures.
             (out / (name + ".failure")).write_text(traceback.format_exc())

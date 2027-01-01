@@ -18,6 +18,7 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
     samples = defaultdict(list)
     lanes = Counter({k: 0 for k in CATEGORIES})
     seen, passed = set(), set()
+    comparison = dict(legacy_points=0, byte_equal=0, byte_different=0, command_output_different=0)
     unverified = 0
     for position, directory in enumerate(directories):
         require(not directory.is_symlink(), "reused report directory")
@@ -62,6 +63,9 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
             require(any(all(row[k] == v for k, v in pair.items()) and row["width"] == width
                         and row["delay"] == delay for row in report["completed"]), "changed measurement")
             lanes.update(pair["native"]["lanes"])
+            comparison["legacy_points"] += int(pair["legacy_match"])
+            for field in ("byte_equal", "byte_different", "command_output_different"):
+                comparison[field] += pair[field]
             unverified += pair["native"]["unverified_dispatch_lanes"]
             passed.add(key)
             for arm in ("original", "native"):
@@ -87,7 +91,7 @@ def matrix(items, directories, widths, delays, *, repeat=1, pins=None):
                     **{k: stats([row[k] for row in values]) for k in ("cpu_ns", "peak_rss_bytes", "wall_ns")})
                for (w, d, m, g, a, r), values in sorted(samples.items())]
     return dict(bundles=len(items), points=len(requested), attempted=len(seen), matched=len(passed),
-                unverified_dispatch_lanes=unverified,
+                unverified_dispatch_lanes=unverified, comparison="original-first-v1", **comparison,
                 coverage=len(passed)/len(requested), lanes=lanes, unattempted_lanes=sum(w for _, w, _ in requested-seen),
                 metrics=metrics, families=[dict(tool=t, family=f, via=v, route=r, **counts)
                                            for (t, f, v, r), counts in sorted(families.items())])

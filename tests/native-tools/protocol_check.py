@@ -235,6 +235,7 @@ class Suite:
                 and settings["script_sha256"] == source["script_sha256"]
                 and set(settings["plans"]) == {"original", "native"}, "unmatched guest artifacts")
         result = review_pair(point, settings, source)
+        require(result["legacy_match"], "protocol command or delivery bytes differ")
         guest = result["native"]
         if not result["command_pairs"] or not guest["calls"].get("native_run"):
             raise RuntimeError("no paired native call evidence")
