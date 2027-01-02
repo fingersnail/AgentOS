@@ -116,6 +116,9 @@ def point(args, root, settings, bundle, script, index):
     names = ["original", "native"]
     if index % 2:
         names.reverse()
+    replay = getattr(args, "replay_only", False)
+    if replay:
+        settings["replay_only"] = True
     settings["order"] = names
     (root / "settings.json").write_text(json.dumps(settings))
     with (root/"stages.jsonl").open("x") as log:
@@ -125,11 +128,13 @@ def point(args, root, settings, bundle, script, index):
             rc = invoke(args, settings, phase, arm, root / arm, bundle)
             print(json.dumps(dict(record, stage="end", rc=rc)), file=log, flush=True)
             # A rejected submission may still have a complete original first grade.
-            if phase == "collect":
+            if phase == "collect" and not replay:
                 require(rc == 0, f"{arm} collection exited {rc}")
+            return rc
         with allocation(settings["group"]):
-            for arm in names:
-                stage("collect", arm)
+            collection = {arm: stage("collect", arm) for arm in names}
+        if replay:
+            return dict(width=settings["width"], delay=settings["delay"], collection=collection)
         for arm in names:
             stage("grade", arm)
     pair = review_pair(root, settings, script)
@@ -145,7 +150,8 @@ def main():
     p.add_argument("--original", type=Path, required=True)
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--cache", type=Path, required=True, help="original pinned checker cache")
-    p.add_argument("--checker-volume", type=Path)
+    p.add_argument("--checker-volume", "--tool-volume", type=Path)
+    p.add_argument("--replay-only", action="store_true", help="collect both arms without grading or comparing")
     p.add_argument("--checker-image", type=Path)
     p.add_argument("--checker-image-sha256")
     p.add_argument("--width", action="append", type=int, choices=tuple(E1_CPU_GROUPS))
@@ -153,6 +159,8 @@ def main():
     p.add_argument("--memory-mib", type=int, default=4096)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
+    if args.replay_only and (args.checker_image or args.checker_image_sha256):
+        p.error("replay-only does not accept a checker")
     for field in ("registration", "original", "native", "cache", "checker_volume", "checker_image"):
         if value := getattr(args, field):
             setattr(args, field, value.resolve(strict=True))
@@ -166,6 +174,9 @@ def main():
     require(len(set(targets)) == len(targets), "duplicate matrix point")
     report = dict(line=args.line, repeat=args.repeat, requested=len(targets), completed=[], failures=[], failure_routes={}, failure_kinds={},
                   lanes={k: 0 for k in CATEGORIES})
+    if args.replay_only:
+        report = dict(line=args.line, repeat=args.repeat, requested=len(targets), replay_only=True,
+                      recorded=[], failures=[])
     base = dict(**pins, memory_mib=args.memory_mib, seed=17, repeat=args.repeat, bundle_sha256=row["bundle_sha256"],
                 plans={arm: fingerprint(plan) for arm, plan in plans(pack, bundle / "blobs").items()},
                 script_blob=pack["script"],
@@ -176,6 +187,11 @@ def main():
         name = f"w{width}-{delay}"
         try:
             result = point(args, out / name, settings, bundle, script, i+args.repeat-1)
+            if args.replay_only:
+                report["recorded"].append(result)
+                print(name, "collector exits", result["collection"], flush=True)
+                (out / "report.json").write_text(json.dumps(report, indent=2))
+                continue
             report["completed"].append(result)
             for key, count in result["native"]["lanes"].items():
                 report["lanes"][key] += count
@@ -185,6 +201,9 @@ def main():
             # A missing artifact is an uncovered point. Retain all original captures.
             (out / (name + ".failure")).write_text(traceback.format_exc())
             report["failures"].append(name)
+            if args.replay_only:
+                (out / "report.json").write_text(json.dumps(report, indent=2))
+                raise
             route = failure_route(out / name / "native")
             report["failure_routes"][name] = route
             report["failure_kinds"][name] = ("command-unavailable" if isinstance(error, CommandUnavailable)

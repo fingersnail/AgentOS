@@ -84,7 +84,8 @@ def seal(cell, work, plan, captured):
             (staged / name).symlink_to(Path("current") / name)
         save_json(staged / "capture-seal.json", record)
         save_json(staged / "phase.json", dict(capture="sealed" if captured else "failed",
-                                             grading="pending" if captured else "not-run",
+                                             grading="disabled" if plan.get("replay_only") else
+                                             ("pending" if captured else "not-run"),
                                              seal_sha256=digest_file(staged / "capture-seal.json")))
         staged.rename(cell)
 
@@ -112,6 +113,8 @@ def score(cell, grade):
         status = read_json(status_path)
         if status["seal_sha256"] != digest_file(seal_path):
             raise ValueError(f"{cell}: capture seal changed")
+        if record["plan"].get("replay_only"):
+            raise ValueError("replay-only capture cannot be graded")
         if not record["captured"]:
             return False
         if waited and status["grading"] == "failed":

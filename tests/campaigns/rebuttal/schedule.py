@@ -50,8 +50,11 @@ def required_inputs(a):
 
     required = set()
     if experiments & {"E1", "E2"} or "E6" in experiments and (cell is None or cell.startswith(("model-io-","native-"))):
-        required.update(("inventory", "cache", "checker_image"))
-    if "E3" in experiments or "E0" in experiments and cell in (None, "waiting", "waiting-round", "recovery-guest"):
+        required.update(("inventory", "cache"))
+        if not getattr(a, "replay_only", False):
+            required.add("checker_image")
+    if "E3" in experiments or "E0" in experiments and (cell in (None, "waiting", "waiting-round", "recovery-guest")
+            or cell == "recovery" and getattr(a, "replay_only", False)):
         required.add("checker_image")
     if "E5" in experiments and not a.smoke and (cell is None or cell.startswith("sleep-memory-")):
         required.add("checker_image")

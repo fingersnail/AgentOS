@@ -41,6 +41,9 @@ def main(a):
         raise ValueError("deploy the campaign on gpusrv62")
     if a.run_id in ("", ".", "..") or Path(a.run_id).name != a.run_id:
         raise ValueError("run-id must be one directory name")
+    replay = getattr(a, "replay_only", False)
+    if replay and (not a.experiment or "E2" in a.experiment or a.profile_suite):
+        raise ValueError("replay-only requires an explicit recorded or mechanism experiment")
     required = required_inputs(a)
     missing = sorted("--" + name.replace("_", "-") for name in required if not getattr(a, name))
     if missing:
@@ -72,6 +75,8 @@ def main(a):
                host=socket.gethostname(), slot=a.slot, timing_reservation={"slot": "exclusive", "vm": "shared"},
                cpus=list(timing_cpus(a.slot)), helper_cpus=list(HELPERS), smoke=a.smoke,
                jobs=jobs, timeout_s=a.timeout, no_progress_s=a.idle_timeout)
+    if replay:
+        reg["replay_only"] = True
     waiting = waiting_memory.registration(jobs)
     if waiting:
         reg['waiting_memory'] = waiting
@@ -93,7 +98,8 @@ def main(a):
               ("kernel", "probe_kernel", "cache", "checker_image", "toolbox", "budget_ledger")}
     with workspace("agent-os-campaign-") as work:
         home = prepare_home(work, a.cache)
-        with grading_queue(a.capture_only) as (submit, scores):
+        queue = nullcontext((None, ())) if replay else grading_queue(a.capture_only)
+        with queue as (submit, scores):
             for exp, key, arms in jobs:
                 group = work / exp / key
                 group.mkdir(parents=True)
@@ -103,6 +109,8 @@ def main(a):
                 plan = dict(kind="campaign", experiment=exp, key=key, arms=arms, sides=[s for s,_ in arms],
                             assets=assets, identity=identity, slot=a.slot, smoke=a.smoke, timeout=a.timeout,
                             idle_timeout=a.idle_timeout, registration_sha256=digest_file(out / "registration.json"))
+                if replay:
+                    plan["replay_only"] = True
                 phased = bool(arms) and (terminal_cell(exp, key) or exp == "E2")
                 with (collection(dest, a.slot) if phased else capture_lease(a.slot)) as lease_env:
                     started = time.monotonic_ns()
@@ -114,7 +122,7 @@ def main(a):
                     if phased:
                         seal(dest, group, plan, passed)
                 if phased:
-                    if passed:
+                    if passed and not replay:
                         submit(dest)
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +334,13 @@ def execute_cell(a, group, plan, home, work, phase, lease_env):
             files["grading-resource.json"] = digest_file(folder / "grading-resource.json")
         save(folder / "receipt.json", receipt)
         receipts.append(receipt)
+    if plan.get("replay_only"):
+        # These are collector exits. The per-lane execution reports can contain
+        # timeouts even on rc=0, or complete traces despite a diagnostic exit.
+        ok = bool(receipts) and all(r["exit_code"] == 0 for r in receipts)
+        save(group / "result.json", dict(status="recorded" if ok else "collector-error",
+                                         key=key, experiment=exp, replay_only=True, **cell))
+        return ok
     if phase == "capture":
         captured = bool(receipts) and all(r["status"] == "captured" for r in receipts)
         save(group / "result.json", dict(status="awaiting-grade" if captured else "capture-failed",
@@ -381,7 +396,9 @@ def parse_args(argv=None):
     p.add_argument("--profile-suite", action="store_true", help="run the registered C+ E1/E3/E5/E6 profiling cells")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--native-tools", action="store_true", help="require native stock and probe images, preserve Linux reference arms")
-    p.add_argument("--capture-only", action="store_true", help="seal grading inputs for score.py")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--replay-only", action="store_true", help="execute and record only, with grading disabled")
+    mode.add_argument("--capture-only", action="store_true", help="seal grading inputs for score.py")
     p.add_argument("--plan", action="store_true")
     args = p.parse_args(argv)
     if min(args.timeout, args.idle_timeout) <= 0 or (args.waiting_cli_timeout is not None and args.waiting_cli_timeout <= 0):
