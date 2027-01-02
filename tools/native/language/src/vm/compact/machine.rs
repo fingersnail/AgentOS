@@ -11,6 +11,7 @@ impl Store {
             _ => true,
         }
     }
+    #[inline]
     fn read_at(&mut self, s: W, index: usize) -> R<Option<W>> {
         match s.kind() {
             LIST | TUPLE | DEQUE => Ok(self.items(s).get(index).copied()),

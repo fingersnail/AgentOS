@@ -278,6 +278,7 @@ impl<'a> Vm<'a> {
         }
         Ok(())
     }
+    #[inline]
     pub fn tick(&mut self) -> R<()> {
         if self.deadline.is_some() {
             if self.left & 1023 == 0 || self.left <= self.next_yield {

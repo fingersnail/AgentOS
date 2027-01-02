@@ -24,6 +24,10 @@ pub(super) const SET_ITER: u8 = 0x96;
 // Instruction tag only. The result is always a mutable SET.
 pub(super) const FOLDED: u8 = 0x97;
 pub(super) const FULL: &str = "MemoryError: compact workspace";
+// A completed tuple copied from scalar words needs neither a capacity
+// nor a relocatable payload pointer. The high bit is outside the heap's
+// 24-bit length domain. Builders and nested tuples keep normal headers.
+const INLINE: u32 = 1 << 31;
 impl W {
     pub fn kind(self) -> u8 {
         (self.0 >> 24) as u8
@@ -220,8 +224,8 @@ impl Strings {
 pub(super) struct Store {
     pub reductions: reuse::Reductions,
     pub projections: rows::Memo,
-    // Three header words: length, payload offset, capacity. Maps keep
-    // insertion-ordered pairs followed by an open-addressed offset index.
+    // Except for sealed tuples, headers store length, payload offset and capacity.
+    // Maps keep insertion-ordered pairs and an open-addressed offset index.
     pub mem: Vec<W>,
     pub strings: Strings,
     pub external: Vec<V>,
@@ -274,12 +278,19 @@ impl Store {
         Ok(W::tagged(EXTERNAL, id))
     }
     pub fn len(&self, x: W) -> usize {
-        self.mem[x.at()].0 as usize
+        (self.mem[x.at()].0 & !INLINE) as usize
+    }
+    fn inline_tuple(&self, x: W) -> bool {
+        x.kind() == TUPLE && self.mem[x.at()].0 & INLINE != 0
     }
     fn base(&self, x: W) -> usize {
+        if self.inline_tuple(x) {
+            return x.at() + 1;
+        }
         self.mem[x.at() + 1].0 as usize
     }
     fn cap(&self, x: W) -> usize {
+        debug_assert!(!self.inline_tuple(x));
         self.mem[x.at() + 2].0 as usize
     }
     pub fn items(&self, x: W) -> &[W] {
@@ -287,6 +298,7 @@ impl Store {
         &self.mem[at..at + self.len(x) * x.stride()]
     }
     pub fn items_mut(&mut self, x: W) -> &mut [W] {
+        debug_assert!(!self.inline_tuple(x));
         let at = self.base(x);
         let end = at + self.len(x) * x.stride();
         &mut self.mem[at..end]
@@ -321,8 +333,17 @@ impl Store {
         Ok(x)
     }
     pub fn copy(&mut self, tag: u8, src: W, start: usize, len: usize) -> R<W> {
-        let x = self.make(tag, len)?;
         let at = self.base(src) + start;
+        // Only the final copy may seal a tuple. Bound the extra scan and
+        // mark to one bitmap word of values, even for large sequences.
+        if tag == TUPLE && len <= 31 && self.mem[at..at + len].iter().all(|v| v.kind() < LIST) {
+            let i = self.mem.len();
+            self.grow(i + 1 + len)?;
+            self.mem[i] = W(INLINE | len as u32);
+            self.mem.copy_within(at..at + len, i + 1);
+            return Ok(W::tagged(TUPLE, i));
+        }
+        let x = self.make(tag, len)?;
         self.mem.copy_within(at..at + len, x.at() + 3);
         Ok(x)
     }
@@ -562,10 +583,16 @@ impl Store {
         map.try_reserve_exact(blocks).map_err(|_| FULL)?;
         map.resize(blocks, Marks::default());
         let mut objects = Vec::new();
-        fn visit(map: &mut [Marks], objects: &mut Vec<W>, x: W) -> R<()> {
+        fn visit(heap: &Store, map: &mut [Marks], objects: &mut Vec<W>, x: W) -> R<()> {
             if x.kind() >= LIST {
                 let i = x.at();
                 if map[i / 32].bits & (1 << (i % 32)) == 0 {
+                    // No child or internal offset to fix up. All references
+                    // to this tuple are still relocated by their owners.
+                    if heap.inline_tuple(x) {
+                        Marks::mark(map, i, 1 + heap.len(x));
+                        return Ok(());
+                    }
                     objects.try_reserve(1).map_err(|_| FULL)?;
                     objects.push(x);
                     Marks::mark(map, i, 3);
@@ -574,7 +601,7 @@ impl Store {
             Ok(())
         }
         for &x in regs.iter().chain(&self.globals) {
-            visit(&mut map, &mut objects, x)?;
+            visit(self, &mut map, &mut objects, x)?;
         }
         let mut next = 0;
         while next < objects.len() {
@@ -593,7 +620,7 @@ impl Store {
                 }
                 if child.kind() >= LIST {
                     has_refs = true;
-                    visit(&mut map, &mut objects, child)?;
+                    visit(self, &mut map, &mut objects, child)?;
                 }
             }
             // Once scanned, the worklist needs only the header offset
@@ -820,6 +847,36 @@ impl Store {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[test]
+    fn sealed_copies_move_with_no_interior_pointers() {
+        let mut vm = Vm::new(Fs::default(), &|| false);
+        for len in [0, 1, 2, 7, 30, 31, 32] {
+            let mut heap = Store {
+                limit: 1 << 20,
+                ..Default::default()
+            };
+            let src = heap.from_slice(LIST, &vec![TRUE; len]).unwrap();
+            let before = heap.mem.len();
+            let key = heap.copy(TUPLE, src, 0, len).unwrap();
+            assert_eq!(heap.mem.len() - before, len + if len <= 31 { 1 } else { 3 });
+            heap.items_mut(src).fill(FALSE);
+            let holder = heap.from_slice(LIST, &[key, key]).unwrap();
+            let nested = heap.copy(TUPLE, holder, 0, 2).unwrap();
+            assert!(!heap.inline_tuple(nested));
+            let map = heap.make(MAP, 0).unwrap();
+            heap.insert(map, key, nested).unwrap();
+            let mut roots = [map];
+            heap.collect(&mut roots, &mut vm).unwrap();
+            let [key, nested] = heap.items(roots[0]) else {
+                panic!()
+            };
+            assert_eq!(heap.items(*nested), [*key, *key]);
+            assert_eq!(heap.items(*key), vec![TRUE; len]);
+            let query = heap.from_slice(TUPLE, &vec![TRUE; len]).unwrap();
+            assert_eq!(heap.locate(roots[0], query).unwrap().0, Some(0));
+        }
+    }
 
     #[test]
     fn colliding_tuple_keys_survive_growth_equality_and_relocation() {
